@@ -21,12 +21,11 @@ import com.opentalk.android.model.Transcript
 import com.opentalk.android.util.OtLog
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
@@ -80,6 +79,7 @@ class AndroidOnDeviceStt(context: Context) : OnDeviceStt {
         val pipe = ParcelFileDescriptor.createPipe()
         val readSide = pipe[0]
         val writeSide = pipe[1]
+        val stop = AtomicBoolean(false)
         var recognizer: SpeechRecognizer? = null
         try {
             val intent = baseIntent(language)
@@ -89,17 +89,23 @@ class AndroidOnDeviceStt(context: Context) : OnDeviceStt {
                 .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, SAMPLE_RATE)
             val bias = OnDeviceMapping.biasingStrings(hints)
             if (bias.isNotEmpty()) intent.putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, ArrayList(bias))
-            return coroutineScope {
-                withContext(Dispatchers.Main) {
-                    recognizer = SpeechRecognizer.createOnDeviceSpeechRecognizer(ctx).also {
-                        it.setRecognitionListener(listener(state))
-                        it.startListening(intent)
-                    }
-                }
-                launch(Dispatchers.IO) { pump(audio, writeSide) }
-                state.awaitText(fedTimeoutMs(audio))
+            withContext(Dispatchers.Main) {
+                // Assigned before startListening so the finally block destroys it (and its service connection) even
+                // when startListening throws.
+                val r = SpeechRecognizer.createOnDeviceSpeechRecognizer(ctx)
+                recognizer = r
+                // Once the service reports ready it holds its own copy of the read end, so ours can go: that lets a
+                // recognizer that stops reading early surface as EPIPE in the writer instead of a full pipe.
+                r.setRecognitionListener(listener(state) { closeQuietly(readSide) })
+                r.startListening(intent)
             }
+            // The pump is deliberately NOT a child of this coroutine: a blocking pipe write ignores cancellation, and a
+            // child stuck in it would keep this function from ever returning. It runs on its own thread and is told to
+            // stop (and its fds are closed) in the finally block below, whichever way awaitText ends.
+            startPump(audio, writeSide, stop)
+            return state.awaitText(fedTimeoutMs(audio))
         } finally {
+            stop.set(true)
             closeQuietly(writeSide)
             closeQuietly(readSide)
             destroy(recognizer)
@@ -108,14 +114,22 @@ class AndroidOnDeviceStt(context: Context) : OnDeviceStt {
 
     private fun fedTimeoutMs(audio: PcmAudio): Long = maxOf(MIN_FED_TIMEOUT_MS, audio.durationMs * 2 + 10_000)
 
-    /** Streams the PCM (little endian) into the pipe, then closes the write end so the recognizer sees end of audio. */
-    private fun pump(audio: PcmAudio, writeSide: ParcelFileDescriptor) {
+    private fun startPump(audio: PcmAudio, writeSide: ParcelFileDescriptor, stop: AtomicBoolean) {
+        Thread({ pump(audio, writeSide, stop) }, "ot-stt-pipe").apply { isDaemon = true }.start()
+    }
+
+    /**
+     * Streams the PCM (little endian) into the pipe, then closes the write end so the recognizer sees end of audio.
+     * Stops between chunks once [stop] is set; a write blocked on a full pipe ends with an IOException when the
+     * descriptors are closed or the recognizer's end goes away.
+     */
+    private fun pump(audio: PcmAudio, writeSide: ParcelFileDescriptor, stop: AtomicBoolean) {
         try {
             ParcelFileDescriptor.AutoCloseOutputStream(writeSide).use { out ->
                 val chunk = ByteBuffer.allocate(PIPE_CHUNK_SAMPLES * 2).order(ByteOrder.LITTLE_ENDIAN)
                 var i = 0
                 val samples = audio.samples
-                while (i < samples.size) {
+                while (i < samples.size && !stop.get()) {
                     chunk.clear()
                     val n = minOf(PIPE_CHUNK_SAMPLES, samples.size - i)
                     for (k in 0 until n) chunk.putShort(samples[i + k])
@@ -124,8 +138,10 @@ class AndroidOnDeviceStt(context: Context) : OnDeviceStt {
                 }
             }
         } catch (e: java.io.IOException) {
-            // the recognizer closed its end (it finished early or failed); its outcome decides
-            OtLog.d(TAG, "audio pipe closed by the recognizer")
+            // the recognizer closed its end or we were stopped; the recognizer's outcome decides
+            OtLog.d(TAG, "audio pipe closed")
+        } catch (e: RuntimeException) {
+            OtLog.w(TAG, "audio pipe failed", e)
         }
     }
 
@@ -203,8 +219,12 @@ class AndroidOnDeviceStt(context: Context) : OnDeviceStt {
         .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
         .also { intent -> OnDeviceMapping.languageTag(language)?.let { intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, it) } }
 
-    private fun listener(state: RecognitionState) = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) = state.onReadyForSpeech()
+    private fun listener(state: RecognitionState, onReady: () -> Unit = {}) = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {
+            onReady()
+            state.onReadyForSpeech()
+        }
+
         override fun onBeginningOfSpeech() {}
         override fun onRmsChanged(rmsdB: Float) = state.onRms(rmsdB)
         override fun onBufferReceived(buffer: ByteArray?) {}
