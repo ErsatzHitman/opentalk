@@ -400,6 +400,11 @@ private fun TypingPage(p: PermissionState, actions: OnboardingActions) {
         if (p.keyboard) {
             OutlinedButton(actions.onPickKeyboard) { Text(stringResource(R.string.onb_kb_switch)) }
         } else {
+            Text(
+                stringResource(R.string.onb_kb_warning),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             Button(actions.onOpenKeyboards) { Text(stringResource(R.string.onb_turn_on)) }
         }
     }

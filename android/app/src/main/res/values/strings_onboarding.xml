@@ -76,4 +76,5 @@
     <string name="onb_sum_keyboard">OpenTalk keyboard</string>
     <string name="onb_sum_auto_typing">Typing into apps</string>
     <string name="onb_sum_stt">Speech-to-text</string>
+    <string name="onb_kb_warning">Switch on “OpenTalk voice keyboard”. Android then shows its standard warning for any added keyboard: tap OK twice.</string>
 </resources>
