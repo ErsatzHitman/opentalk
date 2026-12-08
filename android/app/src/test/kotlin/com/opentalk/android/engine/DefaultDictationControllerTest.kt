@@ -962,7 +962,7 @@ class DefaultDictationControllerTest {
         dictate(rig)
         assertEquals("Copied", rig.toast?.title)
         rig.controller.dismissToast(rig.toast!!.id)
-        assertEquals("Turn on accessibility to paste", rig.toast?.title)
+        assertEquals("Copied: turn on typing to insert", rig.toast?.title)
         assertEquals(ToastAction.OpenRoute(Routes.ONBOARDING), rig.toast?.action)
         rig.controller.dismissToast(rig.toast!!.id)
         assertNull(rig.toast)
@@ -1035,7 +1035,7 @@ class DefaultDictationControllerTest {
         }
         dictate(rig)
         rig.controller.dismissToast(rig.toast!!.id) // Copied
-        assertEquals("Turn on accessibility to paste", rig.toast?.title)
+        assertEquals("Copied: turn on typing to insert", rig.toast?.title)
         rig.controller.dismissToast(rig.toast!!.id)
         assertNull("at most one error card", rig.toast)
     }

@@ -26,7 +26,7 @@ object ToastCatalog {
     const val LIMIT = "Recording limit reached"
     const val NOTHING_TO_REWRITE = "Nothing to rewrite"
     const val OPEN_APP_FOR_MIC = "Open OpenTalk to enable the microphone"
-    const val ENABLE_ACCESSIBILITY = "Turn on accessibility to paste"
+    const val ENABLE_ACCESSIBILITY = "Copied: turn on typing to insert"
     const val MIC_PERMISSION = "Allow microphone access"
 
     private const val COPIED_HOLD_MS = 1600L
@@ -135,7 +135,7 @@ object ToastCatalog {
         CopyReason.NO_TEXT_FIELD, CopyReason.INSERT_UNVERIFIED, CopyReason.AUTO_PASTE_OFF -> null
         CopyReason.SERVICE_DISABLED -> error(
             ENABLE_ACCESSIBILITY,
-            "The text was copied. Turn on the OpenTalk accessibility service to paste it automatically.",
+            "To type dictations straight into the app, turn on the OpenTalk keyboard or automatic typing.",
             action = ToastAction.OpenRoute(Routes.ONBOARDING),
         )
         CopyReason.SENSITIVE_FIELD -> error(CANT_PASTE, "The focused field is sensitive, so the text was only copied.")

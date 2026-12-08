@@ -4,6 +4,36 @@ Kotlin / Jetpack Compose app with the shared text logic in a Rust JNI library. T
 plan are in [`PLAN.md`](PLAN.md). This file records how to build and test, the tool arrangement that actually works,
 and the device-only checks (spikes S1 and S2, audio injection) that cannot run in CI.
 
+## Install on a phone
+
+OpenTalk is not on an app store, so how it is installed decides how many Android warnings you see.
+
+| Way | What Android asks |
+| --- | --- |
+| **From a computer with adb** (recommended): `adb install -r app-release.apk` | Nothing extra. Apps installed by adb are not "restricted", so the bubble's *Display over other apps* and *Automatic typing* switches work straight away. |
+| **Opening the APK file on the phone** | "Install unknown apps" for the browser or Files app, once. On Android 13+ (accessibility) and 15+ (display over other apps) those switches are greyed out until you allow them in App info → ⋮ → *Allow restricted settings*. The setup screen detects this and walks you through it. |
+
+The **Android bubble** needs no restricted setting either way. It is Android's own floating conversation bubble (Android
+11+), so it needs only notifications and OpenTalk's *Bubbles* setting set to "All conversations can bubble", and the
+setup screen opens that page for you. Tap it in any app to open a small dictation panel. The text is copied, or typed
+by the OpenTalk keyboard when you return to the field.
+
+The **OpenTalk voice keyboard** needs no restricted setting in either case: turn it on in the setup's "Type into any app"
+page (or Settings → System → Keyboards) and switch to it from any keyboard's keyboard button. With only the microphone
+and the keyboard you can dictate everywhere; the bubble is optional.
+
+Release builds are signed when `keystore.properties` (git-ignored) exists in this directory:
+
+```
+storeFile=C:/path/to/opentalk-release.jks
+storePassword=...
+keyAlias=opentalk
+keyPassword=...
+```
+
+Keep the keystore safe: an update must be signed with the same key, or Android refuses to install it over the old one.
+Without the file `assembleRelease` produces an unsigned APK, as before.
+
 ## Layout
 
 | Path | Contents |
@@ -63,6 +93,22 @@ Setup on each device: install the debug APK, open "OpenTalk Spike", grant **Micr
 **Display over other apps**, and enable the OpenTalk accessibility service in Settings > Accessibility. Add the
 "Spike" tile to Quick Settings. For every run below, force-stop the app first, and repeat the key runs after a reboot
 without opening the app (open nothing but the target of the test).
+
+### On-device recognizer probe
+
+`OnDeviceSttProbe` (debug only) runs the real on-device engine on a WAV, with no microphone, and logs word counts:
+
+```sh
+adb push tests/fixtures/tts_fillers.wav /data/local/tmp/
+adb shell run-as com.opentalk.android mkdir -p files
+adb shell run-as com.opentalk.android cp /data/local/tmp/tts_fillers.wav files/
+adb shell am broadcast -n com.opentalk.android/.spike.OnDeviceSttProbe --es wav tts_fillers.wav --ei runs 8 --es expect waiting
+adb logcat -s Spike
+```
+
+Android 15 emulator, Google's on-device recognizer, `tts_fillers.wav` (pauses of 400 to 460 ms): 0 of 8 runs got
+the whole sentence when the audio was fed as recorded (the recognizer stopped after "So I think"), and 8 of 8 with
+`OnDeviceMapping.compactPauses`.
 
 ### S1: microphone foreground-service promotion (GO / NO-GO)
 

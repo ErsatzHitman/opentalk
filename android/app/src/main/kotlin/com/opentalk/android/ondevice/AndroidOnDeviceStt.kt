@@ -70,7 +70,9 @@ class AndroidOnDeviceStt(context: Context) : OnDeviceStt {
     }
 
     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
-    private suspend fun fed(audio: PcmAudio, language: String?, hints: List<String>): String {
+    private suspend fun fed(recorded: PcmAudio, language: String?, hints: List<String>): String {
+        // Pauses shortened: see OnDeviceMapping.compactPauses (the recognizer may end the session at a pause).
+        val audio = PcmAudio(OnDeviceMapping.compactPauses(recorded.samples))
         val state = RecognitionState()
         val pipe = ParcelFileDescriptor.createPipe()
         val readSide = pipe[0]

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sb_shortcut">Dictate</string>
+    <string name="sb_channel">Android bubble</string>
+    <string name="sb_channel_desc">The floating OpenTalk bubble that Android shows over your apps.</string>
+    <string name="sb_message">Tap to dictate</string>
+    <string name="sb_hint">Tap the microphone, speak, and tap again. The text is copied, ready to paste.</string>
+    <string name="sb_result_copied">Copied. Close this bubble, then long-press the text field and tap Paste.</string>
+    <string name="sb_result_keyboard">Close this bubble and go back to the text field: the OpenTalk keyboard types it for you.</string>
+    <string name="sb_copy">Copy again</string>
+    <string name="rs_label">OpenTalk voice input</string>
+    <string name="rs_hint">Speak, then tap the microphone. OpenTalk sends the text back to the app that asked.</string>
+</resources>

@@ -37,6 +37,12 @@ class OpenTalkApp : Application() {
         graph = AppGraph(this)
         // History retention is enforced for the life of the process (startup, every few hours, and on a setting change).
         appScope.launch { RetentionPruner(this, graph.config, graph.history).start() }
+        // Android drops notification bubbles on reboot or an app update: show the Android bubble again if it is on.
+        try {
+            graph.systemBubble.repostIfOn()
+        } catch (e: RuntimeException) {
+            OtLog.w(TAG, "android bubble not shown", e)
+        }
     }
 
     private companion object {

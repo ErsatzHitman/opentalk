@@ -10,3 +10,6 @@ captures/
 rust/target/
 rust/jniLibs/
 *.hprof
+keystore.properties
+*.jks
+*.keystore

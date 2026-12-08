@@ -100,6 +100,7 @@ class AccessibilityTextInserter(
                         return InsertResult.Inserted(pkg, Method.PASTE)
                     }
                 }
+                Method.COMMIT, Method.RESULT -> Unit // the keyboard's and the speech-request's methods, never in an accessibility order
             }
         }
         OtLog.d(TAG, "no insert method worked in $pkg")

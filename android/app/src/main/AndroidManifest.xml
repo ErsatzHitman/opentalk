@@ -61,6 +61,32 @@
             </intent-filter>
         </activity>
 
+        <!-- Speech input for other apps (RecognizerIntent), as FUTO Voice Input and Transcribro offer: a keyboard's or a
+             search box's microphone button opens it and gets the text back. Needs no special access. -->
+        <activity
+            android:name=".ui.RecognizeSpeechActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/rs_label"
+            android:taskAffinity=""
+            android:theme="@style/Theme.OpenTalk.Sheet">
+            <intent-filter>
+                <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- The panel of the Android bubble (notification bubble): embedded by SystemUI, so it must be resizeable and
+             embeddable, and each bubble gets its own document. -->
+        <activity
+            android:name=".ui.DictateBubbleActivity"
+            android:allowEmbedded="true"
+            android:documentLaunchMode="always"
+            android:exported="false"
+            android:label="@string/sb_shortcut"
+            android:resizeableActivity="true"
+            android:theme="@style/Theme.OpenTalk" />
+
         <!-- PLAN 12.3 R2: a 1x1 non-focusable, non-touchable window that only promotes the foreground service. -->
         <activity
             android:name=".service.MicBootstrapActivity"
@@ -91,6 +117,20 @@
             <meta-data
                 android:name="android.accessibilityservice"
                 android:resource="@xml/accessibility_service_config" />
+        </service>
+
+        <!-- The voice keyboard: an input method needs no restricted setting, so it works for APK installs as is. -->
+        <service
+            android:name=".ime.VoiceKeyboardService"
+            android:exported="true"
+            android:label="@string/ime_name"
+            android:permission="android.permission.BIND_INPUT_METHOD">
+            <intent-filter>
+                <action android:name="android.view.InputMethod" />
+            </intent-filter>
+            <meta-data
+                android:name="android.view.im"
+                android:resource="@xml/voice_keyboard" />
         </service>
 
         <service

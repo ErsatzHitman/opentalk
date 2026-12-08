@@ -10,7 +10,16 @@ enum class CopyReason { NO_TEXT_FIELD, SERVICE_DISABLED, SENSITIVE_FIELD, INSERT
 
 sealed interface InsertResult {
     data class Inserted(val packageName: String?, val method: Method) : InsertResult {
-        enum class Method { SET_TEXT, PASTE }
+        enum class Method {
+            SET_TEXT,
+            PASTE,
+
+            /** Typed by the OpenTalk voice keyboard (InputConnection.commitText). */
+            COMMIT,
+
+            /** Handed back to the app that asked for speech input (`RecognizerIntent.ACTION_RECOGNIZE_SPEECH`). */
+            RESULT,
+        }
     }
 
     data class CopiedOnly(val reason: CopyReason) : InsertResult

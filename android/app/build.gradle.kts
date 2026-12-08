@@ -1,4 +1,5 @@
 import org.gradle.api.DefaultTask
+import java.util.Properties
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.provider.ListProperty
@@ -108,6 +109,12 @@ val buildRustJni = tasks.register<BuildRustJni>("buildRustJni") {
     outDir.set(layout.buildDirectory.dir("rustJniLibs"))
 }
 
+// Release signing: read from the git-ignored `keystore.properties` next to settings.gradle.kts (see README "Install on a
+// phone"). Without it the release APK stays unsigned.
+val releaseSigning: Properties? = rootProject.file("keystore.properties").takeIf { it.isFile }?.let { f ->
+    Properties().apply { f.inputStream().use { load(it) } }
+}
+
 android {
     namespace = "com.opentalk.android"
     compileSdk = 36
@@ -128,8 +135,20 @@ android {
         buildConfig = true
     }
 
+    signingConfigs {
+        if (releaseSigning != null) {
+            create("release") {
+                storeFile = file(releaseSigning.getProperty("storeFile"))
+                storePassword = releaseSigning.getProperty("storePassword")
+                keyAlias = releaseSigning.getProperty("keyAlias")
+                keyPassword = releaseSigning.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            if (releaseSigning != null) signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

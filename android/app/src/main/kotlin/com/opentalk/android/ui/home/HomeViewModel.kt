@@ -31,6 +31,8 @@ import kotlinx.coroutines.launch
 data class HomeUiState(
     val status: HomeStatus = HomeStatus.READY,
     val bubbleEnabled: Boolean = false,
+    /** The bubble that is on is Android's own (no special access), not the classic overlay bubble. */
+    val systemBubble: Boolean = false,
     val perms: PermissionState = PermissionState(),
     val permissionsLost: Boolean = false,
     /** Speech-to-text is not set up: show the banner that opens the STT screen. */
@@ -73,7 +75,8 @@ class HomeViewModel(private val deps: UiDeps) : ViewModel() {
         val onDevice: OnDeviceMode = deps.onDevice.mode
         HomeUiState(
             status = HomeLogic.status(ui.phase),
-            bubbleEnabled = cfg.bubble.enabled,
+            bubbleEnabled = cfg.bubble.enabled || p.systemBubbleOn,
+            systemBubble = !cfg.bubble.enabled && p.systemBubbleOn,
             perms = p,
             permissionsLost = HomeLogic.permissionsLost(cfg.bubble.enabled, p),
             sttNotConfigured = !SttPicker.isConfigured(cfg, deps.stt.preflight(cfg), onDevice),
@@ -106,9 +109,10 @@ class HomeViewModel(private val deps: UiDeps) : ViewModel() {
     fun setBubbleEnabled(on: Boolean): BubbleToggle {
         val current = deps.permissions.read()
         perms.value = current
-        val result = HomeLogic.toggle(on, current)
+        val result = HomeLogic.toggle(on, current) { deps.systemBubble.turnOn() }
         when (result) {
             BubbleToggle.NEEDS_SETUP -> Unit
+            BubbleToggle.SYSTEM_ENABLED, BubbleToggle.NEEDS_BUBBLE_SETTINGS -> refresh()
             BubbleToggle.ENABLED -> {
                 viewModelScope.launch {
                     deps.config.update { it.copy(bubble = it.bubble.copy(enabled = true, visible = true)) }
@@ -116,6 +120,8 @@ class HomeViewModel(private val deps: UiDeps) : ViewModel() {
                 }
             }
             BubbleToggle.DISABLED -> {
+                deps.systemBubble.turnOff()
+                refresh()
                 viewModelScope.launch {
                     deps.config.update { it.copy(bubble = it.bubble.copy(enabled = false)) }
                     deps.bubble.stop()
@@ -126,6 +132,9 @@ class HomeViewModel(private val deps: UiDeps) : ViewModel() {
     }
 
     fun retryLast() = deps.controller.retryLast()
+
+    /** Where notifications or bubbles are allowed for OpenTalk (the Android bubble needs both). */
+    fun bubbleSettingsIntent(): android.content.Intent = deps.systemBubble.settingsIntent()
 
     private val mutableMessages = MutableSharedFlow<UiMessage>(extraBufferCapacity = 8)
 
