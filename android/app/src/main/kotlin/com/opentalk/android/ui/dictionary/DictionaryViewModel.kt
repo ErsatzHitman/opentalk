@@ -191,28 +191,45 @@ class DictionaryViewModel(private val deps: UiDeps) : ViewModel() {
             say(UiMessage.Text(R.string.ui_import_too_big))
             return
         }
-        val outcome = guarded { logic.import(text, deps.config.snapshot()) } ?: return
-        when (outcome) {
-            DictionaryLogic.ImportOutcome.NoneFound -> say(UiMessage.Text(R.string.ui_import_none))
-            DictionaryLogic.ImportOutcome.NothingNew -> say(UiMessage.Text(R.string.ui_import_nothing_new))
-            is DictionaryLogic.ImportOutcome.Imported -> {
-                write { it.copy(dictionary = outcome.words, snippets = outcome.snippets) }
-                say(
-                    when {
-                        outcome.addedWords > 0 && outcome.addedSnippets > 0 ->
-                            UiMessage.Joined(
-                                R.string.ui_import_both,
-                                listOf(
-                                    UiMessage.Quantity(R.plurals.ui_import_words_part, outcome.addedWords),
-                                    UiMessage.Quantity(R.plurals.ui_import_snippets_part, outcome.addedSnippets),
-                                ),
-                            )
-                        outcome.addedWords > 0 -> UiMessage.Quantity(R.plurals.ui_import_words, outcome.addedWords)
-                        else -> UiMessage.Quantity(R.plurals.ui_import_snippets, outcome.addedSnippets)
-                    },
-                )
+        viewModelScope.launch {
+            // The merge runs inside the config transform, on the config as it is at write time, so an edit made while
+            // the import was computed is merged with, not overwritten.
+            var outcome: DictionaryLogic.ImportOutcome? = null
+            var coreFailed = false
+            deps.config.update { cfg ->
+                val o = try {
+                    logic.import(text, cfg)
+                } catch (e: CoreException) {
+                    coreFailed = true
+                    return@update cfg
+                }
+                outcome = o
+                if (o is DictionaryLogic.ImportOutcome.Imported) cfg.copy(dictionary = o.words, snippets = o.snippets) else cfg
+            }
+            if (coreFailed) {
+                OtLog.w(TAG, "core call failed")
+                say(UiMessage.Text(R.string.ui_core_unavailable))
+                return@launch
+            }
+            when (val o = outcome) {
+                null, DictionaryLogic.ImportOutcome.NoneFound -> say(UiMessage.Text(R.string.ui_import_none))
+                DictionaryLogic.ImportOutcome.NothingNew -> say(UiMessage.Text(R.string.ui_import_nothing_new))
+                is DictionaryLogic.ImportOutcome.Imported -> say(importedMessage(o))
             }
         }
+    }
+
+    private fun importedMessage(o: DictionaryLogic.ImportOutcome.Imported): UiMessage = when {
+        o.addedWords > 0 && o.addedSnippets > 0 ->
+            UiMessage.Joined(
+                R.string.ui_import_both,
+                listOf(
+                    UiMessage.Quantity(R.plurals.ui_import_words_part, o.addedWords),
+                    UiMessage.Quantity(R.plurals.ui_import_snippets_part, o.addedSnippets),
+                ),
+            )
+        o.addedWords > 0 -> UiMessage.Quantity(R.plurals.ui_import_words, o.addedWords)
+        else -> UiMessage.Quantity(R.plurals.ui_import_snippets, o.addedSnippets)
     }
 
     // ---- Snippets ----------------------------------------------------------------------------

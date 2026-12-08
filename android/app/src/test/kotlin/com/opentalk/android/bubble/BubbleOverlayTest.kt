@@ -205,6 +205,25 @@ class BubbleOverlayTest {
     }
 
     @Test
+    fun aCopiedToastLetsTouchesThroughTheGrownWindowAndAnErrorToastDoesNot() {
+        overlay.show()
+        val notTouchable = android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        assertEquals("the idle bubble is touchable", 0, bubbleWindow().params.flags and notTouchable)
+        val copied = com.opentalk.android.model.Toast(1L, com.opentalk.android.model.ToastKind.Copied, "Copied", null, 1600L)
+        overlay.onState(DictationUiState(phase = UiPhase.IDLE, toast = copied))
+        settleLayout()
+        assertTrue("a Copied toast has nothing to tap", (bubbleWindow().params.flags and notTouchable) != 0)
+        overlay.onState(DictationUiState(phase = UiPhase.IDLE, toast = errorToast()))
+        settleLayout()
+        assertEquals("an error toast is tappable", 0, bubbleWindow().params.flags and notTouchable)
+        overlay.onState(DictationUiState(phase = UiPhase.IDLE, toast = copied))
+        settleLayout()
+        overlay.onState(DictationUiState(phase = UiPhase.IDLE))
+        settleLayout()
+        assertEquals("touchable again once the toast is gone", 0, bubbleWindow().params.flags and notTouchable)
+    }
+
+    @Test
     fun aRelayoutDuringAGrowNeverLeavesTheOverlayDeaf() {
         overlay.show()
         deps.wm.autoLayout = false

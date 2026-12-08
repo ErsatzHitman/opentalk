@@ -1,13 +1,11 @@
 package com.opentalk.android.service
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.app.Service
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.os.IBinder
 import android.provider.Settings
@@ -25,6 +23,7 @@ import com.opentalk.android.model.Toast
 import com.opentalk.android.model.UiPhase
 import com.opentalk.android.util.Intents
 import com.opentalk.android.util.OtLog
+import com.opentalk.android.util.Sdk
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -111,25 +110,17 @@ class BubbleService : Service(), MicPromoter, OverlayActions {
     override fun hasMicPermission(): Boolean =
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
-    /** `startForeground` with specialUse, plus the microphone type when [mic]. False when the system refused. */
-    // The two type constants are compile-time ints that older platforms read as manifest bitmask bits; API 29-33 ignore
-    // the bits they do not know (verified by spike S1).
-    @SuppressLint("InlinedApi")
+    /** `startForeground` with the type [ForegroundTypes.of] picks for this API level. False when the system refused. */
     private fun startForegroundTyped(mic: Boolean): Boolean {
-        val type = if (mic) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-        } else {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-        }
+        val type = ForegroundTypes.of(mic, Sdk.int)
         return try {
             ServiceCompat.startForeground(this, Notifications.ID_FOREGROUND, Notifications.build(this, notificationState(micOverride = mic)), type)
             true
-        } catch (e: IllegalStateException) {
-            // ForegroundServiceStartNotAllowedException (API 31+) is an IllegalStateException
+        } catch (e: RuntimeException) {
+            // ForegroundServiceStartNotAllowedException (API 31+, an IllegalStateException), SecurityException (missing
+            // permission or a microphone start from the background) and IllegalArgumentException (a type the platform
+            // rejects against the manifest): refuse the start instead of crashing the process into a sticky restart loop.
             OtLog.w(TAG, "startForeground refused (mic=$mic)", e)
-            false
-        } catch (e: SecurityException) {
-            OtLog.w(TAG, "startForeground not permitted (mic=$mic)", e)
             false
         }
     }
@@ -151,7 +142,9 @@ class BubbleService : Service(), MicPromoter, OverlayActions {
         refreshNotification()
     }
 
-    override fun startBootstrap(): Boolean = try {
+    override fun startBootstrap(): Boolean = windows.canDraw() && try {
+        // Without "display over other apps" Android 10+ drops a background activity start silently (no exception), so
+        // report it as unavailable instead of making the controller wait for an activity that never opens.
         startActivity(
             Intent(this, MicBootstrapActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS),
@@ -291,7 +284,7 @@ class BubbleService : Service(), MicPromoter, OverlayActions {
         com.opentalk.android.bubble.ToastActions(
             context = this,
             controller = deps.controller,
-            backgroundStartAllowed = { overlay?.isShown == true },
+            backgroundStartAllowed = { windows.canDraw() }, // an accessibility overlay window is not an exemption
             fallback = { title, route -> Notifications.postRouteFallback(this, title, route) },
         ).perform(toast)
     }
@@ -308,7 +301,9 @@ class BubbleService : Service(), MicPromoter, OverlayActions {
         if (current === this) current = null
         idleStop?.cancel()
         scope.cancel()
-        deps.controller.shutdown()
+        // The controller is app-scoped (AppGraph) and outlives this service: shutdown() is final, so only the in-flight
+        // dictation is cancelled and a later service start gets a working controller.
+        deps.controller.dispatch(Input.Cancel)
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }

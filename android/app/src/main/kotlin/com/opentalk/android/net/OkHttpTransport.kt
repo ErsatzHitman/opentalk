@@ -94,6 +94,11 @@ class OkHttpTransport(
             // The OkHttp message can quote a header value (an API key): never forward it.
             throw HttpException(false, "invalid request (url or header)")
         }
+        // The last line of defence, on the URL as OkHttp parsed it (not as UrlPolicy.parse reads the string): cleartext
+        // http is only ever sent to a private host, so keys and dictated audio cannot leave in the clear.
+        if (request.url.scheme != "https" && !UrlPolicy.isPrivateHost(request.url.host)) {
+            throw HttpException(false, "cleartext request to a non-private host refused")
+        }
         return client.newBuilder().callTimeout(timeout, TimeUnit.MILLISECONDS).build().newCall(request)
     }
 

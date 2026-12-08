@@ -97,11 +97,16 @@ class CleanupViewModel(private val deps: UiDeps) : ViewModel() {
         OtLog.e(TAG, "registries unavailable", e)
         Registries(emptyList(), emptyList())
     }
-    private val defaultPrompt: String = try {
-        deps.core.cleanupSystemPrompt("", null, emptyList())
-    } catch (e: Exception) {
-        OtLog.w(TAG, "default prompt unavailable")
-        ""
+    private val defaultPrompts = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** The default cleanup prompt for the transcription language, as the pipeline builds it (desktop `CleanupPage.enter`). */
+    private fun defaultPromptFor(language: String): String = defaultPrompts.getOrPut(language) {
+        try {
+            deps.core.cleanupSystemPrompt("", language, emptyList())
+        } catch (e: Exception) {
+            OtLog.w(TAG, "default prompt unavailable")
+            ""
+        }
     }
 
     /** What the user typed in the trigger field; only a usable phrase reaches the config. */
@@ -144,7 +149,7 @@ class CleanupViewModel(private val deps: UiDeps) : ViewModel() {
             trigger = trigger,
             triggerProblem = if (ai.rewriteEnabled && trigger.isNotBlank()) checkTrigger(trigger, cfg) else null,
             cleanupEnabled = ai.enabled,
-            defaultPrompt = defaultPrompt,
+            defaultPrompt = defaultPromptFor(cfg.language),
             customPrompt = ai.customPrompt,
             providers = providers.map { ChoiceOption(it.id, it.name) },
             providerId = ai.provider,
@@ -192,7 +197,7 @@ class CleanupViewModel(private val deps: UiDeps) : ViewModel() {
     fun setCleanupEnabled(on: Boolean) = edit { it.withCleanupEnabled(on) }
 
     /** [edited] is the editor text; the default text is stored as "" (`stored_prompt`). */
-    fun setPrompt(edited: String) = edit { it.withCustomPrompt(CleanupLogic.storedPrompt(edited, defaultPrompt)) }
+    fun setPrompt(edited: String) = edit { it.withCustomPrompt(CleanupLogic.storedPrompt(edited, defaultPromptFor(it.language))) }
     fun resetPrompt() = edit { it.withCustomPrompt("") }
     fun setProvider(id: String) = edit { it.withAiProvider(id) }
     fun setCleanupModel(v: String) = edit { it.withCleanupModel(v) }
@@ -219,13 +224,12 @@ class CleanupViewModel(private val deps: UiDeps) : ViewModel() {
 
     fun refresh() = secretTick.update { it + 1 }
 
-    /** Cleans [CleanupLogic.SAMPLE_TEXT] through the configured model, as the dictation pipeline would. */
+    /** Sends [CleanupLogic.SAMPLE_TEXT] to the model of the feature in use (the cleanup's, or the rewrite's when only that is on). */
     fun runSample() {
         if (!state.value.sampleReady || sampleJob?.isActive == true) return
         sample.value = SampleState.Running
         sampleJob = viewModelScope.launch {
-            val base = deps.config.snapshot()
-            val cfg = base.copy(aiCleanup = base.aiCleanup.copy(enabled = true, rewriteEnabled = false))
+            val cfg = CleanupLogic.sampleConfig(deps.config.snapshot())
             sample.value = try {
                 val result = deps.text.clean(CleanupLogic.SAMPLE_TEXT, Languages.hintFor(cfg.language), SAMPLE_SPEECH_MS, cfg)
                 val error = result.cleanupError

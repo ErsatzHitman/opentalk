@@ -112,6 +112,7 @@ class DefaultDictationControllerTest {
         var sttSurvivesCancel = false
         var sttLatencyMs = 0L
         var startError: Exception? = null
+        var ensureError: Exception? = null
 
         val capture = object : AudioCapture by captureFake {
             override suspend fun start(deviceId: Int?, discardLeadingMs: Long, sink: CaptureSink, timeoutMs: Long) {
@@ -156,6 +157,7 @@ class DefaultDictationControllerTest {
             override suspend fun ensure(): MicEnsureResult {
                 order += "mic.ensure"
                 ensureGate?.await()
+                ensureError?.let { throw it }
                 return micFake.ensure()
             }
         }
@@ -732,6 +734,47 @@ class DefaultDictationControllerTest {
         assertEquals("a shut down controller ignores input", UiPhase.IDLE, rig.state.phase)
     }
 
+    @Test
+    fun `a cancel on service destroy leaves the controller usable for the next service start`() = runRig { rig ->
+        tap(rig)
+        assertEquals(UiPhase.RECORDING, rig.state.phase)
+        rig.dispatch(Input.Cancel) // what BubbleService.onDestroy does
+        runCurrent()
+        assertEquals(UiPhase.IDLE, rig.state.phase)
+        assertTrue(rig.order.contains("capture.cancel"))
+        // start, destroy, start, Toggle: the second service's toggle must still record
+        rig.dispatch(Input.Toggle)
+        runCurrent()
+        assertEquals(UiPhase.RECORDING, rig.state.phase)
+        assertTrue(rig.state.micLive)
+    }
+
+    @Test
+    fun `an unexpected exception in the start sequence fails the start instead of sticking in PREPARING`() = runRig { rig ->
+        rig.ensureError = IllegalStateException("startForeground blew up")
+        tap(rig)
+        assertEquals(UiPhase.IDLE, rig.state.phase)
+        assertEquals("Something went wrong", rig.toast?.title)
+        rig.ensureError = null
+        tap(rig)
+        assertEquals("the controller is still usable", UiPhase.RECORDING, rig.state.phase)
+    }
+
+    @Test
+    fun `a cancelled session start never kills the recorder of the session that replaced it`() = runRig { rig ->
+        rig.startGate = CompletableDeferred()
+        tap(rig) // session A is inside capture.start
+        rig.dispatch(Input.Cancel)
+        runCurrent()
+        assertEquals(1, rig.order.count { it == "capture.cancel" })
+        tap(rig) // session B begins while A's start is still unwinding
+        rig.startGate!!.complete(Unit) // A returns from start: its stale branch must not cancel B
+        runCurrent()
+        assertEquals(UiPhase.RECORDING, rig.state.phase)
+        assertTrue(rig.state.micLive)
+        assertEquals("the late cleanup of A did not cancel again", 1, rig.order.count { it == "capture.cancel" })
+    }
+
     // ---- the cap timer ----
 
     @Test
@@ -1048,8 +1091,9 @@ class DefaultDictationControllerTest {
     fun `local engine without a recognizer asks for setup and records nothing`() = runRig(OtConfig(stt = SttConfig(engine = "local"))) { rig ->
         rig.onDevice.mode = OnDeviceMode.UNAVAILABLE
         tap(rig)
-        assertEquals("Set up speech-to-text", rig.toast?.title)
+        assertEquals("Speech recognition unavailable", rig.toast?.title)
         assertEquals(ToastAction.OpenRoute(Routes.STT), rig.toast?.action)
+        assertFalse("never the self-hosted server-address hint", rig.toast?.detail.orEmpty().contains("server address"))
         assertEquals(UiPhase.IDLE, rig.state.phase)
         assertEquals("the cloud preflight is skipped for the local engine", 0, rig.micFake.ensureCount)
     }

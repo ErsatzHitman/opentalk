@@ -11,12 +11,19 @@ import java.util.Locale
  * enforcement point. Pure JVM: no `android.net.Uri`.
  */
 object UrlPolicy {
+    private const val BACKSLASH = '\\'
+
     /** A parsed http(s) URL. [origin] is `scheme://authority` exactly as written, [host] is lower-cased without brackets. */
     data class Parsed(val scheme: String, val host: String, val origin: String, val path: String, val query: String)
 
     /** Null when [url] is not an absolute http(s) URL with a host. */
     fun parse(url: String): Parsed? {
-        val noHash = url.substringBefore('#')
+        val trimmed = url.trim()
+        // OkHttp treats a backslash like a slash and drops tabs and newlines, so `http://evil.example` + backslash + `@10.0.0.5/`
+        // connects to evil.example while a naive parse sees the private 10.0.0.5. Anything that could make the two
+        // parsers disagree is rejected.
+        if (trimmed.any { it == BACKSLASH || it.isISOControl() || it.isWhitespace() }) return null
+        val noHash = trimmed.substringBefore('#')
         val query = if ('?' in noHash) noHash.substringAfter('?') else ""
         val rest = noHash.substringBefore('?')
         val schemeEnd = rest.indexOf("://")

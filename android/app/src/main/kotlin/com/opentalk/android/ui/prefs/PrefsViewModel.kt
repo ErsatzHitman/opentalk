@@ -96,13 +96,8 @@ class PrefsViewModel(private val deps: UiDeps) : ViewModel() {
     fun setKeepFailedAudio(v: Boolean) = edit { it.withKeepFailedAudio(v) }
     fun setSaveDiscarded(v: Boolean) = edit { it.withSaveDiscarded(v) }
 
-    /** Stores the retention and prunes older entries right away (0 keeps everything). */
-    fun setRetentionDays(days: Int) {
-        viewModelScope.launch {
-            deps.config.update { it.withRetentionDays(days) }
-            if (days > 0) deps.history.prune(days)
-        }
-    }
+    /** Stores the retention; the app-scoped `RetentionPruner` reacts to the change and prunes right away (0 keeps everything). */
+    fun setRetentionDays(days: Int) = edit { it.withRetentionDays(days) }
 
     fun clearHistory() {
         viewModelScope.launch {

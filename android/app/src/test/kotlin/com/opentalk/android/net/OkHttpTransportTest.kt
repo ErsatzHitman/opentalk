@@ -382,6 +382,18 @@ class OkHttpTransportTest {
     }
 
     @Test
+    fun cleartextToAPublicHostIsRefusedByTheTransportItselfEvenWhenTheUrlLooksPrivate() {
+        val t = transport()
+        val bs = 92.toChar()
+        for (u in listOf("http://evil.example.com/v1", "http://evil.example.com" + bs + "@10.0.0.5/v1", "http://8.8.8.8:8080/")) {
+            val e = failure(t, HttpRequest("POST", u, timeoutMs = 1_000))
+            assertFalse(u, e.timeout)
+            assertEquals(u, "cleartext request to a non-private host refused", e.message)
+        }
+        assertEquals("nothing was sent", 0, server.requestCount)
+    }
+
+    @Test
     fun connectionRefusedIsAnUnreachableFailureNotATimeout() {
         val dead = url("/")
         server.close()

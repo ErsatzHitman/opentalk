@@ -43,6 +43,24 @@ class PackageAppIconProviderTest {
     }
 
     @Test
+    fun aMissIsRememberedForAWhileThenLookedUpAgain() {
+        var t = 1_000L
+        val original = AppLabels.now
+        AppLabels.now = { t }
+        AppLabels.clearMisses()
+        try {
+            assertNull(provider.label("com.late.install"))
+            install("com.late.install", "Late App")
+            assertNull("the negative answer is served from the cache", provider.label("com.late.install"))
+            t += AppLabels.MISS_TTL_MS + 1
+            assertEquals("Late App", provider.label("com.late.install"))
+        } finally {
+            AppLabels.now = original
+            AppLabels.clearMisses()
+        }
+    }
+
+    @Test
     fun degenerateArgumentsGiveNull() = runTest {
         assertNull(provider.icon("", 48))
         assertNull(provider.icon("com.x", 0))

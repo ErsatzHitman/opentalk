@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
@@ -73,7 +74,10 @@ class HomeViewModel(private val deps: UiDeps) : ViewModel() {
             recent = rows,
             onboardingDone = cfg.bubble.onboardingDone,
         )
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, HomeUiState())
+    }
+        // preflight reads the Keystore-backed secrets (file read + AES-GCM) and the registries (JNI): never on Main
+        .flowOn(deps.computeDispatcher)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, deps.config.snapshot().let { HomeUiState(bubbleEnabled = it.bubble.enabled, onboardingDone = it.bubble.onboardingDone) })
 
     /** Re-reads permissions and speech-to-text availability (called on resume). */
     fun refresh() {

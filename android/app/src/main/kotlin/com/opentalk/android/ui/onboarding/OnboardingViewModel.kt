@@ -4,10 +4,12 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.opentalk.android.ui.UiDeps
 import com.opentalk.android.ui.stt.SttPicker
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -38,7 +40,9 @@ class OnboardingViewModel(private val deps: UiDeps) : ViewModel() {
             canFinish = OnboardingLogic.canFinish(p),
             micBlocked = blocked && !p.mic,
         )
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, OnboardingUiState(perms = perms.value))
+    }
+        .flowOn(deps.computeDispatcher) // preflight decrypts the stored keys: not on Main
+        .stateIn(viewModelScope, SharingStarted.Eagerly, OnboardingUiState(perms = perms.value))
 
     fun refresh() {
         perms.value = deps.permissions.read()
@@ -60,6 +64,7 @@ class OnboardingViewModel(private val deps: UiDeps) : ViewModel() {
 
     /** Records that the wizard was completed once (Home then stops nagging). */
     fun finish() {
-        viewModelScope.launch { deps.config.update { it.copy(bubble = it.bubble.copy(onboardingDone = true)) } }
+        // The screen pops right after this call and clears the ViewModel: the write must not be cancelled with it.
+        viewModelScope.launch(NonCancellable) { deps.config.update { it.copy(bubble = it.bubble.copy(onboardingDone = true)) } }
     }
 }

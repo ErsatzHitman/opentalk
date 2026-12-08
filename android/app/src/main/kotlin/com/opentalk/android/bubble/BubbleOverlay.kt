@@ -12,6 +12,7 @@ import com.opentalk.android.api.DictationController
 import com.opentalk.android.model.DictationUiState
 import com.opentalk.android.model.Input
 import com.opentalk.android.model.OtConfig
+import com.opentalk.android.model.ToastKind
 import com.opentalk.android.model.UiPhase
 import com.opentalk.android.util.Routes
 import kotlinx.coroutines.CoroutineScope
@@ -103,6 +104,9 @@ class BubbleOverlay(
         theme = BubbleTheme.resolve(cfg.theme, dark)
         view.theme = theme
         if (!window.isAttached) return
+        // both are placed in absolute screen coordinates of the old geometry: they would sit off-screen after a rotation or fold
+        menu.dismiss()
+        dismissTarget.hide()
         if (busyMoving()) relayoutPending = true else relayout() // rotation, fold, density: re-apply the stored fraction
     }
 
@@ -151,6 +155,7 @@ class BubbleOverlay(
     fun onHostChanged() {
         if (!window.isAttached) return
         menu.dismiss()
+        dismissTarget.hide()
         window.onHostChanged()
     }
 
@@ -211,6 +216,8 @@ class BubbleOverlay(
 
     private fun commit(ui: DictationUiState) {
         dirty = false
+        // a Copied toast has nothing to tap: let touches through the grown window to the app the text was just put into
+        window.setTouchable(ui.toast?.kind !is ToastKind.Copied)
         view.applyState(ui, showApp(), iconChanged = false)
         loadIcon(ui)
     }

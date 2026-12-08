@@ -63,7 +63,9 @@ class AndroidClipboardReader(private val context: Context) : ClipboardReader {
 }
 
 class AndroidBubbleLauncher(private val context: Context) : BubbleLauncher {
-    override fun start() = Intents.promoteMic(context)
+    override fun start() {
+        Intents.promoteMic(context)
+    }
 
     override fun stop() {
         context.startService(Intent(context, BubbleService::class.java).setAction(Intents.ACTION_QUIT))

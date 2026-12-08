@@ -32,10 +32,16 @@ class FakeTargetTracker(initial: TargetApp? = null) : TargetTracker {
 
 class FakeClipboardWriter(var succeed: Boolean = true) : ClipboardWriter {
     val writes = mutableListOf<Pair<String, Boolean>>()
+    var clears = 0
+        private set
 
     override fun setText(text: String, sensitive: Boolean): Boolean {
         writes += text to sensitive
         return succeed
+    }
+
+    override fun clearOwn() {
+        clears++
     }
 }
 

@@ -83,6 +83,7 @@
     <string name="ui_stt_engine_local_desc">Uses the recognizer built into Android. No key needed.</string>
     <string name="ui_stt_engine_local_unavailable">Not available on this device.</string>
     <string name="ui_stt_local_note">Transcription runs on this phone with the Android speech recognizer. Quality and languages depend on the device, and a failed dictation cannot be retried.</string>
+    <string name="ui_stt_local_live_warning">This phone has no offline recognizer for dictation, so the system speech recognizer is used. It may send your audio to the recognizer’s servers.</string>
     <string name="ui_stt_provider_section">Provider</string>
     <string name="ui_stt_provider">Provider</string>
     <string name="ui_stt_provider_none">Choose a provider</string>
@@ -95,7 +96,8 @@
     <string name="ui_stt_custom_model">Model</string>
     <string name="ui_stt_corti_section">Corti</string>
     <string name="ui_stt_corti_environment">Environment</string>
-    <string name="ui_stt_corti_environment_hint">us or eu</string>
+    <string name="ui_stt_corti_environment_us">US</string>
+    <string name="ui_stt_corti_environment_eu">EU</string>
     <string name="ui_stt_corti_tenant">Tenant</string>
     <string name="ui_stt_key_section">API key</string>
     <string name="ui_stt_key">API key</string>

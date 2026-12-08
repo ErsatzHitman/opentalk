@@ -19,6 +19,13 @@ interface TextInserter {
 
 interface ClipboardWriter {
     fun setText(text: String, sensitive: Boolean): Boolean
+
+    /**
+     * Removes the clip this writer put there, shortly after the target app took it (a paste insert with "keep in
+     * clipboard" off must not leave the dictation on the clipboard). Skipped when something else replaced the clip in the
+     * meantime. Best effort; the default does nothing.
+     */
+    fun clearOwn() {}
 }
 
 interface AppIconProvider {

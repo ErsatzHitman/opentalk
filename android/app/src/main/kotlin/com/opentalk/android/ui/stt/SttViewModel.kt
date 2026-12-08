@@ -31,6 +31,8 @@ data class ProviderOption(val id: String, val name: String, val recommended: Boo
 data class SttUiState(
     val engine: String = "cloud",
     val onDeviceAvailable: Boolean = false,
+    /** The "on-device" engine is the system recognizer in LIVE mode, which may send audio to its provider's servers. */
+    val onDeviceMayUseNetwork: Boolean = false,
     val coreAvailable: Boolean = true,
     val providers: List<ProviderOption> = emptyList(),
     val providerId: String = "",
@@ -104,6 +106,7 @@ class SttViewModel(private val deps: UiDeps) : ViewModel() {
         return SttUiState(
             engine = cfg.stt.engine,
             onDeviceAvailable = onDeviceMode != OnDeviceMode.UNAVAILABLE,
+            onDeviceMayUseNetwork = onDeviceMode == OnDeviceMode.LIVE,
             coreAvailable = deps.core.available,
             providers = offered.map { ProviderOption(it.id, it.name, it.id == SttPicker.RECOMMENDED_PROVIDER) },
             providerId = cfg.stt.provider,
@@ -134,7 +137,10 @@ class SttViewModel(private val deps: UiDeps) : ViewModel() {
     fun setModel(id: String) = edit { it.withSttModel(id) }
     fun setCustomBaseUrl(v: String) = edit { it.withCustomBaseUrl(v) }
     fun setCustomModel(v: String) = edit { it.withCustomModel(v) }
-    fun setCortiEnvironment(v: String) = edit { it.withCortiEnvironment(v) }
+    fun setCortiEnvironment(v: String) {
+        val env = v.trim().lowercase()
+        if (env == "us" || env == "eu") edit { it.withCortiEnvironment(env) }
+    }
     fun setCortiTenant(v: String) = edit { it.withCortiTenant(v) }
     fun setLanguage(code: String) = edit { it.withLanguage(code) }
 

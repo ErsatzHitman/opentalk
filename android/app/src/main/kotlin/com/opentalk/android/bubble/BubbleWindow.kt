@@ -39,6 +39,9 @@ class OverlayWindows(
         else -> Kind.NONE
     }
 
+    /** Whether the user granted "display over other apps": the exemption that lets a service start an activity from the background. */
+    fun canDraw(): Boolean = canDrawOverlays()
+
     fun typeOf(kind: Kind): Int = when (kind) {
         Kind.ACCESSIBILITY -> WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
         Kind.APPLICATION -> WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -128,6 +131,13 @@ class BubbleWindow(private val windows: OverlayWindows) {
     private var attachedKind = OverlayWindows.Kind.NONE
     private var pending: View.OnLayoutChangeListener? = null
 
+    /**
+     * False while the window covers more than the bubble for a toast nobody can tap (Copied): Android hands every touch
+     * inside the window bounds to the window even when the view returns false, so the transparent area would block the
+     * app underneath. Kept across a host change.
+     */
+    private var touchable = true
+
     /** The box the window currently occupies (screen px). */
     var box: Box = Box(0, 0, 0, 0)
         private set
@@ -144,7 +154,7 @@ class BubbleWindow(private val windows: OverlayWindows) {
         if (view != null) return true
         val kind = windows.kind()
         if (kind == OverlayWindows.Kind.NONE) return false
-        val p = windows.params(kind)
+        val p = windows.params(kind, notTouchable = !touchable)
         p.x = initial.left
         p.y = initial.top
         p.width = initial.width
@@ -183,6 +193,20 @@ class BubbleWindow(private val windows: OverlayWindows) {
         params = null
         manager = null
         attachedKind = OverlayWindows.Kind.NONE
+    }
+
+    /** Makes the whole window touchable (true) or lets every touch pass through to the app underneath (false). */
+    fun setTouchable(value: Boolean) {
+        if (touchable == value) return
+        touchable = value
+        val v = view ?: return
+        val p = params ?: return
+        p.flags = if (value) {
+            p.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        } else {
+            p.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+        update(v, p)
     }
 
     /** Moves the window to [left], [top] (screen px) without changing its size. */
@@ -255,7 +279,7 @@ class BubbleWindow(private val windows: OverlayWindows) {
             params = null
             return true
         }
-        val np = windows.params(kind)
+        val np = windows.params(kind, notTouchable = !touchable)
         np.x = p.x
         np.y = p.y
         np.width = p.width

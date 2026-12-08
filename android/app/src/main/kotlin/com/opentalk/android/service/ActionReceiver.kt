@@ -3,7 +3,6 @@ package com.opentalk.android.service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import androidx.core.content.ContextCompat
 import com.opentalk.android.util.Intents
 import com.opentalk.android.util.OtLog
 
@@ -17,7 +16,7 @@ class ActionReceiver : BroadcastReceiver() {
             Intents.ACTION_PROMOTE_MIC -> Intents.promoteMic(context)
             Intents.ACTION_QUIT -> context.stopService(Intent(context, BubbleService::class.java))
             Intents.ACTION_TOGGLE, Intents.ACTION_CANCEL, Intents.ACTION_RETRY, Intents.ACTION_HIDE, Intents.ACTION_SHOW ->
-                ContextCompat.startForegroundService(context, Intent(context, BubbleService::class.java).setAction(action))
+                Intents.startBubbleService(context, action)
             else -> OtLog.w(TAG, "ignored unknown action")
         }
     }

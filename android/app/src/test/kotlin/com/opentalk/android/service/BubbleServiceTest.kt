@@ -12,6 +12,10 @@ import com.opentalk.android.engine.MicForegroundHolder
 import com.opentalk.android.model.BubblePrefs
 import com.opentalk.android.model.DictationUiState
 import com.opentalk.android.model.Input
+import com.opentalk.android.util.Routes
+import com.opentalk.android.model.ToastKind
+import com.opentalk.android.model.ToastAction
+import com.opentalk.android.model.Toast
 import com.opentalk.android.model.MicEnsureResult
 import com.opentalk.android.model.OtConfig
 import com.opentalk.android.model.UiPhase
@@ -189,10 +193,11 @@ class BubbleServiceTest {
     }
 
     @Test
-    fun destroyShutsTheControllerDownAndStopsTheForeground() {
+    fun destroyCancelsTheDictationButNeverShutsTheAppScopedControllerDown() {
         val c = start()
         c.destroy()
-        assertTrue(deps.fakeController.shutdownCalled)
+        assertFalse(deps.fakeController.shutdownCalled)
+        assertEquals(Input.Cancel, deps.fakeController.inputs.last())
         assertTrue(shadowOf(c.get()).isForegroundStopped)
     }
 
@@ -241,6 +246,28 @@ class BubbleServiceTest {
         assertEquals(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, deps.wm.types.single())
         c.destroy()
         assertEquals(0, deps.wm.entries.size)
+    }
+
+    @Test
+    fun anAccessibilityOnlyHostNeverStartsActivitiesFromTheBackground() {
+        deps.canDraw = false
+        deps.fakeHost.setConnected(true)
+        val c = start()
+        assertFalse("the bootstrap activity would be dropped silently, so it is unavailable", c.get().startBootstrap())
+        assertNull(shadowOf(app).nextStartedActivity)
+        c.get().onToast(
+            Toast(5L, ToastKind.Error(false), "Add your Groq key", null, 4000L, ToastAction.OpenRoute(Routes.STT)),
+        )
+        assertNull("the route goes through the notification fallback instead", shadowOf(app).nextStartedActivity)
+        assertEquals(listOf(5L), deps.fakeController.dismissed)
+    }
+
+    @Test
+    fun withTheOverlayPermissionTheBootstrapActivityAndRoutesStartDirectly() {
+        deps.canDraw = true
+        val c = start()
+        assertTrue(c.get().startBootstrap())
+        assertNotNull(shadowOf(app).nextStartedActivity)
     }
 
     // --- notification actions ------------------------------------------------------------------------

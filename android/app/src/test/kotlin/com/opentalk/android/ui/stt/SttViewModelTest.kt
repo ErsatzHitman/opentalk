@@ -52,6 +52,32 @@ class SttViewModelTest : ViewModelTest() {
     }
 
     @Test
+    fun theCortiEnvironmentOnlyEverHoldsUsOrEu() {
+        val h = harness()
+        val vm = SttViewModel(h.deps())
+        vm.setCortiEnvironment("EU ")
+        assertEquals("eu", h.configRepo.snapshot().stt.cortiEnvironment)
+        vm.setCortiEnvironment("mars")
+        vm.setCortiEnvironment("")
+        assertEquals("invalid values are never saved", "eu", h.configRepo.snapshot().stt.cortiEnvironment)
+        vm.setCortiEnvironment("us")
+        assertEquals("us", h.configRepo.snapshot().stt.cortiEnvironment)
+    }
+
+    @Test
+    fun theLiveRecognizerIsFlaggedAsPossiblyUsingTheNetwork() {
+        val h = harness()
+        for ((mode, expected) in listOf(
+            com.opentalk.android.api.OnDeviceMode.LIVE to true,
+            com.opentalk.android.api.OnDeviceMode.FED to false,
+            com.opentalk.android.api.OnDeviceMode.UNAVAILABLE to false,
+        )) {
+            h.onDevice.mode = mode
+            assertEquals(mode.name, expected, SttViewModel(h.deps()).state.value.onDeviceMayUseNetwork)
+        }
+    }
+
+    @Test
     fun savingAKeyGoesToTheSecretStoreAndTheStateOnlyCarriesTheMaskedForm() {
         val h = harness()
         val vm = SttViewModel(h.deps())

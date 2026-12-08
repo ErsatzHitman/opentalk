@@ -57,4 +57,28 @@ class AndroidClipboardTest {
         }
         assertFalse(AndroidClipboard(noService).setText("x", sensitive = true))
     }
+
+    private fun advance(ms: Long) = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(ms))
+
+    @Test
+    fun clearOwnRemovesTheClipAfterTheDelay() {
+        val clipboard = AndroidClipboard(context)
+        clipboard.setText("dictated words", sensitive = true)
+        clipboard.clearOwn()
+        advance(AndroidClipboard.CLEAR_DELAY_MS - 100)
+        assertTrue("still there while the target app reads it", manager.hasPrimaryClip())
+        advance(200)
+        assertFalse(manager.hasPrimaryClip())
+    }
+
+    @Test
+    fun clearOwnLeavesAClipTheUserCopiedInTheMeantime() {
+        val clipboard = AndroidClipboard(context)
+        clipboard.setText("dictated words", sensitive = true)
+        clipboard.clearOwn()
+        advance(500)
+        manager.setPrimaryClip(ClipData.newPlainText("user", "something else"))
+        advance(AndroidClipboard.CLEAR_DELAY_MS)
+        assertEquals("something else", manager.primaryClip!!.getItemAt(0).text.toString())
+    }
 }

@@ -54,6 +54,19 @@ class ActionReceiverTest {
     }
 
     @Test
+    fun aRefusedForegroundStartIsLoggedNotThrown() {
+        val refusing = object : android.content.ContextWrapper(app) {
+            override fun startForegroundService(service: Intent?): ComponentName =
+                throw IllegalStateException("ForegroundServiceStartNotAllowedException")
+        }
+        for (action in listOf(Intents.ACTION_TOGGLE, Intents.ACTION_PROMOTE_MIC)) {
+            ActionReceiver().onReceive(refusing, Intent(app, ActionReceiver::class.java).also { it.action = action })
+        }
+        assertEquals(false, Intents.promoteMic(refusing))
+        assertTrue(log.messages().isNotEmpty())
+    }
+
+    @Test
     fun quitStopsTheService() {
         fire(Intents.ACTION_QUIT)
         val stopped = shadowOf(app).nextStoppedService

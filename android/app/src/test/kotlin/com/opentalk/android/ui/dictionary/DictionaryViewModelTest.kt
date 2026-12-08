@@ -1,7 +1,9 @@
 package com.opentalk.android.ui.dictionary
 
 import com.opentalk.android.api.CoreException
+import com.opentalk.android.R
 import com.opentalk.android.api.DictBudget
+import com.opentalk.android.api.DictImport
 import com.opentalk.android.model.OtConfig
 import com.opentalk.android.model.Snippet
 import com.opentalk.android.ui.UiHarness
@@ -10,6 +12,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import kotlinx.coroutines.launch
 import org.junit.Test
 
 class DictionaryViewModelTest : ViewModelTest() {
@@ -93,5 +96,91 @@ class DictionaryViewModelTest : ViewModelTest() {
         assertEquals(listOf(Snippet("my email", "x@y.z")), h.configRepo.snapshot().snippets)
         vm.clearSnippets()
         assertTrue(h.configRepo.snapshot().snippets.isEmpty())
+    }
+
+    // ---- importFromClipboard ----
+
+    private fun collect(vm: DictionaryViewModel): List<com.opentalk.android.ui.UiMessage> {
+        val got = mutableListOf<com.opentalk.android.ui.UiMessage>()
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined).launch { vm.messages.collect { got += it } }
+        return got
+    }
+
+    private fun importing(cfg: OtConfig, clip: String?, parsed: DictImport = DictImport(emptyList(), emptyList())): Triple<UiHarness, DictionaryViewModel, List<com.opentalk.android.ui.UiMessage>> {
+        val h = UiHarness(cfg)
+        h.clipboardReader.text = clip
+        h.core.parseImportResult = { parsed }
+        val vm = DictionaryViewModel(h.deps())
+        val got = collect(vm)
+        vm.importFromClipboard()
+        return Triple(h, vm, got)
+    }
+
+    private fun text(id: Int) = com.opentalk.android.ui.UiMessage.Text(id)
+
+    @Test
+    fun importWithAnEmptyClipboardSaysSo() {
+        val (_, _, got) = importing(OtConfig(), clip = "  ")
+        assertEquals(listOf(text(R.string.ui_import_empty)), got)
+        assertEquals(listOf(text(R.string.ui_import_empty)), importing(OtConfig(), clip = null).third)
+    }
+
+    @Test
+    fun importOfTextOverTheLimitIsRefused() {
+        val (h, _, got) = importing(OtConfig(), clip = "x".repeat(4 * 1024 * 1024 + 1))
+        assertEquals(listOf(text(R.string.ui_import_too_big)), got)
+        assertFalse("dictParseImport" in h.core.calls)
+    }
+
+    @Test
+    fun importWithNothingParsedReportsNoneFound() {
+        val (h, _, got) = importing(OtConfig(dictionary = listOf("a")), clip = "hello")
+        assertEquals(listOf(text(R.string.ui_import_none)), got)
+        assertEquals(listOf("a"), h.configRepo.snapshot().dictionary)
+    }
+
+    @Test
+    fun importOfWordsAlreadyKnownReportsNothingNew() {
+        val (h, _, got) = importing(OtConfig(dictionary = listOf("Kubernetes")), clip = "kubernetes", parsed = DictImport(listOf("kubernetes"), emptyList()))
+        assertEquals(listOf(text(R.string.ui_import_nothing_new)), got)
+        assertEquals(listOf("Kubernetes"), h.configRepo.snapshot().dictionary)
+    }
+
+    @Test
+    fun importOfWordsOnlyAddsThemAndCountsWords() {
+        val (h, _, got) = importing(OtConfig(dictionary = listOf("a")), clip = "b, c", parsed = DictImport(listOf("b", "c"), emptyList()))
+        assertEquals(listOf("a", "b", "c"), h.configRepo.snapshot().dictionary)
+        assertEquals(listOf<com.opentalk.android.ui.UiMessage>(com.opentalk.android.ui.UiMessage.Quantity(R.plurals.ui_import_words, 2)), got)
+    }
+
+    @Test
+    fun importOfSnippetsOnlyAddsThemAndCountsSnippets() {
+        val s = Snippet("brb", "be right back")
+        val (h, _, got) = importing(OtConfig(), clip = "x", parsed = DictImport(emptyList(), listOf(s)))
+        assertEquals(listOf(s), h.configRepo.snapshot().snippets)
+        assertEquals(listOf<com.opentalk.android.ui.UiMessage>(com.opentalk.android.ui.UiMessage.Quantity(R.plurals.ui_import_snippets, 1)), got)
+    }
+
+    @Test
+    fun importOfBothJoinsTheTwoCounts() {
+        val s = Snippet("brb", "be right back")
+        val (h, _, got) = importing(OtConfig(), clip = "x", parsed = DictImport(listOf("w"), listOf(s)))
+        assertEquals(listOf("w"), h.configRepo.snapshot().dictionary)
+        assertEquals(listOf(s), h.configRepo.snapshot().snippets)
+        val joined = got.single() as com.opentalk.android.ui.UiMessage.Joined
+        assertEquals(R.string.ui_import_both, joined.id)
+        assertEquals(2, joined.parts.size)
+    }
+
+    @Test
+    fun importWithTheCoreDownReportsItAndLeavesTheConfig() {
+        val h = UiHarness(OtConfig(dictionary = listOf("a")))
+        h.clipboardReader.text = "b"
+        h.core.failWith = CoreException("down")
+        val vm = DictionaryViewModel(h.deps())
+        val got = collect(vm)
+        vm.importFromClipboard()
+        assertEquals(listOf(text(R.string.ui_core_unavailable)), got)
+        assertEquals(listOf("a"), h.configRepo.snapshot().dictionary)
     }
 }

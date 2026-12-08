@@ -32,7 +32,7 @@ and the device-only checks (spikes S1 and S2, audio injection) that cannot run i
   another machine.
 * **Rust**: `cargo ndk` (NDK r28, therefore 16 KB page alignment, `Align 0x4000`) is called directly by the
   `BuildRustJni` task (`ExecOperations`); it is wired in with `onVariants` + `addGeneratedSourceDirectory`.
-  `-PskipRust=true` skips it; `-PrustAbis=arm64-v8a,x86_64,armeabi-v7a` selects ABIs (default `arm64-v8a,x86_64`).
+  `-PskipRust=true` skips it; `-PrustAbis=arm64-v8a,x86_64,armeabi-v7a` selects ABIs (default `arm64-v8a,x86_64`: the release is 64-bit only on purpose, so a 32-bit-only device cannot install it; add `armeabi-v7a` to ship to those).
   A build with `-PskipRust=true` produces an APK that fails at `System.loadLibrary` on a device;
   `OpenTalkApp` tolerates the resulting `LinkageError` and marks the core unavailable.
 

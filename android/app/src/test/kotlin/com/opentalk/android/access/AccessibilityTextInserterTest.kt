@@ -153,6 +153,7 @@ class AccessibilityTextInserterTest {
         assertEquals(listOf("$dictated " to true), clipboard.writes)
         assertEquals("$dictated ", n.appText.toString())
         assertEquals(InsertMethodMemory.PASTE_FIRST, memory.preferred(pkg))
+        assertEquals("the pasted dictation does not stay on the clipboard", 1, clipboard.clears)
     }
 
     @Test
@@ -242,6 +243,7 @@ class AccessibilityTextInserterTest {
         assertEquals(0, n.count("setText"))
         assertEquals(1, n.count("paste"))
         assertEquals(0, memory.size) // a forced order is no evidence about the app
+        assertEquals("keep in clipboard keeps it", 0, clipboard.clears)
     }
 
     @Test
@@ -270,6 +272,7 @@ class AccessibilityTextInserterTest {
         assertEquals(InsertResult.CopiedOnly(CopyReason.INSERT_FAILED), r)
         assertTrue(clipboard.writes.isNotEmpty())
         assertTrue(clipboard.writes.all { it.second })
+        assertEquals("copied-only text is the user's to paste", 0, clipboard.clears)
     }
 
     @Test

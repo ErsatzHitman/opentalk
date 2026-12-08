@@ -55,7 +55,7 @@ class MainActivity : ComponentActivity() {
         if (shouldPromoteMic(deps.config.snapshot().bubble.enabled, micGranted)) Intents.promoteMic(this)
     }
 
-    private fun routeOf(intent: Intent?): String? = intent?.getStringExtra(Intents.EXTRA_ROUTE)?.takeIf { it.isNotBlank() }
+    private fun routeOf(intent: Intent?): String? = intent?.getStringExtra(Intents.EXTRA_ROUTE)?.takeIf { Routes.isKnown(it) }
 
     companion object {
         /** `onStart` promotes the service only when the bubble is on and the microphone is granted. */

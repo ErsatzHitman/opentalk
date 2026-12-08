@@ -29,6 +29,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.opentalk.android.R
+import com.opentalk.android.ui.resolve
 import com.opentalk.android.model.HistoryEntry
 import com.opentalk.android.model.HistoryStatus
 import com.opentalk.android.ui.OpenTalkTheme
@@ -56,7 +57,13 @@ fun HistoryEntryScreen(entryId: Long, onBack: () -> Unit) {
     val vm = uiViewModel(key = "history-entry-$entryId") { HistoryEntryViewModel(it, entryId) }
     val state by vm.state.collectAsStateWithLifecycle()
     val host = rememberMessageHost(vm.messages)
-    LaunchedEffect(vm) { vm.finished.collect { onBack() } }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(vm) {
+        vm.finished.collect { message ->
+            android.widget.Toast.makeText(context, message.resolve(context), android.widget.Toast.LENGTH_SHORT).show()
+            onBack()
+        }
+    }
     ScreenScaffold(title = stringResource(R.string.ui_hist_entry_title), onBack = onBack, snackbarHostState = host) { padding ->
         Column(Modifier.padding(padding).verticalScroll(rememberScrollState())) {
             HistoryEntryContent(

@@ -1211,18 +1211,18 @@ Legend: IN = in v1, PART = reduced, DEF = deferred (reason), N.A. = no Android e
 | Mute system audio (`mute_system_audio`, desktop default on: mutes the default playback device while recording, restored afterwards) | none | DEF / dropped on purpose: Android has no per-device mute; muting `STREAM_MUSIC` with `adjustStreamVolume` would change the user's volume state and needs restore-on-crash logic for little gain over audio focus. The key is not in `OtConfig` (Rust keeps its default, which is unused on Android) |
 | Mic warm hold, mic device | Device picker; warm hold dropped | PART: `AudioRecord` starts in tens of ms, no 250-700 ms driver init |
 | 5 min cap, 5 s mic start timeout, VAD gate, 150 ms trim | Same constants | IN |
-| Paste via Ctrl+V + clipboard restore | Accessibility SET_TEXT merge / PASTE, clipboard fallback; no clipboard restore | PART: Android 10+ forbids background clipboard reads |
+| Paste via Ctrl+V + clipboard restore | Accessibility SET_TEXT merge / PASTE, clipboard fallback; no clipboard restore | PART: Android 10+ forbids background clipboard reads, so the previous clip cannot be saved. After a PASTE insert with keep-in-clipboard off the dictation is cleared from the clipboard 2 s later (unless another clip replaced it) |
 | Smart spacing, keep-in-clipboard | Same semantics | IN |
 | Terminal Ctrl+Shift+V, UIPI elevation | none | N.A. |
 | STT cloud: OpenAI, Groq, xAI, Mistral, Gemini, Deepgram, Tinfoil, OpenRouter, Custom/Azure | Kotlin ports, batch | IN |
 | STT: Corti | 4-call REST flow | IN, lowest priority (may slip within P2) |
 | STT: AssemblyAI, Gemini Live, OpenAI/Deepgram realtime streaming | | DEF: WebSocket sessions; batch is the desktop default and Retry needs batch. AssemblyAI and `gemini-3.5-transcribe-live` are streaming-only, so they are HIDDEN from the Android provider/model pickers (not listed and failing); a hand-edited config that selects one gets the Android `STREAMING_ONLY` / "Set up speech-to-text" handling of section 10 |
-| STT local sherpa-onnx models | `SpeechRecognizer` on-device | PART: no-key option; sherpa-onnx has Android builds but 100-600 MB downloads and native packaging are a separate phase |
+| STT local sherpa-onnx models | `SpeechRecognizer` on-device | PART: no-key option; sherpa-onnx has Android builds but 100-600 MB downloads and native packaging are a separate phase. Settings has no Test button for it. In LIVE mode (API below 33, or no on-device recognizer) the system recognizer may send audio to its provider; Settings shows a warning |
 | Deterministic cleanup, dictionary, fuzzy fix, line breaks, snippets, rewrite detection, prompts, validation | Reused Rust via JNI | IN |
 | AI cleanup + voice rewrite | Kotlin providers: OpenAI, Anthropic, Gemini, Groq, OpenRouter, Custom, Azure | IN |
 | AI: Bedrock (SigV4), Vertex (JWT) | | DEF: enterprise, large surface, untestable without credentials |
 | Retry last failed dictation (audio in RAM only) | Same one-slot retry | IN (on-device LIVE mode has no audio, so no Retry) |
-| History (JSONL, search, copy, delete, retention, stats) | JSONL port; adds "re-insert" | IN |
+| History (JSONL, search, copy, delete, retention, stats) | JSONL port; adds "re-insert". Retention is enforced at app start, every 6 hours and when the setting changes (`RetentionPruner`). History rows and Home "Recent" show no per-app icon (the app name is on the entry page) | IN / PART (icons) |
 | History entry page "Retry transcription" (FAILED) and "Recover recording" (DISCARDED) | Same buttons on the newest non-OK row while `keepFailedAudio` is on and the RetrySlot holds that row's audio (`DictationController.retryEntry`) | IN |
 | Error toast deep link (desktop: tap = retry/dismiss only) | "Add your {Provider} key" / "Set up speech-to-text" / "Check your API key" open the STT settings; mic/accessibility toasts open onboarding | IN (new) |
 | Mic start timeout with late-recorder cleanup (`start_with_timeout`) | `StartGate` in the capture layer | IN |

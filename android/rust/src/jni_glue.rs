@@ -21,8 +21,17 @@ fn error_envelope(message: &str) -> String {
     json!({ "ok": false, "error": message }).to_string()
 }
 
+/// The default panic hook prints the panic message before the unwind starts, and a slice or char-boundary panic in the
+/// reused desktop code embeds the offending string (dictated or config text), which would end up in logcat. The hook is
+/// replaced once by one that emits nothing: `catch_unwind` below already turns every panic into a fixed error envelope.
+fn silence_panic_messages() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| std::panic::set_hook(Box::new(|_| {})));
+}
+
 /// Runs `f` panic-safely and renders the envelope.
 fn envelope(f: impl FnOnce() -> BridgeResult) -> String {
+    silence_panic_messages();
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(value)) => json!({ "ok": true, "value": value }).to_string(),
         Ok(Err(message)) => error_envelope(&message),

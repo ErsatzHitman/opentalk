@@ -92,7 +92,10 @@ class AccessibilityTextInserter(
                     }
                     // Pasting without our text on the clipboard would insert whatever was there before.
                     if (clipboardHolds && node.paste()) {
-                        if (!opts.keepInClipboard) memory.remember(pkg, Method.PASTE)
+                        if (!opts.keepInClipboard) {
+                            memory.remember(pkg, Method.PASTE)
+                            clipboard.clearOwn() // the text is in the field now: do not leave the dictation on the clipboard
+                        }
                         OtLog.d(TAG, "inserted by PASTE in $pkg")
                         return InsertResult.Inserted(pkg, Method.PASTE)
                     }

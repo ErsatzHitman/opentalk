@@ -42,6 +42,7 @@ object ToastCatalog {
     private const val CONNECTION = "Connection problem"
     private const val SET_UP_STT = "Set up speech-to-text"
     private const val FAILED = "Transcription failed"
+    const val ON_DEVICE_UNAVAILABLE = "Speech recognition unavailable"
 
     // Rewrite fallbacks (desktop `rewrite_card`).
     private const val PASTED = "Pasted your text as dictated."
@@ -79,6 +80,13 @@ object ToastCatalog {
         }
         return error("Add your $providerName key", "Open Settings > Speech-to-Text to add it.", action = route)
     }
+
+    /** The on-device engine is selected but this phone has no speech recognizer; action = OpenRoute(Routes.STT) to pick another engine. */
+    fun onDeviceUnavailable(): Toast = error(
+        ON_DEVICE_UNAVAILABLE,
+        "This phone has no speech recognizer for the on-device engine. Pick another engine in Settings > Speech-to-Text.",
+        action = ToastAction.OpenRoute(Routes.STT),
+    )
 
     /** The rewrite_card titles of 6.5; action = OpenRoute(Routes.CLEANUP) for NotConfigured and HTTP 401/403. */
     fun rewriteFallback(e: LlmError): Toast {

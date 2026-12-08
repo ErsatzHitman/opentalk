@@ -88,11 +88,19 @@ class OpenTalkAccessibilityService : AccessibilityService() {
     /** IME, our own accessibility overlay and the split-screen divider never count as the dictation target. */
     private fun isIgnoredWindowType(windowId: Int): Boolean {
         if (windowId < 0) return false
-        val type = windows.firstOrNull { it.id == windowId }?.type ?: return false
-        return type == AccessibilityWindowInfo.TYPE_INPUT_METHOD ||
+        // `windows` is an IPC that builds the whole window list: look a window up once, not on every focus event in it
+        if (windowId == checkedWindowId) return checkedIgnored
+        val type = windows.firstOrNull { it.id == windowId }?.type ?: return false // unknown (yet): do not cache
+        val ignored = type == AccessibilityWindowInfo.TYPE_INPUT_METHOD ||
             type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY ||
             type == AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER
+        checkedWindowId = windowId
+        checkedIgnored = ignored
+        return ignored
     }
+
+    private var checkedWindowId = -1
+    private var checkedIgnored = false
 
     private companion object {
         const val TAG = "OtAccess"

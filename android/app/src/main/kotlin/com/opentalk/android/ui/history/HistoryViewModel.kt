@@ -36,7 +36,7 @@ internal fun loadRegistries(deps: UiDeps, tag: String): Registries = try {
 
 /** Copy [text] and say so; shared by the list and the entry page. */
 internal fun UiDeps.copyToClipboard(text: String, say: (UiMessage) -> Unit) {
-    val ok = clipboard.setText(text.trim(), sensitive = false)
+    val ok = clipboard.setText(text.trim(), sensitive = true) // dictated text: keep the system clipboard preview and keyboard strip from showing it
     say(UiMessage.Text(if (ok) R.string.ui_hist_copied else R.string.ui_hist_copy_failed))
 }
 
@@ -136,12 +136,15 @@ data class HistoryEntryUiState(
 class HistoryEntryViewModel(private val deps: UiDeps, private val entryId: Long) : ViewModel() {
     private val registries = loadRegistries(deps, TAG)
     private val mutableMessages = MutableSharedFlow<UiMessage>(extraBufferCapacity = 8)
-    private val mutableDeleted = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    private val mutableDeleted = MutableSharedFlow<UiMessage>(extraBufferCapacity = 1)
 
     val messages: SharedFlow<UiMessage> = mutableMessages
 
-    /** Emits once after the entry was deleted or a retry started, so the screen can go back. */
-    val finished: SharedFlow<Unit> = mutableDeleted
+    /**
+     * Emits once after the entry was deleted or a retry started, so the screen can go back. It carries the confirmation:
+     * this screen's snackbar goes away with the screen, so the host shows it as a system toast on the page it returns to.
+     */
+    val finished: SharedFlow<UiMessage> = mutableDeleted
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val entry: StateFlow<Pair<Boolean, HistoryEntry?>> = deps.history.changes
@@ -201,8 +204,7 @@ class HistoryEntryViewModel(private val deps: UiDeps, private val entryId: Long)
         val e = state.value.entry ?: return
         if (HistoryLogic.retryAction(e, deps.controller.retryInfo.value) == null) return
         if (deps.controller.retryEntry(e.id)) {
-            say(UiMessage.Text(R.string.ui_hist_retrying))
-            mutableDeleted.tryEmit(Unit)
+            mutableDeleted.tryEmit(UiMessage.Text(R.string.ui_hist_retrying))
         } else {
             say(UiMessage.Text(R.string.ui_hist_retry_unavailable))
         }
@@ -211,8 +213,7 @@ class HistoryEntryViewModel(private val deps: UiDeps, private val entryId: Long)
     fun delete() {
         viewModelScope.launch {
             deps.history.delete(entryId)
-            say(UiMessage.Text(R.string.ui_hist_deleted))
-            mutableDeleted.tryEmit(Unit)
+            mutableDeleted.tryEmit(UiMessage.Text(R.string.ui_hist_deleted))
         }
     }
 

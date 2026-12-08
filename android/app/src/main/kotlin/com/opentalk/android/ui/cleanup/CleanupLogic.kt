@@ -40,18 +40,54 @@ object CleanupLogic {
     /** Whether the AI features that need a model are switched on. */
     fun aiNeeded(cfg: OtConfig): Boolean = cfg.aiCleanup.enabled || cfg.aiCleanup.rewriteEnabled
 
+    /** The model the "Run on a sample" button exercises: the rewrite's when only the rewrite is on, else the cleanup's (desktop `run_llm_sample`). */
+    fun sampleTask(cfg: OtConfig): LlmTask =
+        if (!cfg.aiCleanup.enabled && cfg.aiCleanup.rewriteEnabled) LlmTask.REWRITE else LlmTask.CLEANUP
+
+    /**
+     * The config the sample runs with: the pipeline's cleanup stage, pointed at the model of [sampleTask] (the rewrite
+     * model and deployment when only the rewrite is on), with the deterministic stages switched off so the model sees the
+     * raw sample text as the desktop test does.
+     */
+    fun sampleConfig(cfg: OtConfig): OtConfig {
+        val ai = cfg.aiCleanup
+        val rewriteOnly = sampleTask(cfg) == LlmTask.REWRITE
+        val models = if (rewriteOnly) {
+            ai.rewriteModels[ai.provider]?.takeIf { it.isNotBlank() }?.let { ai.models + (ai.provider to it) } ?: ai.models
+        } else {
+            ai.models
+        }
+        return cfg.copy(
+            fillerMode = "off",
+            fuzzyDictionary = false,
+            snippets = emptyList(),
+            aiCleanup = ai.copy(
+                enabled = true,
+                rewriteEnabled = false,
+                models = models,
+                azureDeployment = if (rewriteOnly) ai.rewriteAzureDeployment.ifBlank { ai.azureDeployment } else ai.azureDeployment,
+            ),
+        )
+    }
+
     /**
      * The first reason the provider cannot be used by the features that are on, or null when it is ready.
-     * [forSample] checks the provider as if AI cleanup were on (the "Run on a sample" button).
+     * [forSample] checks the provider for the one task the "Run on a sample" button runs ([sampleTask]).
      */
     fun problem(cfg: OtConfig, reg: Registries, hasSecret: (String) -> Boolean, forSample: Boolean = false): AiProblem? {
         val ai = cfg.aiCleanup
-        val cleanup = ai.enabled || forSample
-        val rewrite = ai.rewriteEnabled && !forSample
+        val sampleRewrite = forSample && sampleTask(cfg) == LlmTask.REWRITE
+        val cleanup = if (forSample) !sampleRewrite else ai.enabled
+        val rewrite = if (forSample) sampleRewrite else ai.rewriteEnabled
         if (!cleanup && !rewrite) return null
         val info = reg.llm.firstOrNull { it.id == ai.provider }?.takeIf(::isOffered) ?: return AiProblem.NOT_SET_UP
         when (info.id) {
-            LlmProviderId.CUSTOM.wire -> if (ai.customBaseUrl.isBlank()) return AiProblem.NOT_SET_UP
+            LlmProviderId.CUSTOM.wire -> {
+                // desktop `ready_for(Custom)`: a base URL and a model; the registry has no default model for it
+                if (ai.customBaseUrl.isBlank()) return AiProblem.NOT_SET_UP
+                if (cleanup && cfg.llmModel(LlmTask.CLEANUP, reg).isBlank()) return AiProblem.NOT_SET_UP
+                if (rewrite && cfg.llmModel(LlmTask.REWRITE, reg).isBlank()) return AiProblem.NOT_SET_UP
+            }
             LlmProviderId.AZURE_OPENAI.wire -> {
                 if (ai.azureEndpoint.isBlank()) return AiProblem.NOT_SET_UP
                 if (cleanup && ai.azureDeployment.isBlank()) return AiProblem.NOT_SET_UP

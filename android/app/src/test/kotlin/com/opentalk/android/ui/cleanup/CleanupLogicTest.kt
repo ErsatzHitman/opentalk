@@ -1,6 +1,7 @@
 package com.opentalk.android.ui.cleanup
 
 import com.opentalk.android.model.AiCleanupConfig
+import com.opentalk.android.model.LlmTask
 import com.opentalk.android.model.OtConfig
 import com.opentalk.android.testing.Fixtures
 import org.junit.Assert.assertEquals
@@ -38,17 +39,44 @@ class CleanupLogicTest {
     }
 
     @Test
-    fun theCustomProviderNeedsABaseUrlButNoKey() {
-        val none = cfg(AiCleanupConfig(enabled = true, provider = "custom", customBaseUrl = ""))
+    fun theCustomProviderNeedsABaseUrlAndAModelButNoKey() {
+        val none = cfg(AiCleanupConfig(enabled = true, provider = "custom", customBaseUrl = "", models = mapOf("custom" to "llama")))
         assertEquals(AiProblem.NOT_SET_UP, CleanupLogic.problem(none, reg, { false }))
-        val ok = cfg(AiCleanupConfig(enabled = true, provider = "custom", customBaseUrl = "http://lan/v1"))
+        val noModel = cfg(AiCleanupConfig(enabled = true, rewriteEnabled = false, provider = "custom", customBaseUrl = "http://lan/v1"))
+        assertEquals("the registry has no default model for custom", AiProblem.NOT_SET_UP, CleanupLogic.problem(noModel, reg, { false }))
+        assertEquals(AiProblem.NOT_SET_UP, CleanupLogic.problem(noModel, reg, { false }, forSample = true))
+        val ok = cfg(AiCleanupConfig(enabled = true, rewriteEnabled = false, provider = "custom", customBaseUrl = "http://lan/v1", models = mapOf("custom" to "llama")))
         assertNull(CleanupLogic.problem(ok, reg, { false }))
+        val rewriteNoModel = cfg(AiCleanupConfig(enabled = false, rewriteEnabled = true, provider = "custom", customBaseUrl = "http://lan/v1", models = mapOf("custom" to "llama")))
+        assertEquals("the rewrite needs its own model", AiProblem.NOT_SET_UP, CleanupLogic.problem(rewriteNoModel, reg, { false }))
     }
 
     @Test
-    fun theSampleCheckIgnoresTheRewriteToggle() {
+    fun theSampleChecksTheModelOfTheFeatureInUse() {
         val c = cfg(AiCleanupConfig(enabled = false, rewriteEnabled = true, provider = "openai", models = mapOf("openai" to "gpt-5-nano")))
+        assertEquals(LlmTask.REWRITE, CleanupLogic.sampleTask(c))
         assertEquals(AiProblem.NO_KEY, CleanupLogic.problem(c, reg, { false }, forSample = true))
+        val both = cfg(AiCleanupConfig(enabled = true, rewriteEnabled = true, provider = "openai"))
+        assertEquals(LlmTask.CLEANUP, CleanupLogic.sampleTask(both))
+    }
+
+    @Test
+    fun theSampleConfigUsesTheRewriteModelAndDeploymentWhenOnlyTheRewriteIsOnAndSkipsTheDeterministicStages() {
+        val rewriteOnly = cfg(
+            AiCleanupConfig(
+                enabled = false, rewriteEnabled = true, provider = "openai",
+                models = mapOf("openai" to "cleanup-model"), rewriteModels = mapOf("openai" to "rewrite-model"),
+                azureDeployment = "cl", rewriteAzureDeployment = "rw",
+            ),
+        )
+        val s = CleanupLogic.sampleConfig(rewriteOnly)
+        assertTrue(s.aiCleanup.enabled)
+        assertFalse(s.aiCleanup.rewriteEnabled)
+        assertEquals("rewrite-model", s.aiCleanup.models["openai"])
+        assertEquals("rw", s.aiCleanup.azureDeployment)
+        assertEquals("off", s.fillerMode)
+        val cleanup = CleanupLogic.sampleConfig(cfg(AiCleanupConfig(enabled = true, provider = "openai", models = mapOf("openai" to "cleanup-model"), rewriteModels = mapOf("openai" to "rewrite-model"))))
+        assertEquals("cleanup-model", cleanup.aiCleanup.models["openai"])
     }
 
     @Test

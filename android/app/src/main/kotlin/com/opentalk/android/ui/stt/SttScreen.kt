@@ -114,6 +114,9 @@ fun SttContent(state: SttUiState, actions: SttActions, compact: Boolean, modifie
         }
 
         if (state.engine == "local") {
+            if (state.onDeviceMayUseNetwork) {
+                StatusBanner(stringResource(R.string.ui_stt_local_live_warning), tone = BannerTone.WARNING)
+            }
             NoteText(stringResource(R.string.ui_stt_local_note))
         } else {
             if (!state.coreAvailable) {
@@ -152,11 +155,12 @@ fun SttContent(state: SttUiState, actions: SttActions, compact: Boolean, modifie
             }
             if (state.isCorti) {
                 SectionHeader(stringResource(R.string.ui_stt_corti_section))
-                ConfigTextField(
-                    label = stringResource(R.string.ui_stt_corti_environment),
-                    value = state.cortiEnvironment,
-                    onValueChange = actions.onCortiEnvironment,
-                    supportingText = stringResource(R.string.ui_stt_corti_environment_hint),
+                // only "us" and "eu" exist: anything else makes the provider reject every request
+                Text(stringResource(R.string.ui_stt_corti_environment), style = MaterialTheme.typography.labelLarge)
+                RadioGroup(
+                    listOf(ChoiceOption("us", stringResource(R.string.ui_stt_corti_environment_us)), ChoiceOption("eu", stringResource(R.string.ui_stt_corti_environment_eu))),
+                    state.cortiEnvironment.trim().lowercase(),
+                    actions.onCortiEnvironment,
                 )
                 ConfigTextField(
                     label = stringResource(R.string.ui_stt_corti_tenant),

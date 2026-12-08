@@ -10,6 +10,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import kotlinx.coroutines.launch
 import org.junit.Test
 
 class HistoryLogicTest : ViewModelTest() {
@@ -86,5 +87,22 @@ class HistoryLogicTest : ViewModelTest() {
         val vm = HistoryEntryViewModel(h.deps(), 9)
         vm.copyText()
         assertTrue(h.clipboard.writes.any { it.first == "hello" })
+        assertTrue("a dictation is sensitive: no clipboard preview", h.clipboard.writes.all { it.second })
+    }
+
+    @Test
+    fun deleteAndRetryHandTheirConfirmationToTheScreenThatPops() {
+        val h = UiHarness(entries = listOf(ok, failed))
+        val got = mutableListOf<com.opentalk.android.ui.UiMessage>()
+        val del = HistoryEntryViewModel(h.deps(), 9)
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined).launch { del.finished.collect { got += it } }
+        del.delete()
+        assertEquals(listOf<com.opentalk.android.ui.UiMessage>(com.opentalk.android.ui.UiMessage.Text(com.opentalk.android.R.string.ui_hist_deleted)), got)
+        got.clear()
+        val retry = HistoryEntryViewModel(h.deps(), 7)
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined).launch { retry.finished.collect { got += it } }
+        h.controller.retry.value = RetryInfo(7, false)
+        retry.retry()
+        assertEquals(listOf<com.opentalk.android.ui.UiMessage>(com.opentalk.android.ui.UiMessage.Text(com.opentalk.android.R.string.ui_hist_retrying)), got)
     }
 }

@@ -29,7 +29,6 @@ import com.opentalk.android.model.LevelSource
 import com.opentalk.android.model.MAX_RECORDING_MS
 import com.opentalk.android.model.OtConfig
 import com.opentalk.android.model.RetryInfo
-import com.opentalk.android.model.SttErrorCode
 import com.opentalk.android.model.SttException
 import com.opentalk.android.model.TargetApp
 import com.opentalk.android.model.Toast
@@ -194,6 +193,17 @@ class DefaultDictationController(
         launchJobLocked(s, if (s.liveEngine) JobSource.Live else JobSource.Recorded, s.target)
     }
 
+    /**
+     * Stops the recorder or recognizer of [s]. Skipped when a newer session already exists: its own start clears any
+     * leftover (`capture.start` and `startLive` both cancel first), and a late cancel here would kill the new recorder.
+     */
+    private fun cancelEngineEffect(s: Session, live: Boolean): () -> Unit = {
+        val newer = synchronized(lock) { session.let { it != null && it !== s } }
+        if (!newer) {
+            if (live) onDevice.cancelLive() else capture.cancel()
+        }
+    }
+
     private fun cancelRecordingLocked(s: Session, fx: Effects, silenced: Boolean) {
         s.cancelFlag.set(true)
         s.capTimer?.cancel()
@@ -201,7 +211,7 @@ class DefaultDictationController(
         session = null
         levelBits.set(0)
         val live = s.liveEngine
-        fx += { if (live) onDevice.cancelLive() else capture.cancel() }
+        fx += cancelEngineEffect(s, live)
         releaseFocusLocked(s, fx)
         if (silenced) {
             // The OS zero-filled the recorder: never "We didn't catch that", and re-promote the service next time.
@@ -221,7 +231,7 @@ class DefaultDictationController(
         session = null
         levelBits.set(0)
         val live = s.liveEngine
-        fx += { if (live) onDevice.cancelLive() else capture.cancel() }
+        fx += cancelEngineEffect(s, live)
         releaseFocusLocked(s, fx)
         fx += { haptics.cancel() }
     }
@@ -229,6 +239,18 @@ class DefaultDictationController(
     // ---- the start sequence (PLAN 6.2 steps 1-7) ----
 
     private suspend fun runStart(s: Session) {
+        try {
+            runStartSteps(s)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Nothing in the start sequence may take the process down or leave the session stuck in PREPARING.
+            OtLog.e(TAG, "start sequence crashed: ${e.javaClass.simpleName}")
+            failStart(s, ToastCatalog.generic())
+        }
+    }
+
+    private suspend fun runStartSteps(s: Session) {
         val cfg = s.cfg
         val target = targets.snapshot()
         if (!update(s) { s.target = target }) return
@@ -237,7 +259,7 @@ class DefaultDictationController(
         val local = cfg.stt.engine == DictationJob.ENGINE_LOCAL
         val preflight: Toast? = if (local) {
             if (onDevice.mode == OnDeviceMode.UNAVAILABLE) {
-                ToastCatalog.preflightFailure(SttException(SttErrorCode.NOT_CONFIGURED, "On-device speech recognition is unavailable."), "")
+                ToastCatalog.onDeviceUnavailable()
             } else {
                 null
             }
@@ -296,7 +318,7 @@ class DefaultDictationController(
         tx { fx ->
             if (!isCurrentLocked(s)) {
                 // Cancelled while the recorder was starting: whatever arrived late is discarded.
-                fx += { if (live) onDevice.cancelLive() else capture.cancel() }
+                fx += cancelEngineEffect(s, live)
                 releaseFocusLocked(s, fx)
                 return@tx
             }

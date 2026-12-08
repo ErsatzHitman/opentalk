@@ -25,6 +25,17 @@ object Routes {
 
     fun snippet(i: Int): String = "snippet/$i"
     fun historyEntry(id: Long): String = "history/$id"
+
+    private val FIXED = setOf(HOME, ONBOARDING, STT, CLEANUP, DICTIONARY, SNIPPETS, HISTORY, PREFS, PRIVACY, ABOUT)
+
+    /**
+     * True for a route the app can open: a fixed screen, `snippet/<int>` or `history/<long>`. `MainActivity` is exported
+     * (it is the launcher), so any app can send an `EXTRA_ROUTE`; anything else would reach the NavHost as an unknown
+     * destination and crash it.
+     */
+    fun isKnown(route: String): Boolean = route in FIXED ||
+        (route.startsWith("snippet/") && route.removePrefix("snippet/").toIntOrNull() != null) ||
+        (route.startsWith("history/") && route.removePrefix("history/").toLongOrNull() != null)
 }
 
 /** Action strings, extra keys and the two helpers that start components. */
@@ -43,8 +54,21 @@ object Intents {
     const val EXTRA_ROUTE = "com.opentalk.android.extra.ROUTE"
 
     /** Starts [BubbleService] with [ACTION_PROMOTE_MIC] as a foreground service (PLAN 12.3 path 2a/2c). */
-    fun promoteMic(ctx: Context) {
-        ContextCompat.startForegroundService(ctx, Intent(ctx, BubbleService::class.java).setAction(ACTION_PROMOTE_MIC))
+    fun promoteMic(ctx: Context): Boolean = startBubbleService(ctx, ACTION_PROMOTE_MIC)
+
+    /**
+     * Starts [BubbleService] as a foreground service. Android 12+ refuses a start from the background with
+     * `ForegroundServiceStartNotAllowedException` thrown into the caller (a stale notification action, an `onStart` that
+     * raced to the background): that must never crash a receiver or an activity, so it is logged and reported as false.
+     */
+    fun startBubbleService(ctx: Context, action: String? = null): Boolean = try {
+        val intent = Intent(ctx, BubbleService::class.java)
+        if (action != null) intent.action = action
+        ContextCompat.startForegroundService(ctx, intent)
+        true
+    } catch (e: RuntimeException) {
+        OtLog.w("Intents", "bubble service start refused", e)
+        false
     }
 
     /** Opens `MainActivity` at [route] (a [Routes] constant), reusing a running instance. */

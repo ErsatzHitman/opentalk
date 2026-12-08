@@ -63,7 +63,11 @@ class AndroidKeystoreKeyProvider(private val alias: String = DEFAULT_ALIAS) : Ke
  * edited) is reported as missing and left untouched in the file until it is set or removed by name. Nothing here is
  * ever logged except the secret NAME.
  */
-class KeystoreSecretStore(filesDir: File, keys: KeyProvider) : SecretStore {
+class KeystoreSecretStore(
+    filesDir: File,
+    keys: KeyProvider,
+    private val readText: (File) -> String = { it.readText(Charsets.UTF_8) }, // seam for I/O failure tests
+) : SecretStore {
     private val file = File(filesDir, FILE_NAME)
     private val tmp = File(filesDir, "$FILE_NAME.tmp")
     private val cipher = AesGcmSecretCipher(keys)
@@ -81,10 +85,15 @@ class KeystoreSecretStore(filesDir: File, keys: KeyProvider) : SecretStore {
         plain[name]
     }
 
+    /** Writes must never run on a store whose file could not be read: persisting would wipe every other key. */
+    private fun requireLoaded() {
+        if (!ensureLoaded()) throw IOException("secrets file could not be read; not writing")
+    }
+
     override fun set(name: String, value: String) {
         val v = value.trim()
         synchronized(lock) {
-            ensureLoaded()
+            requireLoaded()
             if (v.isEmpty()) {
                 removeLocked(name)
                 return
@@ -97,7 +106,7 @@ class KeystoreSecretStore(filesDir: File, keys: KeyProvider) : SecretStore {
 
     override fun remove(name: String) {
         synchronized(lock) {
-            ensureLoaded()
+            requireLoaded()
             removeLocked(name)
         }
     }
@@ -107,12 +116,16 @@ class KeystoreSecretStore(filesDir: File, keys: KeyProvider) : SecretStore {
         plain.containsKey(name)
     }
 
-    /** "sk-...abcd", dots when 8 characters or fewer (desktop `secrets::mask`, counted in code points). */
+    /**
+     * "sk-...abcd", dots when 8 characters or fewer (desktop `secrets::mask`, counted in code points). Short keys
+     * (9 to 12) reveal only the last two characters, since the masked text ends up in UI state and screenshots.
+     */
     override fun mask(value: String): String {
         val v = value.trim()
         val points = v.codePoints().toArray()
         val n = points.size
         if (n <= 8) return "•".repeat(n)
+        if (n <= 12) return "•••...${String(points, n - 2, 2)}"
         val head = String(points, 0, 3)
         val tail = String(points, n - 4, 4)
         return "$head...$tail"
@@ -124,15 +137,19 @@ class KeystoreSecretStore(filesDir: File, keys: KeyProvider) : SecretStore {
         if (had) persist()
     }
 
-    private fun ensureLoaded() {
-        if (loaded) return
-        loaded = true
+    /** True once the file was read (or is absent or was moved aside); an I/O failure leaves it false so the next call retries. */
+    private fun ensureLoaded(): Boolean {
+        if (loaded) return true
         val text = try {
-            if (file.isFile) file.readText(Charsets.UTF_8) else return
+            if (file.isFile) readText(file) else {
+                loaded = true
+                return true
+            }
         } catch (e: IOException) {
             OtLog.w(TAG, "secrets file unreadable: ${e.javaClass.simpleName}")
-            return
+            return false
         }
+        loaded = true
         val obj = try {
             Json.parseToJsonElement(text) as? JsonObject
         } catch (e: Exception) {
@@ -142,7 +159,7 @@ class KeystoreSecretStore(filesDir: File, keys: KeyProvider) : SecretStore {
             // Keep the unreadable file for inspection instead of overwriting it with the next set().
             OtLog.e(TAG, "secrets file is corrupt; moved aside")
             runCatching { AtomicFiles.move(file, File(file.parentFile, "$FILE_NAME.bad")) }
-            return
+            return true
         }
         for ((name, element) in obj) {
             val blob = (element as? JsonPrimitive)?.contentOrNull ?: continue
@@ -153,6 +170,7 @@ class KeystoreSecretStore(filesDir: File, keys: KeyProvider) : SecretStore {
                 OtLog.w(TAG, "secret '$name' cannot be decrypted (${e.javaClass.simpleName}); treated as missing")
             }
         }
+        return true
     }
 
     private fun persist() {

@@ -55,8 +55,14 @@ class FakeTextCore : TextCore {
 
     override fun buildSttPrompt(words: List<String>, maxChars: Int) = call("buildSttPrompt") { words.joinToString(", ").take(maxChars) }
     override fun isPromptEcho(text: String, prompt: String) = call("isPromptEcho") { echoResult(text, prompt) }
+    /** The language each `cleanupSystemPrompt` call was made with. */
+    val systemPromptLangs = mutableListOf<String?>()
+
     override fun cleanupSystemPrompt(customPrompt: String, lang: String?, hints: List<String>) =
-        call("cleanupSystemPrompt") { customPrompt.ifBlank { "CLEANUP SYSTEM PROMPT" } }
+        call("cleanupSystemPrompt") {
+            systemPromptLangs += lang
+            customPrompt.ifBlank { "CLEANUP SYSTEM PROMPT" + (lang?.let { " [$it]" } ?: "") }
+        }
 
     override fun rewriteSystemPrompt(lang: String?, hints: List<String>, instructions: String?) =
         call("rewriteSystemPrompt") { "REWRITE SYSTEM PROMPT" + (instructions?.let { " + $it" } ?: "") }
@@ -85,7 +91,8 @@ class FakeTextCore : TextCore {
     }
 
     override fun dictBudget(cfg: OtConfig) = call("dictBudget") { budgetResult(cfg) }
-    override fun dictParseImport(text: String) = call("dictParseImport") { DictImport(emptyList(), emptyList()) }
+    var parseImportResult: (String) -> DictImport = { DictImport(emptyList(), emptyList()) }
+    override fun dictParseImport(text: String) = call("dictParseImport") { parseImportResult(text) }
     override fun dictExportWords(words: List<String>) = call("dictExportWords") { words.joinToString(",", "[", "]") { "\"$it\"" } }
     override fun dictExportSnippets(snippets: List<Snippet>) = call("dictExportSnippets") { "[]" }
     override fun dictMergeSnippets(list: List<Snippet>, incoming: List<Snippet>): DictMerge = call("dictMergeSnippets") {

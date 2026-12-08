@@ -61,6 +61,20 @@ class UrlPolicyTest {
     }
 
     @Test
+    fun backslashAndControlCharactersAreRejectedBecauseOkHttpReadsThemDifferently() {
+        val bs = 92.toChar()
+        val nl = 10.toChar()
+        val tab = 9.toChar()
+        assertFalse(UrlPolicy.isAllowed("http://evil.example.com" + bs + "@10.0.0.5/v1"))
+        assertFalse(UrlPolicy.isAllowed("http://evil.com" + bs + "@10.0.0.1"))
+        assertNull(UrlPolicy.parse("https://api.example.com" + bs + "x"))
+        assertNull(UrlPolicy.originOrNull("http://evil.com" + bs + "@10.0.0.1"))
+        assertFalse(UrlPolicy.isAllowed("http://10.0.0.5/v1" + nl + "@evil.com"))
+        assertFalse(UrlPolicy.isAllowed("http://10.0.0.5" + tab + ".evil.com/v1"))
+        assertFalse(UrlPolicy.isAllowed("http://10.0.0.5 .evil.com"))
+    }
+
+    @Test
     fun octetsMustBeRealNumbers() {
         assertFalse(UrlPolicy.isPrivateHost("10.0.0.256"))
         assertFalse(UrlPolicy.isPrivateHost("10.0.0"))

@@ -113,6 +113,35 @@ class KeystoreSecretStoreTest {
     }
 
     @Test
+    fun `an unreadable file is retried and never overwritten by a set`() {
+        store().apply { set("openai", "sk-1"); set("groq", "gsk-2") }
+        val original = file.readText()
+        var failReads = true
+        val failing = KeystoreSecretStore(tmp.root, keys, readText = { f -> if (failReads) throw java.io.IOException("transient") else f.readText() })
+        assertNull(failing.get("openai"))
+        assertFalse(failing.has("groq"))
+        try {
+            failing.set("anthropic", "ak-3")
+            org.junit.Assert.fail("set must refuse while the file is unreadable")
+        } catch (e: java.io.IOException) {
+            // expected
+        }
+        try {
+            failing.remove("openai")
+            org.junit.Assert.fail("remove must refuse while the file is unreadable")
+        } catch (e: java.io.IOException) {
+            // expected
+        }
+        assertEquals("the file is untouched", original, file.readText())
+        failReads = false
+        assertEquals("the next call retries the load", "sk-1", failing.get("openai"))
+        assertEquals("gsk-2", failing.get("groq"))
+        failing.set("anthropic", "ak-3")
+        assertEquals("gsk-2", store().get("groq"))
+        assertEquals("ak-3", store().get("anthropic"))
+    }
+
+    @Test
     fun `writes are atomic and leave no temp file`() {
         val s = store()
         s.set("openai", "sk-1")
@@ -128,10 +157,14 @@ class KeystoreSecretStoreTest {
         assertEquals("sk-...abcd", s.mask("  sk-1234567890abcd \n"))
         assertEquals("•••••", s.mask("short"))
         assertEquals("•".repeat(8), s.mask("12345678"))
-        assertEquals("123...6789", s.mask("123456789"))
+        assertEquals("short keys reveal two characters", "•••...89", s.mask("123456789"))
+        assertEquals("•••...cd", s.mask("1234567890ab".replace("ab", "cd")))
         assertEquals("", s.mask(""))
-        assertEquals("multi-byte characters are not split", "ééé...éééé", s.mask("é".repeat(11)))
-        assertEquals("astral code points count once", "😀😀😀...😀😀😀😀", s.mask("😀".repeat(11)))
+        assertEquals("multi-byte characters are not split", "ééé...éééé", s.mask("é".repeat(13)))
+        assertEquals("astral code points count once", "😀😀😀...😀😀😀😀", s.mask("😀".repeat(13)))
+        assertEquals("short keys: the last two code points only", "•••...😀😀", s.mask("😀".repeat(11)))
+        assertEquals("12 is still short", "•••...cd", s.mask("1234567890cd"))
+        assertEquals("13 is the desktop shape", "123...abcd", s.mask("123456789abcd"))
     }
 
     @Test
