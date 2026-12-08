@@ -1,0 +1,97 @@
+package com.opentalk.android.ui.dictionary
+
+import com.opentalk.android.api.CoreException
+import com.opentalk.android.api.DictBudget
+import com.opentalk.android.model.OtConfig
+import com.opentalk.android.model.Snippet
+import com.opentalk.android.ui.UiHarness
+import com.opentalk.android.ui.ViewModelTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DictionaryViewModelTest : ViewModelTest() {
+    @Test
+    fun addingWordsGoesThroughTextCoreAndPersists() {
+        val h = UiHarness()
+        val vm = DictionaryViewModel(h.deps())
+        assertTrue(vm.submit("Kubernetes, Postgres"))
+        assertEquals(listOf("Kubernetes", "Postgres"), h.restarted().dictionary)
+        assertTrue("dictAddWords" in h.core.calls)
+    }
+
+    @Test
+    fun aDuplicateKeepsTheInputAndShowsTheInlineError() {
+        val h = UiHarness(OtConfig(dictionary = listOf("Kubernetes")))
+        val vm = DictionaryViewModel(h.deps())
+        assertFalse(vm.submit("kubernetes"))
+        assertEquals(DictionaryError.ALREADY_ONE, vm.state.value.error)
+        assertEquals(listOf("Kubernetes"), h.configRepo.snapshot().dictionary)
+    }
+
+    @Test
+    fun theBudgetWarningIsShownVerbatimFromTheCore() {
+        val h = UiHarness(OtConfig(dictionary = listOf("a")))
+        h.core.budgetResult = { DictBudget("deepgram", 500, 100, false, "Only 3 of 10 words fit. Edit exactly this.", 3, 10) }
+        val vm = DictionaryViewModel(h.deps())
+        assertEquals("Only 3 of 10 words fit. Edit exactly this.", vm.state.value.budgetWarning)
+    }
+
+    @Test
+    fun noWarningWhenTheCoreHasNone() {
+        val h = UiHarness(OtConfig(dictionary = listOf("a")))
+        assertNull(DictionaryViewModel(h.deps()).state.value.budgetWarning)
+    }
+
+    @Test
+    fun theFilterAppearsFromTenWordsAndNarrowsTheVisibleIndexes() {
+        val words = (1..12).map { "word$it" } + "Zebra"
+        val h = UiHarness(OtConfig(dictionary = words))
+        val vm = DictionaryViewModel(h.deps())
+        assertTrue(vm.state.value.showFilter)
+        vm.setFilter("zeb")
+        assertEquals(listOf(12), vm.state.value.visible)
+        assertFalse(DictionaryViewModel(UiHarness(OtConfig(dictionary = listOf("a"))).deps()).state.value.showFilter)
+    }
+
+    @Test
+    fun editingReplacesTheWordAndDeletingRemovesIt() {
+        val h = UiHarness(OtConfig(dictionary = listOf("alpha", "beta")))
+        val vm = DictionaryViewModel(h.deps())
+        vm.startEditing(1)
+        assertEquals(1, vm.state.value.editingIndex)
+        assertTrue(vm.submit("gamma"))
+        assertEquals(listOf("alpha", "gamma"), h.configRepo.snapshot().dictionary)
+        vm.deleteWord(0)
+        assertEquals(listOf("gamma"), h.configRepo.snapshot().dictionary)
+        vm.clearWords()
+        assertTrue(h.configRepo.snapshot().dictionary.isEmpty())
+    }
+
+    @Test
+    fun aCoreFailureIsReportedAndLeavesTheConfigAlone() {
+        val h = UiHarness(OtConfig(dictionary = listOf("alpha")))
+        h.core.failWith = CoreException("down")
+        val vm = DictionaryViewModel(h.deps())
+        assertFalse(vm.submit("beta"))
+        assertEquals(listOf("alpha"), h.configRepo.snapshot().dictionary)
+    }
+
+    @Test
+    fun snippetsAreSavedEditedAndDeletedAndATriggerClashIsDetected() {
+        val h = UiHarness(OtConfig(snippets = listOf(Snippet("my email", "a@b.c"))))
+        val vm = DictionaryViewModel(h.deps())
+        assertTrue(vm.triggerClash(null, "My Email"))
+        assertFalse(vm.triggerClash(0, "my email"))
+        assertTrue(vm.saveSnippet(null, "sig", "Thanks, A"))
+        assertEquals(2, h.restarted().snippets.size)
+        assertTrue(vm.saveSnippet(0, "my email", "x@y.z"))
+        assertEquals("x@y.z", h.configRepo.snapshot().snippets[0].replacement)
+        vm.deleteSnippet(1)
+        assertEquals(listOf(Snippet("my email", "x@y.z")), h.configRepo.snapshot().snippets)
+        vm.clearSnippets()
+        assertTrue(h.configRepo.snapshot().snippets.isEmpty())
+    }
+}
