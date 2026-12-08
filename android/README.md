@@ -4,6 +4,31 @@ Kotlin / Jetpack Compose app with the shared text logic in a Rust JNI library. T
 plan are in [`PLAN.md`](PLAN.md). This file records how to build and test, the tool arrangement that actually works,
 and the device-only checks (spikes S1 and S2, audio injection) that cannot run in CI.
 
+## Install on a phone
+
+OpenTalk is not on an app store, so how it is installed decides how many Android warnings you see.
+
+| Way | What Android asks |
+| --- | --- |
+| **From a computer with adb** (recommended): `adb install -r app-release.apk` | Nothing extra. Apps installed by adb are not "restricted", so the bubble's *Display over other apps* and *Automatic typing* switches work straight away. |
+| **Opening the APK file on the phone** | "Install unknown apps" for the browser or Files app, once. On Android 13+ (accessibility) and 15+ (display over other apps) those switches are greyed out until you allow them in App info → ⋮ → *Allow restricted settings*. The setup screen detects this and walks you through it. |
+
+The **OpenTalk voice keyboard** needs no restricted setting in either case: turn it on in the setup's "Type into any app"
+page (or Settings → System → Keyboards) and switch to it from any keyboard's keyboard button. With only the microphone
+and the keyboard you can dictate everywhere; the bubble is optional.
+
+Release builds are signed when `keystore.properties` (git-ignored) exists in this directory:
+
+```
+storeFile=C:/path/to/opentalk-release.jks
+storePassword=...
+keyAlias=opentalk
+keyPassword=...
+```
+
+Keep the keystore safe: an update must be signed with the same key, or Android refuses to install it over the old one.
+Without the file `assembleRelease` produces an unsigned APK, as before.
+
 ## Layout
 
 | Path | Contents |

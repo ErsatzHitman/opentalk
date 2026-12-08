@@ -37,7 +37,7 @@ class ToastCatalogTest {
         assertEquals("Recording limit reached", ToastCatalog.LIMIT)
         assertEquals("Nothing to rewrite", ToastCatalog.NOTHING_TO_REWRITE)
         assertEquals("Open OpenTalk to enable the microphone", ToastCatalog.OPEN_APP_FOR_MIC)
-        assertEquals("Turn on accessibility to paste", ToastCatalog.ENABLE_ACCESSIBILITY)
+        assertEquals("Copied: turn on typing to insert", ToastCatalog.ENABLE_ACCESSIBILITY)
         assertEquals("Allow microphone access", ToastCatalog.MIC_PERMISSION)
     }
 
@@ -152,7 +152,7 @@ class ToastCatalogTest {
         assertNull(ToastCatalog.pasteProblem(CopyReason.AUTO_PASTE_OFF))
         assertError(
             ToastCatalog.pasteProblem(CopyReason.SERVICE_DISABLED)!!,
-            "Turn on accessibility to paste",
+            "Copied: turn on typing to insert",
             action = ToastAction.OpenRoute(Routes.ONBOARDING),
         )
         assertError(ToastCatalog.pasteProblem(CopyReason.SENSITIVE_FIELD)!!, "Couldn't paste")

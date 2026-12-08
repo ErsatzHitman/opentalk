@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="onb_progress">%1$d of %2$d</string>
+    <string name="onb_get_started">Get started</string>
+    <string name="onb_continue">Continue</string>
+    <string name="onb_allow">Allow</string>
+    <string name="onb_not_now">Not now</string>
+    <string name="onb_skip_for_now">Skip for now</string>
+    <string name="onb_turn_on">Turn on</string>
+    <string name="onb_finish">Start using OpenTalk</string>
+    <string name="onb_open_app_info">Open App info</string>
+    <string name="onb_recommended">Recommended</string>
+    <string name="onb_state_on">On</string>
+    <string name="onb_state_off">Off</string>
+
+    <string name="onb_welcome_title">Talk instead of type</string>
+    <string name="onb_welcome_body">OpenTalk turns your voice into clean, punctuated text in any app. Setup takes about a minute, and OpenTalk asks only for what it needs.</string>
+    <string name="onb_welcome_point_mic">Listens only while you dictate</string>
+    <string name="onb_welcome_point_bubble">A small bubble floats over your apps — tap it to talk</string>
+    <string name="onb_welcome_point_keyboard">Or use the OpenTalk voice keyboard, no special access needed</string>
+
+    <string name="onb_mic_title">Allow the microphone</string>
+    <string name="onb_mic_body">OpenTalk records only while you dictate, and sends the audio only to the speech-to-text service you choose.</string>
+    <string name="onb_mic_allow">Allow microphone</string>
+    <string name="onb_mic_done">Microphone allowed</string>
+    <string name="onb_mic_blocked">Android will not ask again. In App info, open Permissions → Microphone and choose “Allow only while using the app”.</string>
+
+    <string name="onb_notif_title">Allow notifications</string>
+    <string name="onb_notif_body">While the bubble is on, Android shows a small notification with quick controls. OpenTalk never sends other notifications.</string>
+    <string name="onb_notif_done">Notifications allowed</string>
+
+    <string name="onb_bubble_title">Show the floating bubble</string>
+    <string name="onb_bubble_body">A small bubble stays at the edge of your screen. Tap it in any app to dictate; drag it anywhere, or drop it on the X to hide it.</string>
+    <string name="onb_bubble_allow">Allow display over other apps</string>
+    <string name="onb_bubble_skip">Skip, I\'ll use the keyboard</string>
+    <string name="onb_bubble_done">The bubble can show</string>
+
+    <string name="onb_typing_title">Type into any app</string>
+    <string name="onb_typing_body">Choose how your words get into the text field. You can turn on both.</string>
+    <string name="onb_kb_title">OpenTalk keyboard</string>
+    <string name="onb_kb_body">A voice keyboard with one big microphone button. It types into any field and needs no special access. Switch to it from the keyboard button when you want to dictate.</string>
+    <string name="onb_kb_switch">Switch keyboard</string>
+    <string name="onb_a11y_title">Automatic typing</string>
+    <string name="onb_a11y_body">Lets the bubble type into the field you are in, without switching keyboards. Uses Android\'s accessibility service.</string>
+    <string name="onb_typing_none_note">Without either, OpenTalk copies each dictation so you can paste it yourself.</string>
+
+    <string name="onb_disclosure_title">Turn on automatic typing?</string>
+    <string name="onb_disclosure_body">OpenTalk uses Android\'s accessibility service for one job: putting your dictated text into the text field you are using.\n\nWhat it accesses: only the focused text field and the name of the app you are in.\n\nWhat it does not do: it never reads other screen content, never stores or sends what you type, and skips password fields.\n\nYou can turn it off any time in Android\'s accessibility settings.</string>
+    <string name="onb_disclosure_ok">Continue to settings</string>
+
+    <string name="onb_restricted_title">Android is blocking this switch</string>
+    <string name="onb_restricted_body">Android does this for apps installed from an APK file instead of an app store. It takes four taps, once:</string>
+    <string name="onb_restricted_overlay_switch">Display over other apps</string>
+    <string name="onb_restricted_a11y_switch">OpenTalk accessibility</string>
+    <string name="onb_restricted_step1">Tap “Try the switch”, tap the greyed %1$s switch once, and close Android\'s message.</string>
+    <string name="onb_restricted_step2">Come back and tap “Open App info”.</string>
+    <string name="onb_restricted_step3">Tap ⋮ in the top corner, choose “Allow restricted settings” and confirm.</string>
+    <string name="onb_restricted_step4">Come back here and turn the switch on.</string>
+    <string name="onb_restricted_try">Try the switch</string>
+    <string name="onb_restricted_adb">Prefer not to? The OpenTalk keyboard works without this, and installing OpenTalk from a computer with adb avoids it entirely.</string>
+
+    <string name="onb_stt_title">Choose speech-to-text</string>
+    <string name="onb_stt_body">Pick a provider and paste its API key, or use the recognizer on your phone. You can change this later in Settings.</string>
+
+    <string name="onb_done_title">You\'re all set</string>
+    <string name="onb_done_body">Tap the bubble or the keyboard\'s microphone, speak, and tap again. Your text appears where you were typing.</string>
+    <string name="onb_done_body_missing">OpenTalk needs the microphone and either the bubble or the keyboard. Go back to turn one on.</string>
+    <string name="onb_done_copy_note">Dictations will be copied for you to paste. Turn on the keyboard or automatic typing any time to type them in directly.</string>
+    <string name="onb_sum_mic">Microphone</string>
+    <string name="onb_sum_bubble">Floating bubble</string>
+    <string name="onb_sum_keyboard">OpenTalk keyboard</string>
+    <string name="onb_sum_auto_typing">Typing into apps</string>
+    <string name="onb_sum_stt">Speech-to-text</string>
+</resources>

@@ -102,6 +102,16 @@ class ManifestContractTest {
     }
 
     @Test
+    fun voiceKeyboardIsAnExportedBoundInputMethod() {
+        val info = pm.getServiceInfo(cn("ime.VoiceKeyboardService"), PackageManager.GET_META_DATA)
+        assertTrue(info.exported)
+        assertEquals("android.permission.BIND_INPUT_METHOD", info.permission)
+        assertTrue(info.metaData.getInt("android.view.im") != 0)
+        val filter = elements(sourceComponent("service", ".ime.VoiceKeyboardService"), "intent-filter").single()
+        assertEquals("android.view.InputMethod", androidAttr(elements(filter, "action").single(), "name"))
+    }
+
+    @Test
     fun tileServiceIsExportedBoundAndActiveAndToggleable() {
         val info = pm.getServiceInfo(cn("service.DictationTileService"), PackageManager.GET_META_DATA)
         assertTrue(info.exported)

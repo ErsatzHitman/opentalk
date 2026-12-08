@@ -11,7 +11,14 @@ object MicForegroundHolder : MicForeground {
     @Volatile
     var impl: MicForeground? = null
 
-    override suspend fun ensure(): MicEnsureResult = impl?.ensure() ?: MicEnsureResult.NEEDS_APP_OPEN
+    /**
+     * Set by the voice keyboard while it is on screen: the keyboard window gives the process microphone access, so a
+     * dictation started from it needs no foreground-service promotion. Wins over [impl].
+     */
+    @Volatile
+    var keyboard: MicForeground? = null
+
+    override suspend fun ensure(): MicEnsureResult = (keyboard ?: impl)?.ensure() ?: MicEnsureResult.NEEDS_APP_OPEN
 
     override fun invalidate() {
         impl?.invalidate()

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ime_name">OpenTalk voice keyboard</string>
+    <string name="ime_subtype">Voice</string>
+    <string name="ime_open_app">Open OpenTalk</string>
+    <string name="ime_switch_keyboard">Switch keyboard</string>
+    <string name="ime_cancel">Cancel dictation</string>
+    <string name="ime_delete">Delete</string>
+    <string name="ime_space">Space</string>
+    <string name="ime_enter">Enter</string>
+    <string name="ime_speak">Start dictating</string>
+    <string name="ime_stop">Stop and insert</string>
+    <string name="ime_status_idle">Tap the microphone and speak</string>
+    <string name="ime_status_starting">Starting…</string>
+    <string name="ime_status_listening">Listening · %1$s</string>
+    <string name="ime_status_thinking">Transcribing…</string>
+    <string name="ime_status_no_mic">Allow the microphone in OpenTalk first</string>
+</resources>

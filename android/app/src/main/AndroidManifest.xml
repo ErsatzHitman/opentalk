@@ -93,6 +93,20 @@
                 android:resource="@xml/accessibility_service_config" />
         </service>
 
+        <!-- The voice keyboard: an input method needs no restricted setting, so it works for APK installs as is. -->
+        <service
+            android:name=".ime.VoiceKeyboardService"
+            android:exported="true"
+            android:label="@string/ime_name"
+            android:permission="android.permission.BIND_INPUT_METHOD">
+            <intent-filter>
+                <action android:name="android.view.InputMethod" />
+            </intent-filter>
+            <meta-data
+                android:name="android.view.im"
+                android:resource="@xml/voice_keyboard" />
+        </service>
+
         <service
             android:name=".service.DictationTileService"
             android:exported="true"

@@ -13,32 +13,51 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class OnboardingUiState(
     val perms: PermissionState = PermissionState(),
+    /** The pages, in order (fixed for the life of the screen so the page index never shifts). */
     val steps: List<StepState> = emptyList(),
-    /** Optional steps the user chose to skip (UI only; never persisted). */
-    val skipped: Set<OnboardingStep> = emptySet(),
+    /** Index into [steps] of the page on screen. */
+    val page: Int = 0,
     val canFinish: Boolean = false,
-    /** The microphone request was refused: the system will not ask again, so offer the app settings. */
+    /** The microphone request was refused for good: the system will not ask again, so offer the app settings. */
     val micBlocked: Boolean = false,
-)
+    val sttConfigured: Boolean = false,
+) {
+    val current: StepState? get() = steps.getOrNull(page)
+    val isLast: Boolean get() = page >= steps.lastIndex
+}
 
-/** Re-checks every status in `refresh()` (called from `onResume`). */
+/** One page at a time; every status is checked again in `refresh()` (called from `onResume`). */
 class OnboardingViewModel(private val deps: UiDeps) : ViewModel() {
     private val perms = MutableStateFlow(deps.permissions.read())
-    private val skipped = MutableStateFlow<Set<OnboardingStep>>(emptySet())
+    private val firstRun = !deps.config.snapshot().bubble.onboardingDone
+
+    /** Which pages exist is decided once, from the state at open time. */
+    private val pages: List<OnboardingStep> = OnboardingLogic.steps(perms.value, sttConfigured = false).map { it.step }
+    private val page = MutableStateFlow(0)
     private val micBlocked = MutableStateFlow(false)
     private val tick = MutableStateFlow(0)
+    private var pageChosen = false
 
-    val state: StateFlow<OnboardingUiState> = combine(perms, skipped, micBlocked, tick, deps.config.config) { p, s, blocked, _, cfg ->
+    val state: StateFlow<OnboardingUiState> = combine(perms, page, micBlocked, tick, deps.config.config) { p, index, blocked, _, cfg ->
         val sttOk = SttPicker.isConfigured(cfg, deps.stt.preflight(cfg), deps.onDevice.mode)
+        val byStep = OnboardingLogic.steps(p, sttOk).associateBy { it.step }
+        val steps = pages.map { byStep[it] ?: StepState(it, StepStatus.DONE) }
+        if (!pageChosen) {
+            pageChosen = true
+            val first = OnboardingLogic.firstPage(steps, firstRun)
+            if (first != index) page.value = first
+        }
         OnboardingUiState(
             perms = p,
-            steps = OnboardingLogic.steps(p, sttOk),
-            skipped = s,
+            steps = steps,
+            page = index,
             canFinish = OnboardingLogic.canFinish(p),
             micBlocked = blocked && !p.mic,
+            sttConfigured = sttOk,
         )
     }
         .flowOn(deps.computeDispatcher) // preflight decrypts the stored keys: not on Main
@@ -47,6 +66,19 @@ class OnboardingViewModel(private val deps: UiDeps) : ViewModel() {
     fun refresh() {
         perms.value = deps.permissions.read()
         tick.update { it + 1 }
+    }
+
+    fun next() {
+        pageChosen = true
+        page.update { (it + 1).coerceAtMost(pages.lastIndex) }
+    }
+
+    /** False when already on the first page (the screen then closes). */
+    fun back(): Boolean {
+        pageChosen = true
+        if (page.value == 0) return false
+        page.update { it - 1 }
+        return true
     }
 
     /**
@@ -61,13 +93,21 @@ class OnboardingViewModel(private val deps: UiDeps) : ViewModel() {
 
     fun onNotificationResult() = refresh()
 
-    fun skip(step: OnboardingStep) {
-        if (state.value.steps.firstOrNull { it.step == step }?.canSkip == true) skipped.update { it + step }
-    }
-
-    /** Records that the wizard was completed once (Home then stops nagging). */
+    /**
+     * Records that setup was completed once (Home then stops nagging) and turns the bubble on when it can run: the user
+     * just granted what it needs, so it should be there when they leave.
+     */
     fun finish() {
+        val p = deps.permissions.read()
+        val startBubble = p.canEnableBubble
         // The screen pops right after this call and clears the ViewModel: the write must not be cancelled with it.
-        viewModelScope.launch(NonCancellable) { deps.config.update { it.copy(bubble = it.bubble.copy(onboardingDone = true)) } }
+        viewModelScope.launch {
+            withContext(NonCancellable) {
+                deps.config.update {
+                    it.copy(bubble = it.bubble.copy(onboardingDone = true, enabled = it.bubble.enabled || startBubble, visible = true))
+                }
+                if (startBubble) deps.bubble.start()
+            }
+        }
     }
 }

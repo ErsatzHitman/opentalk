@@ -30,6 +30,7 @@ import com.opentalk.android.ui.components.ChoiceSheet
 import com.opentalk.android.ui.components.NoteText
 import com.opentalk.android.ui.components.ScreenScaffold
 import com.opentalk.android.ui.components.SectionHeader
+import com.opentalk.android.ui.components.SettingNavRow
 import com.opentalk.android.ui.components.SettingSwitchRow
 import com.opentalk.android.ui.components.SettingValueRow
 import com.opentalk.android.ui.uiViewModel
@@ -49,6 +50,7 @@ class PrefsActions(
     val onBubbleOpacity: (Float) -> Unit = {},
     val onHaptics: (Boolean) -> Unit = {},
     val onStartOnBoot: (Boolean) -> Unit = {},
+    val onBattery: () -> Unit = {},
 )
 
 private fun PrefsViewModel.actions() = PrefsActions(
@@ -77,9 +79,28 @@ fun PreferencesScreen(onBack: () -> Unit) {
     val cfg by vm.config.collectAsStateWithLifecycle()
     val devices by vm.devices.collectAsStateWithLifecycle()
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.refreshDevices() }
+    val context = androidx.compose.ui.platform.LocalContext.current
     ScreenScaffold(title = stringResource(R.string.ui_prefs_title), onBack = onBack) { padding ->
         Column(Modifier.padding(padding).verticalScroll(rememberScrollState())) {
-            PreferencesContent(cfg, devices, vm.actions())
+            val base = vm.actions()
+            PreferencesContent(
+                cfg,
+                devices,
+                PrefsActions(
+                    onTheme = base.onTheme, onAudioCues = base.onAudioCues, onPauseMedia = base.onPauseMedia,
+                    onAutoPaste = base.onAutoPaste, onKeepInClipboard = base.onKeepInClipboard, onSmartSpacing = base.onSmartSpacing,
+                    onShowAppBubble = base.onShowAppBubble, onLanguage = base.onLanguage, onMicDevice = base.onMicDevice,
+                    onRefreshDevices = base.onRefreshDevices, onBubbleSize = base.onBubbleSize, onBubbleOpacity = base.onBubbleOpacity,
+                    onHaptics = base.onHaptics, onStartOnBoot = base.onStartOnBoot,
+                    onBattery = {
+                        try {
+                            context.startActivity(com.opentalk.android.ui.onboarding.PermissionIntents.batterySettings())
+                        } catch (e: android.content.ActivityNotFoundException) {
+                            // no battery screen on this phone
+                        }
+                    },
+                ),
+            )
         }
     }
 }
@@ -154,6 +175,11 @@ fun PreferencesContent(cfg: OtConfig, devices: List<MicDevice>, actions: PrefsAc
         SectionHeader(stringResource(R.string.ui_prefs_startup))
         SettingSwitchRow(stringResource(R.string.ui_prefs_boot), cfg.bubble.startOnBoot, actions.onStartOnBoot, description = stringResource(R.string.ui_prefs_boot_desc))
         NoteText(stringResource(R.string.ui_prefs_boot_note))
+        SettingNavRow(
+            title = stringResource(R.string.ui_prefs_battery),
+            description = stringResource(R.string.ui_prefs_battery_desc),
+            onClick = actions.onBattery,
+        )
     }
 
     if (themeSheet) {

@@ -5,14 +5,16 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.opentalk.android.access.OpenTalkAccessibilityService
 import com.opentalk.android.api.OverlayHostProvider
+import com.opentalk.android.ime.VoiceKeyboardService
 
-/** What the wizard and Home know about the runtime permissions (PLAN 12.2). Immutable; re-read in `onResume`. */
+/** What the setup and Home know about the runtime permissions. Immutable; re-read in `onResume`. */
 data class PermissionState(
     val mic: Boolean = false,
     val notifications: Boolean = false,
@@ -21,22 +23,37 @@ data class PermissionState(
     val overlay: Boolean = false,
     /** The app is exempt from battery optimisation. */
     val battery: Boolean = false,
+    /** The OpenTalk voice keyboard is enabled in the system's keyboard list. */
+    val keyboard: Boolean = false,
+    /** Android greys out the accessibility switch for this install until restricted settings are allowed. */
+    val accessibilityRestriction: Restriction = Restriction.NONE,
+    /** Same for "Display over other apps" (Android 15+). */
+    val overlayRestriction: Restriction = Restriction.NONE,
 ) {
-    /** The bubble can be enabled when the microphone is granted AND (accessibility OR overlay) (PLAN 12.2). */
+    /** The bubble can be enabled when the microphone is granted AND (accessibility OR overlay): one of them hosts its window. */
     val canEnableBubble: Boolean get() = mic && (accessibility || overlay)
+
+    /** Some way to dictate exists: the bubble, or the voice keyboard. */
+    val canDictate: Boolean get() = mic && (canEnableBubble || keyboard)
+
+    /** Dictated text goes straight into the field (keyboard or accessibility), instead of only being copied. */
+    val canType: Boolean get() = accessibility || keyboard
 }
 
-/** Wizard steps in the order of PLAN 12.2. */
-enum class OnboardingStep { MIC, NOTIFICATIONS, ACCESSIBILITY, OVERLAY, SPEECH_TO_TEXT, BATTERY }
+/** The setup pages, one at a time. */
+enum class OnboardingStep { WELCOME, MIC, NOTIFICATIONS, BUBBLE, TYPING, SPEECH_TO_TEXT, DONE }
 
 enum class StepStatus {
     DONE,
 
-    /** Must be completed (possibly by its alternative) before the bubble can be enabled. */
+    /** Must be completed before dictation can work. */
     REQUIRED,
 
     /** May be skipped. */
     OPTIONAL,
+
+    /** A page without a permission (welcome, summary). */
+    INFO,
 }
 
 data class StepState(val step: OnboardingStep, val status: StepStatus) {
@@ -44,7 +61,7 @@ data class StepState(val step: OnboardingStep, val status: StepStatus) {
     val done: Boolean get() = status == StepStatus.DONE
 }
 
-/** Pure wizard rules. */
+/** Pure setup rules. */
 object OnboardingLogic {
     /**
      * A request that came back denied is final only when the system will not show its dialog again: since Android 11 the
@@ -54,47 +71,46 @@ object OnboardingLogic {
     fun permanentlyDenied(granted: Boolean, shouldShowRationale: Boolean): Boolean = !granted && !shouldShowRationale
 
     /**
-     * The six steps with their status. The overlay permission is a "recommended backup" that is skippable once
-     * accessibility is on (it hosts the bubble window), and required otherwise; accessibility is likewise
-     * optional when the overlay permission already covers the bubble.
+     * The pages with their status. Notifications are a page only where Android asks for them at runtime (13+) or
+     * where they were turned off. The bubble is optional when the voice keyboard is on, and the keyboard and
+     * accessibility ("typing") are optional: without them dictations are copied for the user to paste.
      */
-    fun steps(perms: PermissionState, sttConfigured: Boolean): List<StepState> = listOf(
-        StepState(OnboardingStep.MIC, if (perms.mic) StepStatus.DONE else StepStatus.REQUIRED),
-        StepState(OnboardingStep.NOTIFICATIONS, if (perms.notifications) StepStatus.DONE else StepStatus.OPTIONAL),
-        StepState(
-            OnboardingStep.ACCESSIBILITY,
-            when {
-                perms.accessibility -> StepStatus.DONE
-                perms.overlay -> StepStatus.OPTIONAL
-                else -> StepStatus.REQUIRED
-            },
-        ),
-        StepState(
-            OnboardingStep.OVERLAY,
-            when {
-                perms.overlay -> StepStatus.DONE
-                perms.accessibility -> StepStatus.OPTIONAL
-                else -> StepStatus.REQUIRED
-            },
-        ),
-        StepState(OnboardingStep.SPEECH_TO_TEXT, if (sttConfigured) StepStatus.DONE else StepStatus.OPTIONAL),
-        StepState(OnboardingStep.BATTERY, if (perms.battery) StepStatus.DONE else StepStatus.OPTIONAL),
-    )
+    fun steps(perms: PermissionState, sttConfigured: Boolean, sdk: Int = Build.VERSION.SDK_INT): List<StepState> = buildList {
+        add(StepState(OnboardingStep.WELCOME, StepStatus.INFO))
+        add(StepState(OnboardingStep.MIC, if (perms.mic) StepStatus.DONE else StepStatus.REQUIRED))
+        if (sdk >= Build.VERSION_CODES.TIRAMISU || !perms.notifications) {
+            add(StepState(OnboardingStep.NOTIFICATIONS, if (perms.notifications) StepStatus.DONE else StepStatus.OPTIONAL))
+        }
+        // Accessibility alone can host the bubble window, so either permission completes this page.
+        add(StepState(OnboardingStep.BUBBLE, if (perms.accessibility || perms.overlay) StepStatus.DONE else StepStatus.OPTIONAL))
+        add(StepState(OnboardingStep.TYPING, if (perms.canType) StepStatus.DONE else StepStatus.OPTIONAL))
+        add(StepState(OnboardingStep.SPEECH_TO_TEXT, if (sttConfigured) StepStatus.DONE else StepStatus.OPTIONAL))
+        add(StepState(OnboardingStep.DONE, StepStatus.INFO))
+    }
 
-    /** The wizard can be finished once the bubble can be enabled. */
-    fun canFinish(perms: PermissionState): Boolean = perms.canEnableBubble
+    /** The setup can be finished once the microphone is granted and there is a way to dictate (bubble or keyboard). */
+    fun canFinish(perms: PermissionState): Boolean = perms.canDictate
+
+    /** The page to open first: the first page that still needs something, after the welcome on a fresh install. */
+    fun firstPage(steps: List<StepState>, firstRun: Boolean): Int {
+        if (firstRun) return 0
+        val i = steps.indexOfFirst { it.status == StepStatus.REQUIRED || it.status == StepStatus.OPTIONAL }
+        return if (i >= 0) i else steps.lastIndex
+    }
 }
 
-/** Parsing of `Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES` (pure, testable). */
+/** Parsing of `Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES` and `ENABLED_INPUT_METHODS` (pure, testable). */
 object AccessibilityServices {
     /** True when [raw] (`pkg/cls:pkg/.cls:...`) lists [serviceClass] of [packageName]. */
     fun isEnabled(raw: String?, packageName: String, serviceClass: String): Boolean {
         if (raw.isNullOrBlank()) return false
         return raw.split(':').any { entry ->
-            val slash = entry.indexOf('/')
+            // ENABLED_INPUT_METHODS appends subtype ids after ';' (`pkg/.Ime;123;456`)
+            val component = entry.substringBefore(';')
+            val slash = component.indexOf('/')
             if (slash <= 0) return@any false
-            val pkg = entry.substring(0, slash).trim()
-            var cls = entry.substring(slash + 1).trim()
+            val pkg = component.substring(0, slash).trim()
+            var cls = component.substring(slash + 1).trim()
             if (cls.startsWith(".")) cls = pkg + cls
             pkg.equals(packageName, ignoreCase = true) && cls.equals(serviceClass, ignoreCase = true)
         }
@@ -109,30 +125,49 @@ fun interface PermissionChecker {
 /** The production checker: framework reads only, no side effects. */
 class AndroidPermissionChecker(private val context: Context, private val overlayHost: OverlayHostProvider) : PermissionChecker {
     override fun read(): PermissionState {
-        val raw = Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
-        val enabled = AccessibilityServices.isEnabled(raw, context.packageName, OpenTalkAccessibilityService::class.java.name)
+        val resolver = context.contentResolver
+        val a11yRaw = Settings.Secure.getString(resolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+        val accessibility = AccessibilityServices.isEnabled(a11yRaw, context.packageName, OpenTalkAccessibilityService::class.java.name) ||
+            overlayHost.connected.value
+        val imeRaw = Settings.Secure.getString(resolver, Settings.Secure.ENABLED_INPUT_METHODS)
+        val overlay = Settings.canDrawOverlays(context)
         val power = context.getSystemService(PowerManager::class.java)
         return PermissionState(
             mic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED,
             notifications = NotificationManagerCompat.from(context).areNotificationsEnabled(),
-            accessibility = enabled || overlayHost.connected.value,
-            overlay = Settings.canDrawOverlays(context),
+            accessibility = accessibility,
+            overlay = overlay,
             battery = power?.isIgnoringBatteryOptimizations(context.packageName) ?: false,
+            keyboard = AccessibilityServices.isEnabled(imeRaw, context.packageName, VoiceKeyboardService::class.java.name),
+            accessibilityRestriction = if (accessibility) Restriction.NONE else RestrictedSettings.read(context, RestrictedSwitch.ACCESSIBILITY),
+            overlayRestriction = if (overlay) Restriction.NONE else RestrictedSettings.read(context, RestrictedSwitch.OVERLAY),
         )
     }
 }
 
-/** The system screens the wizard opens. */
+/** The system screens the setup opens. */
 object PermissionIntents {
     fun accessibilitySettings(): Intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+
+    /** The accessibility page of OpenTalk itself where Android supports deep links to it (13+), else the list. */
+    fun accessibilityDetail(context: Context): Intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        Intent("android.settings.ACCESSIBILITY_DETAILS_SETTINGS").putExtra(
+            Intent.EXTRA_COMPONENT_NAME,
+            android.content.ComponentName(context, OpenTalkAccessibilityService::class.java).flattenToString(),
+        )
+    } else {
+        accessibilitySettings()
+    }
 
     fun overlaySettings(context: Context): Intent =
         Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + context.packageName))
 
-    /** Needs no permission, unlike `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` (PLAN 12.1). */
+    fun keyboardSettings(): Intent = Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)
+
+    /** Needs no permission, unlike `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`. */
     fun batterySettings(): Intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
 
-    /** App info: its three-dot menu holds "Allow restricted settings" for sideloaded builds (Android 13+). */
+    /** App info: its three-dot menu holds "Allow restricted settings" for apps installed from a file (Android 13+). */
     fun appInfo(context: Context): Intent =
         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + context.packageName))
 

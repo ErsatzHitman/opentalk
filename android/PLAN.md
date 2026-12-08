@@ -1237,6 +1237,7 @@ Legend: IN = in v1, PART = reduced, DEF = deferred (reason), N.A. = no Android e
 | Tray menu, single-instance IPC, `--render-*` tools, DWM capture exclusion | | N.A. |
 | Theme light/dark/auto | Same; the bubble follows | IN |
 | Quick Settings tile, notification actions | | IN (new) |
+| (no desktop equivalent) | OpenTalk voice keyboard (`ime/VoiceKeyboardService`): an input method with one mic button that commits the text itself. Needs no accessibility and no restricted setting, so it works for APK-file installs; the bubble also types through it while it is on screen (`RoutingTextInserter`) | IN (new) |
 | Onboarding / permissions wizard | | IN (new) |
 | Latency log, `--bench`, `OPENTALK_*` env overrides | Debug `Log` of the same timing fields (no text) | PART |
 

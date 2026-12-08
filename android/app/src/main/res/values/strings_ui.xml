@@ -26,9 +26,16 @@
     <string name="ui_home_status_recording">Recording</string>
     <string name="ui_home_status_transcribing">Transcribing</string>
     <string name="ui_home_bubble">Floating bubble</string>
-    <string name="ui_home_bubble_desc">Tap it in any app to dictate at the cursor.</string>
-    <string name="ui_home_bubble_desc_setup">Needs microphone access and accessibility or display-over-apps. Tap to set up.</string>
-    <string name="ui_home_needs_setup">Finish the setup first: the bubble needs the microphone and accessibility or display over other apps.</string>
+    <string name="ui_home_bubble_desc">Tap the bubble in any app to dictate where you are typing.</string>
+    <string name="ui_home_bubble_desc_setup">Needs the microphone and permission to show over other apps. Tap to set it up.</string>
+    <string name="ui_home_bubble_off">Off</string>
+    <string name="ui_home_keyboard">Voice keyboard</string>
+    <string name="ui_home_keyboard_on">On. Switch to it in any text field</string>
+    <string name="ui_home_keyboard_off">Off. Dictate without the bubble</string>
+    <string name="ui_home_open">Open</string>
+    <string name="ui_prefs_battery">Keep running in the background</string>
+    <string name="ui_prefs_battery_desc">If the bubble disappears after a while, exempt OpenTalk from battery optimisation. Some phones also have an autostart setting.</string>
+    <string name="ui_home_needs_setup">Finish the setup first: the bubble needs the microphone and permission to show over other apps.</string>
     <string name="ui_home_permissions_lost">A permission the bubble needs was turned off, so it cannot run.</string>
     <string name="ui_home_open_setup">Open setup</string>
     <string name="ui_home_stt_banner">Speech-to-text is not set up yet. Dictations cannot be transcribed until you add a key or choose the on-device recognizer.</string>
@@ -43,36 +50,6 @@
     <string name="ui_home_settings">Settings</string>
 
     <!-- Onboarding -->
-    <string name="ui_onboarding_title">Set up OpenTalk</string>
-    <string name="ui_onboarding_intro">Go through the steps in order. Each one is checked again when you come back.</string>
-    <string name="ui_onboarding_finish">Done</string>
-    <string name="ui_onboarding_finish_hint">The bubble needs the microphone and either accessibility or display over other apps.</string>
-    <string name="ui_onb_step_number">%1$d</string>
-    <string name="ui_onb_status_done">Done</string>
-    <string name="ui_onb_status_required">Required</string>
-    <string name="ui_onb_status_optional">Optional</string>
-    <string name="ui_onb_status_skipped">Skipped</string>
-    <string name="ui_onb_allow">Allow</string>
-    <string name="ui_onb_skip">Skip</string>
-    <string name="ui_onb_open_app_info">Open app info</string>
-    <string name="ui_onb_mic_title">Microphone</string>
-    <string name="ui_onb_mic_desc">OpenTalk records your voice only while you dictate. Allow microphone access first: Android refuses the recording service without it.</string>
-    <string name="ui_onb_mic_blocked">Android will not ask again. Open the app info, choose Permissions, then Microphone, and allow it.</string>
-    <string name="ui_onb_notif_title">Notifications</string>
-    <string name="ui_onb_notif_desc">Shows the controls of the running bubble. The bubble works without it, but you will not see the notification.</string>
-    <string name="ui_onb_access_title">Accessibility</string>
-    <string name="ui_onb_open_access">Open accessibility settings</string>
-    <string name="ui_onb_restricted_toggle">The switch is greyed out?</string>
-    <string name="ui_onb_restricted_help">Android blocks accessibility for apps installed outside the Play Store. Open the app info, tap the three-dot menu in the top corner, choose “Allow restricted settings”, then enable OpenTalk in accessibility settings.</string>
-    <string name="ui_onb_overlay_title">Display over other apps</string>
-    <string name="ui_onb_overlay_desc">A recommended backup that lets the bubble float above other apps. You can skip it once accessibility is on, because the accessibility service can host the bubble.</string>
-    <string name="ui_onb_open_overlay">Open overlay settings</string>
-    <string name="ui_onb_stt_title">Speech-to-text</string>
-    <string name="ui_onb_stt_desc">Pick a provider and paste its key, or use the on-device recognizer. You can also do this later; until then Home shows a reminder.</string>
-    <string name="ui_onb_battery_title">Battery</string>
-    <string name="ui_onb_battery_desc">Exempting OpenTalk from battery optimisation keeps the bubble alive in the background.</string>
-    <string name="ui_onb_open_battery">Open battery settings</string>
-    <string name="ui_onb_battery_oem">Some phones also have an autostart or app launch screen in their own settings; allow OpenTalk there too.</string>
 
     <!-- Speech-to-text -->
     <string name="ui_stt_title">Speech-to-text</string>

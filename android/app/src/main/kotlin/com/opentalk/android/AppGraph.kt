@@ -4,6 +4,8 @@ import android.app.Application
 import com.opentalk.android.access.AccessibilityOverlayHost
 import com.opentalk.android.access.AccessibilityTargetTracker
 import com.opentalk.android.access.AccessibilityTextInserter
+import com.opentalk.android.ime.ImeBridge
+import com.opentalk.android.ime.RoutingTextInserter
 import com.opentalk.android.access.AndroidClipboard
 import com.opentalk.android.access.PackageAppIconProvider
 import com.opentalk.android.api.AppIconProvider
@@ -73,7 +75,8 @@ class AppGraph(val app: Application) {
     val micDevices: MicDeviceLister by lazy { MicDevices(app) }                                           // P4
     val clipboard: ClipboardWriter by lazy { AndroidClipboard(app) }                                      // P7
     val targets: TargetTracker by lazy { AccessibilityTargetTracker() }                                   // P7 (reads AccessibilityBridge)
-    val inserter: TextInserter by lazy { AccessibilityTextInserter(clipboard) }                           // P7
+    // The voice keyboard types when it is on screen; otherwise accessibility (which copies when it is off).
+    val inserter: TextInserter by lazy { RoutingTextInserter(ImeBridge, AccessibilityTextInserter(clipboard)) }
     val icons: AppIconProvider by lazy { PackageAppIconProvider(app) }                                    // P7
     val overlayHost: OverlayHostProvider = AccessibilityOverlayHost                                       // P7 (object over AccessibilityBridge)
     val controller: DictationController by lazy {                                                         // P5
