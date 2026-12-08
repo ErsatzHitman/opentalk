@@ -74,7 +74,7 @@ Decision (Package 0 records it in `android/README.md`): **compileSdk stays 36**,
 | kotlinx | coroutines (android + test) 1.11.0, serialization-json 1.13.0 | `kotlinx-coroutines-test` is declared by P0 for every package |
 | OkHttp | 5.3.2 (`com.squareup.okhttp3:okhttp`) | tests use a fake `HttpTransport`; `mockwebserver3` + `mockwebserver3-junit4` 5.3.2 (testImplementation, declared by P0) back the real `OkHttpTransport` tests |
 | Test | junit 4.13.2, kotlinx-coroutines-test, Robolectric (newest 4.16.x that runs on JDK 17; P0 resolves and records the exact version), `androidx.test:core` + `androidx.test.ext:junit` (newest stable; P0 records) | `org.json` is a stub in JVM unit tests: use kotlinx.serialization only (never `org.json`). Robolectric runs at `sdk=34` (`src/test/resources/robolectric.properties`, P0) because API 36 needs JDK 21; graphics mode NATIVE; `unitTests.isIncludeAndroidResources = true` |
-| Rust | stable 1.99, edition 2024 (let-chains in `llm/providers/sanitize.rs` need it), targets aarch64-linux-android, x86_64-linux-android (armv7 optional), `cargo-ndk` | host tests: `x86_64-pc-windows-gnu` with `PATH=$HOME/.cargo/bin:/c/Users/aksha/tools/mingw64/bin:$PATH`. `android/rust/Cargo.lock` is committed |
+| Rust | stable 1.99, edition 2024 (let-chains in `llm/providers/sanitize.rs` need it), targets aarch64-linux-android, x86_64-linux-android (armv7 optional), `cargo-ndk` | host tests: `x86_64-pc-windows-gnu` with `PATH=$HOME/.cargo/bin:$OPENTALK_RUST_EXTRA_PATH:$PATH`. `android/rust/Cargo.lock` is committed |
 | Rust crates | `serde`, `serde_json`, `jni 0.21` (android target only) | nothing else |
 
 ---
@@ -813,9 +813,9 @@ object HistoryQuery {
 ### 5.1 Desktop edits (Package 0, the ONLY desktop changes)
 1. `git mv src/core/cleanup.rs src/core/cleanup/mod.rs` and `git mv src/core/dictionary.rs src/core/dictionary/mod.rs`. Reason: a `#[path = ".../cleanup.rs"] mod cleanup;` makes rustc look for the child modules (`fillers`, `lists`, ...) next to the including file (E0583). The `mod.rs` form is behaviour-neutral on desktop (`mod cleanup;` resolves either form; `crate::core::cleanup::...` paths are unchanged). Before moving, `grep -rn "cleanup\.rs\|dictionary\.rs"` outside `target/`: only `docs/PLAN.md:78-79` mention the old names (update those two lines to `cleanup/mod.rs` / `dictionary/mod.rs`).
 2. Add to root `.gitignore`: `/android/rust/target`, `/android/.gradle`, `/android/build`, `/android/app/build`, `/android/local.properties`, `*.iml`.
-3. Acceptance: desktop `cargo build` and `cargo test` pass exactly as before the move (run with `PATH=$HOME/.cargo/bin:/c/Users/aksha/tools/mingw64/bin:$PATH`).
+3. Acceptance: desktop `cargo build` and `cargo test` pass exactly as before the move (run with `PATH=$HOME/.cargo/bin:$OPENTALK_RUST_EXTRA_PATH:$PATH`).
 
-A proof-of-concept of this crate (199 host tests passing, `cargo ndk -t arm64-v8a -t x86_64 build --release` succeeding, every LOAD segment aligned `0x4000`, independently re-run by the reviewer) exists in the lead's scratch directory `C:\Users\aksha\AppData\Local\Temp\claude\s\794212779758\scratchpad\repo\android\rust\`. It may be gone; do not depend on it. The layout below reproduces it.
+A proof-of-concept of this crate (199 host tests passing, `cargo ndk -t arm64-v8a -t x86_64 build --release` succeeding, every LOAD segment aligned `0x4000`, independently re-run by the reviewer) existed in a scratch directory during planning; it is not part of the repo. The layout below reproduces it.
 
 ### 5.2 Crate layout (`android/rust`, standalone; the empty `[workspace]` table keeps it out of the desktop package)
 ```toml
@@ -1244,7 +1244,7 @@ Legend: IN = in v1, PART = reduced, DEF = deferred (reason), N.A. = no Android e
 
 ## 14. Build steps
 
-Prereq env (Git Bash): `export ANDROID_HOME=/c/Users/aksha/scoop/apps/android-clt/current` and `export PATH=$HOME/.cargo/bin:/c/Users/aksha/tools/mingw64/bin:$PATH`; JDK 17 on PATH; NDK `28.2.13676358` installed under `$ANDROID_HOME/ndk/`.
+Prereq env (Git Bash): `export ANDROID_HOME=<android-sdk>` and `export PATH=$HOME/.cargo/bin:$OPENTALK_RUST_EXTRA_PATH:$PATH`; JDK 17 on PATH; NDK `28.2.13676358` installed under `$ANDROID_HOME/ndk/`.
 
 1. Rust, host tests: `cd android/rust && cargo test --lib --tests -- --test-threads=1` (or `android/scripts/test-rust.sh`). Single-threaded because the desktop wall-clock tests in `cleanup/tests.rs` can fail on a loaded machine.
 2. Rust, device libs (what Gradle runs): `cd android/rust && cargo ndk -t arm64-v8a -t x86_64 -o <outDir> build --release`; `armeabi-v7a` is added with `-PrustAbis=arm64-v8a,x86_64,armeabi-v7a`. Needs `ANDROID_NDK_HOME` (Gradle passes `androidComponents.sdkComponents.ndkDirectory`).

@@ -3,8 +3,10 @@
 # resolve to the WSL launcher); the BuildRustJni task runs `cargo ndk` directly.
 # Usage: scripts/build-rust.sh [outDir] [abi ...]   (defaults: ../rust/jniLibs, arm64-v8a x86_64)
 set -euo pipefail
-export PATH="$HOME/.cargo/bin:/c/Users/aksha/tools/mingw64/bin:$PATH"
-export ANDROID_HOME="${ANDROID_HOME:-/c/Users/aksha/scoop/apps/android-clt/current}"
+# Extra PATH entries (e.g. a mingw-w64 bin dir providing dlltool on a windows-gnu host) via OPENTALK_RUST_EXTRA_PATH.
+export PATH="$HOME/.cargo/bin:${OPENTALK_RUST_EXTRA_PATH:+$OPENTALK_RUST_EXTRA_PATH:}$PATH"
+: "${ANDROID_HOME:?Set ANDROID_HOME to your Android SDK directory}"
+export ANDROID_HOME
 if [ -z "${ANDROID_NDK_HOME:-}" ]; then
   ANDROID_NDK_HOME="$(ls -d "$ANDROID_HOME"/ndk/28.2.13676358 2>/dev/null | head -n1)"
   export ANDROID_NDK_HOME
