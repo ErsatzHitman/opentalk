@@ -1,8 +1,17 @@
 package com.opentalk.android.data
 
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import com.opentalk.android.api.SecretStore
+import com.opentalk.android.util.OtLog
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import java.io.File
-import java.util.concurrent.ConcurrentHashMap
+import java.io.IOException
+import java.security.KeyStore
+import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 
 /** Source of the AES key (the Android Keystore in production, an in-memory key in tests). */
@@ -10,33 +19,154 @@ interface KeyProvider {
     fun key(): SecretKey
 }
 
-/** The Android Keystore backed key (Package 5). */
-class AndroidKeystoreKeyProvider : KeyProvider {
-    override fun key(): SecretKey = throw UnsupportedOperationException("Keystore key provider is not implemented yet")
+/**
+ * The Android Keystore backed AES-256 key (PLAN D7). The key never leaves the secure hardware / TEE where the device
+ * has one; it is created on first use and reused for the lifetime of the install.
+ */
+class AndroidKeystoreKeyProvider(private val alias: String = DEFAULT_ALIAS) : KeyProvider {
+    @Volatile
+    private var cached: SecretKey? = null
+
+    override fun key(): SecretKey {
+        cached?.let { return it }
+        synchronized(this) {
+            cached?.let { return it }
+            val store = KeyStore.getInstance(PROVIDER).apply { load(null) }
+            val existing = store.getKey(alias, null) as? SecretKey
+            val key = existing ?: generate()
+            cached = key
+            return key
+        }
+    }
+
+    private fun generate(): SecretKey {
+        val spec = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, PROVIDER)
+        gen.init(spec)
+        return gen.generateKey()
+    }
+
+    private companion object {
+        const val PROVIDER = "AndroidKeyStore"
+        const val DEFAULT_ALIAS = "opentalk_secrets_v1"
+    }
 }
 
-/** `filesDir/secrets.json` encrypted with [KeyProvider] (Package 5). The P0 stub keeps secrets in memory only. */
-@Suppress("unused") // P0 stub: the collaborators are used by Package 5
-class KeystoreSecretStore(private val filesDir: File, private val keys: KeyProvider) : SecretStore {
-    private val map = ConcurrentHashMap<String, String>()
+/**
+ * `filesDir/secrets.json`: `{name: base64(iv||ct)}` encrypted with [AesGcmSecretCipher] (AAD = secret name), same
+ * secret names as the desktop (`SecretNames`). Values are decrypted once on first use and cached in memory; writes
+ * are atomic (temp file + rename). An entry that cannot be decrypted (the Keystore key was invalidated, the file was
+ * edited) is reported as missing and left untouched in the file until it is set or removed by name. Nothing here is
+ * ever logged except the secret NAME.
+ */
+class KeystoreSecretStore(filesDir: File, keys: KeyProvider) : SecretStore {
+    private val file = File(filesDir, FILE_NAME)
+    private val tmp = File(filesDir, "$FILE_NAME.tmp")
+    private val cipher = AesGcmSecretCipher(keys)
+    private val lock = Any()
 
-    override fun get(name: String): String? = map[name]
+    /** name -> sealed form, exactly as persisted (includes entries this process cannot decrypt). */
+    private val sealed = LinkedHashMap<String, String>()
+
+    /** name -> plaintext of every entry that decrypted. */
+    private val plain = HashMap<String, String>()
+    private var loaded = false
+
+    override fun get(name: String): String? = synchronized(lock) {
+        ensureLoaded()
+        plain[name]
+    }
 
     override fun set(name: String, value: String) {
         val v = value.trim()
-        if (v.isEmpty()) map.remove(name) else map[name] = v
+        synchronized(lock) {
+            ensureLoaded()
+            if (v.isEmpty()) {
+                removeLocked(name)
+                return
+            }
+            sealed[name] = cipher.encrypt(name, v)
+            plain[name] = v
+            persist()
+        }
     }
 
     override fun remove(name: String) {
-        map.remove(name)
+        synchronized(lock) {
+            ensureLoaded()
+            removeLocked(name)
+        }
     }
 
-    override fun has(name: String): Boolean = map.containsKey(name)
+    override fun has(name: String): Boolean = synchronized(lock) {
+        ensureLoaded()
+        plain.containsKey(name)
+    }
 
+    /** "sk-...abcd", dots when 8 characters or fewer (desktop `secrets::mask`, counted in code points). */
     override fun mask(value: String): String {
         val v = value.trim()
-        val n = v.codePointCount(0, v.length)
-        if (n <= 8) return "\u2022".repeat(n)
-        return v.take(3) + "..." + v.takeLast(4)
+        val points = v.codePoints().toArray()
+        val n = points.size
+        if (n <= 8) return "•".repeat(n)
+        val head = String(points, 0, 3)
+        val tail = String(points, n - 4, 4)
+        return "$head...$tail"
+    }
+
+    private fun removeLocked(name: String) {
+        val had = sealed.remove(name) != null
+        plain.remove(name)
+        if (had) persist()
+    }
+
+    private fun ensureLoaded() {
+        if (loaded) return
+        loaded = true
+        val text = try {
+            if (file.isFile) file.readText(Charsets.UTF_8) else return
+        } catch (e: IOException) {
+            OtLog.w(TAG, "secrets file unreadable: ${e.javaClass.simpleName}")
+            return
+        }
+        val obj = try {
+            Json.parseToJsonElement(text) as? JsonObject
+        } catch (e: Exception) {
+            null
+        }
+        if (obj == null) {
+            // Keep the unreadable file for inspection instead of overwriting it with the next set().
+            OtLog.e(TAG, "secrets file is corrupt; moved aside")
+            runCatching { AtomicFiles.move(file, File(file.parentFile, "$FILE_NAME.bad")) }
+            return
+        }
+        for ((name, element) in obj) {
+            val blob = (element as? JsonPrimitive)?.contentOrNull ?: continue
+            sealed[name] = blob
+            try {
+                plain[name] = cipher.decrypt(name, blob)
+            } catch (e: Exception) {
+                OtLog.w(TAG, "secret '$name' cannot be decrypted (${e.javaClass.simpleName}); treated as missing")
+            }
+        }
+    }
+
+    private fun persist() {
+        val json = JsonObject(sealed.mapValues { JsonPrimitive(it.value) }).toString()
+        try {
+            AtomicFiles.write(file, tmp, json.toByteArray(Charsets.UTF_8))
+        } catch (e: IOException) {
+            OtLog.e(TAG, "could not write secrets file: ${e.javaClass.simpleName}")
+            throw e
+        }
+    }
+
+    private companion object {
+        const val FILE_NAME = "secrets.json"
+        const val TAG = "SecretStore"
     }
 }
