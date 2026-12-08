@@ -1,4 +1,382 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Owned by Package 8 (ui_ prefix on every resource name). Created empty by Package 0 so the file exists and merges cleanly. -->
+<!-- Owned by Package 8 (ui_ prefix on every resource name). English only in v1 (PLAN D13). -->
 <resources>
+    <!-- Shared -->
+    <string name="ui_back">Back</string>
+    <string name="ui_cancel">Cancel</string>
+    <string name="ui_clear_all">Clear all</string>
+    <string name="ui_recommended">Recommended</string>
+    <string name="ui_core_unavailable">The text engine could not be loaded, so this screen is limited. Reinstall the app if it persists.</string>
+    <string name="ui_import_export">Import / export</string>
+    <string name="ui_import_clipboard">Import from clipboard</string>
+    <string name="ui_export_json">Copy as JSON</string>
+
+    <!-- Secret field -->
+    <string name="ui_key_stored">Saved: %1$s</string>
+    <string name="ui_key_replace">Replace</string>
+    <string name="ui_key_remove">Remove</string>
+    <string name="ui_key_save">Save</string>
+    <string name="ui_key_get">Get a key</string>
+    <string name="ui_key_show">Show</string>
+    <string name="ui_key_hide">Hide</string>
+
+    <!-- Home -->
+    <string name="ui_home_status_ready">Ready</string>
+    <string name="ui_home_status_starting">Starting…</string>
+    <string name="ui_home_status_recording">Recording</string>
+    <string name="ui_home_status_transcribing">Transcribing</string>
+    <string name="ui_home_bubble">Floating bubble</string>
+    <string name="ui_home_bubble_desc">Tap it in any app to dictate at the cursor.</string>
+    <string name="ui_home_bubble_desc_setup">Needs microphone access and accessibility or display-over-apps. Tap to set up.</string>
+    <string name="ui_home_needs_setup">Finish the setup first: the bubble needs the microphone and accessibility or display over other apps.</string>
+    <string name="ui_home_permissions_lost">A permission the bubble needs was turned off, so it cannot run.</string>
+    <string name="ui_home_open_setup">Open setup</string>
+    <string name="ui_home_stt_banner">Speech-to-text is not set up yet. Dictations cannot be transcribed until you add a key or choose the on-device recognizer.</string>
+    <string name="ui_home_stt_banner_action">Set up speech-to-text</string>
+    <string name="ui_home_retry_title">Last dictation failed</string>
+    <string name="ui_home_retry_desc">The recording is still in memory.</string>
+    <string name="ui_home_retry">Retry</string>
+    <string name="ui_home_setup_guide">Setup guide</string>
+    <string name="ui_home_setup_guide_done">Permissions and speech-to-text</string>
+    <string name="ui_home_setup_guide_todo">Finish setting up OpenTalk</string>
+    <string name="ui_home_recent">Recent dictations</string>
+    <string name="ui_home_settings">Settings</string>
+
+    <!-- Onboarding -->
+    <string name="ui_onboarding_title">Set up OpenTalk</string>
+    <string name="ui_onboarding_intro">Go through the steps in order. Each one is checked again when you come back.</string>
+    <string name="ui_onboarding_finish">Done</string>
+    <string name="ui_onboarding_finish_hint">The bubble needs the microphone and either accessibility or display over other apps.</string>
+    <string name="ui_onb_step_number">%1$d</string>
+    <string name="ui_onb_status_done">Done</string>
+    <string name="ui_onb_status_required">Required</string>
+    <string name="ui_onb_status_optional">Optional</string>
+    <string name="ui_onb_status_skipped">Skipped</string>
+    <string name="ui_onb_allow">Allow</string>
+    <string name="ui_onb_skip">Skip</string>
+    <string name="ui_onb_open_app_info">Open app info</string>
+    <string name="ui_onb_mic_title">Microphone</string>
+    <string name="ui_onb_mic_desc">OpenTalk records your voice only while you dictate. Allow microphone access first: Android refuses the recording service without it.</string>
+    <string name="ui_onb_mic_blocked">Android will not ask again. Open the app info, choose Permissions, then Microphone, and allow it.</string>
+    <string name="ui_onb_notif_title">Notifications</string>
+    <string name="ui_onb_notif_desc">Shows the controls of the running bubble. The bubble works without it, but you will not see the notification.</string>
+    <string name="ui_onb_access_title">Accessibility</string>
+    <string name="ui_onb_open_access">Open accessibility settings</string>
+    <string name="ui_onb_restricted_toggle">The switch is greyed out?</string>
+    <string name="ui_onb_restricted_help">Android blocks accessibility for apps installed outside the Play Store. Open the app info, tap the three-dot menu in the top corner, choose “Allow restricted settings”, then enable OpenTalk in accessibility settings.</string>
+    <string name="ui_onb_overlay_title">Display over other apps</string>
+    <string name="ui_onb_overlay_desc">A recommended backup that lets the bubble float above other apps. You can skip it once accessibility is on, because the accessibility service can host the bubble.</string>
+    <string name="ui_onb_open_overlay">Open overlay settings</string>
+    <string name="ui_onb_stt_title">Speech-to-text</string>
+    <string name="ui_onb_stt_desc">Pick a provider and paste its key, or use the on-device recognizer. You can also do this later; until then Home shows a reminder.</string>
+    <string name="ui_onb_battery_title">Battery</string>
+    <string name="ui_onb_battery_desc">Exempting OpenTalk from battery optimisation keeps the bubble alive in the background.</string>
+    <string name="ui_onb_open_battery">Open battery settings</string>
+    <string name="ui_onb_battery_oem">Some phones also have an autostart or app launch screen in their own settings; allow OpenTalk there too.</string>
+
+    <!-- Speech-to-text -->
+    <string name="ui_stt_title">Speech-to-text</string>
+    <string name="ui_stt_engine">Engine</string>
+    <string name="ui_stt_engine_cloud">Bring your own key</string>
+    <string name="ui_stt_engine_cloud_desc">Send recordings to the provider you choose.</string>
+    <string name="ui_stt_engine_local">On-device recognizer</string>
+    <string name="ui_stt_engine_local_desc">Uses the recognizer built into Android. No key needed.</string>
+    <string name="ui_stt_engine_local_unavailable">Not available on this device.</string>
+    <string name="ui_stt_local_note">Transcription runs on this phone with the Android speech recognizer. Quality and languages depend on the device, and a failed dictation cannot be retried.</string>
+    <string name="ui_stt_provider_section">Provider</string>
+    <string name="ui_stt_provider">Provider</string>
+    <string name="ui_stt_provider_none">Choose a provider</string>
+    <string name="ui_stt_provider_hidden">The provider in your settings only supports live streaming, which Android does not offer yet. Choose another provider.</string>
+    <string name="ui_stt_model">Model</string>
+    <string name="ui_stt_custom_section">Custom endpoint</string>
+    <string name="ui_stt_custom_note">Any OpenAI-compatible /audio/transcriptions server (Azure OpenAI too).</string>
+    <string name="ui_stt_custom_url">Base URL</string>
+    <string name="ui_stt_custom_url_hint">https://my-server.example/v1</string>
+    <string name="ui_stt_custom_model">Model</string>
+    <string name="ui_stt_corti_section">Corti</string>
+    <string name="ui_stt_corti_environment">Environment</string>
+    <string name="ui_stt_corti_environment_hint">us or eu</string>
+    <string name="ui_stt_corti_tenant">Tenant</string>
+    <string name="ui_stt_key_section">API key</string>
+    <string name="ui_stt_key">API key</string>
+    <string name="ui_stt_key_optional">API key (optional)</string>
+    <string name="ui_stt_key_client_id">Client ID</string>
+    <string name="ui_stt_key_client_id_hint">Paste your client ID</string>
+    <string name="ui_stt_key_client_secret">Client secret</string>
+    <string name="ui_stt_key_client_secret_hint">Paste your client secret</string>
+    <string name="ui_stt_language_section">Language</string>
+    <string name="ui_stt_language">Transcription language</string>
+    <string name="ui_stt_language_note">Pick one for better accuracy.</string>
+    <string name="ui_stt_test_section">Test</string>
+    <string name="ui_stt_test">Test transcription</string>
+    <string name="ui_stt_test_hint_ready">Transcribes a short sample.</string>
+    <string name="ui_stt_test_hint_cloud">Switch to the cloud provider first.</string>
+    <string name="ui_stt_test_hint_url">Enter the base URL first.</string>
+    <string name="ui_stt_test_hint_corti">Save the client ID and secret first.</string>
+    <string name="ui_stt_test_hint_key">Save an API key first.</string>
+    <string name="ui_stt_test_ok">Transcribed in %1$d ms</string>
+    <string name="ui_stt_test_failed">The test failed. Check the key and your connection.</string>
+
+    <!-- Cleanup & AI -->
+    <string name="ui_cleanup_title">Cleanup &amp; AI</string>
+    <string name="ui_cleanup_rewrite_section">AI rewrite</string>
+    <string name="ui_cleanup_rewrite">Enable AI rewrite</string>
+    <string name="ui_cleanup_rewrite_desc">Say the phrase at the end for a concise version.</string>
+    <string name="ui_cleanup_trigger">Trigger phrase</string>
+    <string name="ui_cleanup_trigger_note">End a dictation with this phrase to paste a concise rewrite.</string>
+    <string name="ui_cleanup_reset_default">Reset to default</string>
+    <string name="ui_cleanup_ai_section">AI cleanup</string>
+    <string name="ui_cleanup_ai">Enable AI cleanup</string>
+    <string name="ui_cleanup_ai_desc">Polishes every dictation with an AI model.</string>
+    <string name="ui_cleanup_prompt">Cleanup prompt</string>
+    <string name="ui_cleanup_prompt_builtin">Built-in</string>
+    <string name="ui_cleanup_prompt_custom">Custom</string>
+    <string name="ui_cleanup_provider_section">AI provider</string>
+    <string name="ui_cleanup_provider_note">Shared by AI rewrite and AI cleanup; each picks its own model.</string>
+    <string name="ui_cleanup_provider">Provider</string>
+    <string name="ui_cleanup_problem_setup">The AI provider is not fully set up (a model or an address is missing). Until it is, dictations paste the transcript.</string>
+    <string name="ui_cleanup_problem_key">No API key is saved for the AI provider. Until there is, dictations paste the transcript.</string>
+    <string name="ui_cleanup_custom_note">An OpenAI-compatible chat completions endpoint (LAN or self-hosted).</string>
+    <string name="ui_cleanup_base_url">Base URL</string>
+    <string name="ui_cleanup_base_url_hint">http://localhost:11434/v1</string>
+    <string name="ui_cleanup_azure_endpoint">Endpoint</string>
+    <string name="ui_cleanup_azure_endpoint_hint">https://my-resource.openai.azure.com</string>
+    <string name="ui_cleanup_azure_deployment">Cleanup deployment</string>
+    <string name="ui_cleanup_azure_rewrite_deployment">Rewrite deployment</string>
+    <string name="ui_cleanup_azure_version">API version</string>
+    <string name="ui_cleanup_azure_model">Underlying model (optional)</string>
+    <string name="ui_cleanup_azure_model_note">Set the model behind the deployment when its name does not contain it, so the right request parameters are used.</string>
+    <string name="ui_cleanup_model">Cleanup model</string>
+    <string name="ui_cleanup_rewrite_model">Rewrite model</string>
+    <string name="ui_cleanup_suggested">Suggested models</string>
+    <string name="ui_cleanup_device_section">On-device cleanup</string>
+    <string name="ui_cleanup_filler">Filler words</string>
+    <string name="ui_cleanup_filler_off">Off</string>
+    <string name="ui_cleanup_filler_standard">Standard</string>
+    <string name="ui_cleanup_filler_aggressive">Aggressive</string>
+    <string name="ui_cleanup_fuzzy">Fuzzy dictionary correction</string>
+    <string name="ui_cleanup_fuzzy_desc">Fix near-misses of dictionary words.</string>
+    <string name="ui_cleanup_line_breaks">Spoken line breaks</string>
+    <string name="ui_cleanup_line_breaks_desc">Say “new line” or “new paragraph”.</string>
+    <string name="ui_cleanup_sample_section">Test</string>
+    <string name="ui_cleanup_sample_run">Run on a sample</string>
+    <string name="ui_cleanup_sample_desc">Polishes a rough sentence.</string>
+    <string name="ui_cleanup_sample_not_ready">Set up the AI provider first.</string>
+    <string name="ui_cleanup_sample_ok">Cleaned in %1$d ms</string>
+    <string name="ui_cleanup_err_generic">The sample could not be cleaned.</string>
+    <string name="ui_cleanup_err_not_configured">Not configured: add an API key and a model.</string>
+    <string name="ui_cleanup_err_timeout">The model did not answer in time.</string>
+    <string name="ui_cleanup_err_http">HTTP %1$d: %2$s</string>
+    <string name="ui_cleanup_err_network">Network error: %1$s</string>
+    <string name="ui_cleanup_err_rejected">The reply was rejected: %1$s</string>
+
+    <!-- Dictionary -->
+    <string name="ui_dict_title">Dictionary</string>
+    <string name="ui_dict_intro">Names and jargon your speech provider gets wrong. Sent as hints with every dictation.</string>
+    <string name="ui_dict_add_words">Add words</string>
+    <string name="ui_dict_edit_word">Edit word</string>
+    <string name="ui_dict_add_hint">Type a word, or several separated by commas</string>
+    <string name="ui_dict_edit_hint">Clear the field to cancel</string>
+    <string name="ui_dict_add">Add</string>
+    <string name="ui_dict_save_word">Save word</string>
+    <string name="ui_dict_already_one">Already in the dictionary.</string>
+    <string name="ui_dict_already_many">These words are already in the dictionary.</string>
+    <string name="ui_dict_filter">Filter</string>
+    <string name="ui_dict_empty">No words yet.</string>
+    <string name="ui_dict_no_match">No words match.</string>
+    <string name="ui_dict_delete_word">Delete %1$s</string>
+    <string name="ui_dict_clear">Clear all words</string>
+    <string name="ui_dict_clear_title">Clear the dictionary?</string>
+    <string name="ui_dict_cleared">Dictionary cleared</string>
+    <plurals name="ui_dict_count">
+        <item quantity="one">%1$d word</item>
+        <item quantity="other">%1$d words</item>
+    </plurals>
+    <plurals name="ui_dict_added">
+        <item quantity="one">Added %1$d word</item>
+        <item quantity="other">Added %1$d words</item>
+    </plurals>
+    <plurals name="ui_dict_updated_added">
+        <item quantity="one">Updated and added %1$d more word</item>
+        <item quantity="other">Updated and added %1$d more words</item>
+    </plurals>
+    <plurals name="ui_dict_exported">
+        <item quantity="one">Copied %1$d word as JSON</item>
+        <item quantity="other">Copied %1$d words as JSON</item>
+    </plurals>
+    <plurals name="ui_dict_clear_body">
+        <item quantity="one">The word is removed. Snippets are kept.</item>
+        <item quantity="other">All %1$d words are removed. Snippets are kept.</item>
+    </plurals>
+    <string name="ui_import_empty">The clipboard has no text to import.</string>
+    <string name="ui_import_too_big">The clipboard text is larger than 4 MB.</string>
+    <string name="ui_import_none">No words or snippets found in the clipboard.</string>
+    <string name="ui_import_nothing_new">Nothing new: those are already here.</string>
+    <string name="ui_import_both">Imported %1$d words and %2$d snippets</string>
+    <plurals name="ui_import_words">
+        <item quantity="one">Imported %1$d word</item>
+        <item quantity="other">Imported %1$d words</item>
+    </plurals>
+    <plurals name="ui_import_snippets">
+        <item quantity="one">Imported %1$d snippet</item>
+        <item quantity="other">Imported %1$d snippets</item>
+    </plurals>
+
+    <!-- Snippets -->
+    <string name="ui_snip_title">Snippets</string>
+    <string name="ui_snip_intro">Say a trigger while dictating to paste its text.</string>
+    <string name="ui_snip_new">New snippet</string>
+    <string name="ui_snip_edit">Edit snippet</string>
+    <string name="ui_snip_empty">No snippets yet.</string>
+    <string name="ui_snip_trigger">Trigger</string>
+    <string name="ui_snip_trigger_hint">What you say, like “my email”</string>
+    <string name="ui_snip_replacement">Replacement</string>
+    <string name="ui_snip_replacement_hint">The text to paste instead</string>
+    <string name="ui_snip_match_note">Matched as whole words, ignoring capitals.</string>
+    <string name="ui_snip_clash">Another snippet already uses this trigger.</string>
+    <string name="ui_snip_save">Save</string>
+    <string name="ui_snip_saved">Snippet saved</string>
+    <string name="ui_snip_delete">Delete</string>
+    <string name="ui_snip_delete_title">Delete this snippet?</string>
+    <string name="ui_snip_delete_body">It is removed from your snippets. This cannot be undone.</string>
+    <string name="ui_snip_deleted">Snippet deleted</string>
+    <string name="ui_snip_clear">Delete all snippets</string>
+    <string name="ui_snip_clear_title">Delete all snippets?</string>
+    <string name="ui_snip_clear_confirm">Delete all</string>
+    <string name="ui_snip_cleared">Snippets deleted</string>
+    <plurals name="ui_snip_count">
+        <item quantity="one">%1$d snippet</item>
+        <item quantity="other">%1$d snippets</item>
+    </plurals>
+    <plurals name="ui_snip_exported">
+        <item quantity="one">Copied %1$d snippet as JSON</item>
+        <item quantity="other">Copied %1$d snippets as JSON</item>
+    </plurals>
+    <plurals name="ui_snip_clear_body">
+        <item quantity="one">The snippet is removed. The dictionary is kept.</item>
+        <item quantity="other">All %1$d snippets are removed. The dictionary is kept.</item>
+    </plurals>
+
+    <!-- History -->
+    <string name="ui_hist_title">History</string>
+    <string name="ui_hist_search">Search</string>
+    <string name="ui_hist_show_discarded">Show discarded</string>
+    <string name="ui_hist_off_banner">History is off, so new dictations are not saved.</string>
+    <string name="ui_hist_open_privacy">Open privacy settings</string>
+    <string name="ui_hist_no_match">No dictations match “%1$s”.</string>
+    <string name="ui_hist_only_discarded">Only discarded dictations so far. Turn on “Show discarded” to see them.</string>
+    <string name="ui_hist_empty">No dictations yet. They appear here after you dictate.</string>
+    <string name="ui_hist_empty_off">No saved dictations.</string>
+    <string name="ui_hist_load_older">Load older</string>
+    <string name="ui_hist_clear">Clear history</string>
+    <string name="ui_hist_clear_title">Clear history?</string>
+    <string name="ui_hist_clear_body">This permanently deletes all saved dictations. It cannot be undone.</string>
+    <string name="ui_hist_cleared">History cleared</string>
+    <string name="ui_hist_failed_generic">Transcription failed.</string>
+    <string name="ui_hist_no_transcript">No transcript was recorded.</string>
+    <string name="ui_hist_chip_failed">Failed</string>
+    <string name="ui_hist_chip_discarded">Discarded</string>
+    <string name="ui_hist_chip_rewritten">Rewritten</string>
+    <string name="ui_hist_copy">Copy text</string>
+    <string name="ui_hist_copied">Copied to clipboard</string>
+    <string name="ui_hist_copy_failed">Could not copy to the clipboard</string>
+    <string name="ui_hist_inserted">Inserted at the cursor</string>
+    <string name="ui_hist_entry_title">Dictation</string>
+    <string name="ui_hist_entry_gone">This dictation is no longer in your history.</string>
+    <string name="ui_hist_discarded_banner">Discarded: too short or silent to paste.</string>
+    <string name="ui_hist_rewritten_banner">Rewritten by AI: you ended with the rewrite phrase.</string>
+    <string name="ui_hist_cleaned_banner">Cleaned up by AI.</string>
+    <string name="ui_hist_cleanup_failed_banner">AI cleanup failed, so the transcript was used as is.</string>
+    <string name="ui_hist_retry">Retry transcription</string>
+    <string name="ui_hist_recover">Recover recording</string>
+    <string name="ui_hist_retrying">Retrying the last dictation</string>
+    <string name="ui_hist_retry_unavailable">The recording is no longer available to retry.</string>
+    <string name="ui_hist_text">Text</string>
+    <string name="ui_hist_original">Before the rewrite</string>
+    <string name="ui_hist_raw">Raw transcript</string>
+    <string name="ui_hist_copy_text">Copy text</string>
+    <string name="ui_hist_copy_original">Copy text before the rewrite</string>
+    <string name="ui_hist_copy_raw">Copy raw transcript</string>
+    <string name="ui_hist_reinsert">Insert again</string>
+    <string name="ui_hist_delete">Delete</string>
+    <string name="ui_hist_delete_title">Delete this dictation?</string>
+    <string name="ui_hist_delete_body">It is removed from your history. This cannot be undone.</string>
+    <string name="ui_hist_deleted">Dictation deleted</string>
+
+    <!-- Preferences -->
+    <string name="ui_prefs_title">Preferences</string>
+    <string name="ui_prefs_appearance">Appearance</string>
+    <string name="ui_prefs_theme">Theme</string>
+    <string name="ui_theme_auto">Follow the system</string>
+    <string name="ui_theme_light">Light</string>
+    <string name="ui_theme_dark">Dark</string>
+    <string name="ui_prefs_dictation">Dictation</string>
+    <string name="ui_prefs_cues">Dictation sounds</string>
+    <string name="ui_prefs_cues_desc">A short cue on start and stop.</string>
+    <string name="ui_prefs_pause_media">Pause media while dictating</string>
+    <string name="ui_prefs_pause_media_desc">Resumes afterwards.</string>
+    <string name="ui_prefs_auto_paste">Automatic pasting</string>
+    <string name="ui_prefs_auto_paste_desc">Into the app you were using.</string>
+    <string name="ui_prefs_keep_clipboard">Keep transcription in clipboard</string>
+    <string name="ui_prefs_keep_clipboard_desc">Also copy the text after inserting it.</string>
+    <string name="ui_prefs_smart_spacing">Smart spacing</string>
+    <string name="ui_prefs_smart_spacing_desc">Add a space when continuing a sentence.</string>
+    <string name="ui_prefs_show_app_bubble">Show app bubble</string>
+    <string name="ui_prefs_show_app_bubble_desc">The app you are dictating into.</string>
+    <string name="ui_prefs_language_section">Language</string>
+    <string name="ui_prefs_language">Transcription language</string>
+    <string name="ui_prefs_language_note">Pick one for better accuracy.</string>
+    <string name="ui_prefs_mic_section">Microphone</string>
+    <string name="ui_prefs_mic">Input device</string>
+    <string name="ui_prefs_mic_default">System default</string>
+    <string name="ui_prefs_mic_unavailable">Unavailable device</string>
+    <string name="ui_prefs_mic_refresh">Refresh device list</string>
+    <string name="ui_prefs_bubble_section">Bubble</string>
+    <string name="ui_prefs_bubble_size">Bubble size</string>
+    <string name="ui_prefs_bubble_size_value">%1$d dp</string>
+    <string name="ui_prefs_bubble_opacity">Bubble opacity when idle</string>
+    <string name="ui_prefs_bubble_opacity_value">%1$d%%</string>
+    <string name="ui_prefs_haptics">Haptic feedback</string>
+    <string name="ui_prefs_haptics_desc">A short vibration on start, stop and errors.</string>
+    <string name="ui_prefs_startup">Startup</string>
+    <string name="ui_prefs_boot">Start after reboot</string>
+    <string name="ui_prefs_boot_desc">Bring the bubble back when the phone restarts.</string>
+    <string name="ui_prefs_boot_note">Android may ask you to open OpenTalk once after a restart before the microphone works.</string>
+
+    <!-- Privacy -->
+    <string name="ui_privacy_title">Privacy &amp; data</string>
+    <string name="ui_privacy_history">History</string>
+    <string name="ui_privacy_history_note">Stored only on this phone.</string>
+    <string name="ui_privacy_save_history">Save history</string>
+    <string name="ui_privacy_save_history_desc">Keep a list of your dictations.</string>
+    <string name="ui_privacy_retention">Keep transcripts for</string>
+    <string name="ui_privacy_retention_note">Older entries are deleted automatically.</string>
+    <string name="ui_retention_forever">Keep forever</string>
+    <string name="ui_retention_7">7 days</string>
+    <string name="ui_retention_30">30 days</string>
+    <string name="ui_retention_90">90 days</string>
+    <string name="ui_retention_365">1 year</string>
+    <string name="ui_privacy_recordings">Recordings</string>
+    <string name="ui_privacy_audio_note">Audio is never kept on disk.</string>
+    <string name="ui_privacy_keep_failed">Keep the last failed recording</string>
+    <string name="ui_privacy_keep_failed_desc">In memory only, to retry after an error.</string>
+    <string name="ui_privacy_save_discarded">Save discarded dictations</string>
+    <string name="ui_privacy_save_discarded_desc">Cancelled or silent ones too.</string>
+    <string name="ui_privacy_your_data">Your data</string>
+
+    <!-- About -->
+    <string name="ui_about_title">About</string>
+    <string name="ui_about_version">Version</string>
+    <string name="ui_about_version_value">v%1$s</string>
+    <string name="ui_about_tagline">Dictate into any app with your own speech and AI keys.</string>
+    <string name="ui_about_access_section">Accessibility service</string>
+    <string name="ui_about_access_more">You can turn the service off at any time in Android’s accessibility settings. Without it dictations are copied to the clipboard instead of inserted.</string>
+    <string name="ui_about_data_section">Your data</string>
+    <string name="ui_about_data_note">Settings, history and keys live only on this phone. Keys are encrypted with the Android keystore.</string>
+    <string name="ui_about_logs_note">Logs never contain API keys or your text.</string>
+    <string name="ui_about_reset">Reset app data</string>
+    <string name="ui_about_reset_title">Reset all app data?</string>
+    <string name="ui_about_reset_body">Your settings, history, dictionary, snippets and saved API keys will be deleted. This cannot be undone.</string>
+    <string name="ui_about_reset_confirm">Reset everything</string>
+    <string name="ui_about_reset_done">App data reset</string>
 </resources>

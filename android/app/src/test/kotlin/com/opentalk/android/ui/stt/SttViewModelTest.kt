@@ -1,0 +1,81 @@
+package com.opentalk.android.ui.stt
+
+import com.opentalk.android.model.OtConfig
+import com.opentalk.android.ui.UiHarness
+import com.opentalk.android.ui.ViewModelTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SttViewModelTest : ViewModelTest() {
+    private fun harness() = UiHarness()
+
+    @Test
+    fun theStateOffersOnlyBatchProviders() {
+        val vm = SttViewModel(harness().deps())
+        assertEquals(listOf("openai", "gemini", "groq", "custom"), vm.state.value.providers.map { it.id })
+    }
+
+    @Test
+    fun aHandEditedAssemblyAiConfigIsFlaggedHiddenWithNoModelsOrKeys() {
+        val h = UiHarness(OtConfig().let { it.copy(stt = it.stt.copy(provider = "assemblyai")) })
+        val s = SttViewModel(h.deps()).state.value
+        assertTrue(s.providerHidden)
+        assertTrue(s.models.isEmpty())
+        assertTrue(s.keyFields.isEmpty())
+    }
+
+    @Test
+    fun everySettingWritesThroughTheRepositoryAndSurvivesARestart() {
+        val h = harness()
+        val vm = SttViewModel(h.deps())
+        vm.setEngine("local")
+        vm.setProvider("groq")
+        vm.setModel("whisper-large-v3-turbo")
+        vm.setCustomBaseUrl("  http://lan:8080/v1 ")
+        vm.setCustomModel(" my-whisper ")
+        vm.setCortiEnvironment("eu")
+        vm.setCortiTenant(" acme ")
+        vm.setLanguage("de")
+        val back = h.restarted()
+        assertEquals("local", back.stt.engine)
+        assertEquals("groq", back.stt.provider)
+        assertEquals("whisper-large-v3-turbo", back.stt.models["groq"])
+        assertEquals("http://lan:8080/v1", back.stt.customBaseUrl)
+        assertEquals("my-whisper", back.stt.customModel)
+        assertEquals("eu", back.stt.cortiEnvironment)
+        assertEquals("acme", back.stt.cortiTenant)
+        assertEquals("de", back.language)
+        assertEquals(8, h.configRepo.updates)
+    }
+
+    @Test
+    fun savingAKeyGoesToTheSecretStoreAndTheStateOnlyCarriesTheMaskedForm() {
+        val h = harness()
+        val vm = SttViewModel(h.deps())
+        vm.saveKey("openai", "sk-abcdefghijkl1234")
+        assertEquals("sk-abcdefghijkl1234", h.secrets.get("openai"))
+        val field = vm.state.value.keyFields.single()
+        assertTrue(field.stored)
+        assertEquals("sk-...1234", field.masked)
+        assertFalse("the raw key must not be in the config", h.restarted().toString().contains("abcdefghijkl"))
+        vm.removeKey("openai")
+        assertFalse(h.secrets.has("openai"))
+        assertNull(vm.state.value.keyFields.single().masked)
+    }
+
+    @Test
+    fun theTestButtonIsRefusedUntilTheKeyIsSaved() {
+        val h = harness()
+        val vm = SttViewModel(h.deps())
+        assertEquals(TestHint.SAVE_KEY, vm.state.value.testHint)
+        vm.runTest()
+        assertTrue(vm.state.value.test is TestState.Idle)
+        vm.saveKey("openai", "sk-abcdefghijkl1234")
+        assertEquals(TestHint.READY, vm.state.value.testHint)
+        vm.runTest()
+        assertTrue(vm.state.value.test is TestState.Done)
+    }
+}

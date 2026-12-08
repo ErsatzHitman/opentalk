@@ -1,28 +1,64 @@
 package com.opentalk.android.ui
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.material3.Text
-import androidx.compose.ui.Modifier
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.opentalk.android.OpenTalkApp
 import com.opentalk.android.ui.nav.OpenTalkNavHost
+import com.opentalk.android.util.Intents
+import com.opentalk.android.util.Routes
 
-/** Launcher activity (Package 8). The P0 stub shows the app name. */
+/**
+ * Launcher activity: edge-to-edge Compose host. It opens the screen named by `Intents.EXTRA_ROUTE` (toast and
+ * notification deep links), opens the wizard on the very first run, and promotes the bubble service to the
+ * microphone type whenever the bubble is on and the microphone is granted (PLAN 12.3 path 2a).
+ */
 class MainActivity : ComponentActivity() {
+    private val deps: UiDeps by lazy { (application as OpenTalkApp).graph.toUiDeps() }
+    private var pendingRoute by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (savedInstanceState == null) {
+            pendingRoute = routeOf(intent) ?: if (!deps.config.snapshot().bubble.onboardingDone) Routes.ONBOARDING else null
+        }
         setContent {
-            OpenTalkTheme {
-                Box(Modifier.fillMaxSize().safeDrawingPadding()) {
-                    Text("OpenTalk")
-                    OpenTalkNavHost()
+            val cfg by deps.config.config.collectAsStateWithLifecycle()
+            CompositionLocalProvider(LocalUiDeps provides deps) {
+                OpenTalkTheme(cfg.theme) {
+                    OpenTalkNavHost(pendingRoute = pendingRoute, onRouteHandled = { pendingRoute = null })
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        routeOf(intent)?.let { pendingRoute = it }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val micGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (shouldPromoteMic(deps.config.snapshot().bubble.enabled, micGranted)) Intents.promoteMic(this)
+    }
+
+    private fun routeOf(intent: Intent?): String? = intent?.getStringExtra(Intents.EXTRA_ROUTE)?.takeIf { it.isNotBlank() }
+
+    companion object {
+        /** `onStart` promotes the service only when the bubble is on and the microphone is granted. */
+        internal fun shouldPromoteMic(bubbleEnabled: Boolean, micGranted: Boolean): Boolean = bubbleEnabled && micGranted
     }
 }
