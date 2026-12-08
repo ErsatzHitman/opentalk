@@ -56,7 +56,9 @@ class BubbleOverlay(
     private var edge = SnapMath.Edge.RIGHT
     private var yFraction = 0.6f
     private var latest: DictationUiState? = null
-    private var growing = false
+    private var growing = false // a window resize is in flight: its callback re-applies [latest] (never blocks forever)
+    private var dirty = false // [latest] has not been committed to the view yet
+    private var relayoutPending = false // a size / rotation change arrived while the bubble was being dragged or snapping
     private var dragging = false
     private var dragAnchorX = 0f
     private var dragAnchorY = 0f
@@ -86,18 +88,26 @@ class BubbleOverlay(
         theme = BubbleTheme.resolve(config.theme, systemDark)
         view.theme = theme
         view.opacity = config.bubble.opacity
-        if (!dragging && window.isAttached) {
-            if (sizeChanged) relayout()
-            if (appChanged) latest?.let { applyLatest() }
+        if (!window.isAttached) return
+        if (appChanged && latest != null) dirty = true
+        if (busyMoving()) {
+            if (sizeChanged) relayoutPending = true // applied when the snap ends
+            return
         }
+        if (sizeChanged) relayout()
+        if (dirty && !growing) applyLatest()
     }
 
     fun onConfigurationChanged(newConfig: Configuration) {
         val dark = (newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         theme = BubbleTheme.resolve(cfg.theme, dark)
         view.theme = theme
-        if (window.isAttached && !dragging) relayout() // rotation, fold, density: re-apply the stored fraction
+        if (!window.isAttached) return
+        if (busyMoving()) relayoutPending = true else relayout() // rotation, fold, density: re-apply the stored fraction
     }
+
+    /** The finger is down or the release spring is running: the window is being moved and must not be resized. */
+    private fun busyMoving(): Boolean = dragging || snap != null
 
     private fun unit(): Float = density * cfg.bubble.sizeDp.coerceIn(32, 64) / BubbleLayout.IDLE
 
@@ -129,6 +139,7 @@ class BubbleOverlay(
         window.detach()
         growing = false
         dragging = false
+        relayoutPending = false
     }
 
     fun destroy() {
@@ -156,7 +167,21 @@ class BubbleOverlay(
         screen = window.screen()
         placeAnchor()
         val box = BubbleLayout.windowBox(view.placement, view.animator.want())
-        window.resize(box) { b -> view.setOrigin(b.left, b.top) }
+        resizeTo(box)
+    }
+
+    /**
+     * Resizes the window and, once the new size is in place, moves the view origin and shows the newest state if it has not
+     * been shown yet (re-growing when that state needs more room). A resize that replaces an earlier one drops the earlier
+     * callback, so every caller goes through here and [growing] can never stay set.
+     */
+    private fun resizeTo(box: Box) {
+        growing = true
+        window.resize(box) { b ->
+            growing = false
+            view.setOrigin(b.left, b.top)
+            if (dirty) applyLatest()
+        }
     }
 
     // --- dictation state -----------------------------------------------------------------------------
@@ -164,7 +189,8 @@ class BubbleOverlay(
     /** The controller's state changed. Grows the window first when the new state needs more room. */
     fun onState(ui: DictationUiState) {
         latest = ui
-        if (!window.isAttached || growing || dragging) return
+        dirty = true
+        if (!window.isAttached || growing || busyMoving()) return // shown by the resize callback / when the snap ends
         applyLatest()
     }
 
@@ -176,18 +202,15 @@ class BubbleOverlay(
         val need = BubbleLayout.windowBox(view.placement, want)
         val grown = window.box.union(need)
         if (grown != window.box) {
-            growing = true
-            window.resize(grown) { b ->
-                growing = false
-                view.setOrigin(b.left, b.top)
-                latest?.let { commit(it) }
-            }
+            dirty = true
+            resizeTo(grown)
         } else {
             commit(ui)
         }
     }
 
     private fun commit(ui: DictationUiState) {
+        dirty = false
         view.applyState(ui, showApp(), iconChanged = false)
         loadIcon(ui)
     }
@@ -205,11 +228,9 @@ class BubbleOverlay(
     }
 
     override fun onSettled() {
-        if (growing || dragging || !window.isAttached || view.animator.toastShowing(view.clock())) return
+        if (growing || busyMoving() || !window.isAttached || view.animator.toastShowing(view.clock())) return
         val tight = BubbleLayout.windowBox(view.placement, view.animator.want())
-        if (tight != window.box) {
-            window.resize(tight) { b -> view.setOrigin(b.left, b.top) }
-        }
+        if (tight != window.box) resizeTo(tight)
     }
 
     // --- gestures ------------------------------------------------------------------------------------
@@ -320,9 +341,15 @@ class BubbleOverlay(
                 moveAnchorTo(toX, toY)
                 edge = newEdge
                 view.setSide(newEdge)
-                // the capsule hangs inward from the new side: refit the box (no animation can be running on a docked circle)
-                val tight = BubbleLayout.windowBox(view.placement, view.animator.want())
-                window.resize(window.box.union(tight)) { b -> view.setOrigin(b.left, b.top) }
+                if (relayoutPending) {
+                    relayoutPending = false
+                    relayout() // size / rotation changed during the drag: re-derive from the committed edge and fraction
+                } else {
+                    // the capsule hangs inward from the new side: refit the box (no animation can be running on a docked circle)
+                    val tight = BubbleLayout.windowBox(view.placement, view.animator.want())
+                    resizeTo(window.box.union(tight))
+                }
+                if (dirty && !growing) applyLatest()
                 view.startLoop()
             }
         }

@@ -43,6 +43,7 @@ class BubbleOverlayTest {
 
     @Before
     fun setUp() {
+        resetSpringHandler()
         app = ApplicationProvider.getApplicationContext()
         deps = TestBubbleDeps(app)
         actions = Recorder()
@@ -53,6 +54,13 @@ class BubbleOverlayTest {
     @After
     fun tearDown() {
         overlay.destroy()
+    }
+
+    /** The spring animation handler is a thread-local singleton that keeps a frame callback posted to the previous test's choreographer. */
+    private fun resetSpringHandler() {
+        val f = androidx.dynamicanimation.animation.AnimationHandler::class.java.getDeclaredField("sAnimatorHandler")
+        f.isAccessible = true
+        (f.get(null) as ThreadLocal<*>).remove()
     }
 
     private fun bubbleWindow() = deps.wm.entries.single { it.view is BubbleView }
@@ -68,6 +76,12 @@ class BubbleOverlayTest {
     }
 
     private fun idle() = shadowOf(Looper.getMainLooper()).idle()
+
+    /** Runs the layout passes the system would run, until the window size protocol has nothing left in flight. */
+    private fun settleLayout() = repeat(4) {
+        deps.wm.layoutAll()
+        idle()
+    }
 
     @Test
     fun showAddsOneWindowAndHideRemovesIt() {
@@ -167,6 +181,62 @@ class BubbleOverlayTest {
         overlay.onDragEnd(0f, 0f, cancelled = true)
         assertEquals(0, actions.hidden)
         assertEquals(1, actions.commits.size)
+    }
+
+
+    private fun errorToast(id: Long = 7L) = com.opentalk.android.model.Toast(
+        id, com.opentalk.android.model.ToastKind.Error(canRetry = false), "Open OpenTalk to enable the microphone", null, 4000L,
+    )
+
+    @Test
+    fun aToastThatArrivesWhileTheWindowGrowsGetsItsOwnRoom() {
+        overlay.show()
+        deps.wm.autoLayout = false // the system lays the window out one frame after the update
+        overlay.onState(DictationUiState(phase = UiPhase.PREPARING)) // starts a grow
+        val ui = DictationUiState(phase = UiPhase.PREPARING, toast = errorToast()) // arrives before the layout callback
+        overlay.onState(ui)
+        settleLayout()
+        val view = overlay.contentView
+        val need = BubbleLayout.windowBox(view.placement, BubbleOverlay.wantFor(ui, false, view.toastSpecFor(ui.toast!!).width))
+        val p = bubbleWindow().params
+        assertTrue("room above the pill for the toast", p.y <= need.top && p.y + p.height >= need.top + need.height)
+        assertTrue(p.x <= need.left && p.x + p.width >= need.left + need.width)
+        assertTrue("the toast is on screen", view.animator.toastShowing(view.clock()))
+    }
+
+    @Test
+    fun aRelayoutDuringAGrowNeverLeavesTheOverlayDeaf() {
+        overlay.show()
+        deps.wm.autoLayout = false
+        overlay.onState(DictationUiState(phase = UiPhase.RECORDING)) // grow in flight
+        val night = android.content.res.Configuration(app.resources.configuration).apply {
+            uiMode = (uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK.inv()) or android.content.res.Configuration.UI_MODE_NIGHT_YES
+        }
+        overlay.onConfigurationChanged(night) // replaces the grow's resize: its callback is dropped
+        settleLayout()
+        assertEquals("the pending state is applied by the relayout callback", UiPhase.RECORDING, overlay.contentView.animator.phase)
+        overlay.onState(DictationUiState(phase = UiPhase.THINKING))
+        settleLayout()
+        assertEquals("later states are not ignored", UiPhase.THINKING, overlay.contentView.animator.phase)
+    }
+
+    @Test
+    fun stateChangesDuringADragAreShownOnceTheBubbleSettles() {
+        overlay.show()
+        val view = overlay.contentView
+        overlay.onDragStart(view.placement.anchorX, view.placement.anchorY)
+        overlay.onDragMove(view.placement.anchorX - 10f, view.placement.anchorY)
+        overlay.onState(DictationUiState(phase = UiPhase.RECORDING, toast = errorToast()))
+        assertEquals("nothing is applied under the finger", UiPhase.IDLE, view.animator.phase)
+        overlay.onDragEnd(0f, 0f, cancelled = false)
+        idle()
+        var waited = 0
+        while (view.animator.phase != UiPhase.RECORDING && waited < 6000) {
+            runFrames(16)
+            waited += 16
+        }
+        assertEquals(UiPhase.RECORDING, view.animator.phase)
+        assertTrue("the toast reaches the animator, so it can expire", view.animator.toastShowing(view.clock()))
     }
 
     @Test
