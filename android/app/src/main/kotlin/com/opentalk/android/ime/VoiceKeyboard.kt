@@ -181,7 +181,7 @@ internal fun formatElapsed(ms: Long): String {
 }
 
 @Composable
-private fun MicButton(phase: UiPhase, level: Float, onClick: () -> Unit) {
+internal fun MicButton(phase: UiPhase, level: Float, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val recording = phase == UiPhase.RECORDING
     val halo by animateFloatAsState(if (recording) 1f + level * 0.45f else 1f, spring(stiffness = 400f), label = "halo")

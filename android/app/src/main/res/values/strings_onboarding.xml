@@ -30,10 +30,15 @@
     <string name="onb_notif_done">Notifications allowed</string>
 
     <string name="onb_bubble_title">Show the floating bubble</string>
-    <string name="onb_bubble_body">A small bubble stays at the edge of your screen. Tap it in any app to dictate; drag it anywhere, or drop it on the X to hide it.</string>
+    <string name="onb_bubble_body">A small bubble floats over your apps. Tap it in any app to dictate, and drag it anywhere. Pick one.</string>
     <string name="onb_bubble_allow">Allow display over other apps</string>
-    <string name="onb_bubble_skip">Skip, I\'ll use the keyboard</string>
-    <string name="onb_bubble_done">The bubble can show</string>
+    <string name="onb_no_special_access">No special access</string>
+    <string name="onb_sb_title">Android bubble</string>
+    <string name="onb_sb_body">Android\'s own floating bubble, like chat bubbles. Tap it to open a small dictation panel; the text is copied for you, or typed by the OpenTalk keyboard. Needs only notifications.</string>
+    <string name="onb_sb_blocked">Android is not showing bubbles for OpenTalk yet. In the screen that opens, choose “All conversations can bubble”.</string>
+    <string name="onb_sb_open_settings">Allow bubbles</string>
+    <string name="onb_classic_title">Classic bubble</string>
+    <string name="onb_classic_body">Stays at the screen edge with a live waveform and types straight into the field (with automatic typing on). Needs “Display over other apps”.</string>
 
     <string name="onb_typing_title">Type into any app</string>
     <string name="onb_typing_body">Choose how your words get into the text field. You can turn on both.</string>
@@ -57,7 +62,7 @@
     <string name="onb_restricted_step3">Tap ⋮ in the top corner, choose “Allow restricted settings” and confirm.</string>
     <string name="onb_restricted_step4">Come back here and turn the switch on.</string>
     <string name="onb_restricted_try">Try the switch</string>
-    <string name="onb_restricted_adb">Prefer not to? The OpenTalk keyboard works without this, and installing OpenTalk from a computer with adb avoids it entirely.</string>
+    <string name="onb_restricted_adb">Prefer not to? The Android bubble and the OpenTalk keyboard work without this, and installing OpenTalk from a computer with adb avoids it entirely.</string>
 
     <string name="onb_stt_title">Choose speech-to-text</string>
     <string name="onb_stt_body">Pick a provider and paste its API key, or use the recognizer on your phone. You can change this later in Settings.</string>

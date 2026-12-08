@@ -78,6 +78,7 @@ class AppGraph(val app: Application) {
     // The voice keyboard types when it is on screen; otherwise accessibility (which copies when it is off).
     val inserter: TextInserter by lazy { RoutingTextInserter(ImeBridge, AccessibilityTextInserter(clipboard)) }
     val icons: AppIconProvider by lazy { PackageAppIconProvider(app) }                                    // P7
+    val systemBubble: com.opentalk.android.bubble.SystemBubble by lazy { com.opentalk.android.bubble.SystemBubble(app) }
     val overlayHost: OverlayHostProvider = AccessibilityOverlayHost                                       // P7 (object over AccessibilityBridge)
     val controller: DictationController by lazy {                                                         // P5
         DefaultDictationController(

@@ -93,6 +93,11 @@ class OnboardingViewModel(private val deps: UiDeps) : ViewModel() {
 
     fun onNotificationResult() = refresh()
 
+    /** Turns the Android bubble on; false when notifications or the app's Bubbles setting must be allowed first. */
+    fun turnOnSystemBubble(): Boolean = deps.systemBubble.turnOn().also { refresh() }
+
+    fun bubbleSettingsIntent(): android.content.Intent = deps.systemBubble.settingsIntent()
+
     /**
      * Records that setup was completed once (Home then stops nagging) and turns the bubble on when it can run: the user
      * just granted what it needs, so it should be there when they leave.

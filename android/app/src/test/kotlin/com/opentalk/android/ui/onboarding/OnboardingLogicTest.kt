@@ -48,6 +48,17 @@ class OnboardingLogicTest : ViewModelTest() {
     }
 
     @Test
+    fun theAndroidBubbleCompletesTheBubblePageAndIsEnoughToDictate() {
+        val shown = PermissionState(mic = true, systemBubbleSupported = true, systemBubbleOn = true, systemBubbleAllowed = true)
+        assertEquals(StepStatus.DONE, status(shown, OnboardingStep.BUBBLE))
+        assertTrue(OnboardingLogic.canFinish(shown))
+        // turned on but Android does not show bubbles for the app yet
+        val blocked = shown.copy(systemBubbleAllowed = false)
+        assertEquals(StepStatus.OPTIONAL, status(blocked, OnboardingStep.BUBBLE))
+        assertFalse(OnboardingLogic.canFinish(blocked))
+    }
+
+    @Test
     fun theTypingPageIsDoneWithTheKeyboardOrAccessibility() {
         assertEquals(StepStatus.DONE, status(PermissionState(keyboard = true), OnboardingStep.TYPING))
         assertEquals(StepStatus.DONE, status(PermissionState(accessibility = true), OnboardingStep.TYPING))

@@ -29,6 +29,8 @@
     <string name="ui_home_bubble_desc">Tap the bubble in any app to dictate where you are typing.</string>
     <string name="ui_home_bubble_desc_setup">Needs the microphone and permission to show over other apps. Tap to set it up.</string>
     <string name="ui_home_bubble_off">Off</string>
+    <string name="ui_home_bubble_desc_system">Android bubble: tap it in any app to dictate. No special access needed.</string>
+    <string name="ui_home_bubbles_off">Allow notifications and bubbles for OpenTalk, then come back.</string>
     <string name="ui_home_keyboard">Voice keyboard</string>
     <string name="ui_home_keyboard_on">On. Switch to it in any text field</string>
     <string name="ui_home_keyboard_off">Off. Dictate without the bubble</string>

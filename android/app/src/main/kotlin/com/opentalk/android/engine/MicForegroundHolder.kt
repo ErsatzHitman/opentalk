@@ -12,13 +12,14 @@ object MicForegroundHolder : MicForeground {
     var impl: MicForeground? = null
 
     /**
-     * Set by the voice keyboard while it is on screen: the keyboard window gives the process microphone access, so a
-     * dictation started from it needs no foreground-service promotion. Wins over [impl].
+     * Set while an OpenTalk window the user can see is up (the voice keyboard, the Android bubble's panel): a visible
+     * window gives the process microphone access, so a dictation started from it needs no foreground-service promotion.
+     * Wins over [impl].
      */
     @Volatile
-    var keyboard: MicForeground? = null
+    var visibleUi: MicForeground? = null
 
-    override suspend fun ensure(): MicEnsureResult = (keyboard ?: impl)?.ensure() ?: MicEnsureResult.NEEDS_APP_OPEN
+    override suspend fun ensure(): MicEnsureResult = (visibleUi ?: impl)?.ensure() ?: MicEnsureResult.NEEDS_APP_OPEN
 
     override fun invalidate() {
         impl?.invalidate()

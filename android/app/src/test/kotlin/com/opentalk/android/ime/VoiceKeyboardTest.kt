@@ -20,8 +20,13 @@ import org.robolectric.RobolectricTestRunner
 
 @RunWith(RobolectricTestRunner::class)
 class VoiceKeyboardTest {
-    private class FakeKeyboard(var active: Boolean, var accepts: Boolean = true) : KeyboardTarget {
+    private class FakeKeyboard(var active: Boolean, var accepts: Boolean = true, var current: Boolean = false) : KeyboardTarget {
         val commits = mutableListOf<String>()
+        val stashed = mutableListOf<String>()
+        override fun isCurrent() = current
+        override fun stash(text: String, nowMs: Long) {
+            stashed += text
+        }
         override fun isActive() = active
         override suspend fun commit(text: String): Boolean {
             if (accepts) commits += text
@@ -34,7 +39,7 @@ class VoiceKeyboardTest {
 
     @After
     fun clear() {
-        MicForegroundHolder.keyboard = null
+        MicForegroundHolder.visibleUi = null
         MicForegroundHolder.impl = null
         ImeBridge.session = null
     }
@@ -75,6 +80,29 @@ class VoiceKeyboardTest {
     }
 
     @Test
+    fun aCopiedDictationIsKeptForTheSelectedKeyboardToTypeOnReturn() = runBlocking {
+        val kb = FakeKeyboard(active = false, current = true)
+        RoutingTextInserter(kb, FakeTextInserter(InsertResult.CopiedOnly(CopyReason.SERVICE_DISABLED))).insert("Hi", opts)
+        assertEquals(listOf("Hi "), kb.stashed)
+        // not for a sensitive field, and not when the keyboard is not the selected one
+        val sensitive = FakeKeyboard(active = false, current = true)
+        RoutingTextInserter(sensitive, FakeTextInserter(InsertResult.CopiedOnly(CopyReason.SENSITIVE_FIELD))).insert("pw", opts)
+        assertTrue(sensitive.stashed.isEmpty())
+        val other = FakeKeyboard(active = false, current = false)
+        RoutingTextInserter(other, FakeTextInserter(InsertResult.CopiedOnly(CopyReason.NO_TEXT_FIELD))).insert("Hi", opts)
+        assertTrue(other.stashed.isEmpty())
+    }
+
+    @Test
+    fun aStashedDictationExpiresAndIsTypedOnce() {
+        ImeBridge.stash("Hello ", nowMs = 1_000)
+        assertEquals("Hello ", ImeBridge.takePending(nowMs = 1_000 + ImeBridge.PENDING_TTL_MS))
+        assertEquals(null, ImeBridge.takePending(nowMs = 2_000))
+        ImeBridge.stash("Old ", nowMs = 0)
+        assertEquals(null, ImeBridge.takePending(nowMs = ImeBridge.PENDING_TTL_MS + 1))
+    }
+
+    @Test
     fun passwordFieldsAreNeverTypedInto() {
         fun info(type: Int) = EditorInfo().apply { inputType = type }
         assertTrue(ImeBridge.isPassword(info(InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)))
@@ -98,7 +126,7 @@ class VoiceKeyboardTest {
     @Test
     fun aShownKeyboardGivesTheMicrophoneWithoutTheBubbleService() = runBlocking {
         assertEquals(MicEnsureResult.NEEDS_APP_OPEN, MicForegroundHolder.ensure())
-        MicForegroundHolder.keyboard = object : MicForeground {
+        MicForegroundHolder.visibleUi = object : MicForeground {
             override suspend fun ensure() = MicEnsureResult.READY
             override fun invalidate() {}
             override fun release() {}

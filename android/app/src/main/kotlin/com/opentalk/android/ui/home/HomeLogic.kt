@@ -21,6 +21,12 @@ enum class BubbleToggle {
     /** The bubble was switched off and the service asked to quit. */
     DISABLED,
 
+    /** The Android bubble (no special access) was switched on and Android shows it. */
+    SYSTEM_ENABLED,
+
+    /** The Android bubble was switched on but notifications or the app's Bubbles setting block it: open that setting. */
+    NEEDS_BUBBLE_SETTINGS,
+
     /** Required permissions are missing: nothing changed; send the user to the wizard. */
     NEEDS_SETUP,
 }
@@ -34,13 +40,16 @@ object HomeLogic {
     }
 
     /**
-     * Switching the bubble ON needs the microphone AND (accessibility OR overlay) (PLAN 12.2); switching it off
-     * always works.
+     * Switching the bubble ON uses the classic bubble when it can run (microphone AND (accessibility OR overlay)), else
+     * Android's own bubble, which needs no restricted setting (Android 11+). Switching it off always works.
+     * [systemAllowed] is evaluated only for the Android bubble, after it was turned on.
      */
-    fun toggle(wantOn: Boolean, perms: PermissionState): BubbleToggle = when {
+    fun toggle(wantOn: Boolean, perms: PermissionState, systemAllowed: () -> Boolean = { perms.systemBubbleAllowed }): BubbleToggle = when {
         !wantOn -> BubbleToggle.DISABLED
         perms.canEnableBubble -> BubbleToggle.ENABLED
-        else -> BubbleToggle.NEEDS_SETUP
+        !perms.mic || !perms.systemBubbleSupported -> BubbleToggle.NEEDS_SETUP
+        systemAllowed() -> BubbleToggle.SYSTEM_ENABLED
+        else -> BubbleToggle.NEEDS_BUBBLE_SETTINGS
     }
 
     /** The bubble is switched on in the config but a required permission has since been revoked. */

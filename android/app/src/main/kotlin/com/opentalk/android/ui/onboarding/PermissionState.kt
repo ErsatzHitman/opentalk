@@ -29,12 +29,21 @@ data class PermissionState(
     val accessibilityRestriction: Restriction = Restriction.NONE,
     /** Same for "Display over other apps" (Android 15+). */
     val overlayRestriction: Restriction = Restriction.NONE,
+    /** Android's own bubble exists on this phone (Android 11+). */
+    val systemBubbleSupported: Boolean = false,
+    /** The user turned the Android bubble on in OpenTalk. */
+    val systemBubbleOn: Boolean = false,
+    /** Android will show the Android bubble (notifications and the app's Bubbles setting allow it). */
+    val systemBubbleAllowed: Boolean = false,
 ) {
+    /** The Android bubble is on and Android shows it: a floating bubble with no restricted setting. */
+    val systemBubble: Boolean get() = systemBubbleOn && systemBubbleAllowed
+
     /** The bubble can be enabled when the microphone is granted AND (accessibility OR overlay): one of them hosts its window. */
     val canEnableBubble: Boolean get() = mic && (accessibility || overlay)
 
-    /** Some way to dictate exists: the bubble, or the voice keyboard. */
-    val canDictate: Boolean get() = mic && (canEnableBubble || keyboard)
+    /** Some way to dictate exists: either bubble, or the voice keyboard. */
+    val canDictate: Boolean get() = mic && (canEnableBubble || systemBubble || keyboard)
 
     /** Dictated text goes straight into the field (keyboard or accessibility), instead of only being copied. */
     val canType: Boolean get() = accessibility || keyboard
@@ -81,8 +90,9 @@ object OnboardingLogic {
         if (sdk >= Build.VERSION_CODES.TIRAMISU || !perms.notifications) {
             add(StepState(OnboardingStep.NOTIFICATIONS, if (perms.notifications) StepStatus.DONE else StepStatus.OPTIONAL))
         }
-        // Accessibility alone can host the bubble window, so either permission completes this page.
-        add(StepState(OnboardingStep.BUBBLE, if (perms.accessibility || perms.overlay) StepStatus.DONE else StepStatus.OPTIONAL))
+        // Either bubble completes this page; accessibility alone can host the classic bubble's window.
+        val bubbleDone = perms.accessibility || perms.overlay || perms.systemBubble
+        add(StepState(OnboardingStep.BUBBLE, if (bubbleDone) StepStatus.DONE else StepStatus.OPTIONAL))
         add(StepState(OnboardingStep.TYPING, if (perms.canType) StepStatus.DONE else StepStatus.OPTIONAL))
         add(StepState(OnboardingStep.SPEECH_TO_TEXT, if (sttConfigured) StepStatus.DONE else StepStatus.OPTIONAL))
         add(StepState(OnboardingStep.DONE, StepStatus.INFO))
@@ -123,7 +133,11 @@ fun interface PermissionChecker {
 }
 
 /** The production checker: framework reads only, no side effects. */
-class AndroidPermissionChecker(private val context: Context, private val overlayHost: OverlayHostProvider) : PermissionChecker {
+class AndroidPermissionChecker(
+    private val context: Context,
+    private val overlayHost: OverlayHostProvider,
+    private val systemBubble: com.opentalk.android.ui.SystemBubbleControl = com.opentalk.android.ui.NoSystemBubble,
+) : PermissionChecker {
     override fun read(): PermissionState {
         val resolver = context.contentResolver
         val a11yRaw = Settings.Secure.getString(resolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
@@ -141,6 +155,9 @@ class AndroidPermissionChecker(private val context: Context, private val overlay
             keyboard = AccessibilityServices.isEnabled(imeRaw, context.packageName, VoiceKeyboardService::class.java.name),
             accessibilityRestriction = if (accessibility) Restriction.NONE else RestrictedSettings.read(context, RestrictedSwitch.ACCESSIBILITY),
             overlayRestriction = if (overlay) Restriction.NONE else RestrictedSettings.read(context, RestrictedSwitch.OVERLAY),
+            systemBubbleSupported = systemBubble.supported,
+            systemBubbleOn = systemBubble.isOn(),
+            systemBubbleAllowed = systemBubble.allowed(),
         )
     }
 }

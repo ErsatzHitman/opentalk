@@ -103,4 +103,15 @@ class HomeLogicTest : ViewModelTest() {
         assertEquals(com.opentalk.android.ui.UiMessage.Text(com.opentalk.android.R.string.ui_hist_copy_failed), said.last())
         job.cancel()
     }
+
+    @Test
+    fun withoutOverlayOrAccessibilityTheSwitchUsesTheAndroidBubble() {
+        val sb = PermissionState(mic = true, systemBubbleSupported = true)
+        assertEquals(BubbleToggle.SYSTEM_ENABLED, HomeLogic.toggle(true, sb) { true })
+        assertEquals(BubbleToggle.NEEDS_BUBBLE_SETTINGS, HomeLogic.toggle(true, sb) { false })
+        // the classic bubble wins when it can run; Android 10 has no app bubbles; no microphone -> setup
+        assertEquals(BubbleToggle.ENABLED, HomeLogic.toggle(true, sb.copy(overlay = true)) { error("not asked") })
+        assertEquals(BubbleToggle.NEEDS_SETUP, HomeLogic.toggle(true, sb.copy(systemBubbleSupported = false)) { true })
+        assertEquals(BubbleToggle.NEEDS_SETUP, HomeLogic.toggle(true, sb.copy(mic = false)) { true })
+    }
 }

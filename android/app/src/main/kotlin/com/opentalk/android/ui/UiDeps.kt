@@ -44,6 +44,37 @@ interface BubbleLauncher {
     fun stop()
 }
 
+/**
+ * Android's own floating bubble (notification bubbles, Android 11+): needs no restricted setting. A seam so the view
+ * models are JVM-testable; the production one is `bubble.SystemBubble`.
+ */
+interface SystemBubbleControl {
+    val supported: Boolean
+
+    /** The user turned the Android bubble on in OpenTalk. */
+    fun isOn(): Boolean
+
+    /** Android will show it: notifications allowed and the app's Bubbles setting is not "None". */
+    fun allowed(): Boolean
+
+    /** Turns it on and posts it; true when Android will show it, false when [settingsIntent] must be opened first. */
+    fun turnOn(): Boolean
+
+    fun turnOff()
+
+    /** Where the user allows notifications or bubbles for OpenTalk. */
+    fun settingsIntent(): android.content.Intent
+}
+
+object NoSystemBubble : SystemBubbleControl {
+    override val supported = false
+    override fun isOn() = false
+    override fun allowed() = false
+    override fun turnOn() = false
+    override fun turnOff() {}
+    override fun settingsIntent() = android.content.Intent()
+}
+
 /** Reads the clipboard for "Import from clipboard" (user-initiated, app in the foreground). */
 fun interface ClipboardReader {
     fun readText(): String?
@@ -112,6 +143,7 @@ class UiDeps(
     val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     /** Deletes `*.bad` / `*.tmp` leftovers for "Reset app data"; false when one could not be deleted. */
     val deleteLeftovers: () -> Boolean = { true },
+    val systemBubble: SystemBubbleControl = NoSystemBubble,
 )
 
 fun AppGraph.toUiDeps(): UiDeps {
@@ -130,11 +162,12 @@ fun AppGraph.toUiDeps(): UiDeps {
         clipboard = clipboard,
         clipboardReader = AndroidClipboardReader(application),
         targets = targets,
-        permissions = AndroidPermissionChecker(application, overlayHost),
+        permissions = AndroidPermissionChecker(application, overlayHost, systemBubble),
         bubble = AndroidBubbleLauncher(application),
         sample = AssetSampleLoader(application),
         versionName = BuildConfig.VERSION_NAME,
         deleteLeftovers = { com.opentalk.android.data.AppDataFiles.deleteLeftovers(application.filesDir) },
+        systemBubble = systemBubble,
     )
 }
 

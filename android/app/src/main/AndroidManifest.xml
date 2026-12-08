@@ -61,6 +61,17 @@
             </intent-filter>
         </activity>
 
+        <!-- The panel of the Android bubble (notification bubble): embedded by SystemUI, so it must be resizeable and
+             embeddable, and each bubble gets its own document. -->
+        <activity
+            android:name=".ui.DictateBubbleActivity"
+            android:allowEmbedded="true"
+            android:documentLaunchMode="always"
+            android:exported="false"
+            android:label="@string/sb_shortcut"
+            android:resizeableActivity="true"
+            android:theme="@style/Theme.OpenTalk" />
+
         <!-- PLAN 12.3 R2: a 1x1 non-focusable, non-touchable window that only promotes the foreground service. -->
         <activity
             android:name=".service.MicBootstrapActivity"

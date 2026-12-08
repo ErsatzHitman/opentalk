@@ -16,6 +16,14 @@ object ImeBridge : KeyboardTarget {
     @Volatile
     internal var session: Session? = null
 
+    /** The voice keyboard is the current input method (Android keeps its service alive while it is selected). */
+    @Volatile
+    internal var current: Boolean = false
+
+    /** A dictation that could not be typed (the field was not in front); the keyboard types it when it returns. */
+    @Volatile
+    private var pending: Pair<String, Long>? = null
+
     /** What the service exposes while its input view is shown. */
     interface Session {
         val editorInfo: EditorInfo?
@@ -30,6 +38,21 @@ object ImeBridge : KeyboardTarget {
     override suspend fun commit(text: String): Boolean = withContext(Dispatchers.Main) { session?.commitText(text) ?: false }
 
     override fun packageName(): String? = session?.editorInfo?.packageName
+
+    override fun isCurrent(): Boolean = current
+
+    override fun stash(text: String, nowMs: Long) {
+        pending = text to nowMs
+    }
+
+    /** The stashed text if it is recent (a stale one is dropped rather than typed into some later field). */
+    fun takePending(nowMs: Long): String? {
+        val p = pending ?: return null
+        pending = null
+        return p.first.takeIf { nowMs - p.second in 0..PENDING_TTL_MS }
+    }
+
+    const val PENDING_TTL_MS = 60_000L
 
     /** Password fields are never typed into by dictation (the desktop copies instead). */
     fun isPassword(info: EditorInfo?): Boolean {
@@ -46,10 +69,11 @@ object ImeBridge : KeyboardTarget {
 }
 
 /**
- * While the voice keyboard is on screen the process may record without the bubble's foreground service: Android binds
- * the current input method with the capabilities of the app in front, so a visible keyboard has microphone access.
+ * While an OpenTalk window is on screen (the voice keyboard, the Android bubble's panel) the process may record without
+ * the bubble's foreground service: Android binds the current input method with the capabilities of the app in front,
+ * and a visible activity is in the foreground itself.
  */
-class ImeMicForeground(private val context: Context) : MicForeground {
+class VisibleUiMicForeground(private val context: Context) : MicForeground {
     fun granted(): Boolean =
         ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 

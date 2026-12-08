@@ -82,6 +82,7 @@ fun HomeScreen(onNavigate: (String) -> Unit, onOpenEntry: (Long) -> Unit) {
     val host = rememberMessageHost(vm.messages)
     val context = LocalContext.current
     val needsSetup = stringResource(R.string.ui_home_needs_setup)
+    val bubblesOff = stringResource(R.string.ui_home_bubbles_off)
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.refresh() }
     ScreenScaffold(title = stringResource(R.string.app_name), onBack = null, snackbarHostState = host) { padding ->
         Column(Modifier.padding(padding).verticalScroll(rememberScrollState())) {
@@ -89,10 +90,21 @@ fun HomeScreen(onNavigate: (String) -> Unit, onOpenEntry: (Long) -> Unit) {
                 state = state,
                 actions = HomeActions(
                     onToggleBubble = { on ->
-                        if (vm.setBubbleEnabled(on) == BubbleToggle.NEEDS_SETUP) {
-                            // a snackbar would die with this screen: the setup opens right now, so tell the user with a toast
-                            android.widget.Toast.makeText(context, needsSetup, android.widget.Toast.LENGTH_LONG).show()
-                            onNavigate(Routes.ONBOARDING)
+                        when (vm.setBubbleEnabled(on)) {
+                            BubbleToggle.NEEDS_SETUP -> {
+                                // a snackbar would die with this screen: the setup opens right now, so tell the user with a toast
+                                android.widget.Toast.makeText(context, needsSetup, android.widget.Toast.LENGTH_LONG).show()
+                                onNavigate(Routes.ONBOARDING)
+                            }
+                            BubbleToggle.NEEDS_BUBBLE_SETTINGS -> {
+                                android.widget.Toast.makeText(context, bubblesOff, android.widget.Toast.LENGTH_LONG).show()
+                                try {
+                                    context.startActivity(vm.bubbleSettingsIntent())
+                                } catch (e: android.content.ActivityNotFoundException) {
+                                    onNavigate(Routes.ONBOARDING)
+                                }
+                            }
+                            else -> Unit
                         }
                     },
                     onRetry = vm::retryLast,
@@ -222,7 +234,13 @@ private fun BubbleCard(state: HomeUiState, actions: HomeActions) {
                 Switch(checked = on, onCheckedChange = null)
             }
             Text(
-                stringResource(if (state.perms.canEnableBubble) R.string.ui_home_bubble_desc else R.string.ui_home_bubble_desc_setup),
+                stringResource(
+                    when {
+                        state.systemBubble -> R.string.ui_home_bubble_desc_system
+                        state.perms.canEnableBubble || state.perms.systemBubbleSupported -> R.string.ui_home_bubble_desc
+                        else -> R.string.ui_home_bubble_desc_setup
+                    },
+                ),
                 style = MaterialTheme.typography.bodyMedium,
                 color = if (on) colors.onPrimaryContainer.copy(alpha = 0.8f) else colors.onSurfaceVariant,
             )

@@ -33,7 +33,7 @@ import com.opentalk.android.util.Routes
 class VoiceKeyboardService : InputMethodService(), LifecycleOwner, SavedStateRegistryOwner {
     private val lifecycleRegistry = LifecycleRegistry(this)
     private val savedState = SavedStateRegistryController.create(this)
-    private val micForeground by lazy { ImeMicForeground(applicationContext) }
+    private val micForeground by lazy { VisibleUiMicForeground(applicationContext) }
 
     /** A dictation was started from this keyboard (its window must not be left recording when it hides). */
     private var startedHere = false
@@ -52,6 +52,7 @@ class VoiceKeyboardService : InputMethodService(), LifecycleOwner, SavedStateReg
         super.onCreate()
         savedState.performRestore(null)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+        ImeBridge.current = true
     }
 
     override fun onCreateInputView(): View {
@@ -88,13 +89,15 @@ class VoiceKeyboardService : InputMethodService(), LifecycleOwner, SavedStateReg
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         ImeBridge.session = session
-        MicForegroundHolder.keyboard = micForeground
+        MicForegroundHolder.visibleUi = micForeground
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        // A dictation from the Android bubble's panel finished while no field was in front: type it now.
+        if (!ImeBridge.isPassword(info)) ImeBridge.takePending(System.currentTimeMillis())?.let { session.commitText(it) }
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
         if (ImeBridge.session === session) ImeBridge.session = null
-        if (MicForegroundHolder.keyboard === micForeground) MicForegroundHolder.keyboard = null
+        if (MicForegroundHolder.visibleUi === micForeground) MicForegroundHolder.visibleUi = null
         // Android withdraws the microphone with the keyboard window: finish the dictation now (the text is then copied).
         if (startedHere && graph.controller.state.value.phase == UiPhase.RECORDING) graph.controller.dispatch(Input.Stop)
         startedHere = false
@@ -104,7 +107,8 @@ class VoiceKeyboardService : InputMethodService(), LifecycleOwner, SavedStateReg
 
     override fun onDestroy() {
         if (ImeBridge.session === session) ImeBridge.session = null
-        if (MicForegroundHolder.keyboard === micForeground) MicForegroundHolder.keyboard = null
+        if (MicForegroundHolder.visibleUi === micForeground) MicForegroundHolder.visibleUi = null
+        ImeBridge.current = false
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
         super.onDestroy()
     }

@@ -37,6 +37,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Accessibility
 import androidx.compose.material.icons.filled.BubbleChart
+import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Keyboard
@@ -95,6 +96,8 @@ class OnboardingActions(
     val onRequestMic: () -> Unit = {},
     val onRequestNotifications: () -> Unit = {},
     val onOpenOverlay: () -> Unit = {},
+    val onSystemBubble: () -> Unit = {},
+    val onBubbleSettings: () -> Unit = {},
     val onOpenAccessibility: () -> Unit = {},
     val onOpenKeyboards: () -> Unit = {},
     val onPickKeyboard: () -> Unit = {},
@@ -164,6 +167,8 @@ fun OnboardingScreen(onBack: () -> Unit, onDone: () -> Unit) {
                 }
             },
             onOpenOverlay = { context.openSettings(PermissionIntents.overlaySettings(context)) },
+            onSystemBubble = { if (!vm.turnOnSystemBubble()) context.openSettings(vm.bubbleSettingsIntent()) },
+            onBubbleSettings = { context.openSettings(vm.bubbleSettingsIntent()) },
             onOpenAccessibility = {
                 context.openSettings(PermissionIntents.accessibilityDetail(context), PermissionIntents.accessibilitySettings())
             },
@@ -281,13 +286,7 @@ private fun BottomButtons(state: OnboardingUiState, step: StepState, actions: On
                     Button(actions.onRequestNotifications, wide) { Text(stringResource(R.string.onb_allow)) }
                     TextButton(actions.onNext, wide) { Text(stringResource(R.string.onb_not_now)) }
                 }
-                OnboardingStep.BUBBLE -> if (step.done) {
-                    Button(actions.onNext, wide) { Text(stringResource(R.string.onb_continue)) }
-                } else {
-                    Button(actions.onOpenOverlay, wide) { Text(stringResource(R.string.onb_bubble_allow)) }
-                    TextButton(actions.onNext, wide) { Text(stringResource(R.string.onb_bubble_skip)) }
-                }
-                OnboardingStep.TYPING, OnboardingStep.SPEECH_TO_TEXT ->
+                OnboardingStep.BUBBLE, OnboardingStep.TYPING, OnboardingStep.SPEECH_TO_TEXT ->
                     Button(actions.onNext, wide) {
                         Text(stringResource(if (step.done) R.string.onb_continue else R.string.onb_skip_for_now))
                     }
@@ -321,17 +320,7 @@ private fun ColumnScope.PageBody(step: OnboardingStep, state: OnboardingUiState,
             Hero(Icons.Filled.Notifications, R.string.onb_notif_title, R.string.onb_notif_body)
             if (p.notifications) DoneChip(R.string.onb_notif_done)
         }
-        OnboardingStep.BUBBLE -> {
-            Hero(Icons.Filled.BubbleChart, R.string.onb_bubble_title, R.string.onb_bubble_body)
-            when {
-                p.overlay || p.accessibility -> DoneChip(R.string.onb_bubble_done)
-                p.overlayRestriction != Restriction.NONE -> RestrictedCard(
-                    switchLabel = R.string.onb_restricted_overlay_switch,
-                    onTrySwitch = actions.onOpenOverlay,
-                    onOpenAppInfo = actions.onOpenAppInfo,
-                )
-            }
-        }
+        OnboardingStep.BUBBLE -> BubblePage(p, actions)
         OnboardingStep.TYPING -> TypingPage(p, actions)
         OnboardingStep.SPEECH_TO_TEXT -> {
             Hero(Icons.Filled.RecordVoiceOver, R.string.onb_stt_title, R.string.onb_stt_body)
@@ -342,12 +331,52 @@ private fun ColumnScope.PageBody(step: OnboardingStep, state: OnboardingUiState,
             Hero(Icons.Filled.TaskAlt, R.string.onb_done_title, if (state.canFinish) R.string.onb_done_body else R.string.onb_done_body_missing)
             SettingsGroup(inset = 0.dp) {
                 SummaryRow(R.string.onb_sum_mic, p.mic)
-                SummaryRow(R.string.onb_sum_bubble, p.canEnableBubble)
+                SummaryRow(R.string.onb_sum_bubble, p.canEnableBubble || p.systemBubble)
                 SummaryRow(if (p.keyboard) R.string.onb_sum_keyboard else R.string.onb_sum_auto_typing, p.canType)
                 SummaryRow(R.string.onb_sum_stt, state.sttConfigured)
             }
             if (!p.canType) Hint(R.string.onb_done_copy_note)
         }
+    }
+}
+
+@Composable
+private fun BubblePage(p: PermissionState, actions: OnboardingActions) {
+    val classic = p.overlay || p.accessibility
+    Hero(Icons.Filled.BubbleChart, R.string.onb_bubble_title, R.string.onb_bubble_body)
+    if (p.systemBubbleSupported) {
+        OptionCard(
+            icon = Icons.Filled.ChatBubble,
+            title = R.string.onb_sb_title,
+            body = R.string.onb_sb_body,
+            badge = R.string.onb_no_special_access,
+            on = p.systemBubble,
+        ) {
+            when {
+                p.systemBubble -> Unit
+                p.systemBubbleOn -> {
+                    Text(stringResource(R.string.onb_sb_blocked), style = MaterialTheme.typography.bodyMedium)
+                    Button(actions.onBubbleSettings) { Text(stringResource(R.string.onb_sb_open_settings)) }
+                }
+                else -> Button(actions.onSystemBubble) { Text(stringResource(R.string.onb_turn_on)) }
+            }
+        }
+    }
+    OptionCard(
+        icon = Icons.Filled.BubbleChart,
+        title = R.string.onb_classic_title,
+        body = R.string.onb_classic_body,
+        badge = null,
+        on = classic,
+    ) {
+        if (!classic) OutlinedButton(actions.onOpenOverlay) { Text(stringResource(R.string.onb_bubble_allow)) }
+    }
+    if (!classic && p.overlayRestriction != Restriction.NONE) {
+        RestrictedCard(
+            switchLabel = R.string.onb_restricted_overlay_switch,
+            onTrySwitch = actions.onOpenOverlay,
+            onOpenAppInfo = actions.onOpenAppInfo,
+        )
     }
 }
 
