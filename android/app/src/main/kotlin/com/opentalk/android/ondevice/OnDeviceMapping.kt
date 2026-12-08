@@ -127,6 +127,72 @@ object OnDeviceMapping {
         return false
     }
 
+    /**
+     * Shortens every pause between words to at most [maxPauseMs], and the silence before and after the speech to
+     * [edgeMs]. Google's on-device recognizer may ignore `EXTRA_SEGMENTED_SESSION` and end the session at a pause of
+     * about 400 ms, returning only the first phrase while it still drains the rest of the audio, so the loss can't be
+     * seen from how much was read. Without such pauses it hears the whole recording. A frame is speech by the same
+     * rule as [com.opentalk.android.audio.DefaultVadAnalyzer]. With no speech, [samples] is returned as it is.
+     */
+    fun compactPauses(samples: ShortArray, maxPauseMs: Long = MAX_PAUSE_MS, edgeMs: Long = EDGE_PAD_MS): ShortArray {
+        val frame = (com.opentalk.android.model.SAMPLE_RATE * VAD_FRAME_MS / 1000).toInt()
+        val frames = samples.size / frame
+        val speech = BooleanArray(frames) { isSpeechFrame(samples, it * frame, it * frame + frame) }
+        val first = speech.indexOfFirst { it }
+        if (first < 0) return samples
+        val last = speech.indexOfLast { it }
+        val maxGap = (maxPauseMs / VAD_FRAME_MS).toInt()
+        val edge = (edgeMs / VAD_FRAME_MS).toInt()
+        val keep = BooleanArray(frames)
+        for (i in maxOf(0, first - edge) until first) keep[i] = true
+        var i = first
+        while (i <= last) {
+            if (speech[i]) {
+                keep[i++] = true
+                continue
+            }
+            var end = i
+            while (!speech[end]) end++ // a gap inside the speech always ends at a speech frame
+            val gap = end - i
+            // keep the edges of the gap so words fade out and in as they were recorded
+            val head = minOf(gap, maxGap) / 2
+            val tail = minOf(gap, maxGap) - head
+            for (k in 0 until head) keep[i + k] = true
+            for (k in 0 until tail) keep[end - 1 - k] = true
+            i = end
+        }
+        val after = minOf(frames, last + 1 + edge)
+        for (k in last + 1 until after) keep[k] = true
+        // the partial frame at the very end belongs to the trailing margin only when the margin reaches it
+        val tailSamples = if (after == frames) samples.size - frames * frame else 0
+        val kept = keep.count { it }
+        if (kept == frames && tailSamples == samples.size - frames * frame) return samples
+        val out = ShortArray(kept * frame + tailSamples)
+        var o = 0
+        for (f in 0 until frames) if (keep[f]) {
+            System.arraycopy(samples, f * frame, out, o, frame)
+            o += frame
+        }
+        System.arraycopy(samples, frames * frame, out, o, tailSamples)
+        return out
+    }
+
+    private fun isSpeechFrame(samples: ShortArray, from: Int, to: Int): Boolean {
+        var sum = 0.0
+        var peak = 0
+        for (k in from until to) {
+            val v = samples[k].toInt()
+            sum += v.toDouble() * v
+            if (kotlin.math.abs(v) > peak) peak = kotlin.math.abs(v)
+        }
+        val rms = kotlin.math.sqrt(sum / (to - from)) / 32_768.0
+        return rms >= com.opentalk.android.audio.DefaultVadAnalyzer.SPEECH_RMS &&
+            peak / 32_768f >= com.opentalk.android.audio.DefaultVadAnalyzer.SPEECH_PEAK
+    }
+
+    private const val VAD_FRAME_MS = com.opentalk.android.audio.DefaultVadAnalyzer.FRAME_MS
+    private const val MAX_PAUSE_MS = 200L
+    private const val EDGE_PAD_MS = 300L
     private const val SAMPLE_RATE_FRAME = 1_600 // 100 ms at 16 kHz
     private const val SPEECH_RMS = 500.0
 

@@ -139,6 +139,44 @@ class OnDeviceMappingTest {
         assertFalse(OnDeviceMapping.unreadSpeech(ShortArray(0), 0))
     }
 
+    // --- pauses ---------------------------------------------------------------------------------------------
+
+    private fun speech(samples: Int) = ShortArray(samples) { if (it % 2 == 0) 3_000 else -3_000 }
+
+    @Test
+    fun `a long pause between words is shortened so the recognizer does not end the session there`() {
+        // Google's on-device recognizer ignored EXTRA_SEGMENTED_SESSION on an Android 15 emulator and stopped at a
+        // 460 ms pause, returning only the first phrase. 200 ms pauses keep it listening to the end.
+        val a = speech(4_800)
+        val b = speech(4_800)
+        val out = OnDeviceMapping.compactPauses(a + ShortArray(16_000) + b)
+        assertEquals(4_800 + 3_200 + 4_800, out.size)
+        assertTrue(out.copyOfRange(0, 4_800).contentEquals(a))
+        assertTrue(out.copyOfRange(8_000, 12_800).contentEquals(b))
+    }
+
+    @Test
+    fun `short pauses and the words themselves are left alone`() {
+        val audio = speech(4_800) + ShortArray(2_240) + speech(4_800)
+        assertTrue(OnDeviceMapping.compactPauses(audio).contentEquals(audio))
+    }
+
+    @Test
+    fun `silence before and after the speech is cut to a short margin`() {
+        val words = speech(4_800)
+        val out = OnDeviceMapping.compactPauses(ShortArray(16_000) + words + ShortArray(16_000))
+        assertEquals(4_800 + 4_800 + 4_800, out.size)
+        assertTrue(out.copyOfRange(4_800, 9_600).contentEquals(words))
+    }
+
+    @Test
+    fun `a recording with no speech is passed through unchanged`() {
+        val silence = ShortArray(16_000)
+        assertTrue(OnDeviceMapping.compactPauses(silence) === silence)
+        val empty = ShortArray(0)
+        assertTrue(OnDeviceMapping.compactPauses(empty) === empty)
+    }
+
     // --- results and hints ---------------------------------------------------------------------------------
 
     @Test

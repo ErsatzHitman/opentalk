@@ -94,6 +94,22 @@ Setup on each device: install the debug APK, open "OpenTalk Spike", grant **Micr
 "Spike" tile to Quick Settings. For every run below, force-stop the app first, and repeat the key runs after a reboot
 without opening the app (open nothing but the target of the test).
 
+### On-device recognizer probe
+
+`OnDeviceSttProbe` (debug only) runs the real on-device engine on a WAV, with no microphone, and logs word counts:
+
+```sh
+adb push tests/fixtures/tts_fillers.wav /data/local/tmp/
+adb shell run-as com.opentalk.android mkdir -p files
+adb shell run-as com.opentalk.android cp /data/local/tmp/tts_fillers.wav files/
+adb shell am broadcast -n com.opentalk.android/.spike.OnDeviceSttProbe --es wav tts_fillers.wav --ei runs 8 --es expect waiting
+adb logcat -s Spike
+```
+
+Android 15 emulator, Google's on-device recognizer, `tts_fillers.wav` (pauses of 400 to 460 ms): 0 of 8 runs got
+the whole sentence when the audio was fed as recorded (the recognizer stopped after "So I think"), and 8 of 8 with
+`OnDeviceMapping.compactPauses`.
+
 ### S1: microphone foreground-service promotion (GO / NO-GO)
 
 Devices or builds: Android 14, 15 and 16. For each row note: did `startForeground(specialUse|microphone)` throw
