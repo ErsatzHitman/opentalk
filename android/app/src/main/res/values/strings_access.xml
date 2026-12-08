@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Owned by Package 7 (access_ prefix; a11y_service_description lives in strings.xml).
+     The insertion layer has no user-visible strings of its own: toasts come from ToastCatalog (English constants, D13)
+     and the service description is the frozen a11y_service_description. The file stays so P7-owned resources have a home. -->
+<resources>
+</resources>

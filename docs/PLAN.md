@@ -75,8 +75,8 @@ src/main.rs            arg dispatch (daemon | --settings | --bench | --transcrib
 src/core/config.rs     schema, defaults, migration, load/save, change notify
 src/core/secrets.rs    DPAPI encrypt/decrypt for API keys
 src/core/history.rs    jsonl append, read, delete, retention prune
-src/core/cleanup.rs    deterministic filler/hallucination/stutter/punctuation pipeline (unit-tested)
-src/core/dictionary.rs dictionary prompt building, case-fix, fuzzy term correction, snippets
+src/core/cleanup/mod.rs   deterministic filler/hallucination/stutter/punctuation pipeline (unit-tested)
+src/core/dictionary/mod.rs dictionary prompt building, case-fix, fuzzy term correction, snippets
 src/stt/mod.rs         Provider trait, request builder, response parser, error classifier
 src/stt/{openai,groq,xai,mistral,gemini,deepgram,assemblyai,corti,tinfoil,openrouter,custom}.rs
 src/llm/mod.rs         cleanup LLM providers + OpenWhispr prompt + output validation

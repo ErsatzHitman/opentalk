@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Cleartext is permitted at manifest level; enforcement is in code (UrlPolicy): http is only accepted for
+     private hosts (localhost, LAN, *.local, *.ts.net, ...) because network-security-config cannot express CIDR ranges. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

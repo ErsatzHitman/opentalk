@@ -5,3 +5,11 @@
 .env.*
 /bench/out
 /bench/flac_probe/target
+
+# Android (android/)
+/android/rust/target
+/android/.gradle
+/android/build
+/android/app/build
+/android/local.properties
+*.iml

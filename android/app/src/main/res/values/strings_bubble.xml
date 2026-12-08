@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Owned by Package 6 (bubble_, notif_ or tile_ prefix; notif_channel_* and tile_label live in strings.xml). -->
+<resources>
+    <!-- Bubble content descriptions (TalkBack) -->
+    <string name="bubble_cd_idle">Dictation bubble. Double tap to start dictating</string>
+    <string name="bubble_cd_preparing">Preparing the microphone</string>
+    <string name="bubble_cd_recording">Recording. Double tap to stop</string>
+    <string name="bubble_cd_thinking">Transcribing</string>
+
+    <!-- Quick menu (long press on the bubble) -->
+    <string name="bubble_menu_settings">Settings</string>
+    <string name="bubble_menu_history">History</string>
+    <string name="bubble_menu_cancel">Cancel dictation</string>
+    <string name="bubble_menu_hide">Hide bubble</string>
+
+    <!-- Ongoing notification -->
+    <string name="notif_text_idle">Tap the bubble to dictate</string>
+    <string name="notif_text_recording">Listening</string>
+    <string name="notif_text_thinking">Transcribing</string>
+    <string name="notif_text_hidden">The bubble is hidden</string>
+    <string name="notif_text_no_host">Turn on the accessibility service or allow display over other apps to show the bubble</string>
+    <string name="notif_text_enable_mic">Tap Enable microphone before you dictate</string>
+    <string name="notif_action_start">Start</string>
+    <string name="notif_action_stop">Stop</string>
+    <string name="notif_action_cancel">Cancel</string>
+    <string name="notif_action_retry">Retry</string>
+    <string name="notif_action_hide">Hide bubble</string>
+    <string name="notif_action_show">Show bubble</string>
+    <string name="notif_action_settings">Settings</string>
+    <string name="notif_action_enable_mic">Enable microphone</string>
+    <string name="notif_action_quit">Quit</string>
+
+    <!-- Alert notifications -->
+    <string name="notif_alert_open_hint">Tap to open OpenTalk</string>
+    <string name="notif_alert_mic_title">Enable the microphone</string>
+    <string name="notif_alert_mic_text">Open OpenTalk or tap Enable microphone so dictation can record</string>
+
+    <!-- Quick Settings tile -->
+    <string name="tile_subtitle_idle">Ready</string>
+    <string name="tile_subtitle_recording">Recording</string>
+    <string name="tile_subtitle_thinking">Transcribing</string>
+    <string name="tile_subtitle_no_mic">Microphone needed</string>
+</resources>

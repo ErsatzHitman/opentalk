@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- No baseline file (PLAN 14.4). Packages fix lint errors properly; a @SuppressLint needs a one-line
+     justification comment. Only decisions that are product decisions are recorded here. -->
+<lint>
+    <!-- The 16 KB page-size and edge-to-edge checks are real and stay on. -->
+    <!-- Cleartext is allowed at manifest level on purpose: UrlPolicy enforces scheme/private-host rules in code
+         (network-security-config cannot express CIDR ranges, PLAN 10.2). -->
+    <issue id="InsecureBaseConfiguration" severity="ignore" />
+    <!-- Dictionary of English UI strings is intentionally English-only in v1 (PLAN D13). -->
+    <issue id="MissingTranslation" severity="ignore" />
+</lint>

@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug-only spike harness for PLAN section 17 gates S1 (microphone FGS promotion) and S2 (Chrome accessibility
+     tree). Uses only framework APIs; never shipped in release builds. Procedure and results table: android/README.md. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity
+            android:name=".spike.SpikeActivity"
+            android:exported="true"
+            android:label="OpenTalk Spike"
+            android:theme="@style/Theme.OpenTalk">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- S1e: 1x1 / alpha 0 / NOT_FOCUSABLE | NOT_TOUCHABLE when started with focusable=false; a normal translucent
+             full-size window otherwise (the comparison). -->
+        <activity
+            android:name=".spike.SpikeBootstrapActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.OpenTalk.Bootstrap" />
+
+        <service
+            android:name=".spike.SpikeService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse|microphone">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Debug spike harness for the dictation bubble foreground service" />
+        </service>
+
+        <service
+            android:name=".spike.SpikeTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_tile"
+            android:label="Spike"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>

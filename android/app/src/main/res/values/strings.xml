@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- FROZEN by Package 0: nobody else edits this file (PLAN D13). Per-package strings live in
+     strings_ui.xml (ui_), strings_bubble.xml (bubble_ / notif_ / tile_) and strings_access.xml (access_). -->
+<resources>
+    <string name="app_name">OpenTalk</string>
+    <string name="a11y_service_description">OpenTalk uses this service only to find the text field you are typing in and to insert the text you dictate. It does not read any other content on your screen.</string>
+    <string name="tile_label">Dictate</string>
+    <string name="notif_channel_bubble_name">Dictation bubble</string>
+    <string name="notif_channel_bubble_description">Shows while the dictation bubble is available, with quick actions.</string>
+    <string name="notif_channel_alert_name">Dictation alerts</string>
+    <string name="notif_channel_alert_description">Short notices that need your attention, for example when the microphone must be re-enabled.</string>
+</resources>
