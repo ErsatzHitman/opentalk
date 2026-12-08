@@ -61,6 +61,21 @@
             </intent-filter>
         </activity>
 
+        <!-- Speech input for other apps (RecognizerIntent), as FUTO Voice Input and Transcribro offer: a keyboard's or a
+             search box's microphone button opens it and gets the text back. Needs no special access. -->
+        <activity
+            android:name=".ui.RecognizeSpeechActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/rs_label"
+            android:taskAffinity=""
+            android:theme="@style/Theme.OpenTalk.Sheet">
+            <intent-filter>
+                <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
         <!-- The panel of the Android bubble (notification bubble): embedded by SystemUI, so it must be resizeable and
              embeddable, and each bubble gets its own document. -->
         <activity

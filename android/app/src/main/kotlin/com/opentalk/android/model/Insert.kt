@@ -16,6 +16,9 @@ sealed interface InsertResult {
 
             /** Typed by the OpenTalk voice keyboard (InputConnection.commitText). */
             COMMIT,
+
+            /** Handed back to the app that asked for speech input (`RecognizerIntent.ACTION_RECOGNIZE_SPEECH`). */
+            RESULT,
         }
     }
 

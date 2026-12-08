@@ -47,7 +47,7 @@
     <string name="onb_kb_switch">Switch keyboard</string>
     <string name="onb_a11y_title">Automatic typing</string>
     <string name="onb_a11y_body">Lets the bubble type into the field you are in, without switching keyboards. Uses Android\'s accessibility service.</string>
-    <string name="onb_typing_none_note">Without either, OpenTalk copies each dictation so you can paste it yourself.</string>
+    <string name="onb_typing_none_note">Without either, OpenTalk copies each dictation so you can paste it yourself. Apps and keyboards with their own microphone button can also pick OpenTalk as their voice input.</string>
 
     <string name="onb_disclosure_title">Turn on automatic typing?</string>
     <string name="onb_disclosure_body">OpenTalk uses Android\'s accessibility service for one job: putting your dictated text into the text field you are using.\n\nWhat it accesses: only the focused text field and the name of the app you are in.\n\nWhat it does not do: it never reads other screen content, never stores or sends what you type, and skips password fields.\n\nYou can turn it off any time in Android\'s accessibility settings.</string>

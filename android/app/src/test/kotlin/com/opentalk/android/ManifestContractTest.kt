@@ -112,6 +112,14 @@ class ManifestContractTest {
     }
 
     @Test
+    fun speechInputForOtherAppsAnswersRecognizeSpeech() {
+        assertTrue(pm.getActivityInfo(cn("ui.RecognizeSpeechActivity"), 0).exported)
+        val filter = elements(sourceComponent("activity", ".ui.RecognizeSpeechActivity"), "intent-filter").single()
+        assertEquals("android.speech.action.RECOGNIZE_SPEECH", androidAttr(elements(filter, "action").single(), "name"))
+        assertEquals("android.intent.category.DEFAULT", androidAttr(elements(filter, "category").single(), "name"))
+    }
+
+    @Test
     fun tileServiceIsExportedBoundAndActiveAndToggleable() {
         val info = pm.getServiceInfo(cn("service.DictationTileService"), PackageManager.GET_META_DATA)
         assertTrue(info.exported)

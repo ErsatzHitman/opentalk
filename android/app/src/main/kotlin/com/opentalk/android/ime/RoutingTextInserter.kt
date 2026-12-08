@@ -32,8 +32,14 @@ class RoutingTextInserter(
     private val keyboard: KeyboardTarget,
     private val fallback: TextInserter,
     private val nowMs: () -> Long = System::currentTimeMillis,
+    private val request: () -> SpeechRequest? = { SpeechRequests.active },
 ) : TextInserter {
     override suspend fun insert(text: String, opts: InsertOptions): InsertResult {
+        // Another app asked for speech input (its mic button): the text goes back to it, not into a field or the clipboard.
+        request()?.let { req ->
+            req.deliver(text)
+            return InsertResult.Inserted(req.callerPackage, InsertResult.Inserted.Method.RESULT)
+        }
         val payload = if (opts.smartSpacing) SmartSpacing.apply(text) else text
         if (keyboard.isActive()) {
             if (keyboard.commit(payload)) {

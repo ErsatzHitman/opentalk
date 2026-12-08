@@ -80,6 +80,20 @@ class VoiceKeyboardTest {
     }
 
     @Test
+    fun aSpeechRequestFromAnotherAppGetsTheTextInsteadOfAnyField() = runBlocking {
+        val kb = FakeKeyboard(active = true, current = true)
+        val got = mutableListOf<String>()
+        val req = SpeechRequest("com.example.kbd") { got += it }
+        val fallback = FakeTextInserter(InsertResult.CopiedOnly(CopyReason.NO_TEXT_FIELD))
+        val r = RoutingTextInserter(kb, fallback, request = { req }).insert("Hello there", opts)
+        assertEquals(InsertResult.Inserted("com.example.kbd", InsertResult.Inserted.Method.RESULT), r)
+        assertEquals(listOf("Hello there"), got)
+        // neither typed, copied nor kept for later
+        assertTrue(kb.commits.isEmpty())
+        assertTrue(kb.stashed.isEmpty())
+    }
+
+    @Test
     fun aCopiedDictationIsKeptForTheSelectedKeyboardToTypeOnReturn() = runBlocking {
         val kb = FakeKeyboard(active = false, current = true)
         RoutingTextInserter(kb, FakeTextInserter(InsertResult.CopiedOnly(CopyReason.SERVICE_DISABLED))).insert("Hi", opts)

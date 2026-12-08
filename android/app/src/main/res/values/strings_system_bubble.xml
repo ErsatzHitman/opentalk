@@ -8,4 +8,6 @@
     <string name="sb_result_copied">Copied. Close this bubble, then long-press the text field and tap Paste.</string>
     <string name="sb_result_keyboard">Close this bubble and go back to the text field: the OpenTalk keyboard types it for you.</string>
     <string name="sb_copy">Copy again</string>
+    <string name="rs_label">OpenTalk voice input</string>
+    <string name="rs_hint">Speak, then tap the microphone. OpenTalk sends the text back to the app that asked.</string>
 </resources>

@@ -130,10 +130,12 @@ fun DictatePanel(
     onCancel: () -> Unit,
     onCopy: (String) -> Unit,
     onOpenApp: () -> Unit,
+    hint: Int = R.string.sb_hint,
+    modifier: Modifier = Modifier.fillMaxSize(),
 ) {
     val colors = MaterialTheme.colorScheme
-    Surface(Modifier.fillMaxSize(), color = colors.surface) {
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+    Surface(modifier, color = colors.surface) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.app_name), style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
                 IconButton(onClick = onOpenApp) { Icon(Icons.Filled.Settings, contentDescription = stringResource(R.string.ime_open_app)) }
@@ -179,7 +181,7 @@ fun DictatePanel(
                 }
             } else {
                 Text(
-                    stringResource(R.string.sb_hint),
+                    stringResource(hint),
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.onSurfaceVariant,
                     textAlign = TextAlign.Center,
