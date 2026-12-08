@@ -4,7 +4,12 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.opentalk.android.api.OnDeviceMode
 import com.opentalk.android.model.UiPhase
+import com.opentalk.android.model.HistoryEntry
 import com.opentalk.android.ui.UiDeps
+import com.opentalk.android.ui.UiMessage
+import com.opentalk.android.ui.history.copyToClipboard
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 import com.opentalk.android.ui.history.HistoryLogic
 import com.opentalk.android.ui.history.HistoryRow
 import com.opentalk.android.ui.history.loadRegistries
@@ -110,6 +115,14 @@ class HomeViewModel(private val deps: UiDeps) : ViewModel() {
     }
 
     fun retryLast() = deps.controller.retryLast()
+
+    private val mutableMessages = MutableSharedFlow<UiMessage>(extraBufferCapacity = 8)
+
+    /** One-shot snackbar messages (copy result). */
+    val messages: SharedFlow<UiMessage> = mutableMessages
+
+    /** Copies a Recent row's text; the screen shows "Copied" or the failure message. */
+    fun copy(entry: HistoryEntry) = deps.copyToClipboard(entry.text) { mutableMessages.tryEmit(it) }
 
     private companion object {
         const val RECENT_COUNT = 2

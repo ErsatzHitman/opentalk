@@ -200,7 +200,13 @@ class DictionaryViewModel(private val deps: UiDeps) : ViewModel() {
                 say(
                     when {
                         outcome.addedWords > 0 && outcome.addedSnippets > 0 ->
-                            UiMessage.Text(R.string.ui_import_both, listOf(outcome.addedWords, outcome.addedSnippets))
+                            UiMessage.Joined(
+                                R.string.ui_import_both,
+                                listOf(
+                                    UiMessage.Quantity(R.plurals.ui_import_words_part, outcome.addedWords),
+                                    UiMessage.Quantity(R.plurals.ui_import_snippets_part, outcome.addedSnippets),
+                                ),
+                            )
                         outcome.addedWords > 0 -> UiMessage.Quantity(R.plurals.ui_import_words, outcome.addedWords)
                         else -> UiMessage.Quantity(R.plurals.ui_import_snippets, outcome.addedSnippets)
                     },

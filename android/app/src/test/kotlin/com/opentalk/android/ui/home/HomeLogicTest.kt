@@ -9,6 +9,8 @@ import com.opentalk.android.ui.onboarding.PermissionState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import org.junit.Test
 
 class HomeLogicTest : ViewModelTest() {
@@ -84,5 +86,21 @@ class HomeLogicTest : ViewModelTest() {
         assertTrue(vm.state.value.retryAvailable)
         vm.retryLast()
         assertEquals(1, h.controller.retried)
+    }
+
+    @Test
+    fun copyingARecentRowWritesTheClipboardAndSaysSo() {
+        val entry = com.opentalk.android.model.HistoryEntry(id = 5, ts = 1_700_000_000_000, text = "ship it", provider = "openai")
+        val h = UiHarness()
+        val vm = HomeViewModel(h.deps())
+        val said = mutableListOf<com.opentalk.android.ui.UiMessage>()
+        val job = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined).launch { vm.messages.toList(said) }
+        vm.copy(entry)
+        assertTrue(h.clipboard.writes.any { it.first == "ship it" })
+        assertEquals(listOf<com.opentalk.android.ui.UiMessage>(com.opentalk.android.ui.UiMessage.Text(com.opentalk.android.R.string.ui_hist_copied)), said)
+        h.clipboard.succeed = false
+        vm.copy(entry)
+        assertEquals(com.opentalk.android.ui.UiMessage.Text(com.opentalk.android.R.string.ui_hist_copy_failed), said.last())
+        job.cancel()
     }
 }

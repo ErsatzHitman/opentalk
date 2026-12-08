@@ -212,7 +212,15 @@
     <string name="ui_import_too_big">The clipboard text is larger than 4 MB.</string>
     <string name="ui_import_none">No words or snippets found in the clipboard.</string>
     <string name="ui_import_nothing_new">Nothing new: those are already here.</string>
-    <string name="ui_import_both">Imported %1$d words and %2$d snippets</string>
+    <string name="ui_import_both">Imported %1$s and %2$s</string>
+    <plurals name="ui_import_words_part">
+        <item quantity="one">%1$d word</item>
+        <item quantity="other">%1$d words</item>
+    </plurals>
+    <plurals name="ui_import_snippets_part">
+        <item quantity="one">%1$d snippet</item>
+        <item quantity="other">%1$d snippets</item>
+    </plurals>
     <plurals name="ui_import_words">
         <item quantity="one">Imported %1$d word</item>
         <item quantity="other">Imported %1$d words</item>

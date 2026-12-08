@@ -11,11 +11,9 @@ import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -33,6 +31,7 @@ import com.opentalk.android.ui.components.SectionHeader
 import com.opentalk.android.ui.components.SettingNavRow
 import com.opentalk.android.ui.components.SettingSwitchRow
 import com.opentalk.android.ui.components.StatusBanner
+import com.opentalk.android.ui.components.rememberMessageHost
 import com.opentalk.android.ui.history.HistoryRow
 import com.opentalk.android.ui.history.HistoryRowItem
 import com.opentalk.android.ui.onboarding.PermissionState
@@ -45,6 +44,7 @@ class HomeActions(
     val onRetry: () -> Unit = {},
     val onNavigate: (String) -> Unit = {},
     val onOpenEntry: (Long) -> Unit = {},
+    val onCopy: (HistoryEntry) -> Unit = {},
 )
 
 /** Home (route `home`). [onNavigate] receives a `Routes` constant. */
@@ -52,7 +52,7 @@ class HomeActions(
 fun HomeScreen(onNavigate: (String) -> Unit, onOpenEntry: (Long) -> Unit) {
     val vm = uiViewModel { HomeViewModel(it) }
     val state by vm.state.collectAsStateWithLifecycle()
-    val host = remember { SnackbarHostState() }
+    val host = rememberMessageHost(vm.messages)
     val scope = rememberCoroutineScope()
     val needsSetup = stringResource(R.string.ui_home_needs_setup)
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.refresh() }
@@ -70,6 +70,7 @@ fun HomeScreen(onNavigate: (String) -> Unit, onOpenEntry: (Long) -> Unit) {
                     onRetry = vm::retryLast,
                     onNavigate = onNavigate,
                     onOpenEntry = onOpenEntry,
+                    onCopy = vm::copy,
                 ),
             )
         }
@@ -126,7 +127,7 @@ fun HomeContent(state: HomeUiState, actions: HomeActions, modifier: Modifier = M
         if (state.recent.isNotEmpty()) {
             SectionHeader(stringResource(R.string.ui_home_recent))
             state.recent.forEach { row ->
-                HistoryRowItem(row, onOpen = { actions.onOpenEntry(row.entry.id) }, onCopy = {})
+                HistoryRowItem(row, onOpen = { actions.onOpenEntry(row.entry.id) }, onCopy = { actions.onCopy(row.entry) })
                 HorizontalDivider()
             }
         }

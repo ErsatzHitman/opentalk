@@ -77,4 +77,16 @@ class TimeFormatTest {
         assertEquals(3600L, offsetOf(ms(2026, 1, 15, 12, 0)))
         assertEquals(7200L, offsetOf(ms(2026, 7, 15, 12, 0)))
     }
+
+    @Test
+    fun digitsStayAsciiUnderAnArabicLocale() {
+        val saved = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale.forLanguageTag("ar-EG"))
+            assertEquals("14:05", TimeFormat.clock(ms(2026, 10, 9, 14, 5), 0))
+            assertEquals("Oct 9, 2026, 07:08", TimeFormat.full(ms(2026, 10, 9, 7, 8), 0))
+        } finally {
+            java.util.Locale.setDefault(saved)
+        }
+    }
 }

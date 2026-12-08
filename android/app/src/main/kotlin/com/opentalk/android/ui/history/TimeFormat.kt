@@ -2,6 +2,7 @@ package com.opentalk.android.ui.history
 
 import java.time.Instant
 import java.time.ZoneId
+import java.util.Locale
 
 /**
  * "Yesterday 14:05" style timestamps: a port of desktop `core/timefmt.rs`. The calendar maths is pure; the UTC
@@ -43,13 +44,16 @@ object TimeFormat {
     /** "14:05" (24 h). */
     fun clock(tsMs: Long, offsetSecs: Long): String {
         val c = civil(tsMs, offsetSecs)
-        return "%02d:%02d".format(c.hour, c.minute)
+        return hhmm(c)
     }
+
+    /** ASCII digits regardless of the device locale (the desktop original is ASCII). */
+    private fun hhmm(c: Civil): String = String.format(Locale.ROOT, "%02d:%02d", c.hour, c.minute)
 
     /** "Oct 9, 2026, 14:05". */
     fun full(tsMs: Long, offsetSecs: Long): String {
         val c = civil(tsMs, offsetSecs)
-        return "${MONTHS[c.month - 1]} ${c.day}, ${c.year}, ${"%02d:%02d".format(c.hour, c.minute)}"
+        return "${MONTHS[c.month - 1]} ${c.day}, ${c.year}, ${hhmm(c)}"
     }
 
     /**

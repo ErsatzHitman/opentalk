@@ -31,6 +31,7 @@ import com.opentalk.android.ui.history.TimeFormat
 import com.opentalk.android.ui.onboarding.AndroidPermissionChecker
 import com.opentalk.android.ui.onboarding.PermissionChecker
 import com.opentalk.android.util.Intents
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -103,6 +104,8 @@ class UiDeps(
     val versionName: String,
     val clock: Clock = SystemClock,
     val offsetOf: (Long) -> Long = TimeFormat.systemOffsetOf(),
+    /** Where state is derived off the main thread (secret decrypts, preflight). Tests pass an unconfined one. */
+    val computeDispatcher: CoroutineDispatcher = Dispatchers.Default,
 )
 
 fun AppGraph.toUiDeps(): UiDeps {

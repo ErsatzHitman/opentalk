@@ -100,6 +100,7 @@ class UiHarness(
         versionName = "0.0-test",
         clock = clock,
         offsetOf = { 0L },
+        computeDispatcher = Dispatchers.Unconfined,
     )
 
     /** The config as it would be after an app restart: serialised and parsed again. */

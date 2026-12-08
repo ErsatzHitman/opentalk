@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -111,7 +112,7 @@ class CleanupViewModel(private val deps: UiDeps) : ViewModel() {
 
     val state: StateFlow<CleanupUiState> = combine(deps.config.config, triggerDraft, secretTick, sample) { cfg, draft, _, s ->
         build(cfg, draft, s)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, build(deps.config.snapshot(), null, SampleState.Idle))
+    }.flowOn(deps.computeDispatcher).stateIn(viewModelScope, SharingStarted.Eagerly, build(deps.config.snapshot(), null, SampleState.Idle))
 
     private fun checkTrigger(phrase: String, cfg: OtConfig): String? = try {
         deps.core.checkTriggerPhrase(phrase, cfg.fillerMode, Languages.hintFor(cfg.language))

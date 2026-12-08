@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -74,6 +75,7 @@ class SttViewModel(private val deps: UiDeps) : ViewModel() {
     private var testJob: Job? = null
 
     val state: StateFlow<SttUiState> = combine(deps.config.config, secretTick, test) { cfg, _, t -> build(cfg, t) }
+        .flowOn(deps.computeDispatcher)
         .stateIn(viewModelScope, SharingStarted.Eagerly, build(deps.config.snapshot(), TestState.Idle))
 
     private fun build(cfg: OtConfig, t: TestState): SttUiState {
