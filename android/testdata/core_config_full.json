@@ -1,0 +1,74 @@
+{
+  "version": 2,
+  "theme": "dark",
+  "audio_cues": false,
+  "pause_media": false,
+  "auto_paste": false,
+  "keep_in_clipboard": true,
+  "smart_spacing": false,
+  "show_app_bubble": false,
+  "language": "de",
+  "activation_mode": "hold",
+  "stt": {
+    "engine": "local",
+    "local_model": "base.en",
+    "provider": "groq",
+    "models": {
+      "openai": "gpt-4o-transcribe",
+      "groq": "whisper-large-v3"
+    },
+    "prefer_streaming": true,
+    "custom_base_url": "https://stt.example.com/v1",
+    "custom_model": "my-whisper",
+    "corti_environment": "eu",
+    "corti_tenant": "acme",
+    "timeout_ms": 45000
+  },
+  "filler_mode": "aggressive",
+  "fuzzy_dictionary": false,
+  "spoken_line_breaks": true,
+  "ai_cleanup": {
+    "enabled": true,
+    "provider": "anthropic",
+    "models": {
+      "anthropic": "claude-haiku-4-5",
+      "openai": "gpt-4o-mini"
+    },
+    "rewrite_models": {
+      "anthropic": "claude-sonnet-4-5"
+    },
+    "rewrite_azure_deployment": "rw-deploy",
+    "custom_base_url": "http://localhost:11434/v1",
+    "custom_prompt": "Fix grammar only.",
+    "timeout_ms": 6000,
+    "rewrite_enabled": false,
+    "rewrite_timeout_ms": 20000,
+    "azure_endpoint": "https://res.openai.azure.com",
+    "azure_deployment": "gpt-deploy",
+    "azure_api_version": "2025-04-01-preview",
+    "azure_model": "gpt-5-mini",
+    "bedrock_region": "eu-west-1",
+    "vertex_project": "proj-1",
+    "vertex_location": "europe-west4"
+  },
+  "rewrite_trigger": "make it shorter",
+  "dictionary": [
+    "OpenTalk",
+    "Kubernetes",
+    "Zo\u00eb"
+  ],
+  "snippets": [
+    {
+      "trigger": "my email",
+      "replacement": "me@example.com"
+    },
+    {
+      "trigger": "sig",
+      "replacement": "Best,\nAlex"
+    }
+  ],
+  "history_enabled": false,
+  "history_retention_days": 30,
+  "keep_failed_audio": false,
+  "save_discarded": true
+}

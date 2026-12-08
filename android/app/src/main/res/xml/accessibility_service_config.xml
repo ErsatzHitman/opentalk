@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- PLAN 8.1. Deliberately NOT requested: typeViewTextSelectionChanged, flagIncludeNotImportantViews,
+     flagReportViewIds, isAccessibilityTool, gestures, key events, touch exploration. Package 7 may only tune this file. -->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeViewFocused|typeWindowsChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagRetrieveInteractiveWindows"
+    android:canRetrieveWindowContent="true"
+    android:notificationTimeout="100"
+    android:description="@string/a11y_service_description"
+    android:settingsActivity="com.opentalk.android.ui.MainActivity" />

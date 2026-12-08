@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ot_brand">#FF3D5AFE</color>
+    <color name="ot_brand_dark">#FF1F2A6B</color>
+    <color name="ot_ink">#FF0E1116</color>
+    <color name="ot_paper">#FFFFFFFF</color>
+    <color name="ot_launcher_background">#FF101828</color>
+</resources>

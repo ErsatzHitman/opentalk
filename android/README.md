@@ -1,0 +1,139 @@
+# OpenTalk for Android
+
+Kotlin / Jetpack Compose app with the shared text logic in a Rust JNI library. The design, contracts and package
+plan are in [`PLAN.md`](PLAN.md). This file records how to build and test, the tool arrangement that actually works,
+and the device-only checks (spikes S1 and S2, audio injection) that cannot run in CI.
+
+## Layout
+
+| Path | Contents |
+| --- | --- |
+| `app/` | The Android application module (`com.opentalk.android`). |
+| `rust/` | Crate `opentalk_android` (cdylib + rlib). Reuses the desktop `src/core` files through `#[path]` includes and exposes 25 JNI functions (`jni_glue.rs`). |
+| `testdata/core_config_full.json` | Golden core config. Checked byte-for-byte on the Kotlin side (`CoreConfigContractTest`) and strictly parsed on the Rust side (`rust/tests/config_contract.rs`). Change both sides together. |
+| `scripts/` | `test-rust.sh`, `build-rust.sh`, `build-rust.ps1` (developer conveniences; Gradle never calls them). |
+
+## Toolchain arrangement (what actually works here)
+
+* **Gradle 9.7.1**, **AGP 9.5.3 with built-in Kotlin**: the `org.jetbrains.kotlin.android` plugin is NOT applied.
+  The app applies `com.android.application`, `org.jetbrains.kotlin.plugin.compose`,
+  `org.jetbrains.kotlin.plugin.serialization`; Kotlin **2.5.0** comes with AGP. JDK 17. If a future AGP breaks the
+  built-in path, the escape hatches are `android.builtInKotlin=false` and `android.newDsl=false` in
+  `gradle.properties` plus applying `org.jetbrains.kotlin.android` again.
+* `compileSdk = 36`, `targetSdk = 36`, `minSdk = 29`. Because `compileSdk` stays at 36 the library set is pinned to
+  releases that build against 36 (Compose BOM 2026.06.01, core-ktx 1.18.0, activity-compose 1.13.0, lifecycle
+  2.10.0, navigation-compose 2.9.8, OkHttp 5.3.2). `checkDebugAarMetadata` passes at 36.
+* **Resolved test versions**: Robolectric **4.16.1**, androidx.test:core **1.7.0**, androidx.test.ext:junit **1.3.0**.
+  Robolectric runs the whole suite at **sdk=34** (`src/test/resources/robolectric.properties`): API 36 needs JDK 21
+  and only JDK 17 is installed.
+* **Native graphics outcome**: `GraphicsMode.NATIVE` works on this host. `RobolectricSmokeTest` draws an
+  anti-aliased circle into a `Bitmap` and reads the pixels back, so the golden-image fallback of PLAN section 15 is
+  not needed. `NativeGraphics.available` stays in the test sources so golden tests can still `assumeTrue` it on
+  another machine.
+* **Rust**: `cargo ndk` (NDK r28, therefore 16 KB page alignment, `Align 0x4000`) is called directly by the
+  `BuildRustJni` task (`ExecOperations`); it is wired in with `onVariants` + `addGeneratedSourceDirectory`.
+  `-PskipRust=true` skips it; `-PrustAbis=arm64-v8a,x86_64,armeabi-v7a` selects ABIs (default `arm64-v8a,x86_64`).
+  A build with `-PskipRust=true` produces an APK that fails at `System.loadLibrary` on a device;
+  `OpenTalkApp` tolerates the resulting `LinkageError` and marks the core unavailable.
+
+## Build and test
+
+Run from this directory. Memory is capped in `gradle.properties` (`-Xmx2g`, Kotlin daemon `-Xmx1g`).
+
+```
+./gradlew --no-daemon --max-workers=4 -Pkotlin.compiler.execution.strategy=in-process assembleDebug assembleRelease testDebugUnitTest lint checkNoRawLog
+```
+
+* Add `-PskipRust=true` for a Kotlin-only loop (unit tests never load the `.so`; they use `FakeNativeApi`).
+* `checkNoRawLog` fails the build if any file other than `util/LogcatSink.kt` uses `android.util.Log`; use `OtLog`.
+* Rust: `scripts/test-rust.sh` (= `cargo test --lib --tests -- --test-threads=1` in `rust/`), and
+  `scripts/build-rust.sh [outDir] [abi ...]` for a manual `cargo ndk` build.
+* Release R8 keeps the 25 `OpenTalkCore` native methods un-renamed (`proguard-rules.pro`);
+  `apkanalyzer dex packages` / `dex code` on the release APK shows them.
+* Never log dictated text or API keys. Log lengths and flags only.
+
+## Debug spike harness (S1 and S2)
+
+The debug source set (`app/src/debug`) adds a launcher entry "OpenTalk Spike" (`SpikeActivity`), a foreground service
+(`SpikeService`), a Quick Settings tile ("Spike") and a bootstrap activity, using only framework APIs. Nothing of it
+is in the release APK. Results go to an in-app log and to logcat tag `Spike` (`adb logcat -s Spike`); only lengths
+and flags are logged, never text.
+
+Setup on each device: install the debug APK, open "OpenTalk Spike", grant **Microphone**, **Notifications**,
+**Display over other apps**, and enable the OpenTalk accessibility service in Settings > Accessibility. Add the
+"Spike" tile to Quick Settings. For every run below, force-stop the app first, and repeat the key runs after a reboot
+without opening the app (open nothing but the target of the test).
+
+### S1: microphone foreground-service promotion (GO / NO-GO)
+
+Devices or builds: Android 14, 15 and 16. For each row note: did `startForeground(specialUse|microphone)` throw
+(exception class), and the probe line `samples / peak / nonZero / allZero / isClientSilenced` from the 2 s
+`AudioRecord` that follows (a promotion that does not throw can still be silenced, so the probe is the real test).
+
+| Step | Harness action |
+| --- | --- |
+| a1 | "Start specialUse FGS", "Show APPLICATION overlay", tap **PROMOTE (app-overlay)** on the overlay, over another app |
+| a2 | "Show ACCESSIBILITY overlay", tap **PROMOTE (a11y-overlay)** |
+| b1 | Notification action "Promote mic" |
+| b2 | Quick Settings tile click |
+| b3 | "Promote from this activity" |
+| c1 | Repeat a1/b1 after lock + unlock the screen |
+| c2 | Repeat after swiping the app from Recents (service restarted by the system) |
+| d | After promoting once, send the app to the background, then tap the overlay and run **PROBE 2 s** |
+| e | Open a text field in another app (Chrome), tap **BOOT non-focusable** then **BOOT normal** (5 s delay): compare `inputFocus=` and `imeWindow=` before, +150 ms and +1500 ms |
+
+Decision rule (PLAN 17.1): GO if a or b works after a reboot on all three releases, or if the lead accepts the
+degraded mode "Open OpenTalk to enable the microphone". If a1 and a2 differ, the overlay host preference follows the
+result. If e fails, `USE_BOOTSTRAP_ACTIVITY = false`.
+
+Results (to be filled in on devices; nothing has been run yet, no device was available):
+
+| Step | Android 14 | Android 15 | Android 16 | Notes |
+| --- | --- | --- | --- | --- |
+| a1 app-overlay |  |  |  |  |
+| a2 a11y-overlay |  |  |  |  |
+| b1 notification |  |  |  |  |
+| b2 tile |  |  |  |  |
+| b3 activity |  |  |  |  |
+| c1 after lock/unlock |  |  |  |  |
+| c2 after swipe from Recents |  |  |  |  |
+| d background |  |  |  |  |
+| e non-focusable bootstrap keeps focus + IME |  |  |  |  |
+| after reboot (a or b) |  |  |  |  |
+| **Decision** |  |  |  |  |
+
+### S2: Chrome exposes its web tree (GO / NO-GO for web fields)
+
+With the accessibility service enabled, in Chrome focus in turn (1) an `<input>`, (2) a `<textarea>`, (3) a
+`contenteditable`, (4) a Google-Docs-style editor, then tap "Dump focused node + SET_TEXT after 5 s" in the harness
+and switch to the page within 5 s. The log line `dump[...]` shows package, class, `editable`, `password`, text
+length, supported actions, whether `ACTION_SET_TEXT` returned true, and after how many ms the node text changed
+(poll every 25 ms up to 1500 ms). Expected: an editable node and a changed text. If Chrome shows no editable node,
+flip `accessibility_service_config.xml` to `feedbackSpoken|feedbackGeneric` and re-run; if still not, web inputs are
+copy-only. Repeat informationally in Edge, Firefox and Samsung Internet.
+
+| Target | Editable node found | SET_TEXT result | Changed after (ms) | Notes |
+| --- | --- | --- | --- | --- |
+| Chrome input |  |  |  |  |
+| Chrome textarea |  |  |  |  |
+| Chrome contenteditable |  |  |  |  |
+| Chrome Docs-style editor |  |  |  |  |
+| Edge / Firefox / Samsung Internet |  |  |  |  |
+| **Decision** |  |  |  |  |
+
+S3 (overlay touch and back-gesture behaviour) is in PLAN section 17.1 and uses the real bubble from Package 6.
+
+## Injecting audio instead of speaking (debug builds)
+
+A debug build can read a WAV file instead of the microphone, so capture, VAD, STT, cleanup and insertion can be
+exercised without speaking. The audio source is used only when the app is debuggable AND `files/inject.wav` exists
+(PCM16 mono, any rate; it is resampled to 16 kHz and played in real time). The standard file is
+`tests/fixtures/tts_clean.wav` from the repository root (also bundled as `assets/sample_tts.wav`):
+
+```
+adb push tests/fixtures/tts_clean.wav /data/local/tmp/inject.wav
+adb shell run-as com.opentalk.android cp /data/local/tmp/inject.wav files/inject.wav
+```
+
+Remove it with `adb shell run-as com.opentalk.android rm files/inject.wav`. The microphone and foreground-service
+checks still apply; only the OS silencing is bypassed.
