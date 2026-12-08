@@ -1,5 +1,8 @@
 package com.opentalk.android.engine
 
+import com.opentalk.android.api.HistoryStore
+import com.opentalk.android.data.ClearTracking
+import com.opentalk.android.model.HistoryEntry
 import com.opentalk.android.model.OtConfig
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -77,6 +80,26 @@ class PrivacyGate(
             }
             if (allowed) write()
             allowed
+        }
+
+        /**
+         * Writes [entry] to [store] while history is still allowed for this ticket; true when it was written. When the
+         * store is [ClearTracking] the clear-epoch check runs under the store's own lock, so a `clear()` that races
+         * this write cannot leave the older job's row behind.
+         */
+        suspend fun append(store: HistoryStore, entry: HistoryEntry): Boolean = writeLock.withLock {
+            refresh(current())
+            val allowed = synchronized(state) {
+                history && this@PrivacyGate.history && historyEpoch == this@PrivacyGate.historyEpoch
+            }
+            if (!allowed) return@withLock false
+            if (store is ClearTracking) {
+                store.appendIfNotCleared(entry, clearEpochAtIssue)
+            } else {
+                if (clearEpochAtIssue != clearEpoch()) return@withLock false
+                store.append(entry)
+                true
+            }
         }
 
         /** Whether this job may still keep audio for a retry. */

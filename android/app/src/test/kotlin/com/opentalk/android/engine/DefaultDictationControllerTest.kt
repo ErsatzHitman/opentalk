@@ -685,6 +685,41 @@ class DefaultDictationControllerTest {
     }
 
     @Test
+    fun `stop during preparing then the microphone check failing returns to idle with the toast`() = runRig { rig ->
+        rig.ensureGate = CompletableDeferred()
+        rig.micFake.result = MicEnsureResult.NO_PERMISSION
+        rig.dispatch(Input.BubbleTap)
+        runCurrent()
+        rig.dispatch(Input.BubbleTap) // stop before the microphone is live
+        assertEquals(UiPhase.THINKING, rig.state.phase)
+        rig.ensureGate!!.complete(Unit)
+        runCurrent()
+        assertEquals("not stuck thinking", UiPhase.IDLE, rig.state.phase)
+        assertEquals("Allow microphone access", rig.toast?.title)
+        rig.micFake.result = MicEnsureResult.READY
+        tap(rig)
+        assertEquals("a new dictation can start", UiPhase.RECORDING, rig.state.phase)
+    }
+
+    @Test
+    fun `stop during preparing then capture start failing returns to idle`() = runRig { rig ->
+        rig.startGate = CompletableDeferred()
+        rig.startError = CaptureException(CaptureFailure.NO_PERMISSION, "no permission")
+        rig.dispatch(Input.BubbleTap)
+        runCurrent()
+        rig.dispatch(Input.BubbleTap)
+        assertEquals(UiPhase.THINKING, rig.state.phase)
+        rig.startGate!!.complete(Unit)
+        runCurrent()
+        assertEquals(UiPhase.IDLE, rig.state.phase)
+        assertEquals("Allow microphone access", rig.toast?.title)
+        rig.startError = null
+        rig.startGate = null
+        tap(rig)
+        assertEquals(UiPhase.RECORDING, rig.state.phase)
+    }
+
+    @Test
     fun `shutdown cancels a recording and releases the microphone and focus`() = runRig { rig ->
         tap(rig)
         rig.order.clear()

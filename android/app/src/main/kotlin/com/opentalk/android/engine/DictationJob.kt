@@ -244,7 +244,7 @@ internal class DictationJob(
     private suspend fun record(entry: HistoryEntry): Long? {
         val stamped = entry.copy(id = d.history.nextId(), ts = d.clock.nowMs())
         return try {
-            if (ticket.append { d.history.append(stamped) }) stamped.id else null
+            if (ticket.append(d.history, stamped)) stamped.id else null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

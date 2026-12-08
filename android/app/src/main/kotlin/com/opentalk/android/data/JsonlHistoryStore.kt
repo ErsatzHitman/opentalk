@@ -21,6 +21,12 @@ import java.util.concurrent.atomic.AtomicLong
 interface ClearTracking {
     /** Bumped by every `clear()`. */
     val clearEpoch: Long
+
+    /**
+     * Appends [entry] only while [clearEpoch] still equals [epoch]; the check and the write happen under the store's
+     * own lock, so a `clear()` can never fall between them. Returns whether the entry was written.
+     */
+    suspend fun appendIfNotCleared(entry: HistoryEntry, epoch: Long): Boolean
 }
 
 /**
@@ -51,9 +57,17 @@ class JsonlHistoryStore(
     override fun nextId(): Long = lastId.updateAndGet { maxOf(now(), it + 1) }
 
     override suspend fun append(entry: HistoryEntry) {
+        appendChecked(entry, null)
+    }
+
+    override suspend fun appendIfNotCleared(entry: HistoryEntry, epoch: Long): Boolean = appendChecked(entry, epoch)
+
+    private suspend fun appendChecked(entry: HistoryEntry, epoch: Long?): Boolean {
         val stored = prepare(entry)
         val line = (CODEC.encodeToString(HistoryEntry.serializer(), stored) + "\n").toByteArray(Charsets.UTF_8)
-        io {
+        val written = io {
+            // clear() bumps the epoch under this same lock, so this check cannot be overtaken by a clear.
+            if (epoch != null && clears.get() != epoch) return@io false
             file.parentFile?.mkdirs()
             RandomAccessFile(file, "rw").use { f ->
                 var payload = line
@@ -68,8 +82,10 @@ class JsonlHistoryStore(
                 f.write(payload)
                 f.fd.sync()
             }
+            true
         }
-        changed.tryEmit(Unit)
+        if (written) changed.tryEmit(Unit)
+        return written
     }
 
     /** Gives id 0 a fresh id and keeps later [nextId] calls ahead of explicitly chosen ids. */
@@ -129,7 +145,6 @@ class JsonlHistoryStore(
     }
 
     private fun findLocked(id: Long): HistoryEntry? {
-        val needle = "\"id\":$id".toByteArray(Charsets.UTF_8)
         // The entry a user opens is usually a recent one: look at the end of the file first and widen the window.
         var window = TAIL_BYTES * 4
         while (true) {
@@ -137,7 +152,7 @@ class JsonlHistoryStore(
             val whole = start == 0L
             val body = wholeLines(start, buf)
             val found = lines(body).asReversed()
-                .filter { whole || contains(body, it, needle) }
+                .filter { whole || hasId(body, it, id) }
                 .mapNotNull { parse(body, it) }
                 .firstOrNull { it.id == id }
             if (found != null || whole) return found
@@ -236,18 +251,37 @@ class JsonlHistoryStore(
         return true
     }
 
-    private fun contains(bytes: ByteArray, range: IntRange, needle: ByteArray): Boolean {
-        if (needle.isEmpty()) return true
+    /**
+     * Cheap pre-filter: does [range] hold an `"id"` key followed (after optional whitespace around the colon) by the
+     * number [id]? Tolerates hand-edited spacing; a false positive is harmless because the line is parsed afterwards.
+     */
+    private fun hasId(bytes: ByteArray, range: IntRange, id: Long): Boolean {
+        val digits = id.toString().toByteArray(Charsets.US_ASCII)
+        val end = range.last + 1
         var i = range.first
-        val last = range.last + 1 - needle.size
-        while (i <= last) {
-            var j = 0
-            while (j < needle.size && bytes[i + j] == needle[j]) j++
-            if (j == needle.size) return true
+        while (i + KEY_ID.size <= end) {
+            if (matchesAt(bytes, i, KEY_ID)) {
+                var k = i + KEY_ID.size
+                while (k < end && isSpace(bytes[k])) k++
+                if (k < end && bytes[k] == ':'.code.toByte()) {
+                    k++
+                    while (k < end && isSpace(bytes[k])) k++
+                    if (k + digits.size <= end && matchesAt(bytes, k, digits) &&
+                        (k + digits.size == end || bytes[k + digits.size] !in '0'.code.toByte()..'9'.code.toByte())
+                    ) return true
+                }
+            }
             i++
         }
         return false
     }
+
+    private fun matchesAt(bytes: ByteArray, at: Int, pattern: ByteArray): Boolean {
+        for (j in pattern.indices) if (bytes[at + j] != pattern[j]) return false
+        return true
+    }
+
+    private fun isSpace(b: Byte): Boolean = b == ' '.code.toByte() || b == '\t'.code.toByte() || b == '\r'.code.toByte()
 
     private fun parse(bytes: ByteArray, range: IntRange): HistoryEntry? {
         var from = range.first
@@ -268,6 +302,7 @@ class JsonlHistoryStore(
         const val TAG = "HistoryStore"
         const val TAIL_BYTES = 64L * 1024
         const val DAY_MS = 86_400_000L
+        val KEY_ID = "\"id\"".toByteArray(Charsets.US_ASCII)
         val CODEC: Json = Json {
             encodeDefaults = true
             ignoreUnknownKeys = true

@@ -320,7 +320,9 @@ class DefaultDictationController(
 
     private fun failStart(s: Session, toast: Toast) = tx { fx ->
         if (!isCurrentLocked(s)) return@tx
-        machine.step(Input.StartFailed)
+        // A stop tapped while the recorder was still coming up has already moved the machine to THINKING, where
+        // StartFailed is ignored: finish that phase instead so the controller does not stay stuck there.
+        machine.step(if (machine.phase == Phase.THINKING) Input.JobDone else Input.StartFailed)
         session = null
         levelBits.set(0)
         releaseFocusLocked(s, fx)

@@ -108,4 +108,21 @@ class PrivacyGateTest {
         assertTrue(revoked)
         assertFalse(gate.ticket().append { error("history disabled") })
     }
+
+    @Test
+    fun `a clear that lands between the ticket check and the store write cannot leave the row behind`() = runTest {
+        val dir = java.nio.file.Files.createTempDirectory("gate").toFile()
+        try {
+            val store = com.opentalk.android.data.JsonlHistoryStore(dir)
+            val g = PrivacyGate({ cfg }) { store.clearEpoch }
+            val old = g.ticket()
+            store.clear()
+            assertFalse(old.append(store, com.opentalk.android.model.HistoryEntry(id = 5, ts = 5, text = "stale")))
+            assertTrue(store.load().isEmpty())
+            assertTrue(g.ticket().append(store, com.opentalk.android.model.HistoryEntry(id = 6, ts = 6, text = "fresh")))
+            assertTrue(store.load().single().text == "fresh")
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

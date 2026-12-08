@@ -226,6 +226,29 @@ class JsonlHistoryStoreTest {
     }
 
     @Test
+    fun `find locates differently spaced ids beyond the tail window`() = runBlocking {
+        val padding = "x".repeat(200)
+        val sb = StringBuilder("{ \"id\" : 7 , \"ts\": 1, \"text\": \"old spaced\" }\n")
+        for (i in 0 until 3000) sb.append("{\"id\":${1000 + i},\"ts\":${2 + i},\"text\":\"filler $padding\"}\n")
+        file.writeText(sb.toString())
+        assertTrue(file.length() > 4 * 64 * 1024 * 2)
+        assertEquals("old spaced", store().find(7)?.text)
+        assertNull("id 70 is not id 7", store().find(70))
+    }
+
+    @Test
+    fun `appendIfNotCleared refuses once a clear happened after the epoch was read`() = runBlocking {
+        val s = store()
+        val epoch = s.clearEpoch
+        assertTrue(s.appendIfNotCleared(entry(1, now, "kept"), epoch))
+        s.clear()
+        assertFalse(s.appendIfNotCleared(entry(2, now, "stale"), epoch))
+        assertTrue(s.load().isEmpty())
+        assertTrue(s.appendIfNotCleared(entry(3, now, "fresh"), s.clearEpoch))
+        assertEquals(listOf("fresh"), s.load().map { it.text })
+    }
+
+    @Test
     fun `ids are unique and increasing`() = runBlocking {
         val s = store()
         val ids = List(50) { s.nextId() }
