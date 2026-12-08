@@ -62,6 +62,12 @@ interface SystemBubbleControl {
 
     fun turnOff()
 
+    /**
+     * Shows the bubble again if it is on and allowed but Android is not showing it as a bubble: a bubble posted before
+     * the user allowed bubbles stays a plain notification until it is posted again. Called whenever a screen resumes.
+     */
+    fun sync() {}
+
     /** Where the user allows notifications or bubbles for OpenTalk. */
     fun settingsIntent(): android.content.Intent
 }

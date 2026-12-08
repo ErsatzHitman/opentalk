@@ -13,6 +13,11 @@ OpenTalk is not on an app store, so how it is installed decides how many Android
 | **From a computer with adb** (recommended): `adb install -r app-release.apk` | Nothing extra. Apps installed by adb are not "restricted", so the bubble's *Display over other apps* and *Automatic typing* switches work straight away. |
 | **Opening the APK file on the phone** | "Install unknown apps" for the browser or Files app, once. On Android 13+ (accessibility) and 15+ (display over other apps) those switches are greyed out until you allow them in App info → ⋮ → *Allow restricted settings*. The setup screen detects this and walks you through it. |
 
+The **Android bubble** needs no restricted setting either way. It is Android's own floating conversation bubble (Android
+11+), so it needs only notifications and OpenTalk's *Bubbles* setting set to "All conversations can bubble", and the
+setup screen opens that page for you. Tap it in any app to open a small dictation panel. The text is copied, or typed
+by the OpenTalk keyboard when you return to the field.
+
 The **OpenTalk voice keyboard** needs no restricted setting in either case: turn it on in the setup's "Type into any app"
 page (or Settings → System → Keyboards) and switch to it from any keyboard's keyboard button. With only the microphone
 and the keyboard you can dictate everywhere; the bubble is optional.

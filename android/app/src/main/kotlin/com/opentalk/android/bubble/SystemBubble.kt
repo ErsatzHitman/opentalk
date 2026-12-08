@@ -41,7 +41,12 @@ class SystemBubble(private val context: Context) : SystemBubbleControl {
         if (!supported || !notificationsAllowed()) return false
         val manager = context.getSystemService(NotificationManager::class.java) ?: return false
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            manager.bubblePreference != NotificationManager.BUBBLE_PREFERENCE_NONE
+            when (manager.bubblePreference) {
+                NotificationManager.BUBBLE_PREFERENCE_ALL -> true
+                // "Selected conversations": only when the user picked this one
+                NotificationManager.BUBBLE_PREFERENCE_SELECTED -> manager.getNotificationChannel(CHANNEL, SHORTCUT_ID)?.canBubble() == true
+                else -> false
+            }
         } else {
             @Suppress("DEPRECATION")
             manager.areBubblesAllowed()
@@ -58,6 +63,16 @@ class SystemBubble(private val context: Context) : SystemBubbleControl {
     override fun turnOff() {
         prefs.edit().putBoolean(KEY_ON, false).apply()
         nm.cancel(NOTIFICATION_ID)
+    }
+
+    override fun sync() {
+        if (!isOn() || !allowed()) return
+        val shown = try {
+            nm.activeNotifications.firstOrNull { it.id == NOTIFICATION_ID }
+        } catch (e: RuntimeException) {
+            null
+        }
+        if (shown == null || shown.notification.flags and android.app.Notification.FLAG_BUBBLE == 0) post()
     }
 
     /** Posts (or refreshes) the bubble notification when the bubble is on; called at app start and after boot. */
@@ -83,7 +98,7 @@ class SystemBubble(private val context: Context) : SystemBubbleControl {
 
     private fun post() {
         ensureChannel()
-        val me = Person.Builder().setName(context.getString(R.string.app_name)).setKey(PERSON_KEY).setBot(true)
+        val me = Person.Builder().setName(context.getString(R.string.app_name)).setKey(PERSON_KEY).setImportant(true)
             .setIcon(IconCompat.createWithResource(context, R.mipmap.ic_launcher)).build()
         val open = Intent(context, DictateBubbleActivity::class.java).setAction(Intent.ACTION_VIEW)
         val shortcut = ShortcutInfoCompat.Builder(context, SHORTCUT_ID)

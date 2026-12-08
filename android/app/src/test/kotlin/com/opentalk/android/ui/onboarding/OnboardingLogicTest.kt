@@ -78,8 +78,10 @@ class OnboardingLogicTest : ViewModelTest() {
 
     @Test
     fun aFreshInstallStartsAtTheWelcomeAndALaterVisitAtTheFirstOpenPage() {
+        assertEquals(0, OnboardingLogic.firstPage(steps(PermissionState(notifications = true)), firstRun = true))
+        // mid-setup (the microphone is already allowed): a fresh install resumes where it left off, not at the welcome
         val s = steps(PermissionState(mic = true, notifications = true))
-        assertEquals(0, OnboardingLogic.firstPage(s, firstRun = true))
+        assertEquals(s.indexOfFirst { it.step == OnboardingStep.BUBBLE }, OnboardingLogic.firstPage(s, firstRun = true))
         assertEquals(s.indexOfFirst { it.step == OnboardingStep.BUBBLE }, OnboardingLogic.firstPage(s, firstRun = false))
         val all = steps(PermissionState(mic = true, notifications = true, overlay = true, keyboard = true), stt = true)
         assertEquals(all.lastIndex, OnboardingLogic.firstPage(all, firstRun = false))

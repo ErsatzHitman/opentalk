@@ -26,7 +26,7 @@
     <string name="onb_mic_blocked">Android will not ask again. In App info, open Permissions → Microphone and choose “Allow only while using the app”.</string>
 
     <string name="onb_notif_title">Allow notifications</string>
-    <string name="onb_notif_body">While the bubble is on, Android shows a small notification with quick controls. OpenTalk never sends other notifications.</string>
+    <string name="onb_notif_body">The Android bubble lives in notifications, and the classic bubble shows a small one with quick controls. OpenTalk sends no other notifications.</string>
     <string name="onb_notif_done">Notifications allowed</string>
 
     <string name="onb_bubble_title">Show the floating bubble</string>

@@ -103,9 +103,33 @@ fun OpenTalkTheme(themeMode: String = "auto", content: @Composable () -> Unit) {
     val dark = isDarkTheme(themeMode, isSystemInDarkTheme())
     val context = LocalContext.current
     val colors = when {
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
+            withTonalContainers(if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context), context, dark)
         dark -> DarkColors
         else -> LightColors
     }
     MaterialTheme(colorScheme = colors, shapes = OpenTalkShapes, content = content)
+}
+
+/**
+ * Container roles from the wallpaper's tonal palettes at the Material 3 tones (light: 100 on 900, dark: 700 on 100).
+ * Some Android 14+ builds hand Compose mid-tone containers (about tone 50, white text), which turns chips and cards
+ * into grey slabs; the `system_accent*` palettes exist since Android 12 and are the same on every phone.
+ */
+@androidx.annotation.RequiresApi(Build.VERSION_CODES.S)
+private fun withTonalContainers(base: androidx.compose.material3.ColorScheme, context: android.content.Context, dark: Boolean): androidx.compose.material3.ColorScheme {
+    fun c(id: Int) = Color(context.getColor(id))
+    return if (dark) {
+        base.copy(
+            primaryContainer = c(android.R.color.system_accent1_700), onPrimaryContainer = c(android.R.color.system_accent1_100),
+            secondaryContainer = c(android.R.color.system_accent2_700), onSecondaryContainer = c(android.R.color.system_accent2_100),
+            tertiaryContainer = c(android.R.color.system_accent3_700), onTertiaryContainer = c(android.R.color.system_accent3_100),
+        )
+    } else {
+        base.copy(
+            primaryContainer = c(android.R.color.system_accent1_100), onPrimaryContainer = c(android.R.color.system_accent1_900),
+            secondaryContainer = c(android.R.color.system_accent2_100), onSecondaryContainer = c(android.R.color.system_accent2_900),
+            tertiaryContainer = c(android.R.color.system_accent3_100), onTertiaryContainer = c(android.R.color.system_accent3_900),
+        )
+    }
 }

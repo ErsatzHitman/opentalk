@@ -101,21 +101,25 @@ object OnboardingLogic {
     /** The setup can be finished once the microphone is granted and there is a way to dictate (bubble or keyboard). */
     fun canFinish(perms: PermissionState): Boolean = perms.canDictate
 
-    /** The page to open first: the first page that still needs something, after the welcome on a fresh install. */
+    /**
+     * The page to open first: the welcome on a fresh install, until the microphone is allowed; after that (setup
+     * reopened, or the app restarted mid-setup from a system settings screen) the first page that still needs something.
+     */
     fun firstPage(steps: List<StepState>, firstRun: Boolean): Int {
-        if (firstRun) return 0
+        val micDone = steps.any { it.step == OnboardingStep.MIC && it.status == StepStatus.DONE }
+        if (firstRun && !micDone) return 0
         val i = steps.indexOfFirst { it.status == StepStatus.REQUIRED || it.status == StepStatus.OPTIONAL }
         return if (i >= 0) i else steps.lastIndex
     }
 }
 
-/** Parsing of `Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES` and `ENABLED_INPUT_METHODS` (pure, testable). */
+/** Parsing of `Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES` and enabled input-method ids (pure, testable). */
 object AccessibilityServices {
     /** True when [raw] (`pkg/cls:pkg/.cls:...`) lists [serviceClass] of [packageName]. */
     fun isEnabled(raw: String?, packageName: String, serviceClass: String): Boolean {
         if (raw.isNullOrBlank()) return false
         return raw.split(':').any { entry ->
-            // ENABLED_INPUT_METHODS appends subtype ids after ';' (`pkg/.Ime;123;456`)
+            // input-method lists may append subtype ids after ';' (`pkg/.Ime;123;456`)
             val component = entry.substringBefore(';')
             val slash = component.indexOf('/')
             if (slash <= 0) return@any false
@@ -143,7 +147,13 @@ class AndroidPermissionChecker(
         val a11yRaw = Settings.Secure.getString(resolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
         val accessibility = AccessibilityServices.isEnabled(a11yRaw, context.packageName, OpenTalkAccessibilityService::class.java.name) ||
             overlayHost.connected.value
-        val imeRaw = Settings.Secure.getString(resolver, Settings.Secure.ENABLED_INPUT_METHODS)
+        // Settings.Secure.ENABLED_INPUT_METHODS throws for apps targeting Android 14+: ask InputMethodManager instead.
+        val imeRaw = try {
+            context.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                ?.enabledInputMethodList?.joinToString(":") { it.id }
+        } catch (e: RuntimeException) {
+            null
+        }
         val overlay = Settings.canDrawOverlays(context)
         val power = context.getSystemService(PowerManager::class.java)
         return PermissionState(

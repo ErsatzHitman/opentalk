@@ -25,7 +25,11 @@ data class OnboardingUiState(
     /** The microphone request was refused for good: the system will not ask again, so offer the app settings. */
     val micBlocked: Boolean = false,
     val sttConfigured: Boolean = false,
+    /** First setup after install: on its first page there is nothing to go back to, so no back arrow. */
+    val firstRun: Boolean = false,
 ) {
+    /** The back arrow leaves the first page only when the setup was opened from the app. */
+    val showBack: Boolean get() = page > 0 || !firstRun
     val current: StepState? get() = steps.getOrNull(page)
     val isLast: Boolean get() = page >= steps.lastIndex
 }
@@ -58,12 +62,14 @@ class OnboardingViewModel(private val deps: UiDeps) : ViewModel() {
             canFinish = OnboardingLogic.canFinish(p),
             micBlocked = blocked && !p.mic,
             sttConfigured = sttOk,
+            firstRun = firstRun,
         )
     }
         .flowOn(deps.computeDispatcher) // preflight decrypts the stored keys: not on Main
         .stateIn(viewModelScope, SharingStarted.Eagerly, OnboardingUiState(perms = perms.value))
 
     fun refresh() {
+        deps.systemBubble.sync()
         perms.value = deps.permissions.read()
         tick.update { it + 1 }
     }
