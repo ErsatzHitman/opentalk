@@ -10,13 +10,18 @@ import kotlinx.coroutines.sync.withLock
 /**
  * Live privacy policy shared with the dictation jobs, port of `app/privacy.rs` (PLAN 6.2). A job takes a [Ticket]
  * when it starts; turning `history_enabled` or `keep_failed_audio` off bumps an epoch, so an in-flight job can
- * neither write history nor keep audio even if the setting is turned back on. Clearing the history bumps the history
- * epoch. Revocation ([update], [clearHistory]) and writes ([Ticket.append]) use the same lock, so once a setting
- * change or clear has completed, an older job cannot save data using its stale config.
+ * neither write history nor keep audio even if the setting is turned back on. Revocation ([update]) and writes
+ * ([Ticket.append]) use the same lock, so once a setting change has completed, an older job cannot save data using
+ * its stale config.
+ *
+ * Clearing the history does NOT go through the gate: the History and Prefs screens call `HistoryStore.clear()`
+ * directly. What invalidates the tickets issued before a clear is the store's clear epoch ([ClearTracking.clearEpoch],
+ * handed in as [clearEpoch] and recorded in every ticket). [Ticket.append] hands the epoch to
+ * [ClearTracking.appendIfNotCleared], which compares it under the store's own lock, so a `clear()` that races a write
+ * cannot leave the older job's row behind.
  *
  * [current] is read on every access, so the gate follows the live config even when the collector that calls
- * [update] has not run yet. [clearEpoch] lets a history store that is cleared behind the gate's back (the History
- * screen calls `HistoryStore.clear()` directly) invalidate older tickets too.
+ * [update] has not run yet.
  */
 class PrivacyGate(
     private val current: () -> OtConfig,
@@ -38,14 +43,6 @@ class PrivacyGate(
     /** Applies [cfg]; suspends while a write that already started finishes. */
     suspend fun update(cfg: OtConfig) {
         writeLock.withLock { refresh(cfg) }
-    }
-
-    /** Bumps the history epoch and runs [clear] under the write lock. */
-    suspend fun clearHistory(clear: suspend () -> Unit) {
-        writeLock.withLock {
-            synchronized(state) { historyEpoch++ }
-            clear()
-        }
     }
 
     fun ticket(): Ticket {
@@ -71,17 +68,6 @@ class PrivacyGate(
         private val failedAudio: Boolean,
         private val clearEpochAtIssue: Long,
     ) {
-        /** Runs [write] under the lock only while history is still allowed for this ticket; true when it ran. */
-        suspend fun append(write: suspend () -> Unit): Boolean = writeLock.withLock {
-            refresh(current())
-            val allowed = synchronized(state) {
-                history && this@PrivacyGate.history && historyEpoch == this@PrivacyGate.historyEpoch &&
-                    clearEpochAtIssue == clearEpoch()
-            }
-            if (allowed) write()
-            allowed
-        }
-
         /**
          * Writes [entry] to [store] while history is still allowed for this ticket; true when it was written. When the
          * store is [ClearTracking] the clear-epoch check runs under the store's own lock, so a `clear()` that races

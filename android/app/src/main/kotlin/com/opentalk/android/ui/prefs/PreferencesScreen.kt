@@ -115,7 +115,7 @@ fun PreferencesContent(cfg: OtConfig, devices: List<MicDevice>, actions: PrefsAc
         )
 
         SectionHeader(stringResource(R.string.ui_prefs_mic_section))
-        val micValue = when (val c = SettingsChoices.micChoice(cfg.micDeviceAndroid, devices)) {
+        val micValue = when (val c = SettingsChoices.micChoice(cfg.micDeviceAndroid, devices, cfg.micDeviceKey)) {
             SettingsChoices.MicChoice.SystemDefault -> stringResource(R.string.ui_prefs_mic_default)
             SettingsChoices.MicChoice.Unavailable -> stringResource(R.string.ui_prefs_mic_unavailable)
             is SettingsChoices.MicChoice.Device -> c.label
@@ -186,7 +186,7 @@ fun PreferencesContent(cfg: OtConfig, devices: List<MicDevice>, actions: PrefsAc
         ChoiceSheet(
             title = stringResource(R.string.ui_prefs_mic),
             options = options,
-            selectedId = cfg.micDeviceAndroid?.toString() ?: DEFAULT_MIC_ID,
+            selectedId = (if (cfg.micDeviceAndroid == null && cfg.micDeviceKey == null) DEFAULT_MIC_ID else com.opentalk.android.audio.MicDevices.resolveId(cfg.micDeviceKey, cfg.micDeviceAndroid, devices)?.toString()),
             onSelect = {
                 actions.onMicDevice(it.toIntOrNull())
                 micSheet = false

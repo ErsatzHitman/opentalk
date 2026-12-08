@@ -41,6 +41,7 @@ import com.opentalk.android.ui.components.RadioGroup
 import com.opentalk.android.ui.components.ScreenScaffold
 import com.opentalk.android.ui.components.SecretField
 import com.opentalk.android.ui.components.SectionHeader
+import com.opentalk.android.ui.components.rememberMessageHost
 import com.opentalk.android.ui.components.SettingValueRow
 import com.opentalk.android.ui.components.StatusBanner
 import com.opentalk.android.ui.prefs.Languages
@@ -81,7 +82,8 @@ fun SttScreen(onBack: () -> Unit) {
     val vm = uiViewModel { SttViewModel(it) }
     val state by vm.state.collectAsStateWithLifecycle()
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.refresh() }
-    ScreenScaffold(title = stringResource(R.string.ui_stt_title), onBack = onBack) { padding ->
+    val host = rememberMessageHost(vm.messages)
+    ScreenScaffold(title = stringResource(R.string.ui_stt_title), onBack = onBack, snackbarHostState = host) { padding ->
         Column(Modifier.padding(padding).verticalScroll(rememberScrollState())) {
             SttContent(state, vm.actions(), compact = false)
         }
@@ -96,6 +98,7 @@ fun SttScreen(onBack: () -> Unit) {
 fun SttContent(state: SttUiState, actions: SttActions, compact: Boolean, modifier: Modifier = Modifier) {
     var providerSheet by remember { mutableStateOf(false) }
     var languageSheet by remember { mutableStateOf(false) }
+    if (state.loading) return // the real state is a few milliseconds away (built off the main thread)
     Column(modifier) {
         SectionHeader(stringResource(R.string.ui_stt_engine))
         Column(Modifier.selectableGroup()) {

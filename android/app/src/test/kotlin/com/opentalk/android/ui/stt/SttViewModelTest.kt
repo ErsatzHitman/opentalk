@@ -104,4 +104,28 @@ class SttViewModelTest : ViewModelTest() {
         vm.runTest()
         assertTrue(vm.state.value.test is TestState.Done)
     }
+
+    @Test
+    fun aTestResultIsDroppedWhenTheProviderOrAKeyChangesAfterItStarted() {
+        val h = harness()
+        h.secrets.set("groq", "gsk_abc123456789")
+        h.configRepo.let { r -> kotlinx.coroutines.runBlocking { r.update { it.copy(stt = it.stt.copy(provider = "groq")) } } }
+        val vm = SttViewModel(h.deps())
+        vm.runTest()
+        assertTrue("the test finished for this config", vm.state.value.test is TestState.Done)
+        vm.setProvider("openai")
+        assertEquals("another provider never shows the old outcome", TestState.Idle, vm.state.value.test)
+
+        vm.setProvider("groq")
+        vm.runTest()
+        assertTrue(vm.state.value.test is TestState.Done)
+        vm.saveKey("groq", "gsk_other123456789")
+        assertEquals("a changed key drops it too", TestState.Idle, vm.state.value.test)
+    }
+
+    @Test
+    fun theBuiltStateIsNotTheLoadingPlaceholder() {
+        val vm = SttViewModel(harness().deps())
+        assertFalse(vm.state.value.loading)
+    }
 }

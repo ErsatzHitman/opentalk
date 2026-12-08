@@ -50,7 +50,14 @@ class HomeViewModel(private val deps: UiDeps) : ViewModel() {
     private val recent: StateFlow<List<HistoryRow>> = deps.history.changes.onStart { emit(Unit) }
         .flatMapLatest {
             flow {
-                val entries = deps.history.recentOk(RECENT_COUNT)
+                val entries = try {
+                    deps.history.recentOk(RECENT_COUNT)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    com.opentalk.android.util.OtLog.w("HomeViewModel", "history unreadable: ${e.javaClass.simpleName}")
+                    emptyList()
+                }
                 emit(HistoryLogic.rows(entries, deps.clock.nowMs(), deps.offsetOf, registries))
             }
         }

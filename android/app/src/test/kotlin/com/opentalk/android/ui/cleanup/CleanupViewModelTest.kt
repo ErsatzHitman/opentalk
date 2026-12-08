@@ -25,4 +25,21 @@ class CleanupViewModelTest : ViewModelTest() {
         vm.setPrompt("my own")
         assertEquals("my own", h.configRepo.snapshot().aiCleanup.customPrompt)
     }
+
+    @Test
+    fun theModelFieldShowsTheStoredValueAndTheRegistryDefaultOnlyAsAHint() {
+        val h = UiHarness(OtConfig().let { it.copy(aiCleanup = it.aiCleanup.copy(enabled = true)) })
+        val vm = CleanupViewModel(h.deps())
+        val s0 = vm.state.value
+        assertEquals("nothing stored: the field is empty", "", s0.cleanupModel)
+        assertEquals("", s0.rewriteModel)
+        // clearing a stored model must not make the default come back into the field
+        vm.setCleanupModel("my/model")
+        assertEquals("my/model", vm.state.value.cleanupModel)
+        vm.setCleanupModel("")
+        assertEquals("", vm.state.value.cleanupModel)
+        assertEquals("", h.configRepo.snapshot().aiCleanup.models[h.configRepo.snapshot().aiCleanup.provider].orEmpty())
+        vm.setRewriteModel("other/model")
+        assertEquals("other/model", vm.state.value.rewriteModel)
+    }
 }

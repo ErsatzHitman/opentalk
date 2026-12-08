@@ -29,7 +29,8 @@ data class OtConfig(
     @SerialName("smart_spacing") val smartSpacing: Boolean = true,
     @SerialName("show_app_bubble") val showAppBubble: Boolean = true,
     val language: String = "auto",
-    @SerialName("mic_device_android") val micDeviceAndroid: Int? = null, // AudioDeviceInfo.id; null = default. Android-only key (the desktop key `mic_device_id` is a String and is not used here)
+    @SerialName("mic_device_android") val micDeviceAndroid: Int? = null, // AudioDeviceInfo.id; null = default. Android-only key (the desktop key `mic_device_id` is a String and is not used here). The framework reassigns ids across reconnects and reboots, so it is only the fallback of an older config: see `micDeviceKey`
+    @SerialName("mic_device_android_key") val micDeviceKey: String? = null, // stable identity of the chosen input (type|name|address, `MicDevices.keyOf`); resolved to a current id on every start. Android-only key
     @SerialName("activation_mode") val activationMode: String = "tap",// reserved; only "tap" in v1
     val stt: SttConfig = SttConfig(),
     @SerialName("filler_mode") val fillerMode: String = "standard",   // off|standard|aggressive
@@ -47,7 +48,7 @@ data class OtConfig(
 )
 
 /** Keys that exist only in the Android file; [toCoreJson] drops them. */
-val ANDROID_ONLY_KEYS: Set<String> = setOf("bubble", "mic_device_android")
+val ANDROID_ONLY_KEYS: Set<String> = setOf("bubble", "mic_device_android", "mic_device_android_key")
 
 @Serializable
 data class Snippet(val trigger: String, val replacement: String)

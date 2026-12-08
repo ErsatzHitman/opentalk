@@ -58,10 +58,24 @@ mod tests {
 
     #[test]
     fn detected_language_only_counts_for_auto() {
-        // Behavioural check through the shared helper (the cleaned text itself is language independent here).
+        // "um" is a hesitation in English but an ordinary word in German, so the cleaned text depends on the language
+        // that reaches `CleanupCtx` (desktop tests.rs `language_specific_fillers`).
+        let text = "Um, hallo.";
+        let de = run(text, r#"{"language":"de"}"#, "", -1);
+        let en = run(text, r#"{"language":"en"}"#, "", -1);
+        assert_eq!(de, "Um, hallo.");
+        assert_eq!(en, "Hallo.");
+        // auto + a detection behaves like that language; the detection is applied by the bridge.
+        assert_eq!(run(text, r#"{"language":"auto"}"#, "de", -1), de);
+        assert_eq!(run(text, "{}", "de", -1), de);
+        assert_eq!(run(text, r#"{"language":"auto"}"#, "en", -1), en);
+        // a configured language wins over the detection
+        assert_eq!(run(text, r#"{"language":"en"}"#, "de", -1), en);
+        assert_ne!(run(text, r#"{"language":"en"}"#, "de", -1), de);
+        assert_eq!(run(text, r#"{"language":"de"}"#, "en", -1), de);
+        // the helper agrees
         assert_eq!(effective_language("auto", "de"), "de");
         assert_eq!(effective_language("en", "de"), "en");
-        assert_eq!(run("hello world", "{}", "de", -1), run("hello world", r#"{"language":"de"}"#, "", -1));
     }
 
     #[test]

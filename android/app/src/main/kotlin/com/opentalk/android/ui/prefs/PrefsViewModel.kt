@@ -11,12 +11,14 @@ import com.opentalk.android.model.OtConfig
 import com.opentalk.android.ui.BubbleLauncher
 import com.opentalk.android.ui.UiDeps
 import com.opentalk.android.ui.UiMessage
+import com.opentalk.android.ui.guardedStorage
 import com.opentalk.android.util.OtLog
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 // ---- Pure config writes of Preferences / Privacy (unit-tested through FakeConfigRepository) -------------
 
@@ -27,7 +29,7 @@ internal fun OtConfig.withAutoPaste(v: Boolean) = copy(autoPaste = v)
 internal fun OtConfig.withKeepInClipboard(v: Boolean) = copy(keepInClipboard = v)
 internal fun OtConfig.withSmartSpacing(v: Boolean) = copy(smartSpacing = v)
 internal fun OtConfig.withShowAppBubble(v: Boolean) = copy(showAppBubble = v)
-internal fun OtConfig.withMicDevice(id: Int?) = copy(micDeviceAndroid = id)
+internal fun OtConfig.withMicDevice(id: Int?, key: String? = null) = copy(micDeviceAndroid = id, micDeviceKey = if (id == null) null else key)
 internal fun OtConfig.withBubbleSize(dp: Int) = copy(bubble = bubble.copy(sizeDp = SettingsChoices.clampBubbleSize(dp)))
 internal fun OtConfig.withBubbleOpacity(v: Float) = copy(bubble = bubble.copy(opacity = SettingsChoices.clampBubbleOpacity(v)))
 internal fun OtConfig.withHaptics(v: Boolean) = copy(bubble = bubble.copy(haptics = v))
@@ -39,12 +41,29 @@ internal fun OtConfig.withSaveDiscarded(v: Boolean) = copy(saveDiscarded = v)
 
 /** "Reset app data": settings, history, dictionary, snippets and every saved key (desktop `reset_files`). */
 object ResetLogic {
-    suspend fun resetAll(config: ConfigRepository, history: HistoryStore, secrets: SecretStore, bubble: BubbleLauncher) {
+    private const val TAG = "ResetLogic"
+
+    /**
+     * Resets everything it can: each step runs on its own, so one that fails (full disk, unreadable secrets file) does not
+     * keep the others from running. False when any step failed; the caller says so instead of reporting a clean reset.
+     * [leftovers] deletes the `*.bad` / `*.tmp` files the stores leave behind (desktop `RESET_FILES` lists `config.json.bad`).
+     */
+    suspend fun resetAll(
+        config: ConfigRepository,
+        history: HistoryStore,
+        secrets: SecretStore,
+        bubble: BubbleLauncher,
+        leftovers: () -> Boolean = { true },
+    ): Boolean {
+        var ok = true
+        val failed = { ok = false }
         // Config first: it turns the bubble off, so the service does not restart from a stale "enabled".
-        config.update { OtConfig() }
-        bubble.stop()
-        history.clear()
-        SettingsChoices.allSecretNames.forEach(secrets::remove)
+        guardedStorage(TAG, failed) { config.update { OtConfig() } }
+        guardedStorage(TAG, failed) { bubble.stop() }
+        guardedStorage(TAG, failed) { history.clear() }
+        SettingsChoices.allSecretNames.forEach { name -> guardedStorage(TAG, failed) { secrets.remove(name) } }
+        guardedStorage(TAG, failed) { if (!leftovers()) ok = false; Unit }
+        return ok
     }
 }
 
@@ -65,9 +84,9 @@ class PrefsViewModel(private val deps: UiDeps) : ViewModel() {
         refreshDevices()
     }
 
-    private fun edit(transform: (OtConfig) -> OtConfig) {
-        viewModelScope.launch { deps.config.update(transform) }
-    }
+    private val editor = com.opentalk.android.ui.ConfigEditor(viewModelScope, deps.config, TAG)
+
+    private fun edit(transform: (OtConfig) -> OtConfig) = editor.edit(transform)
 
     fun refreshDevices() {
         mutableDevices.value = try {
@@ -86,7 +105,11 @@ class PrefsViewModel(private val deps: UiDeps) : ViewModel() {
     fun setSmartSpacing(v: Boolean) = edit { it.withSmartSpacing(v) }
     fun setShowAppBubble(v: Boolean) = edit { it.withShowAppBubble(v) }
     fun setLanguage(code: String) = edit { it.copy(language = code) }
-    fun setMicDevice(id: Int?) = edit { it.withMicDevice(id) }
+    /** Saves the chosen input with its stable key (the id alone changes across reconnects and reboots). */
+    fun setMicDevice(id: Int?) {
+        val key = devices.value.firstOrNull { it.id == id }?.key?.takeIf { it.isNotEmpty() }
+        edit { it.withMicDevice(id, key) }
+    }
     fun setBubbleSize(dp: Int) = edit { it.withBubbleSize(dp) }
     fun setBubbleOpacity(v: Float) = edit { it.withBubbleOpacity(v) }
     fun setHaptics(v: Boolean) = edit { it.withHaptics(v) }
@@ -101,15 +124,20 @@ class PrefsViewModel(private val deps: UiDeps) : ViewModel() {
 
     fun clearHistory() {
         viewModelScope.launch {
-            deps.history.clear()
-            mutableMessages.tryEmit(UiMessage.Text(R.string.ui_hist_cleared))
+            val done = guardedStorage(TAG, { mutableMessages.tryEmit(UiMessage.Text(R.string.ui_err_history_clear)) }) {
+                withContext(deps.ioDispatcher) { deps.history.clear() }
+                true
+            }
+            if (done == true) mutableMessages.tryEmit(UiMessage.Text(R.string.ui_hist_cleared))
         }
     }
 
     fun resetAppData() {
         viewModelScope.launch {
-            ResetLogic.resetAll(deps.config, deps.history, deps.secrets, deps.bubble)
-            mutableMessages.tryEmit(UiMessage.Text(R.string.ui_about_reset_done))
+            val ok = withContext(deps.ioDispatcher) {
+                ResetLogic.resetAll(deps.config, deps.history, deps.secrets, deps.bubble, deps.deleteLeftovers)
+            }
+            mutableMessages.tryEmit(UiMessage.Text(if (ok) R.string.ui_about_reset_done else R.string.ui_err_reset_partial))
         }
     }
 

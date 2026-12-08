@@ -44,6 +44,11 @@ fun SnippetEditorScreen(index: Int, onBack: () -> Unit, viewModel: DictionaryVie
     var replacement by androidx.compose.runtime.saveable.rememberSaveable(index) { mutableStateOf(existing?.replacement.orEmpty()) }
     var confirmDelete by remember { mutableStateOf(false) }
     val target = if (isNew) null else index
+    val context = androidx.compose.ui.platform.LocalContext.current
+    // This screen has no snackbar host and is popped right after the action: confirm with a system toast on the page it returns to.
+    val savedText = stringResource(R.string.ui_snip_saved)
+    val deletedText = stringResource(R.string.ui_snip_deleted)
+    fun toast(text: String) = android.widget.Toast.makeText(context, text, android.widget.Toast.LENGTH_SHORT).show()
     val clash = viewModel.triggerClash(target, trigger)
 
     ScreenScaffold(
@@ -61,7 +66,12 @@ fun SnippetEditorScreen(index: Int, onBack: () -> Unit, viewModel: DictionaryVie
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     enabled = trigger.isNotBlank() && replacement.isNotEmpty() && !clash,
-                    onClick = { if (viewModel.saveSnippet(target, trigger, replacement)) onBack() },
+                    onClick = {
+                        if (viewModel.saveSnippet(target, trigger, replacement)) {
+                            toast(savedText)
+                            onBack()
+                        }
+                    },
                 ) { Text(stringResource(R.string.ui_snip_save)) }
                 if (!isNew) {
                     TextButton(onClick = { confirmDelete = true }) { Text(stringResource(R.string.ui_snip_delete)) }
@@ -77,6 +87,7 @@ fun SnippetEditorScreen(index: Int, onBack: () -> Unit, viewModel: DictionaryVie
             onConfirm = {
                 confirmDelete = false
                 viewModel.deleteSnippet(index)
+                toast(deletedText)
                 onBack()
             },
             onDismiss = { confirmDelete = false },

@@ -206,7 +206,7 @@ class BubbleRenderer {
 
     // --- pill ----------------------------------------------------------------------------------------
 
-    // contents layout of the pill, shared by drawPill and laneBounds (logo, then the waveform lane)
+    // contents layout of the pill, used by drawPill (logo, then the waveform lane)
     private var logoX = 0f
     private var laneX = 0f
     private var laneW = 0f
@@ -219,18 +219,6 @@ class BubbleRenderer {
         logoX = p.l + unit + (avail - total) * 0.5f
         laneX = logoX + LOGO_SLOT * unit + 6f * comp * unit
         laneW = LANE_W * comp * unit
-    }
-
-    /** The waveform lane in screen px, for partial invalidation of steady recording frames. */
-    fun laneBounds(g: BubbleLayout.Geometry, s: BubbleScene, unit: Float, out: android.graphics.Rect) {
-        layoutContents(g, s, unit)
-        val cy = g.pill.cy
-        out.set(
-            kotlin.math.floor(laneX - unit).toInt(),
-            kotlin.math.floor(cy - LANE_H * unit * 0.5f - unit).toInt(),
-            kotlin.math.ceil(laneX + laneW + unit).toInt(),
-            kotlin.math.ceil(cy + LANE_H * unit * 0.5f + unit).toInt(),
-        )
     }
 
     private fun drawPill(c: Canvas, g: BubbleLayout.Geometry, s: BubbleScene, theme: BubbleTheme, unit: Float, a: Float) {

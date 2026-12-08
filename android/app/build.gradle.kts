@@ -43,6 +43,10 @@ abstract class BuildRustJni @Inject constructor(private val exec: ExecOperations
     @get:Input
     abstract val skip: Property<Boolean>
 
+    /** Extra directories (cargo's linker toolchain, e.g. a MinGW `bin` on Windows) put in front of PATH, `File.pathSeparator` separated. */
+    @get:Input
+    abstract val extraToolPath: Property<String>
+
     @get:Internal
     abstract val rustDir: DirectoryProperty
 
@@ -60,7 +64,7 @@ abstract class BuildRustJni @Inject constructor(private val exec: ExecOperations
         }
         val home = File(System.getProperty("user.home"))
         val cargoBin = File(home, ".cargo/bin")
-        val extraPath = listOf(cargoBin, File("C:/Users/aksha/tools/mingw64/bin"))
+        val extraPath = (listOf(cargoBin) + extraToolPath.get().split(File.pathSeparator).filter { it.isNotBlank() }.map(::File))
             .filter { it.isDirectory }
             .joinToString(File.pathSeparator) { it.absolutePath }
         val exe = listOf("cargo.exe", "cargo").map { File(cargoBin, it) }.firstOrNull { it.isFile }?.absolutePath ?: "cargo"
@@ -97,6 +101,9 @@ val buildRustJni = tasks.register<BuildRustJni>("buildRustJni") {
     )
     abis.set(rustAbis)
     skip.set(skipRust)
+    // -PrustExtraPath=<dir>[;<dir>] or the OPENTALK_RUST_EXTRA_PATH environment variable (see android/README.md); the
+    // inherited PATH is used as is when neither is set.
+    extraToolPath.set(providers.gradleProperty("rustExtraPath").orElse(providers.environmentVariable("OPENTALK_RUST_EXTRA_PATH")).orElse(""))
     cargoTargetDir.set(layout.buildDirectory.dir("rust-target"))
     outDir.set(layout.buildDirectory.dir("rustJniLibs"))
 }

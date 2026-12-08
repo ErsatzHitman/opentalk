@@ -98,7 +98,9 @@ Results (to be filled in on devices; nothing has been run yet, no device was ava
 | c1 after lock/unlock |  |  |  |  |
 | c2 after swipe from Recents |  |  |  |  |
 | d background |  |  |  |  |
-| e non-focusable bootstrap keeps focus + IME |  |  |  |  |
+| e non-focusable bootstrap keeps focus + IME (the harness copies `MicBootstrapActivity`: promote in `onCreate`/`onResume`, finish in `onResume`) |  |  |  |  |
+| f accessibility service connected, NO overlay permission: does `startActivity` of the bootstrap activity from the service succeed (background-start exemption)? |  |  |  |  |
+| g Android 30-33 only: after `startForeground(microphone)` from the overlay tap does the probe come back all-zero although nothing threw? Does the bootstrap activity fix it? |  |  |  |  |
 | after reboot (a or b) |  |  |  |  |
 | **Decision** |  |  |  |  |
 
@@ -140,17 +142,51 @@ checks still apply; only the OS silencing is bypassed.
 
 ## Verification status (integration)
 
-Verified on the Windows build host (no device or emulator): Rust host tests, `cargo ndk` builds for arm64-v8a and
-x86_64, `assembleDebug`, `assembleRelease` (R8), all JVM and Robolectric unit tests, lint (0 errors), 25 JNI symbols
-and 0x4000 LOAD alignment in both `.so` files, and the 25 `OpenTalkCore` methods kept by R8 under their original names.
+Verified on the Windows build host (no device or emulator), after the final review fixes:
 
-NOT verified, needs a device (see PLAN section 17): spikes S1 (microphone FGS promotion on Android 14/15/16) and S2
-(Chrome web tree), S3 (overlay touch and gesture exclusion), the whole 17.3 checklist, plus these items found during
-implementation:
+* Rust: `cargo test --lib --tests -- --test-threads=1` in `rust/`: 291 + 16 + 6 passed, 0 failed.
+* Android: `assembleDebug`, `assembleRelease` (R8), all JVM and Robolectric unit tests (`testDebugUnitTest`: 1167 tests, 0 failures), `lint` (0 errors)
+  and `checkNoRawLog`, in one `./gradlew --no-daemon -Dorg.gradle.jvmargs=-Xmx3g assembleDebug assembleRelease
+  testDebugUnitTest lint checkNoRawLog` run; `cargo ndk` builds for arm64-v8a and x86_64, 25 JNI symbols and 0x4000
+  LOAD alignment in both `.so` files, and the 25 `OpenTalkCore` methods kept by R8 under their original names.
+* Desktop `cargo test` at the repository root is unchanged by the Android work (1355 tests: 1346 passed, with the known
+  9 environment-dependent failures in settings `page_text_snapshot(s)`, `stt_home two_rows`, `popup_draw
+  every_icon_draws`, `paste clipboard_graphics_and_restore_race_regression` and the `pill::render` timing tests).
 
-* On-device `SpeechRecognizer` with `EXTRA_AUDIO_SOURCE`: does `onReadyForSpeech` fire (the pipe read end is closed
-  on that callback), and does the pump thread ("ot-stt-pipe") end promptly when the service stops reading (S1/17.3.4).
+NOT verified, needs a device (see PLAN section 17): spikes S1 (microphone FGS promotion on Android 14/15/16, and the
+API 30-33 behaviour below) and S2 (Chrome web tree), S3 (overlay touch and gesture exclusion), the whole 17.3
+checklist, plus these items found during implementation and review:
+
+* On-device `SpeechRecognizer` with `EXTRA_AUDIO_SOURCE` (FED, the only on-device mode now): does `onReadyForSpeech`
+  fire (the pipe read end is closed on that callback), does the recognizer honour `EXTRA_SEGMENTED_SESSION` (it
+  delivers `onSegmentResults` + `onEndOfSegmentedSession`; a recognizer that ignores it and endpoints at the first pause
+  makes the call fail with "stopped before the end of the recording" instead of returning a truncated text), and does
+  the pump thread ("ot-stt-pipe") end promptly when the service stops reading (S1/17.3.4).
+* A microphone promotion that does not throw can still be silenced on API 30-33 (the system only logs "can not have
+  microphone access"). The controller then skips direct promotion (R1) until the bootstrap activity or the app
+  promoted the service; add rows for API 30-33 to S1 and check that the bootstrap activity path recovers.
+* Whether a connected accessibility service is a background-activity-start exemption (the code now allows the
+  bootstrap activity and toast routes from the background when the overlay permission OR a connected accessibility
+  service is present, inside try/catch with the notification fallback). Add an "accessibility only, no overlay
+  permission" row to S1.
+* Spike S1e now mirrors `MicBootstrapActivity` (promote in `onCreate` and `onResume`, finish in `onResume`): re-run it,
+  the old harness finished the activity in `onCreate` and could not observe focus or IME loss.
 * `ServiceCompat.startForeground` behaviour with `specialUse|microphone` on API 29-33.
 * Whether gesture exclusion rects are honoured for overlay windows (S3).
 * `BridgeNodeSource` finding a real focused node (Robolectric cannot model `findFocus`).
-* Whether the bubble resize protocol survives an accessibility-host switch mid-resize (rare, self-healing).
+* `MainActivity.onStart` calling `Intents.promoteMic`: only the decision helper is unit-tested, not the activity.
+* The Android-side effects of the new status-bar styling (`SystemBarStyle` follows the app theme) and of the IME
+  insets on the scrolling forms are not covered by Robolectric.
+
+Known limitations that remain by design:
+
+* The "on-device" engine needs API 33+ and an installed on-device recognizer; on other phones it is unavailable and
+  the cloud engine is the choice (there is no network-recognizer fallback any more).
+* The unread-speech check for FED looks only at audio that was never written to the pipe; speech that is still in the
+  pipe buffer (about 2 s) when a recognizer stops reading is not detected.
+* "Reset app data" cannot clear a secrets file that cannot be read or written (it reports a partial reset); the
+  Keystore key itself is not deleted.
+* The "open the app" microphone hint is posted once per process, not once per boot.
+
+Building: the Rust build prepends `~/.cargo/bin` to `PATH`. A toolchain that is not on `PATH` (a MinGW `bin` for cargo's
+linker on Windows) is given with `-PrustExtraPath=<dir>[;<dir>]` or the `OPENTALK_RUST_EXTRA_PATH` environment variable.

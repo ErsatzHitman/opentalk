@@ -71,12 +71,29 @@ class OnboardingLogicTest : ViewModelTest() {
     }
 
     @Test
-    fun aDeniedMicrophoneOffersTheAppSettingsAndStartsNothing() {
+    fun aFinalMicrophoneRefusalOffersTheAppSettingsAndStartsNothing() {
         val h = UiHarness()
         val vm = OnboardingViewModel(h.deps())
-        vm.onMicResult(false)
+        vm.onMicResult(granted = false, shouldShowRationale = false) // the system will not ask again
         assertTrue(vm.state.value.micBlocked)
         assertEquals(0, h.bubble.starts)
+    }
+
+    @Test
+    fun aFirstMicrophoneRefusalKeepsTheAllowButton() {
+        val h = UiHarness()
+        val vm = OnboardingViewModel(h.deps())
+        vm.onMicResult(granted = false, shouldShowRationale = true) // since Android 11 the dialog comes back once
+        assertFalse(vm.state.value.micBlocked)
+        vm.onMicResult(granted = false, shouldShowRationale = false)
+        assertTrue(vm.state.value.micBlocked)
+    }
+
+    @Test
+    fun aRefusalIsFinalOnlyWhenTheSystemWillNotAskAgain() {
+        assertFalse(OnboardingLogic.permanentlyDenied(granted = true, shouldShowRationale = false))
+        assertFalse(OnboardingLogic.permanentlyDenied(granted = false, shouldShowRationale = true))
+        assertTrue(OnboardingLogic.permanentlyDenied(granted = false, shouldShowRationale = false))
     }
 
     @Test
@@ -84,7 +101,7 @@ class OnboardingLogicTest : ViewModelTest() {
         val h = UiHarness(com.opentalk.android.model.OtConfig().let { it.copy(bubble = it.bubble.copy(enabled = true)) })
         val vm = OnboardingViewModel(h.deps())
         h.perms.state = PermissionState(mic = true)
-        vm.onMicResult(true)
+        vm.onMicResult(granted = true, shouldShowRationale = false)
         assertEquals(1, h.bubble.starts)
     }
 

@@ -159,6 +159,24 @@ class BubbleOverlayTest {
     }
 
     @Test
+    fun aSlowFractionalDragNeverDriftsThePictureInsideItsWindow() {
+        overlay.show()
+        val view = overlay.contentView
+        val x0 = view.placement.anchorX
+        val y0 = view.placement.anchorY
+        val inBoxX = view.placement.anchorX - view.originX
+        val inBoxY = view.placement.anchorY - view.originY
+        overlay.onDragStart(x0, y0)
+        // 0.3 px per event: a rounded delta is 0 on every event, so the window used to stay put while the anchor moved on
+        for (step in 1..200) overlay.onDragMove(x0 - 0.3f * step, y0 - 0.4f * step)
+        assertEquals(x0 - 60f, view.placement.anchorX, 0.5f)
+        assertEquals("the picture keeps its place in the window (within the rounding of the window position)",
+            inBoxX, view.placement.anchorX - view.originX, 0.51f)
+        assertEquals(inBoxY, view.placement.anchorY - view.originY, 0.51f)
+        assertEquals(view.originX, bubbleWindow().params.x)
+    }
+
+    @Test
     fun thePositionIsPersistedOnReleaseOnlyAndSnapsToTheNearestEdge() {
         overlay.show()
         val view = overlay.contentView
@@ -237,6 +255,35 @@ class BubbleOverlayTest {
         overlay.onState(DictationUiState(phase = UiPhase.THINKING))
         settleLayout()
         assertEquals("later states are not ignored", UiPhase.THINKING, overlay.contentView.animator.phase)
+    }
+
+    @Test
+    fun aHostChangeDuringAGrowNeverFreezesTheBubbleInItsOldPhase() {
+        overlay.show()
+        deps.wm.autoLayout = false
+        overlay.onState(DictationUiState(phase = UiPhase.RECORDING)) // grow in flight
+        deps.fakeHost.setConnected(true)
+        overlay.onHostChanged()
+        deps.wm.autoLayout = true
+        settleLayout()
+        assertEquals(UiPhase.RECORDING, overlay.contentView.animator.phase)
+        overlay.onState(DictationUiState(phase = UiPhase.IDLE))
+        settleLayout()
+        assertEquals("later states are not ignored", UiPhase.IDLE, overlay.contentView.animator.phase)
+    }
+
+    @Test
+    fun losingTheHostDuringAGrowDoesNotLeaveTheNextShowFrozen() {
+        overlay.show()
+        deps.wm.autoLayout = false
+        overlay.onState(DictationUiState(phase = UiPhase.RECORDING))
+        overlay.hide()
+        deps.wm.autoLayout = true
+        assertTrue(overlay.show())
+        settleLayout()
+        overlay.onState(DictationUiState(phase = UiPhase.THINKING))
+        settleLayout()
+        assertEquals(UiPhase.THINKING, overlay.contentView.animator.phase)
     }
 
     @Test

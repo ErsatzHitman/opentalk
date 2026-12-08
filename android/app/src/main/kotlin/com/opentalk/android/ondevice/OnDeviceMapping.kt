@@ -15,10 +15,14 @@ object OnDeviceMapping {
     const val PROVIDER = "android-on-device"
     const val MODEL = "speech-recognizer"
 
-    /** FED needs API 33 (`EXTRA_AUDIO_SOURCE`) and an on-device recognizer; LIVE needs any recognition service. */
-    fun decideMode(sdk: Int, onDeviceAvailable: Boolean, recognitionAvailable: Boolean): OnDeviceMode = when {
+    /**
+     * FED needs API 33 (`EXTRA_AUDIO_SOURCE`) and an on-device recognizer. There is deliberately no fallback to the
+     * default recognition service (usually Google's network recognizer, where `EXTRA_PREFER_OFFLINE` is only a hint):
+     * the engine is labelled and recorded as on-device, so audio must never leave the phone through it. Without an
+     * on-device recognizer the engine is [OnDeviceMode.UNAVAILABLE] and the cloud engine is the alternative.
+     */
+    fun decideMode(sdk: Int, onDeviceAvailable: Boolean): OnDeviceMode = when {
         sdk >= 33 && onDeviceAvailable -> OnDeviceMode.FED
-        recognitionAvailable -> OnDeviceMode.LIVE
         else -> OnDeviceMode.UNAVAILABLE
     }
 
@@ -102,6 +106,29 @@ object OnDeviceMapping {
         val dbfs = DBFS_QUIET + t * (DBFS_LOUD - DBFS_QUIET)
         return LevelMeter.barLevel(10f.pow(dbfs / 20f))
     }
+
+    /** Joins the text of the segments of a segmented session with single spaces; blanks are dropped. */
+    fun joinSegments(segments: List<String>): String = segments.map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" ")
+
+    /**
+     * True when the part of [samples] that was never written to the recognizer (from [written] on) still holds speech:
+     * a one-shot recognizer that endpointed at a pause and stopped reading would silently drop it. Trailing silence
+     * alone is not a truncation. A frame counts as speech from [SPEECH_RMS] (about -36 dBFS) upward.
+     */
+    fun unreadSpeech(samples: ShortArray, written: Int, frame: Int = SAMPLE_RATE_FRAME): Boolean {
+        var i = written.coerceAtLeast(0)
+        while (i < samples.size) {
+            val end = minOf(samples.size, i + frame)
+            var sum = 0.0
+            for (k in i until end) sum += samples[k].toDouble() * samples[k].toDouble()
+            if (kotlin.math.sqrt(sum / (end - i)) >= SPEECH_RMS) return true
+            i = end
+        }
+        return false
+    }
+
+    private const val SAMPLE_RATE_FRAME = 1_600 // 100 ms at 16 kHz
+    private const val SPEECH_RMS = 500.0
 
     /** First non-blank hypothesis, or "" when the recognizer returned none. */
     fun bestText(results: List<String>?): String = results?.firstOrNull { it.isNotBlank() }?.trim().orEmpty()

@@ -10,6 +10,7 @@ import com.opentalk.android.model.InsertResult
 import com.opentalk.android.model.OtConfig
 import com.opentalk.android.ui.UiDeps
 import com.opentalk.android.ui.UiMessage
+import com.opentalk.android.ui.guardedStorage
 import com.opentalk.android.util.OtLog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -66,7 +67,15 @@ class HistoryViewModel(private val deps: UiDeps) : ViewModel() {
         .flatMapLatest { (q, d, l) ->
             deps.history.changes.onStart { emit(Unit) }.mapLatest {
                 if (q.isNotBlank()) delay(SEARCH_DEBOUNCE_MS)
-                val entries = if (q.isBlank()) deps.history.load(l) else deps.history.search(q, d, HistoryLogic.MAX_LOADED)
+                // A read error (unreadable file) shows an empty list instead of killing the process.
+                val entries = try {
+                    if (q.isBlank()) deps.history.load(l) else deps.history.search(q, d, HistoryLogic.MAX_LOADED)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    OtLog.w(TAG, "history unreadable: ${e.javaClass.simpleName}")
+                    emptyList()
+                }
                 Loaded(entries, q, d, l)
             }
         }
@@ -114,8 +123,11 @@ class HistoryViewModel(private val deps: UiDeps) : ViewModel() {
 
     fun clearAll() {
         viewModelScope.launch {
-            deps.history.clear()
-            mutableMessages.tryEmit(UiMessage.Text(R.string.ui_hist_cleared))
+            val done = guardedStorage(TAG, { mutableMessages.tryEmit(UiMessage.Text(R.string.ui_err_history_clear)) }) {
+                deps.history.clear()
+                true
+            }
+            if (done == true) mutableMessages.tryEmit(UiMessage.Text(R.string.ui_hist_cleared))
         }
     }
 
@@ -149,7 +161,19 @@ class HistoryEntryViewModel(private val deps: UiDeps, private val entryId: Long)
     @OptIn(ExperimentalCoroutinesApi::class)
     private val entry: StateFlow<Pair<Boolean, HistoryEntry?>> = deps.history.changes
         .onStart { emit(Unit) }
-        .flatMapLatest { flow { emit(true to deps.history.find(entryId)) } }
+        .flatMapLatest {
+            flow {
+                val found = try {
+                    deps.history.find(entryId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    OtLog.w(TAG, "history unreadable: ${e.javaClass.simpleName}")
+                    null
+                }
+                emit(true to found)
+            }
+        }
         .stateIn(viewModelScope, SharingStarted.Eagerly, false to null)
 
     val state: StateFlow<HistoryEntryUiState> = combine(entry, deps.controller.retryInfo) { (loaded, e), info ->
@@ -212,8 +236,11 @@ class HistoryEntryViewModel(private val deps: UiDeps, private val entryId: Long)
 
     fun delete() {
         viewModelScope.launch {
-            deps.history.delete(entryId)
-            mutableDeleted.tryEmit(UiMessage.Text(R.string.ui_hist_deleted))
+            val done = guardedStorage(TAG, { mutableMessages.tryEmit(UiMessage.Text(R.string.ui_err_history_delete)) }) {
+                deps.history.delete(entryId)
+                true
+            }
+            if (done == true) mutableDeleted.tryEmit(UiMessage.Text(R.string.ui_hist_deleted))
         }
     }
 

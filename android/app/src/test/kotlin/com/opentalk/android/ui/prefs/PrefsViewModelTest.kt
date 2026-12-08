@@ -83,7 +83,7 @@ class PrefsViewModelTest : ViewModelTest() {
     }
 
     @Test
-    fun retentionPrunesImmediatelyOnlyWhenAPeriodIsSet() {
+    fun retentionDaysAreStoredAndZeroMeansKeepEverything() {
         val h = UiHarness()
         val vm = PrefsViewModel(h.deps())
         vm.setRetentionDays(7)
@@ -118,5 +118,18 @@ class PrefsViewModelTest : ViewModelTest() {
         SettingsChoices.allSecretNames.forEach { assertFalse(it, h.secrets.has(it)) }
         assertEquals(1, h.bubble.stops)
         assertNotEquals(Fixtures.fullyPopulatedConfig(), h.configRepo.snapshot())
+    }
+
+    @Test
+    fun theChosenMicrophoneIsSavedWithItsStableKeyAndTheDefaultClearsBoth() {
+        val h = UiHarness()
+        h.mic.devices = listOf(MicDevice(9, "Blue Yeti", 3, "3|Blue Yeti|usb-1"))
+        val vm = PrefsViewModel(h.deps())
+        vm.setMicDevice(9)
+        assertEquals(9, h.configRepo.snapshot().micDeviceAndroid)
+        assertEquals("3|Blue Yeti|usb-1", h.configRepo.snapshot().micDeviceKey)
+        vm.setMicDevice(null)
+        assertNull(h.configRepo.snapshot().micDeviceAndroid)
+        assertNull(h.configRepo.snapshot().micDeviceKey)
     }
 }

@@ -64,6 +64,15 @@ private fun Context.openSettings(intent: Intent) {
     }
 }
 
+private tailrec fun Context.activity(): android.app.Activity? = when (this) {
+    is android.app.Activity -> this
+    is android.content.ContextWrapper -> baseContext.activity()
+    else -> null
+}
+
+private fun Context.shouldShowRationale(permission: String): Boolean =
+    activity()?.let { androidx.core.app.ActivityCompat.shouldShowRequestPermissionRationale(it, permission) } ?: false
+
 /** The permissions wizard (route `onboarding`), in the order of PLAN 12.2. */
 @Composable
 fun OnboardingScreen(onBack: () -> Unit, onDone: () -> Unit) {
@@ -76,10 +85,22 @@ fun OnboardingScreen(onBack: () -> Unit, onDone: () -> Unit) {
         vm.refresh()
         sttVm.refresh()
     }
-    val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission(), vm::onMicResult)
-    val notificationLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { vm.onNotificationResult() }
+    val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        vm.onMicResult(granted, context.shouldShowRationale(Manifest.permission.RECORD_AUDIO))
+    }
+    val notificationLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        vm.onNotificationResult()
+        // A refusal the system will not ask about again: the launcher now answers at once, so the app's own notification
+        // settings are the only way left to allow them.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            OnboardingLogic.permanentlyDenied(granted, context.shouldShowRationale(Manifest.permission.POST_NOTIFICATIONS))
+        ) {
+            context.openSettings(PermissionIntents.appNotificationSettings(context))
+        }
+    }
 
-    ScreenScaffold(title = stringResource(R.string.ui_onboarding_title), onBack = onBack) { padding ->
+    val host = com.opentalk.android.ui.components.rememberMessageHost(sttVm.messages)
+    ScreenScaffold(title = stringResource(R.string.ui_onboarding_title), onBack = onBack, snackbarHostState = host) { padding ->
         Column(Modifier.padding(padding).verticalScroll(rememberScrollState())) {
             OnboardingContent(
                 state = state,
@@ -87,6 +108,7 @@ fun OnboardingScreen(onBack: () -> Unit, onDone: () -> Unit) {
                     onRequestMic = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
                     onRequestNotifications = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            // a refusal the system will not ask about again comes back at once and opens the settings (above)
                             notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                         } else {
                             context.openSettings(PermissionIntents.appNotificationSettings(context))

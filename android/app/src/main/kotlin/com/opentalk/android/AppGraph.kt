@@ -31,6 +31,7 @@ import com.opentalk.android.audio.AndroidCuePlayer
 import com.opentalk.android.audio.AndroidHaptics
 import com.opentalk.android.audio.AudioFocusMediaFocus
 import com.opentalk.android.audio.AudioRecordCapture
+import com.opentalk.android.audio.KeyedMicCapture
 import com.opentalk.android.audio.DefaultVadAnalyzer
 import com.opentalk.android.audio.MicDevices
 import com.opentalk.android.core.RustTextCore
@@ -63,9 +64,9 @@ class AppGraph(val app: Application) {
     val stt: SttService by lazy { DefaultSttService(http, secrets, core) }                                // P2
     val llm: LlmClient by lazy { DefaultLlmClient(http, secrets) { core.registries() } }                                        // P3
     val text: TextPipeline by lazy { DefaultTextPipeline(core, llm) }                                     // P3
-    val capture: AudioCapture by lazy { AudioRecordCapture(app) }                                         // P4
+    val capture: AudioCapture by lazy { KeyedMicCapture(AudioRecordCapture(app), config, micDevices) }                                         // P4
     val vad: VadAnalyzer by lazy { DefaultVadAnalyzer() }                                                 // P4
-    val cues: CuePlayer by lazy { AndroidCuePlayer(app) { config.snapshot().audioCues } }                                                 // P4
+    val cues: CuePlayer by lazy { AndroidCuePlayer(app) }                                                 // P4
     val haptics: Haptics by lazy { AndroidHaptics(app, config) }                                          // P4
     val mediaFocus: MediaFocus by lazy { AudioFocusMediaFocus(app) }                                      // P4
     val onDevice: OnDeviceStt by lazy { AndroidOnDeviceStt(app) }                                         // P4

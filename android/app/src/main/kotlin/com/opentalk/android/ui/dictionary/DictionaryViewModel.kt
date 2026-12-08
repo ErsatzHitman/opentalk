@@ -6,6 +6,7 @@ import com.opentalk.android.R
 import com.opentalk.android.api.CoreException
 import com.opentalk.android.model.OtConfig
 import com.opentalk.android.model.Snippet
+import com.opentalk.android.ui.ConfigEditor
 import com.opentalk.android.ui.UiDeps
 import com.opentalk.android.ui.UiMessage
 import com.opentalk.android.util.OtLog
@@ -80,9 +81,10 @@ class DictionaryViewModel(private val deps: UiDeps) : ViewModel() {
         mutableMessages.tryEmit(message)
     }
 
-    private fun write(transform: (OtConfig) -> OtConfig) {
-        viewModelScope.launch { deps.config.update(transform) }
-    }
+    // One ordered worker: the writes of a screen are applied in call order, each to the config the previous one produced.
+    private val editor = ConfigEditor(viewModelScope, deps.config, TAG)
+
+    private fun write(transform: (OtConfig) -> OtConfig) = editor.edit(transform)
 
     private inline fun <T> guarded(block: () -> T): T? = try {
         block()
@@ -121,7 +123,9 @@ class DictionaryViewModel(private val deps: UiDeps) : ViewModel() {
             val outcome = guarded { logic.edit(cfg.dictionary, index, input) } ?: return false
             return when (outcome) {
                 is DictionaryLogic.EditOutcome.Updated -> {
-                    write { it.copy(dictionary = outcome.words) }
+                    // The list is recomputed on the config as it is when the write lands: the snapshot above may not include a
+                    // write that is still in flight, and writing its result back would drop that one.
+                    write { cfg -> (logic.edit(cfg.dictionary, index, input) as? DictionaryLogic.EditOutcome.Updated)?.let { cfg.copy(dictionary = it.words) } ?: cfg }
                     editing.value = null
                     error.value = null
                     if (outcome.added > 0) say(UiMessage.Quantity(R.plurals.ui_dict_updated_added, outcome.added))
@@ -141,7 +145,7 @@ class DictionaryViewModel(private val deps: UiDeps) : ViewModel() {
         val outcome = guarded { logic.add(cfg.dictionary, input) } ?: return false
         return when (outcome) {
             is DictionaryLogic.AddOutcome.Added -> {
-                write { it.copy(dictionary = outcome.words) }
+                write { cfg -> (logic.add(cfg.dictionary, input) as? DictionaryLogic.AddOutcome.Added)?.let { cfg.copy(dictionary = it.words) } ?: cfg }
                 error.value = null
                 say(UiMessage.Quantity(R.plurals.ui_dict_added, outcome.added))
                 true
@@ -248,9 +252,11 @@ class DictionaryViewModel(private val deps: UiDeps) : ViewModel() {
         val outcome = guarded { logic.saveSnippet(deps.config.snapshot().snippets, index, trigger, replacement) } ?: return false
         return when (outcome) {
             is DictionaryLogic.SnippetOutcome.Saved -> {
-                write { it.copy(snippets = outcome.snippets) }
-                say(UiMessage.Text(R.string.ui_snip_saved))
-                true
+                write { cfg ->
+                    (logic.saveSnippet(cfg.snippets, index, trigger, replacement) as? DictionaryLogic.SnippetOutcome.Saved)
+                        ?.let { cfg.copy(snippets = it.snippets) } ?: cfg
+                }
+                true // the screen confirms with a toast: it is popped right away, a snackbar here would never be seen
             }
             DictionaryLogic.SnippetOutcome.Clash -> false
             DictionaryLogic.SnippetOutcome.Invalid -> false
@@ -259,7 +265,6 @@ class DictionaryViewModel(private val deps: UiDeps) : ViewModel() {
 
     fun deleteSnippet(index: Int) {
         write { it.copy(snippets = logic.deleteSnippet(it.snippets, index)) }
-        say(UiMessage.Text(R.string.ui_snip_deleted))
     }
 
     private companion object {

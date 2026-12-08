@@ -30,13 +30,13 @@ interface MicPromoter {
     /** Starts [MicBootstrapActivity]; false when the system refused. */
     fun startBootstrap(): Boolean
 
-    /** R3: tells the user (notification, once per boot) that the app has to be opened. */
+    /** R3: tells the user (notification, once per process) that the app has to be opened. */
     fun notifyNeedsApp()
 }
 
 /**
  * The microphone promotion ladder of PLAN 12.3, behind [MicForeground]:
- * R0 already promoted -> READY; R1 promote straight from the overlay tap; R2 [MicBootstrapActivity] (non-focusable 1x1
+ * R0 already promoted -> READY; R1 promote straight from the overlay tap (skipped after a silenced recording, see [invalidate]); R2 [MicBootstrapActivity] (non-focusable 1x1
  * window, so the target field keeps its IME) and wait up to [bootstrapTimeoutMs] for the promotion; R3 NEEDS_APP_OPEN.
  * [useBootstrapActivity] is the switch of spike S1e (`BubbleService.USE_BOOTSTRAP_ACTIVITY`).
  */
@@ -48,16 +48,29 @@ class MicForegroundController(
 ) : MicForeground {
     private val scope = CoroutineScope(SupervisorJob() + main)
 
+    /** A recording was silenced after a promotion that did not throw: skip R1 (R2, then R3) until a better context promotes. */
+    @Volatile
+    private var silenced = false
+
     override suspend fun ensure(): MicEnsureResult {
         if (!promoter.hasMicPermission()) return MicEnsureResult.NO_PERMISSION
         return withContext(main) {
-            if (promoter.promoted.value) return@withContext MicEnsureResult.READY
-            // R1: the tap itself may count as an eligible context
-            if (promoter.promoteMic()) return@withContext MicEnsureResult.READY
+            if (promoter.promoted.value) {
+                // promoted by the app being visible, the notification action, a tile...: a context that is eligible
+                silenced = false
+                return@withContext MicEnsureResult.READY
+            }
+            // R1: the tap itself may count as an eligible context. A promotion that did not throw can still be
+            // silenced by the OS (API 30-33 only log "can not have microphone access"), so after a silenced
+            // recording R1 is not trusted again until a better context has promoted: it would "succeed" forever.
+            if (!silenced && promoter.promoteMic()) return@withContext MicEnsureResult.READY
             // R2: a visible, non-focusable activity window
             if (useBootstrapActivity && promoter.startBootstrap()) {
                 val ok = withTimeoutOrNull(bootstrapTimeoutMs) { promoter.promoted.first { it } }
-                if (ok == true) return@withContext MicEnsureResult.READY
+                if (ok == true) {
+                    silenced = false
+                    return@withContext MicEnsureResult.READY
+                }
             }
             // R3: the app has to be opened (or the notification action tapped)
             OtLog.i(TAG, "microphone promotion refused on every path")
@@ -68,6 +81,7 @@ class MicForegroundController(
 
     /** The controller saw a silenced recorder: forget the cached promotion. Runs on the main thread. */
     override fun invalidate() {
+        silenced = true
         scope.launch { promoter.demote() }
     }
 

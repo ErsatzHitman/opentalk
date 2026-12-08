@@ -50,7 +50,7 @@ class AndroidKeystoreKeyProvider(private val alias: String = DEFAULT_ALIAS) : Ke
         return gen.generateKey()
     }
 
-    private companion object {
+    companion object {
         const val PROVIDER = "AndroidKeyStore"
         const val DEFAULT_ALIAS = "opentalk_secrets_v1"
     }
@@ -183,7 +183,7 @@ class KeystoreSecretStore(
         }
     }
 
-    private companion object {
+    companion object {
         const val FILE_NAME = "secrets.json"
         const val TAG = "SecretStore"
     }

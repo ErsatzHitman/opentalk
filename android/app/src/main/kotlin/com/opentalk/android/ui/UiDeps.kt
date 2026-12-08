@@ -108,6 +108,10 @@ class UiDeps(
     val offsetOf: (Long) -> Long = TimeFormat.systemOffsetOf(),
     /** Where state is derived off the main thread (secret decrypts, preflight). Tests pass an unconfined one. */
     val computeDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    /** Where blocking storage calls of UI actions run (secret writes fsync a file). Tests pass an unconfined one. */
+    val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    /** Deletes `*.bad` / `*.tmp` leftovers for "Reset app data"; false when one could not be deleted. */
+    val deleteLeftovers: () -> Boolean = { true },
 )
 
 fun AppGraph.toUiDeps(): UiDeps {
@@ -130,6 +134,7 @@ fun AppGraph.toUiDeps(): UiDeps {
         bubble = AndroidBubbleLauncher(application),
         sample = AssetSampleLoader(application),
         versionName = BuildConfig.VERSION_NAME,
+        deleteLeftovers = { com.opentalk.android.data.AppDataFiles.deleteLeftovers(application.filesDir) },
     )
 }
 

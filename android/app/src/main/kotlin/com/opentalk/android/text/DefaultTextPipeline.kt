@@ -38,8 +38,10 @@ class DefaultTextPipeline(
 
     private suspend fun run(raw: String, detectedLang: String?, speechMs: Long, cfg: OtConfig, t0: Long): CleanedText {
         val lang = if (cfg.language.trim().equals("auto", ignoreCase = true)) detectedLang else cfg.language
-        // Desktop hands the prompt builders "auto" when nothing was detected (an empty language means no instruction).
-        val promptLang = lang ?: cfg.language
+        // Desktop (llm/mod.rs:95,149) always hands the prompt builders the CONFIGURED language, never the detected one:
+        // with "auto" the model gets the auto-detect instruction. The detected language only feeds the deterministic
+        // cleanup context and the rewrite-trigger detection (pipeline.rs `detect_trigger(ctx)`).
+        val promptLang = cfg.language
         val det = core.cleanup(raw, cfg, detectedLang, speechMs)
 
         // Voice rewrite is detected on the deterministic text, before any LLM and before snippets. Filler-only or

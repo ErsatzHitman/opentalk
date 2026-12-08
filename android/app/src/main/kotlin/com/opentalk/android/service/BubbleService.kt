@@ -54,7 +54,6 @@ class BubbleService : Service(), MicPromoter, OverlayActions {
     private var lastNotified: Notifications.State? = null
     private var lastTilePhase: UiPhase? = null
     private var idleStop: Job? = null
-    private var hintPosted = false
 
     private val promotedFlow = MutableStateFlow(false)
     override val promoted: StateFlow<Boolean> = promotedFlow
@@ -142,9 +141,10 @@ class BubbleService : Service(), MicPromoter, OverlayActions {
         refreshNotification()
     }
 
-    override fun startBootstrap(): Boolean = windows.canDraw() && try {
-        // Without "display over other apps" Android 10+ drops a background activity start silently (no exception), so
-        // report it as unavailable instead of making the controller wait for an activity that never opens.
+    override fun startBootstrap(): Boolean = windows.canStartActivitiesFromBackground() && try {
+        // Without an exemption (the overlay permission, or a connected accessibility service, which the system binds)
+        // Android 10+ drops a background activity start silently (no exception), so report it as unavailable instead of
+        // making the controller wait for an activity that never opens.
         startActivity(
             Intent(this, MicBootstrapActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS),
@@ -156,8 +156,9 @@ class BubbleService : Service(), MicPromoter, OverlayActions {
     }
 
     override fun notifyNeedsApp() {
-        if (hintPosted) return
-        hintPosted = true // once per boot (per process)
+        // Process-wide, not per service instance: the service is recreated by the tile, the notification and the app,
+        // and each new instance would otherwise post the high-importance alert again.
+        if (!hintPosted.compareAndSet(false, true)) return
         Notifications.postEnableMicHint(this)
     }
 
@@ -284,7 +285,7 @@ class BubbleService : Service(), MicPromoter, OverlayActions {
         com.opentalk.android.bubble.ToastActions(
             context = this,
             controller = deps.controller,
-            backgroundStartAllowed = { windows.canDraw() }, // an accessibility overlay window is not an exemption
+            backgroundStartAllowed = { windows.canStartActivitiesFromBackground() },
             fallback = { title, route -> Notifications.postRouteFallback(this, title, route) },
         ).perform(toast)
     }
@@ -314,6 +315,12 @@ class BubbleService : Service(), MicPromoter, OverlayActions {
 
         private const val TAG = "BubbleService"
         private const val IDLE_STOP_MS = 5000L
+
+        /** The "open the app" microphone hint was posted by this process (R3). */
+        private val hintPosted = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        @androidx.annotation.VisibleForTesting
+        fun resetHintForTests() = hintPosted.set(false)
 
         /** The running service, for [MicBootstrapActivity] (same process; cleared in `onDestroy`). */
         @Volatile

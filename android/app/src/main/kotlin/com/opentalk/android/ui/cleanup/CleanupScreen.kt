@@ -40,6 +40,7 @@ import com.opentalk.android.ui.components.ConfigTextField
 import com.opentalk.android.ui.components.KeyFieldState
 import com.opentalk.android.ui.components.NoteText
 import com.opentalk.android.ui.components.ScreenScaffold
+import com.opentalk.android.ui.components.rememberMessageHost
 import com.opentalk.android.ui.components.SecretField
 import com.opentalk.android.ui.components.SectionHeader
 import com.opentalk.android.ui.components.SettingSwitchRow
@@ -101,7 +102,8 @@ fun CleanupScreen(onBack: () -> Unit) {
     val vm = uiViewModel { CleanupViewModel(it) }
     val state by vm.state.collectAsStateWithLifecycle()
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.refresh() }
-    ScreenScaffold(title = stringResource(R.string.ui_cleanup_title), onBack = onBack) { padding ->
+    val host = rememberMessageHost(vm.messages)
+    ScreenScaffold(title = stringResource(R.string.ui_cleanup_title), onBack = onBack, snackbarHostState = host) { padding ->
         Column(Modifier.padding(padding).verticalScroll(rememberScrollState())) {
             CleanupContent(state, vm.actions())
         }
@@ -116,6 +118,7 @@ fun CleanupContent(state: CleanupUiState, actions: CleanupActions, modifier: Mod
     var providerSheet by remember { mutableStateOf(false) }
     var suggestFor by remember { mutableStateOf<SuggestFor?>(null) }
     val aiOn = state.rewriteEnabled || state.cleanupEnabled
+    if (state.loading) return // the real state is a few milliseconds away (built off the main thread)
 
     Column(modifier) {
         if (!state.coreAvailable) StatusBanner(stringResource(R.string.ui_core_unavailable), tone = BannerTone.ERROR)
@@ -228,6 +231,7 @@ fun CleanupContent(state: CleanupUiState, actions: CleanupActions, modifier: Mod
                     ConfigTextField(
                         label = stringResource(R.string.ui_cleanup_model),
                         value = state.cleanupModel,
+                        placeholder = state.cleanupModelDefault.ifBlank { null },
                         onValueChange = actions.onCleanupModel,
                         normalize = String::trim,
                     )
@@ -241,6 +245,7 @@ fun CleanupContent(state: CleanupUiState, actions: CleanupActions, modifier: Mod
                     ConfigTextField(
                         label = stringResource(R.string.ui_cleanup_rewrite_model),
                         value = state.rewriteModel,
+                        placeholder = state.rewriteModelDefault.ifBlank { null },
                         onValueChange = actions.onRewriteModel,
                         normalize = String::trim,
                     )
@@ -311,7 +316,7 @@ fun CleanupContent(state: CleanupUiState, actions: CleanupActions, modifier: Mod
         ChoiceSheet(
             title = stringResource(R.string.ui_cleanup_suggested),
             options = state.suggestions,
-            selectedId = if (which == SuggestFor.CLEANUP) state.cleanupModel else state.rewriteModel,
+            selectedId = if (which == SuggestFor.CLEANUP) state.cleanupModel.ifBlank { state.cleanupModelDefault } else state.rewriteModel.ifBlank { state.rewriteModelDefault },
             onSelect = {
                 if (which == SuggestFor.CLEANUP) actions.onCleanupModel(it) else actions.onRewriteModel(it)
                 suggestFor = null
@@ -368,8 +373,10 @@ private fun previewState() = CleanupUiState(
     providers = listOf(ChoiceOption("openrouter", "OpenRouter"), ChoiceOption("openai", "OpenAI")),
     providerId = "openrouter",
     providerName = "OpenRouter",
-    cleanupModel = "google/gemma-4-31b-it:free",
-    rewriteModel = "google/gemma-4-31b-it:free",
+    cleanupModel = "",
+    rewriteModel = "",
+    cleanupModelDefault = "google/gemma-4-31b-it:free",
+    rewriteModelDefault = "google/gemma-4-31b-it:free",
     suggestions = listOf(ChoiceOption("google/gemma-4-31b-it:free", "Gemma 4 31B")),
     keyFields = listOf(KeyFieldState("openrouter", R.string.ui_stt_key, stored = false)),
     problem = AiProblem.NO_KEY,

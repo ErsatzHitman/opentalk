@@ -8,14 +8,23 @@ import com.opentalk.android.model.LlmProviderId
 import com.opentalk.android.model.LlmTask
 import com.opentalk.android.model.OtConfig
 import com.opentalk.android.model.llmModel
+import com.opentalk.android.R
+import com.opentalk.android.ui.ConfigEditor
 import com.opentalk.android.ui.UiDeps
+import com.opentalk.android.ui.UiMessage
+import com.opentalk.android.ui.guardedStorage
 import com.opentalk.android.ui.components.ChoiceOption
 import com.opentalk.android.ui.components.KeyFieldState
 import com.opentalk.android.ui.prefs.Languages
 import com.opentalk.android.util.OtLog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -23,6 +32,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** "Run on a sample". */
 sealed interface SampleState {
@@ -33,6 +43,8 @@ sealed interface SampleState {
 }
 
 data class CleanupUiState(
+    /** The first value, before the state (secret reads, JNI checks) was built off the main thread: nothing is drawn yet. */
+    val loading: Boolean = false,
     val coreAvailable: Boolean = true,
     val rewriteEnabled: Boolean = true,
     val trigger: String = "",
@@ -46,8 +58,12 @@ data class CleanupUiState(
     val providerName: String = "",
     val isCustom: Boolean = false,
     val isAzure: Boolean = false,
+    /** The model the user stored for the provider; "" when unset (the field then shows [cleanupModelDefault] as its hint). */
     val cleanupModel: String = "",
     val rewriteModel: String = "",
+    /** What runs when the stored model is blank: the registry default of the provider. */
+    val cleanupModelDefault: String = "",
+    val rewriteModelDefault: String = "",
     val suggestions: List<ChoiceOption> = emptyList(),
     val customBaseUrl: String = "",
     val azureEndpoint: String = "",
@@ -115,9 +131,34 @@ class CleanupViewModel(private val deps: UiDeps) : ViewModel() {
     private val sample = MutableStateFlow<SampleState>(SampleState.Idle)
     private var sampleJob: Job? = null
 
+    /** Bumped by every change a sample result depends on (desktop `test_token`): a result of an older epoch is dropped. */
+    private var sampleEpoch = 0
+
+    private val mutableMessages = MutableSharedFlow<UiMessage>(extraBufferCapacity = 8)
+
+    /** One-shot snackbar messages (a key that could not be saved or removed). */
+    val messages: SharedFlow<UiMessage> = mutableMessages
+
+    private val editor = ConfigEditor(viewModelScope, deps.config, TAG)
+
+    // The first value is cheap (no secret reads, no JNI): the real one is built off the main thread right after.
     val state: StateFlow<CleanupUiState> = combine(deps.config.config, triggerDraft, secretTick, sample) { cfg, draft, _, s ->
         build(cfg, draft, s)
-    }.flowOn(deps.computeDispatcher).stateIn(viewModelScope, SharingStarted.Eagerly, build(deps.config.snapshot(), null, SampleState.Idle))
+    }.flowOn(deps.computeDispatcher).stateIn(viewModelScope, SharingStarted.Eagerly, CleanupUiState(loading = true))
+
+    init {
+        // A sample result belongs to the AI settings and the keys it ran with.
+        viewModelScope.launch {
+            deps.config.config.map { it.aiCleanup to it.language }.distinctUntilChanged().drop(1).collect { invalidateSample() }
+        }
+    }
+
+    private fun invalidateSample() {
+        sampleEpoch++
+        sampleJob?.cancel()
+        sampleJob = null
+        sample.value = SampleState.Idle
+    }
 
     private fun checkTrigger(phrase: String, cfg: OtConfig): String? = try {
         deps.core.checkTriggerPhrase(phrase, cfg.fillerMode, Languages.hintFor(cfg.language))
@@ -156,8 +197,12 @@ class CleanupViewModel(private val deps: UiDeps) : ViewModel() {
             providerName = info?.name.orEmpty(),
             isCustom = ai.provider == LlmProviderId.CUSTOM.wire,
             isAzure = ai.provider == LlmProviderId.AZURE_OPENAI.wire,
-            cleanupModel = cfg.llmModel(LlmTask.CLEANUP, registries),
-            rewriteModel = cfg.llmModel(LlmTask.REWRITE, registries),
+            // The stored value, not the effective one: binding the field to the effective model would refill the registry
+            // default as soon as the user clears the field, and the next keystroke would be appended to it.
+            cleanupModel = ai.models[ai.provider]?.trim().orEmpty(),
+            rewriteModel = ai.rewriteModels[ai.provider]?.trim().orEmpty(),
+            cleanupModelDefault = cfg.llmModel(LlmTask.CLEANUP, registries),
+            rewriteModelDefault = cfg.llmModel(LlmTask.REWRITE, registries),
             suggestions = info?.models?.map { ChoiceOption(it.id, it.name) }.orEmpty(),
             customBaseUrl = ai.customBaseUrl,
             azureEndpoint = ai.azureEndpoint,
@@ -175,9 +220,7 @@ class CleanupViewModel(private val deps: UiDeps) : ViewModel() {
         )
     }
 
-    private fun edit(transform: (OtConfig) -> OtConfig) {
-        viewModelScope.launch { deps.config.update(transform) }
-    }
+    private fun edit(transform: (OtConfig) -> OtConfig) = editor.edit(transform)
 
     fun setRewriteEnabled(on: Boolean) = edit { it.withRewriteEnabled(on) }
 
@@ -213,13 +256,23 @@ class CleanupViewModel(private val deps: UiDeps) : ViewModel() {
     fun setSpokenLineBreaks(on: Boolean) = edit { it.withSpokenLineBreaks(on) }
 
     fun saveKey(secretName: String, value: String) {
-        deps.secrets.set(secretName, value)
-        secretTick.update { it + 1 }
+        invalidateSample()
+        viewModelScope.launch {
+            guardedStorage(TAG, { mutableMessages.tryEmit(UiMessage.Text(R.string.ui_err_key_save)) }) {
+                withContext(deps.ioDispatcher) { deps.secrets.set(secretName, value) }
+            }
+            secretTick.update { it + 1 }
+        }
     }
 
     fun removeKey(secretName: String) {
-        deps.secrets.remove(secretName)
-        secretTick.update { it + 1 }
+        invalidateSample()
+        viewModelScope.launch {
+            guardedStorage(TAG, { mutableMessages.tryEmit(UiMessage.Text(R.string.ui_err_key_remove)) }) {
+                withContext(deps.ioDispatcher) { deps.secrets.remove(secretName) }
+            }
+            secretTick.update { it + 1 }
+        }
     }
 
     fun refresh() = secretTick.update { it + 1 }
@@ -228,9 +281,10 @@ class CleanupViewModel(private val deps: UiDeps) : ViewModel() {
     fun runSample() {
         if (!state.value.sampleReady || sampleJob?.isActive == true) return
         sample.value = SampleState.Running
+        val epoch = sampleEpoch
         sampleJob = viewModelScope.launch {
             val cfg = CleanupLogic.sampleConfig(deps.config.snapshot())
-            sample.value = try {
+            val result = try {
                 val result = deps.text.clean(CleanupLogic.SAMPLE_TEXT, Languages.hintFor(cfg.language), SAMPLE_SPEECH_MS, cfg)
                 val error = result.cleanupError
                 if (error != null) SampleState.Failed(error) else SampleState.Ok(result.text, result.cleanupMs)
@@ -240,6 +294,7 @@ class CleanupViewModel(private val deps: UiDeps) : ViewModel() {
                 OtLog.w(TAG, "sample failed: ${e.javaClass.simpleName}")
                 SampleState.Failed(null)
             }
+            if (epoch == sampleEpoch) sample.value = result
         }
     }
 

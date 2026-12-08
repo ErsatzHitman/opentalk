@@ -226,6 +226,24 @@ class BubbleWindowTest {
     }
 
     @Test
+    fun aHostSwitchDuringAPendingResizeReissuesItsCallback() {
+        val w = window()
+        w.attach(View(app), box)
+        wm.layoutAll()
+        val bigger = Box(40, 200, 160, 260)
+        val calls = mutableListOf<Box>()
+        wm.autoLayout = false
+        w.resize(bigger) { calls += it }
+        host.setConnected(true)
+        assertTrue(w.onHostChanged())
+        wm.autoLayout = true
+        wm.layoutAll()
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertEquals("the lost callback runs once for the re-added window", listOf(bigger), calls)
+        assertEquals(bigger, w.box)
+    }
+
+    @Test
     fun aHostChangeThatDoesNotChangeTheTypeLeavesTheWindowAlone() {
         val w = window()
         w.attach(View(app), box)

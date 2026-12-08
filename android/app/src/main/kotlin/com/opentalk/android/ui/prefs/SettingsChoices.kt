@@ -60,7 +60,8 @@ object SettingsChoices {
         data class Device(val label: String) : MicChoice
     }
 
-    fun micChoice(id: Int?, devices: List<MicDevice>): MicChoice = when {
+    fun micChoice(id: Int?, devices: List<MicDevice>, key: String? = null): MicChoice = when {
+        key != null -> devices.firstOrNull { it.key == key }?.let { MicChoice.Device(it.label) } ?: MicChoice.Unavailable
         id == null -> MicChoice.SystemDefault
         else -> devices.firstOrNull { it.id == id }?.let { MicChoice.Device(it.label) } ?: MicChoice.Unavailable
     }

@@ -104,7 +104,7 @@ class FileConfigRepository(filesDir: File, private val core: TextCore) : ConfigR
         return fetched
     }
 
-    private companion object {
+    companion object {
         const val FILE_NAME = "config.json"
         const val TAG = "ConfigRepo"
         val EMPTY = Registries(emptyList(), emptyList())

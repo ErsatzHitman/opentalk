@@ -35,6 +35,17 @@ class SpikeService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        current = this
+    }
+
+    /**
+     * Promotion requested by [SpikeBootstrapActivity] exactly like the production `MicBootstrapActivity` does it: a direct
+     * call from the activity's own `onCreate` / `onResume` (not an intent that arrives after the activity is gone).
+     */
+    fun promoteFromBootstrap() = promote("bootstrap-activity")
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
         SpikeLog.log("service onStartCommand action=${action ?: "null"} sdk=${android.os.Build.VERSION.SDK_INT}")
@@ -68,6 +79,7 @@ class SpikeService : Service() {
     }
 
     override fun onDestroy() {
+        if (current === this) current = null
         hideOverlay()
         SpikeLog.log("service destroyed")
         super.onDestroy()
@@ -186,6 +198,11 @@ class SpikeService : Service() {
     }
 
     companion object {
+        /** The running spike service, for [SpikeBootstrapActivity] (same process). */
+        @Volatile
+        var current: SpikeService? = null
+            private set
+
         const val ACTION_START_SPECIAL = "com.opentalk.android.spike.START_SPECIAL"
         const val ACTION_PROMOTE_FROM_ACTIVITY = "com.opentalk.android.spike.PROMOTE_ACTIVITY"
         const val ACTION_PROMOTE_FROM_NOTIFICATION = "com.opentalk.android.spike.PROMOTE_NOTIFICATION"

@@ -42,6 +42,13 @@ class OverlayWindows(
     /** Whether the user granted "display over other apps": the exemption that lets a service start an activity from the background. */
     fun canDraw(): Boolean = canDrawOverlays()
 
+    /**
+     * Whether the process may start an activity while no activity of it is visible: the overlay permission, or a
+     * connected accessibility service (a service the system binds is on the background-start exemption list). Starts
+     * stay inside try/catch with a fallback: this needs confirming on a device (spike S1).
+     */
+    fun canStartActivitiesFromBackground(): Boolean = canDrawOverlays() || kind() == Kind.ACCESSIBILITY
+
     fun typeOf(kind: Kind): Int = when (kind) {
         Kind.ACCESSIBILITY -> WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
         Kind.APPLICATION -> WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -130,6 +137,8 @@ class BubbleWindow(private val windows: OverlayWindows) {
     private var manager: WindowManager? = null
     private var attachedKind = OverlayWindows.Kind.NONE
     private var pending: View.OnLayoutChangeListener? = null
+    private var pendingApplied: ((Box) -> Unit)? = null
+    private var pendingBox: Box? = null
 
     /**
      * False while the window covers more than the bubble for a toast nobody can tap (Copied): Android hands every touch
@@ -184,6 +193,8 @@ class BubbleWindow(private val windows: OverlayWindows) {
         val v = view ?: return
         pending?.let { v.removeOnLayoutChangeListener(it) }
         pending = null
+        pendingApplied = null
+        pendingBox = null
         try {
             manager?.removeViewImmediate(v)
         } catch (e: RuntimeException) {
@@ -230,6 +241,8 @@ class BubbleWindow(private val windows: OverlayWindows) {
         val p = params ?: return
         pending?.let { v.removeOnLayoutChangeListener(it) }
         pending = null
+        pendingApplied = null
+        pendingBox = null
         val sameSize = newBox.width == box.width && newBox.height == box.height
         p.x = newBox.left
         p.y = newBox.top
@@ -246,12 +259,18 @@ class BubbleWindow(private val windows: OverlayWindows) {
             override fun onLayoutChange(view: View, l: Int, t: Int, r: Int, b: Int, oldL: Int, oldT: Int, oldR: Int, oldB: Int) {
                 if (r - l != newBox.width || b - t != newBox.height) return
                 view.removeOnLayoutChangeListener(this)
-                if (pending === this) pending = null
+                if (pending === this) {
+                    pending = null
+                    pendingApplied = null
+                    pendingBox = null
+                }
                 box = newBox
                 applied(newBox)
             }
         }
         pending = listener
+        pendingApplied = applied
+        pendingBox = newBox
         v.addOnLayoutChangeListener(listener)
         update(v, p)
     }
@@ -265,8 +284,14 @@ class BubbleWindow(private val windows: OverlayWindows) {
         val p = params ?: return false
         val kind = windows.kind()
         if (kind == attachedKind) return false
+        // A resize that was waiting for its layout pass (its listener dies with the old window): the re-added window is
+        // created at the new size, so its callback is re-issued below instead of being lost.
+        val lostApplied = pendingApplied
+        val lostBox = pendingBox
         pending?.let { v.removeOnLayoutChangeListener(it) }
         pending = null
+        pendingApplied = null
+        pendingBox = null
         try {
             manager?.removeViewImmediate(v)
         } catch (e: RuntimeException) {
@@ -284,7 +309,12 @@ class BubbleWindow(private val windows: OverlayWindows) {
         np.y = p.y
         np.width = p.width
         np.height = p.height
-        if (!add(kind, v, np)) params = null
+        if (!add(kind, v, np)) {
+            params = null
+        } else if (lostApplied != null && lostBox != null) {
+            box = lostBox
+            Handler(Looper.getMainLooper()).post { if (view === v) lostApplied(lostBox) }
+        }
         return true
     }
 

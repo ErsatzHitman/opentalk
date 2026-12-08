@@ -26,6 +26,7 @@ internal class RecognitionState(
     private val ended = AtomicBoolean(false)
     private val outcome = CompletableDeferred<Outcome>()
     private val ready = CompletableDeferred<Unit>()
+    private val segments = mutableListOf<String>()
 
     val hasEnded: Boolean get() = ended.get()
     val hasOutcome: Boolean get() = outcome.isCompleted
@@ -45,7 +46,28 @@ internal class RecognitionState(
         fireEnded()
     }
 
+    /** One finished segment of a segmented session (`EXTRA_SEGMENTED_SESSION`): collected, not final yet. */
+    fun onSegmentResults(results: List<String>?) {
+        val t = OnDeviceMapping.bestText(results)
+        if (t.isNotEmpty()) synchronized(segments) { segments += t }
+    }
+
+    /** The segmented session is over: the outcome is every segment, in order. */
+    fun onEndOfSegmentedSession() {
+        outcome.complete(Outcome.Text(synchronized(segments) { OnDeviceMapping.joinSegments(segments) }))
+        fireEnded()
+    }
+
     fun onError(code: Int) {
+        // A segmented session can end with "no match" for its trailing silence; the segments before it are the result.
+        val collected = synchronized(segments) { OnDeviceMapping.joinSegments(segments) }
+        if (collected.isNotEmpty() &&
+            (code == OnDeviceMapping.ERROR_NO_MATCH || code == OnDeviceMapping.ERROR_SPEECH_TIMEOUT)
+        ) {
+            outcome.complete(Outcome.Text(collected))
+            fireEnded()
+            return
+        }
         outcome.complete(Outcome.Failure(OnDeviceMapping.mapError(code)))
         ready.complete(Unit) // a recognizer that failed at once must not keep startLive waiting
         fireEnded()

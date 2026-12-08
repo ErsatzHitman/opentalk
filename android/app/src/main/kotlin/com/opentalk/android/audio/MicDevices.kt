@@ -43,8 +43,21 @@ class MicDevices(context: Context) : MicDeviceLister {
                     seen[l] = n
                     l = if (d.address.isNotBlank()) "$l (${d.address})" else "$l $n"
                 }
-                MicDevice(d.id, l, d.type)
+                MicDevice(d.id, l, d.type, keyOf(d))
             }
+        }
+
+        /** The identity that survives a reconnect or a reboot (the framework reassigns `AudioDeviceInfo.id`). */
+        fun keyOf(d: Raw): String = "${d.type}|${d.productName.trim()}|${d.address.trim()}"
+
+        /**
+         * The current id of the saved choice. A saved [key] is matched against the present devices and never falls back to
+         * the stored [legacyId] (that id may belong to another device by now): no match means the system default. A config
+         * without a key (saved by an older build) keeps using its id.
+         */
+        fun resolveId(key: String?, legacyId: Int?, devices: List<MicDevice>): Int? = when {
+            key != null -> devices.firstOrNull { it.key == key }?.id
+            else -> legacyId
         }
 
         fun label(d: Raw): String {

@@ -87,7 +87,7 @@ class DefaultDictationController(
         var capped = false
         var focusHeld = false
         var cuePlayed = false
-        var liveEngine = false
+        @Volatile var liveEngine = false
         var recordingStartMs = 0L
         var recordedMs = 0L
         var startJob: Job? = null
@@ -287,7 +287,8 @@ class DefaultDictationController(
 
         // 5. capture (or the LIVE recognizer, which owns the microphone itself)
         val live = local && onDevice.mode == OnDeviceMode.LIVE
-        s.liveEngine = live
+        // Under the lock: cancel paths read it there to pick cancelLive() over capture.cancel().
+        if (!update(s) { s.liveEngine = live }) return
         try {
             if (live) {
                 onDevice.startLive(

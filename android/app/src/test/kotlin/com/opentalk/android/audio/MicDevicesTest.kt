@@ -24,7 +24,7 @@ class MicDevicesTest {
         assertEquals("Wired headset", out[1].label)
         assertEquals("Blue Yeti (USB headset)", out[2].label)
         assertEquals("WH-1000XM4 (Bluetooth)", out[3].label)
-        assertEquals(MicDevice(1, "Built-in microphone", AudioDeviceInfo.TYPE_BUILTIN_MIC), out[0])
+        assertEquals(MicDevice(1, "Built-in microphone", AudioDeviceInfo.TYPE_BUILTIN_MIC, "${AudioDeviceInfo.TYPE_BUILTIN_MIC}|Pixel 8|"), out[0])
     }
 
     @Test
@@ -56,5 +56,26 @@ class MicDevicesTest {
     fun `unknown types still get a label`() {
         assertEquals("Audio input", MicDevices.typeLabel(9999))
         assertEquals("Bluetooth", MicDevices.typeLabel(26)) // BLE headset
+    }
+
+    @Test
+    fun `a saved choice follows the device across a changed id and never falls back to a stale one`() {
+        val before = MicDevices.build(listOf(raw(1, AudioDeviceInfo.TYPE_BUILTIN_MIC, "Pixel"), raw(7, AudioDeviceInfo.TYPE_USB_HEADSET, "Blue Yeti", "usb-1")))
+        val key = before.single { it.id == 7 }.key
+        // after a reconnect / reboot the framework hands out other ids
+        val after = MicDevices.build(listOf(raw(2, AudioDeviceInfo.TYPE_BUILTIN_MIC, "Pixel"), raw(9, AudioDeviceInfo.TYPE_USB_HEADSET, "Blue Yeti", "usb-1")))
+        assertEquals(9, MicDevices.resolveId(key, 7, after))
+        // unplugged, and its old id now belongs to the built-in microphone: the default, not that one
+        val unplugged = MicDevices.build(listOf(raw(7, AudioDeviceInfo.TYPE_BUILTIN_MIC, "Pixel")))
+        assertEquals(null, MicDevices.resolveId(key, 7, unplugged))
+        // a config without a key (older build) keeps its id; no choice at all is the default
+        assertEquals(7, MicDevices.resolveId(null, 7, unplugged))
+        assertEquals(null, MicDevices.resolveId(null, null, unplugged))
+    }
+
+    @Test
+    fun `two devices of one type and name are told apart by their address`() {
+        val out = MicDevices.build(listOf(raw(3, AudioDeviceInfo.TYPE_USB_DEVICE, "Mic", "a"), raw(4, AudioDeviceInfo.TYPE_USB_DEVICE, "Mic", "b")))
+        assertEquals(2, out.map { it.key }.toSet().size)
     }
 }

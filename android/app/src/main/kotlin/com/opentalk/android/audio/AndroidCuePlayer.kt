@@ -16,7 +16,8 @@ import java.util.concurrent.RejectedExecutionException
  * cuts off the one still sounding. Both `play*` calls return at once. The cue thread plays what it is sent, in order.
  *
  * The cue is not played on cancel or error (the controller simply does not call it). [enabled] lets a caller that holds
- * the config gate the cues on `audio_cues`; the frozen `AppGraph` constructor passes none, so the controller gates.
+ * the config gate the cues on `audio_cues`; `AppGraph` passes none, so the dictation controller is the single gate (on
+ * the config snapshot of the session, the same one that sets the start-cue discard window).
  */
 class AndroidCuePlayer(
     @Suppress("unused") private val context: Context,

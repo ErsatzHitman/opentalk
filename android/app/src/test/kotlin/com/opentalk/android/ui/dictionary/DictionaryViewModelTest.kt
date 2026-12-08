@@ -49,14 +49,35 @@ class DictionaryViewModelTest : ViewModelTest() {
     }
 
     @Test
-    fun theFilterAppearsFromTenWordsAndNarrowsTheVisibleIndexes() {
+    fun theFilterAppearsFromEightWordsAndNarrowsTheVisibleIndexes() {
+        fun showFilter(n: Int) = DictionaryViewModel(UiHarness(OtConfig(dictionary = (1..n).map { "word$it" })).deps()).state.value.showFilter
+        assertFalse(showFilter(1))
+        assertFalse(showFilter(7))
+        assertTrue(showFilter(8))
+        assertTrue(showFilter(9))
         val words = (1..12).map { "word$it" } + "Zebra"
         val h = UiHarness(OtConfig(dictionary = words))
         val vm = DictionaryViewModel(h.deps())
-        assertTrue(vm.state.value.showFilter)
         vm.setFilter("zeb")
         assertEquals(listOf(12), vm.state.value.visible)
-        assertFalse(DictionaryViewModel(UiHarness(OtConfig(dictionary = listOf("a"))).deps()).state.value.showFilter)
+    }
+
+    @Test
+    fun twoQuickAddsNeverDropTheFirst() {
+        // the second add is computed while the first write is still in flight: it must merge into the stored list, not replace it
+        val h = UiHarness(OtConfig(dictionary = listOf("seed")))
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val slow = object : com.opentalk.android.api.ConfigRepository by h.configRepo {
+            override suspend fun update(transform: (OtConfig) -> OtConfig) {
+                gate.await()
+                h.configRepo.update(transform)
+            }
+        }
+        val vm = DictionaryViewModel(h.deps(config = slow))
+        assertTrue(vm.submit("foo"))
+        assertTrue(vm.submit("bar")) // the snapshot still lacks "foo"
+        gate.complete(Unit)
+        assertEquals(listOf("seed", "foo", "bar"), h.configRepo.snapshot().dictionary)
     }
 
     @Test

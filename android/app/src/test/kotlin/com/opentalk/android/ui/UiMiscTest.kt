@@ -7,7 +7,7 @@ import org.junit.Test
 
 class UiMiscTest {
     @Test
-    fun mainActivityPromotesTheMicTypeOnlyWhenTheBubbleIsOnAndTheMicIsGranted() {
+    fun theMicPromotionConditionOfMainActivityIsBubbleOnAndMicGranted() {
         assertTrue(MainActivity.shouldPromoteMic(bubbleEnabled = true, micGranted = true))
         assertFalse(MainActivity.shouldPromoteMic(bubbleEnabled = true, micGranted = false))
         assertFalse(MainActivity.shouldPromoteMic(bubbleEnabled = false, micGranted = true))

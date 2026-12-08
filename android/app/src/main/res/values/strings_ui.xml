@@ -389,4 +389,10 @@
     <string name="ui_about_reset_body">Your settings, history, dictionary, snippets and saved API keys will be deleted. This cannot be undone.</string>
     <string name="ui_about_reset_confirm">Reset everything</string>
     <string name="ui_about_reset_done">App data reset</string>
+    <string name="ui_err_key_save">Could not save the key. Check the free space on this phone and try again.</string>
+    <string name="ui_err_key_remove">Could not remove the key. Try again.</string>
+    <string name="ui_err_history_clear">Could not clear the history. Try again.</string>
+    <string name="ui_err_history_delete">Could not delete this dictation. Try again.</string>
+    <string name="ui_err_reset_partial">Some app data could not be removed. Try Reset app data again.</string>
+    <string name="ui_notif_settings_hint">Notifications are blocked. Open the notification settings to allow them.</string>
 </resources>

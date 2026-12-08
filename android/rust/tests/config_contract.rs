@@ -91,7 +91,7 @@ fn ai_cleanup_values_land() {
 fn fixture_has_no_android_only_keys() {
     let v: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
     let obj = v.as_object().unwrap();
-    for key in ["bubble", "mic_device_android"] {
+    for key in ["bubble", "mic_device_android", "mic_device_android_key"] {
         assert!(!obj.contains_key(key), "android-only key {key} must not reach Rust");
     }
 }

@@ -124,15 +124,23 @@ class BubbleServiceTest {
     }
 
     @Test
-    fun invalidateDemotesToSpecialUseAndTheNextEnsureRepromotes() {
+    fun invalidateDemotesToSpecialUseAndAnEligibleContextPromotesAgain() {
+        deps.canDraw = false // no bootstrap activity either: the ladder ends at the hint
+        BubbleService.resetHintForTests()
         val c = start(Intents.ACTION_PROMOTE_MIC, grantMic = true)
         assertTrue(c.get().promotedNow)
-        MicForegroundHolder.invalidate()
+        MicForegroundHolder.invalidate() // the recording was silenced although startForeground did not throw
         idle()
         assertFalse(c.get().promotedNow)
         assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE, c.get().foregroundServiceType)
+        // R1 is not trusted again after a silenced promotion: the tap alone no longer "succeeds"
+        assertEquals(MicEnsureResult.NEEDS_APP_OPEN, runBlocking { MicForegroundHolder.ensure() })
+        assertFalse(c.get().promotedNow)
+        // the app became visible (an eligible context) and promoted the service: ready again
+        assertTrue(c.get().promoteMic())
         assertEquals(MicEnsureResult.READY, runBlocking { MicForegroundHolder.ensure() })
         assertEquals(micType, c.get().foregroundServiceType)
+        BubbleService.resetHintForTests()
     }
 
     @Test
@@ -249,9 +257,22 @@ class BubbleServiceTest {
     }
 
     @Test
-    fun anAccessibilityOnlyHostNeverStartsActivitiesFromTheBackground() {
+    fun aConnectedAccessibilityServiceMayStartTheBootstrapActivityAndRoutesFromTheBackground() {
         deps.canDraw = false
-        deps.fakeHost.setConnected(true)
+        deps.fakeHost.setConnected(true) // the system binds the accessibility service: a background-start exemption
+        val c = start()
+        assertTrue(c.get().startBootstrap())
+        assertNotNull(shadowOf(app).nextStartedActivity)
+        c.get().onToast(
+            Toast(5L, ToastKind.Error(false), "Add your Groq key", null, 4000L, ToastAction.OpenRoute(Routes.STT)),
+        )
+        assertNotNull("the route starts directly", shadowOf(app).nextStartedActivity)
+        assertEquals(listOf(5L), deps.fakeController.dismissed)
+    }
+
+    @Test
+    fun withNeitherExemptionNothingStartsFromTheBackgroundAndRoutesUseTheNotification() {
+        deps.canDraw = false
         val c = start()
         assertFalse("the bootstrap activity would be dropped silently, so it is unavailable", c.get().startBootstrap())
         assertNull(shadowOf(app).nextStartedActivity)
@@ -260,6 +281,19 @@ class BubbleServiceTest {
         )
         assertNull("the route goes through the notification fallback instead", shadowOf(app).nextStartedActivity)
         assertEquals(listOf(5L), deps.fakeController.dismissed)
+    }
+
+    @Test
+    fun theMicHintIsPostedOncePerProcessEvenAcrossServiceInstances() {
+        BubbleService.resetHintForTests()
+        val nm = org.robolectric.Shadows.shadowOf(app.getSystemService(android.app.NotificationManager::class.java))
+        val before = nm.allNotifications.size
+        start().get().notifyNeedsApp()
+        val afterFirst = nm.allNotifications.size
+        assertTrue("the hint was posted", afterFirst > before)
+        start().get().notifyNeedsApp() // a recreated service instance
+        assertEquals("not posted again", afterFirst, nm.allNotifications.size)
+        BubbleService.resetHintForTests()
     }
 
     @Test

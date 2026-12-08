@@ -6,7 +6,11 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.DisposableEffect
+import android.graphics.Color
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,6 +39,16 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             val cfg by deps.config.config.collectAsStateWithLifecycle()
+            // The bar icons follow the app's own theme choice, not the system night mode `enableEdgeToEdge()` defaults to:
+            // Dark on a light system would otherwise draw dark icons on the near-black background, and the reverse.
+            val dark = isDarkTheme(cfg.theme, isSystemInDarkTheme())
+            DisposableEffect(dark) {
+                enableEdgeToEdge(
+                    statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { dark },
+                    navigationBarStyle = SystemBarStyle.auto(NAV_LIGHT_SCRIM, NAV_DARK_SCRIM) { dark },
+                )
+                onDispose {}
+            }
             CompositionLocalProvider(LocalUiDeps provides deps) {
                 OpenTalkTheme(cfg.theme) {
                     OpenTalkNavHost(pendingRoute = pendingRoute, onRouteHandled = { pendingRoute = null })
@@ -58,6 +72,10 @@ class MainActivity : ComponentActivity() {
     private fun routeOf(intent: Intent?): String? = intent?.getStringExtra(Intents.EXTRA_ROUTE)?.takeIf { Routes.isKnown(it) }
 
     companion object {
+        // the scrims `enableEdgeToEdge()` uses by default for the navigation bar
+        private val NAV_LIGHT_SCRIM = 0xE6FFFFFF.toInt()
+        private val NAV_DARK_SCRIM = 0x801B1B1B.toInt()
+
         /** `onStart` promotes the service only when the bubble is on and the microphone is granted. */
         internal fun shouldPromoteMic(bubbleEnabled: Boolean, micGranted: Boolean): Boolean = bubbleEnabled && micGranted
     }

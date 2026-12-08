@@ -49,10 +49,13 @@ class OnboardingViewModel(private val deps: UiDeps) : ViewModel() {
         tick.update { it + 1 }
     }
 
-    /** Result of the system microphone dialog. */
-    fun onMicResult(granted: Boolean) {
+    /**
+     * Result of the system microphone dialog. [shouldShowRationale] is the system's answer after the result: true after a
+     * first refusal (the dialog can be shown again), false once the request is final.
+     */
+    fun onMicResult(granted: Boolean, shouldShowRationale: Boolean) {
         refresh()
-        micBlocked.value = !granted
+        micBlocked.value = OnboardingLogic.permanentlyDenied(granted, shouldShowRationale)
         if (granted && deps.config.snapshot().bubble.enabled) deps.bubble.start()
     }
 

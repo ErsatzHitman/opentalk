@@ -53,7 +53,7 @@ fun HomeScreen(onNavigate: (String) -> Unit, onOpenEntry: (Long) -> Unit) {
     val vm = uiViewModel { HomeViewModel(it) }
     val state by vm.state.collectAsStateWithLifecycle()
     val host = rememberMessageHost(vm.messages)
-    val scope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
     val needsSetup = stringResource(R.string.ui_home_needs_setup)
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.refresh() }
     ScreenScaffold(title = stringResource(R.string.app_name), onBack = null, snackbarHostState = host) { padding ->
@@ -63,7 +63,8 @@ fun HomeScreen(onNavigate: (String) -> Unit, onOpenEntry: (Long) -> Unit) {
                 actions = HomeActions(
                     onToggleBubble = { on ->
                         if (vm.setBubbleEnabled(on) == BubbleToggle.NEEDS_SETUP) {
-                            scope.launch { host.showSnackbar(needsSetup) }
+                            // a snackbar would die with this screen: the wizard opens right now, so tell the user with a toast
+                            android.widget.Toast.makeText(context, needsSetup, android.widget.Toast.LENGTH_LONG).show()
                             onNavigate(Routes.ONBOARDING)
                         }
                     },

@@ -43,6 +43,7 @@ internal fun assertContractValid(cfg: OtConfig) {
     assertNoNegativeNumbers("", actual)
     assertFalse("bubble must not leak", actual.containsKey("bubble"))
     assertFalse("mic_device_android must not leak", actual.containsKey("mic_device_android"))
+    assertFalse("mic_device_android_key must not leak", actual.containsKey("mic_device_android_key"))
 }
 
 private fun assertSameShape(path: String, golden: JsonObject, actual: JsonObject) {

@@ -112,19 +112,58 @@ class MicForegroundControllerTest {
     }
 
     @Test
-    fun invalidateDemotesSoTheNextEnsureRunsTheLadderAgain() = runTest {
+    fun invalidateDemotesAndAfterASilencedPromotionR1IsNotTrustedAgain() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val p = FakePromoter(promoteResult = true)
+        val c = MicForegroundController(p, dispatcher, useBootstrapActivity = true)
+        assertEquals(MicEnsureResult.READY, c.ensure())
+        assertEquals(1, p.promoteCalls)
+        c.invalidate() // the recording was zero-filled although startForeground did not throw
+        advanceUntilIdle()
+        assertEquals(1, p.demoteCalls)
+        assertFalse(p.promoted.value)
+        // R1 would "succeed" again and be silenced again: go to the bootstrap activity, then the hint
+        assertEquals(MicEnsureResult.NEEDS_APP_OPEN, c.ensure())
+        assertEquals("R1 is skipped", 1, p.promoteCalls)
+        assertEquals(1, p.bootstrapCalls)
+        assertEquals(1, p.hintCalls)
+    }
+
+    @Test
+    fun theBootstrapActivityRecoversAfterASilencedPromotionAndR1ComesBack() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val p = FakePromoter(promoteResult = true)
+        val c = MicForegroundController(p, dispatcher, useBootstrapActivity = true)
+        assertEquals(MicEnsureResult.READY, c.ensure())
+        c.invalidate()
+        advanceUntilIdle()
+        p.onBootstrap = { p.setPromoted(true) }
+        assertEquals(MicEnsureResult.READY, c.ensure())
+        assertEquals(1, p.bootstrapCalls)
+        assertEquals(1, p.promoteCalls)
+        c.invalidate()
+        advanceUntilIdle()
+        p.onBootstrap = {}
+        p.setPromoted(false)
+        // an eligible context (the app became visible) promoted the service: trusted again afterwards
+        p.setPromoted(true)
+        assertEquals(MicEnsureResult.READY, c.ensure())
+        p.setPromoted(false)
+        assertEquals(MicEnsureResult.READY, c.ensure())
+        assertEquals("R1 is used again", 2, p.promoteCalls)
+    }
+
+    @Test
+    fun withoutTheBootstrapSwitchASilencedPromotionGoesStraightToTheHint() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val p = FakePromoter(promoteResult = true)
         val c = MicForegroundController(p, dispatcher, useBootstrapActivity = false)
         assertEquals(MicEnsureResult.READY, c.ensure())
-        assertEquals(1, p.promoteCalls)
         c.invalidate()
         advanceUntilIdle()
-        assertEquals(1, p.demoteCalls)
-        assertFalse(p.promoted.value)
-        assertEquals(MicEnsureResult.READY, c.ensure())
-        assertEquals("promotion re-judged", 2, p.promoteCalls)
-        assertTrue(p.promoted.value)
+        assertEquals(MicEnsureResult.NEEDS_APP_OPEN, c.ensure())
+        assertEquals(1, p.promoteCalls)
+        assertEquals(1, p.hintCalls)
     }
 
     @Test

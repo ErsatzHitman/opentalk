@@ -3,6 +3,7 @@ package com.opentalk.android.ondevice
 import com.opentalk.android.api.OnDeviceMode
 import com.opentalk.android.model.SttErrorCode
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -109,14 +110,33 @@ class OnDeviceMappingTest {
     // --- mode ----------------------------------------------------------------------------------------------
 
     @Test
-    fun `mode decision`() {
-        assertEquals(OnDeviceMode.FED, OnDeviceMapping.decideMode(33, onDeviceAvailable = true, recognitionAvailable = true))
-        assertEquals(OnDeviceMode.FED, OnDeviceMapping.decideMode(36, onDeviceAvailable = true, recognitionAvailable = false))
-        assertEquals(OnDeviceMode.LIVE, OnDeviceMapping.decideMode(33, onDeviceAvailable = false, recognitionAvailable = true))
-        assertEquals(OnDeviceMode.LIVE, OnDeviceMapping.decideMode(31, onDeviceAvailable = true, recognitionAvailable = true))
-        assertEquals(OnDeviceMode.LIVE, OnDeviceMapping.decideMode(29, onDeviceAvailable = false, recognitionAvailable = true))
-        assertEquals(OnDeviceMode.UNAVAILABLE, OnDeviceMapping.decideMode(34, onDeviceAvailable = false, recognitionAvailable = false))
-        assertEquals(OnDeviceMode.UNAVAILABLE, OnDeviceMapping.decideMode(30, onDeviceAvailable = true, recognitionAvailable = false))
+    fun `mode decision never falls back to a possibly networked recognizer`() {
+        assertEquals(OnDeviceMode.FED, OnDeviceMapping.decideMode(33, onDeviceAvailable = true))
+        assertEquals(OnDeviceMode.FED, OnDeviceMapping.decideMode(36, onDeviceAvailable = true))
+        // The default recognition service is usually a network recognizer: no LIVE for an engine labelled on-device.
+        assertEquals(OnDeviceMode.UNAVAILABLE, OnDeviceMapping.decideMode(33, onDeviceAvailable = false))
+        assertEquals(OnDeviceMode.UNAVAILABLE, OnDeviceMapping.decideMode(31, onDeviceAvailable = true))
+        assertEquals(OnDeviceMode.UNAVAILABLE, OnDeviceMapping.decideMode(29, onDeviceAvailable = false))
+    }
+
+    @Test
+    fun `segments are joined in order and blanks dropped`() {
+        assertEquals("one two three", OnDeviceMapping.joinSegments(listOf(" one ", "", "two", "  ", "three")))
+        assertEquals("", OnDeviceMapping.joinSegments(emptyList()))
+    }
+
+    @Test
+    fun `unread speech is told from unread silence`() {
+        val loud = ShortArray(4_800) { if (it % 2 == 0) 3_000 else -3_000 }
+        val quiet = ShortArray(4_800)
+        val audio = loud + quiet + loud
+        // everything written: nothing unread
+        assertFalse(OnDeviceMapping.unreadSpeech(audio, audio.size))
+        // the recognizer stopped in the pause: the second burst of speech was never written
+        assertTrue(OnDeviceMapping.unreadSpeech(audio, loud.size + 100))
+        // it stopped after the last word: only silence is left
+        assertFalse(OnDeviceMapping.unreadSpeech(loud + quiet, loud.size))
+        assertFalse(OnDeviceMapping.unreadSpeech(ShortArray(0), 0))
     }
 
     // --- results and hints ---------------------------------------------------------------------------------

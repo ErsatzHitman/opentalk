@@ -53,6 +53,7 @@ class DismissTarget(
         p.y = (centerY - box / 2f).toInt()
         view.theme = theme
         view.density = density
+        cancelSprings()
         view.scaleX = 0f
         view.scaleY = 0f
         try {
@@ -77,6 +78,7 @@ class DismissTarget(
         if (!shown) return
         shown = false
         magnetized = false
+        cancelSprings()
         try {
             manager?.removeViewImmediate(view)
         } catch (e: RuntimeException) {
@@ -85,14 +87,27 @@ class DismissTarget(
         manager = null
     }
 
-    private fun springTo(scale: Float) {
-        for (prop in arrayOf(DynamicAnimation.SCALE_X, DynamicAnimation.SCALE_Y)) {
-            SpringAnimation(view, prop, scale).apply {
-                spring.dampingRatio = 0.6f
-                spring.stiffness = SpringForce.STIFFNESS_MEDIUM
-                start()
+    // One spring per property, created once: a new spring on every magnet toggle would leave several running on the same
+    // property with different targets, and whichever ended last would decide the final scale.
+    private val springX: SpringAnimation = newSpring(DynamicAnimation.SCALE_X)
+    private val springY: SpringAnimation = newSpring(DynamicAnimation.SCALE_Y)
+
+    private fun newSpring(prop: androidx.dynamicanimation.animation.FloatPropertyCompat<View>): SpringAnimation =
+        SpringAnimation(view, prop).apply {
+            spring = SpringForce().apply {
+                dampingRatio = 0.6f
+                stiffness = SpringForce.STIFFNESS_MEDIUM
             }
         }
+
+    private fun springTo(scale: Float) {
+        springX.animateToFinalPosition(scale)
+        springY.animateToFinalPosition(scale)
+    }
+
+    private fun cancelSprings() {
+        if (springX.isRunning) springX.cancel()
+        if (springY.isRunning) springY.cancel()
     }
 
     private class TargetView(context: Context) : View(context) {

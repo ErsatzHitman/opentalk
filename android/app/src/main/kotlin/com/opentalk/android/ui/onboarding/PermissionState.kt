@@ -47,6 +47,13 @@ data class StepState(val step: OnboardingStep, val status: StepStatus) {
 /** Pure wizard rules. */
 object OnboardingLogic {
     /**
+     * A request that came back denied is final only when the system will not show its dialog again: since Android 11 the
+     * dialog is shown a second time after the first "Don't allow", and only then (or with "Don't ask again") does
+     * `shouldShowRequestPermissionRationale` turn false. One accidental denial must not send the user to Settings.
+     */
+    fun permanentlyDenied(granted: Boolean, shouldShowRationale: Boolean): Boolean = !granted && !shouldShowRationale
+
+    /**
      * The six steps with their status. The overlay permission is a "recommended backup" that is skippable once
      * accessibility is on (it hosts the bubble window), and required otherwise; accessibility is likewise
      * optional when the overlay permission already covers the bubble.

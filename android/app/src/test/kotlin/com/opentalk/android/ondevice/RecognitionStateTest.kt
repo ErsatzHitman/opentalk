@@ -133,4 +133,42 @@ class RecognitionStateTest {
         b.onError(8)
         assertTrue(b.awaitReady(500))
     }
+
+    @Test
+    fun `a segmented session is every segment in order and ends once`() = runTest {
+        val a = state()
+        a.onSegmentResults(listOf("first part"))
+        assertFalse(a.hasOutcome)
+        a.onSegmentResults(listOf("second part"))
+        a.onEndOfSegmentedSession()
+        assertEquals("first part second part", a.awaitText(1_000))
+        assertEquals(1, ended.get())
+    }
+
+    @Test
+    fun `no match after segments keeps the segments, without segments it is an error`() = runTest {
+        val a = state()
+        a.onSegmentResults(listOf("spoken"))
+        a.onError(OnDeviceMapping.ERROR_NO_MATCH)
+        assertEquals("spoken", a.awaitText(1_000))
+
+        val b = state()
+        b.onError(OnDeviceMapping.ERROR_NO_MATCH)
+        try {
+            b.awaitText(1_000)
+            fail("expected NO_SPEECH")
+        } catch (e: SttException) {
+            assertEquals(SttErrorCode.NO_SPEECH, e.code)
+        }
+
+        val c = state()
+        c.onSegmentResults(listOf("spoken"))
+        c.onError(OnDeviceMapping.ERROR_NETWORK)
+        try {
+            c.awaitText(1_000)
+            fail("expected UNREACHABLE")
+        } catch (e: SttException) {
+            assertEquals(SttErrorCode.UNREACHABLE, e.code)
+        }
+    }
 }

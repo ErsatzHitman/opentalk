@@ -37,7 +37,7 @@ object ChoreographerFrames : FrameSource {
  *
  * Frame loop rules: no callbacks while IDLE and nothing moves; `Choreographer` frames while animating (16 ms), dropping to
  * a 66 ms timer after [QUIET_FRAMES] frames in which nothing visible changed; the toast hold uses a single delayed wake-up.
- * Steady recording frames invalidate only the waveform lane. [onDraw] allocates nothing.
+ * [onDraw] allocates nothing. (The window is hardware accelerated, where a dirty rect is ignored, so every frame redraws the view.)
  */
 @SuppressLint("ViewConstructor") // created in code only, never inflated
 class BubbleView(
@@ -88,12 +88,15 @@ class BubbleView(
     var originY = 0
         private set
 
+    // Anchor-to-box offset, fixed when the box is placed ([setOrigin]); a drag derives the origin from the anchor with it.
+    private var offsetX = 0f
+    private var offsetY = 0f
+
     private var shownToastId: Long? = null
     private val density = context.resources.displayMetrics.density
     private val slop = max(ViewConfiguration.get(context).scaledTouchSlop.toFloat(), SLOP_DP * density)
     private val exclusionRect = Rect()
     private val exclusionList = listOf(exclusionRect)
-    private val lane = Rect()
     private val lastHeights = FloatArray(com.opentalk.android.bubble.anim.WaveformModel.BARS)
     private var quietFrames = 0
     private var loopRunning = false
@@ -171,16 +174,23 @@ class BubbleView(
     fun setOrigin(x: Int, y: Int) {
         originX = x
         originY = y
+        offsetX = placement.anchorX - x
+        offsetY = placement.anchorY - y
         refreshExclusion()
         invalidate()
     }
 
-    /** Moves the anchor and the origin together (a drag): the picture inside the window does not change. */
+    /**
+     * Moves the anchor and the origin together (a drag): the picture inside the window does not change. The origin is
+     * derived from the anchor and the fixed anchor-to-box offset on every move, so fractional deltas (touch coordinates,
+     * the magnet, the snap spring) never accumulate rounding drift: the picture stays within half a pixel of its place
+     * in the box instead of creeping towards the window edge and being clipped.
+     */
     fun translateBy(dx: Float, dy: Float) {
         placement.anchorX += dx
         placement.anchorY += dy
-        originX += Math.round(dx)
-        originY += Math.round(dy)
+        originX = Math.round(placement.anchorX - offsetX)
+        originY = Math.round(placement.anchorY - offsetY)
         refreshExclusion()
     }
 
@@ -321,7 +331,6 @@ class BubbleView(
     }
 
     /** One tick of the loop (also callable directly by tests with a fake [clock]). */
-    @Suppress("DEPRECATION") // invalidate(Rect): the partial invalidation of the waveform lane is the point
     fun onFrame() {
         loopRunning = false
         val now = clock()
@@ -332,13 +341,7 @@ class BubbleView(
             scene.toast == null && scene.toastE <= 0.003f
         val changed = scene.heights.indices.any { scene.heights[it] != lastHeights[it] }
         scene.heights.copyInto(lastHeights)
-        if (steady) {
-            renderer.laneBounds(geometry, scene, placement.unit, lane)
-            lane.offset(-originX, -originY)
-            invalidate(lane)
-        } else {
-            invalidate()
-        }
+        invalidate()
         quietFrames = if (steady && !changed) quietFrames + 1 else 0
         if (animator.isAnimating(now) || animator.toastShowing(now)) {
             loopRunning = true

@@ -123,8 +123,8 @@ class OtConfigTest {
 
     @Test
     fun toCoreJsonDropsAndroidOnlyKeysEvenWhenSet() {
-        val text = OtConfig(micDeviceAndroid = 3, bubble = BubblePrefs(enabled = true)).toCoreJson()
-        assertTrue(text, "\"bubble\"" !in text && "mic_device_android" !in text)
+        val text = OtConfig(micDeviceAndroid = 3, micDeviceKey = "3|x|y", bubble = BubblePrefs(enabled = true)).toCoreJson()
+        assertTrue(text, "\"bubble\"" !in text && "mic_device_android" !in text && "mic_device_android_key" !in text)
         assertTrue(text, "\"theme\":\"auto\"" in text)
     }
 }

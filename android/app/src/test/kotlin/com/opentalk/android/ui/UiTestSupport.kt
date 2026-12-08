@@ -79,9 +79,15 @@ class UiHarness(
     val bubble = FakeBubbleLauncher()
     val sample = FakeSampleLoader()
     val clock = FakeClock()
+    var leftoversDeleted = 0
+    var leftoversOk = true
 
-    fun deps(): UiDeps = UiDeps(
-        config = configRepo,
+    fun deps(
+        config: com.opentalk.android.api.ConfigRepository = configRepo,
+        secrets: com.opentalk.android.api.SecretStore = this.secrets,
+        history: com.opentalk.android.api.HistoryStore = this.history,
+    ): UiDeps = UiDeps(
+        config = config,
         secrets = secrets,
         history = history,
         core = core,
@@ -101,6 +107,8 @@ class UiHarness(
         clock = clock,
         offsetOf = { 0L },
         computeDispatcher = Dispatchers.Unconfined,
+        ioDispatcher = Dispatchers.Unconfined,
+        deleteLeftovers = { leftoversDeleted++; leftoversOk },
     )
 
     /** The config as it would be after an app restart: serialised and parsed again. */

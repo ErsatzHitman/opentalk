@@ -5,19 +5,29 @@ import androidx.lifecycle.viewModelScope
 import com.opentalk.android.api.OnDeviceMode
 import com.opentalk.android.api.Registries
 import com.opentalk.android.model.OtConfig
+import com.opentalk.android.R
+import com.opentalk.android.ui.ConfigEditor
 import com.opentalk.android.ui.UiDeps
+import com.opentalk.android.ui.UiMessage
+import com.opentalk.android.ui.guardedStorage
 import com.opentalk.android.ui.components.ChoiceOption
 import com.opentalk.android.ui.components.KeyFieldState
 import com.opentalk.android.util.OtLog
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** The "Test transcription" line. */
 sealed interface TestState {
@@ -29,6 +39,8 @@ sealed interface TestState {
 data class ProviderOption(val id: String, val name: String, val recommended: Boolean)
 
 data class SttUiState(
+    /** The first value, before the state (secret reads, preflight) was built off the main thread: nothing is drawn yet. */
+    val loading: Boolean = false,
     val engine: String = "cloud",
     val onDeviceAvailable: Boolean = false,
     /** The "on-device" engine is the system recognizer in LIVE mode, which may send audio to its provider's servers. */
@@ -76,9 +88,34 @@ class SttViewModel(private val deps: UiDeps) : ViewModel() {
     private val test = MutableStateFlow<TestState>(TestState.Idle)
     private var testJob: Job? = null
 
+    /** Bumped by every change a test result depends on (desktop `test_token`): a result of an older epoch is dropped. */
+    private var testEpoch = 0
+
+    private val mutableMessages = MutableSharedFlow<UiMessage>(extraBufferCapacity = 8)
+
+    /** One-shot snackbar messages (a key that could not be saved or removed). */
+    val messages: SharedFlow<UiMessage> = mutableMessages
+
+    private val editor = ConfigEditor(viewModelScope, deps.config, TAG)
+
+    // The first value is cheap (no secret reads, no preflight, no JNI): the real one is built off the main thread right after.
     val state: StateFlow<SttUiState> = combine(deps.config.config, secretTick, test) { cfg, _, t -> build(cfg, t) }
         .flowOn(deps.computeDispatcher)
-        .stateIn(viewModelScope, SharingStarted.Eagerly, build(deps.config.snapshot(), TestState.Idle))
+        .stateIn(viewModelScope, SharingStarted.Eagerly, deps.config.snapshot().let { SttUiState(loading = true, engine = it.stt.engine, language = it.language, providerId = it.stt.provider) })
+
+    init {
+        // What a test result belongs to: the STT settings, the language, and the stored keys (see [testEpoch]).
+        viewModelScope.launch {
+            deps.config.config.map { it.stt to it.language }.distinctUntilChanged().drop(1).collect { invalidateTest() }
+        }
+    }
+
+    private fun invalidateTest() {
+        testEpoch++
+        testJob?.cancel()
+        testJob = null
+        test.value = TestState.Idle
+    }
 
     private fun build(cfg: OtConfig, t: TestState): SttUiState {
         val offered = SttPicker.providers(registries)
@@ -128,9 +165,7 @@ class SttViewModel(private val deps: UiDeps) : ViewModel() {
         )
     }
 
-    private fun edit(transform: (OtConfig) -> OtConfig) {
-        viewModelScope.launch { deps.config.update(transform) }
-    }
+    private fun edit(transform: (OtConfig) -> OtConfig) = editor.edit(transform)
 
     fun setEngine(engine: String) = edit { it.withSttEngine(engine) }
     fun setProvider(id: String) = edit { it.withSttProvider(id) }
@@ -144,15 +179,28 @@ class SttViewModel(private val deps: UiDeps) : ViewModel() {
     fun setCortiTenant(v: String) = edit { it.withCortiTenant(v) }
     fun setLanguage(code: String) = edit { it.withLanguage(code) }
 
-    /** Saves a key. The value goes straight to the [com.opentalk.android.api.SecretStore]; it is never kept or logged. */
+    /**
+     * Saves a key. The value goes straight to the [com.opentalk.android.api.SecretStore]; it is never kept or logged. The
+     * write encrypts and fsyncs a file, so it runs off the main thread; a failure (full disk, Keystore error) is shown.
+     */
     fun saveKey(secretName: String, value: String) {
-        deps.secrets.set(secretName, value)
-        secretTick.update { it + 1 }
+        invalidateTest()
+        viewModelScope.launch {
+            guardedStorage(TAG, { mutableMessages.tryEmit(UiMessage.Text(R.string.ui_err_key_save)) }) {
+                withContext(deps.ioDispatcher) { deps.secrets.set(secretName, value) }
+            }
+            secretTick.update { it + 1 }
+        }
     }
 
     fun removeKey(secretName: String) {
-        deps.secrets.remove(secretName)
-        secretTick.update { it + 1 }
+        invalidateTest()
+        viewModelScope.launch {
+            guardedStorage(TAG, { mutableMessages.tryEmit(UiMessage.Text(R.string.ui_err_key_remove)) }) {
+                withContext(deps.ioDispatcher) { deps.secrets.remove(secretName) }
+            }
+            secretTick.update { it + 1 }
+        }
     }
 
     /** Re-reads secrets and availability (called on resume). */
@@ -161,13 +209,14 @@ class SttViewModel(private val deps: UiDeps) : ViewModel() {
     fun runTest() {
         if (!state.value.testHint.ready || testJob?.isActive == true) return
         test.value = TestState.Running
+        val epoch = testEpoch
         testJob = viewModelScope.launch {
-            test.value = TestState.Done(runner.run(deps.config.snapshot()))
+            val outcome = runner.run(deps.config.snapshot())
+            if (epoch == testEpoch) test.value = TestState.Done(outcome)
         }
     }
 
     private companion object {
         const val TAG = "SttViewModel"
-
     }
 }

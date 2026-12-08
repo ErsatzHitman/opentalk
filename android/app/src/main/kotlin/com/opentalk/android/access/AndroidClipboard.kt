@@ -35,17 +35,34 @@ class AndroidClipboard(context: Context) : ClipboardWriter {
     }
 
     private var pendingClear: Runnable? = null
+    private var pendingListener: ClipboardManager.OnPrimaryClipChangedListener? = null
 
     @Synchronized
     override fun clearOwn() {
         val manager = appContext.getSystemService(ClipboardManager::class.java) ?: return
+        // A clear that is replaced must take its listener with it, or it stays registered for the life of the process.
         pendingClear?.let(handler::removeCallbacks)
+        pendingListener?.let {
+            try {
+                manager.removePrimaryClipChangedListener(it)
+            } catch (e: RuntimeException) {
+                OtLog.w(TAG, "clipboard listener removal failed", e)
+            }
+        }
+        pendingClear = null
+        pendingListener = null
         // The clip cannot be read back (a background app gets null since API 29), so a change made by anyone else after
         // this call is detected with a listener, and then the clip is left alone.
         var foreign = false
         val listener = ClipboardManager.OnPrimaryClipChangedListener { foreign = true }
         val clear = Runnable {
             try {
+                synchronized(this@AndroidClipboard) {
+                    if (pendingListener === listener) {
+                        pendingClear = null
+                        pendingListener = null
+                    }
+                }
                 manager.removePrimaryClipChangedListener(listener)
                 if (!foreign) manager.clearPrimaryClip()
             } catch (e: RuntimeException) {
@@ -59,6 +76,7 @@ class AndroidClipboard(context: Context) : ClipboardWriter {
             return
         }
         pendingClear = clear
+        pendingListener = listener
         handler.postDelayed(clear, CLEAR_DELAY_MS)
     }
 

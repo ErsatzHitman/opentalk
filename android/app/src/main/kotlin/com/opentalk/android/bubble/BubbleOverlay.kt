@@ -118,6 +118,7 @@ class BubbleOverlay(
     /** Adds the window at the stored position. False when no overlay host is available. */
     fun show(): Boolean {
         if (window.isAttached) return true
+        growing = false
         val kind = windows.kind()
         if (kind == OverlayWindows.Kind.NONE) return false
         edge = SnapMath.Edge.fromWire(cfg.bubble.edge)
@@ -157,6 +158,9 @@ class BubbleOverlay(
         menu.dismiss()
         dismissTarget.hide()
         window.onHostChanged()
+        // The window is gone (no host any more) or was re-added with its pending resize re-issued; either way a callback
+        // that can no longer arrive must not leave the bubble frozen in its old phase.
+        if (!window.isAttached) growing = false
     }
 
     private fun placeAnchor() {
@@ -223,10 +227,12 @@ class BubbleOverlay(
     }
 
     private fun loadIcon(ui: DictationUiState) {
-        val pkg = ui.target?.packageName
+        // Only a package whose icon was actually requested is remembered: while the app bubble is off nothing is loaded, so
+        // turning it on later must load the icon of the current target instead of keeping the last one shown.
+        val pkg = ui.target?.packageName.takeIf { showApp() }
         if (pkg == iconKey) return
         iconKey = pkg
-        if (pkg == null || !showApp()) return
+        if (pkg == null) return // the last icon stays while the app bubble fades out
         val px = Math.ceil((BubbleRenderer.LOGO_SLOT * unit()).toDouble()).toInt().coerceAtLeast(1)
         scope.launch {
             val bmp: Bitmap? = icons.icon(pkg, px)

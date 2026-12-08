@@ -16,9 +16,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 
 /**
- * A text field bound to a stored setting. The typed text is kept locally (so the caret never jumps while the
- * config round trip is in flight); [onValueChange] reports every edit, and a changed stored [value] (reset, import)
- * replaces the text unless it is just the [normalize]d form of what is typed. Never use it for secrets.
+ * A text field bound to a stored setting. The field owns its text while the user types: [onValueChange] reports every
+ * edit, and a stored [value] that is the [normalize]d form of anything the field itself sent is an echo of its own
+ * write (possibly an older one, the config round trip is asynchronous) and is ignored, so the caret and the IME
+ * composition never jump and typed text is never overwritten by a stale echo. Only a value the field did not send (a
+ * reset, an import) replaces the text. Never use it for secrets.
  */
 @Composable
 fun ConfigTextField(
@@ -35,13 +37,22 @@ fun ConfigTextField(
     normalize: (String) -> String = { it },
 ) {
     var text by remember { mutableStateOf(value) }
+    val sent = remember { SentValues() }
     LaunchedEffect(value) {
-        if (value != normalize(text)) text = value
+        if (value != normalize(text)) {
+            if (!sent.consumeEcho(value)) {
+                text = value
+                sent.clear()
+            }
+        } else {
+            sent.consumeEcho(value)
+        }
     }
     OutlinedTextField(
         value = text,
         onValueChange = {
             text = it
+            sent.add(normalize(it))
             onValueChange(it)
         },
         modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
@@ -53,4 +64,40 @@ fun ConfigTextField(
         minLines = minLines,
         keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
     )
+}
+
+/**
+ * The normalised values a field sent whose echo from the config has not been seen yet. The config applies the writes of a
+ * field in order, so an echo of a pending value also settles every older one; a value that is not pending (a reset, an
+ * import) is an outside change. Entries expire after [ttlMs]: a write that changed nothing is never echoed, and a stale
+ * entry must not hide a later outside change to the same value.
+ */
+internal class SentValues(
+    private val ttlMs: Long = 3_000,
+    private val now: () -> Long = { System.nanoTime() / 1_000_000 },
+) {
+    private class Sent(val value: String, val at: Long)
+
+    private val pending = ArrayList<Sent>()
+
+    fun add(value: String) {
+        expire()
+        pending += Sent(value, now())
+    }
+
+    /** True (and the echo is consumed, with everything older) when [value] is the echo of something this field sent. */
+    fun consumeEcho(value: String): Boolean {
+        expire()
+        val i = pending.indexOfFirst { it.value == value }
+        if (i < 0) return false
+        repeat(i + 1) { pending.removeAt(0) }
+        return true
+    }
+
+    fun clear() = pending.clear()
+
+    private fun expire() {
+        val limit = now() - ttlMs
+        pending.removeAll { it.at < limit }
+    }
 }

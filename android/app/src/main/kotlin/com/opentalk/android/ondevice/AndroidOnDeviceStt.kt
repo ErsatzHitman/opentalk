@@ -32,10 +32,12 @@ import kotlinx.coroutines.withContext
  * `SpeechRecognizer` based on-device engine (PLAN 9, D9). No key and no model shipped.
  *
  *  - **FED** (API 33+ with an on-device recognizer): our own PCM is piped to the recognizer through
- *    `EXTRA_AUDIO_SOURCE`, so there is one capture path and Retry still works ([transcribe]).
- *  - **LIVE** (any API with a recognition service): the recognizer owns the microphone and endpoints by itself at a
- *    silence gap. The first of end-of-speech / results / error calls `onEnded` once ([startLive]); [stopLive] returns
- *    the text (already there after `onEnded`, otherwise it waits at most 3 s). No audio is kept, so no Retry.
+ *    `EXTRA_AUDIO_SOURCE`, so there is one capture path and Retry still works ([transcribe]). It runs as a segmented
+ *    session (`EXTRA_SEGMENTED_SESSION`) so speech after a pause is not lost, and a recognizer that stops reading
+ *    while speech is still unread fails the call instead of returning a truncated transcript.
+ *  - **LIVE** (the recognizer owns the microphone and endpoints by itself at a silence gap; [startLive] / [stopLive]).
+ *    It only ever uses `createOnDeviceSpeechRecognizer`, never the default (usually network) service, and
+ *    [mode] never reports it for the real engine today: the engine is labelled on-device, so audio must stay on the phone.
  *
  * Every `SpeechRecognizer` call runs on the main thread (the framework requires it) and is bridged to suspend
  * functions. Dictated text is never logged.
@@ -47,18 +49,12 @@ class AndroidOnDeviceStt(context: Context) : OnDeviceStt {
     override val mode: OnDeviceMode
         get() {
             val onDevice = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && onDeviceAvailable()
-            return OnDeviceMapping.decideMode(Build.VERSION.SDK_INT, onDevice, recognitionAvailable())
+            return OnDeviceMapping.decideMode(Build.VERSION.SDK_INT, onDevice)
         }
 
     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     private fun onDeviceAvailable(): Boolean = try {
         SpeechRecognizer.isOnDeviceRecognitionAvailable(ctx)
-    } catch (_: RuntimeException) {
-        false
-    }
-
-    private fun recognitionAvailable(): Boolean = try {
-        SpeechRecognizer.isRecognitionAvailable(ctx)
     } catch (_: RuntimeException) {
         false
     }
@@ -80,6 +76,7 @@ class AndroidOnDeviceStt(context: Context) : OnDeviceStt {
         val readSide = pipe[0]
         val writeSide = pipe[1]
         val stop = AtomicBoolean(false)
+        val written = java.util.concurrent.atomic.AtomicInteger(0)
         var recognizer: SpeechRecognizer? = null
         try {
             val intent = baseIntent(language)
@@ -87,6 +84,7 @@ class AndroidOnDeviceStt(context: Context) : OnDeviceStt {
                 .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
                 .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, android.media.AudioFormat.ENCODING_PCM_16BIT)
                 .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, SAMPLE_RATE)
+                .putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, true)
             val bias = OnDeviceMapping.biasingStrings(hints)
             if (bias.isNotEmpty()) intent.putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, ArrayList(bias))
             withContext(Dispatchers.Main) {
@@ -102,8 +100,14 @@ class AndroidOnDeviceStt(context: Context) : OnDeviceStt {
             // The pump is deliberately NOT a child of this coroutine: a blocking pipe write ignores cancellation, and a
             // child stuck in it would keep this function from ever returning. It runs on its own thread and is told to
             // stop (and its fds are closed) in the finally block below, whichever way awaitText ends.
-            startPump(audio, writeSide, stop)
-            return state.awaitText(fedTimeoutMs(audio))
+            startPump(audio, writeSide, stop, written)
+            val text = state.awaitText(fedTimeoutMs(audio))
+            // The recognizer finished while speech was still unwritten: it endpointed at a pause and stopped reading.
+            if (OnDeviceMapping.unreadSpeech(audio.samples, written.get())) {
+                OtLog.w(TAG, "the recognizer stopped reading before the end of the recording")
+                throw SttException(SttErrorCode.OTHER, "Speech recognition stopped before the end of the recording.", "truncated")
+            }
+            return text
         } finally {
             stop.set(true)
             closeQuietly(writeSide)
@@ -114,8 +118,8 @@ class AndroidOnDeviceStt(context: Context) : OnDeviceStt {
 
     private fun fedTimeoutMs(audio: PcmAudio): Long = maxOf(MIN_FED_TIMEOUT_MS, audio.durationMs * 2 + 10_000)
 
-    private fun startPump(audio: PcmAudio, writeSide: ParcelFileDescriptor, stop: AtomicBoolean) {
-        Thread({ pump(audio, writeSide, stop) }, "ot-stt-pipe").apply { isDaemon = true }.start()
+    private fun startPump(audio: PcmAudio, writeSide: ParcelFileDescriptor, stop: AtomicBoolean, written: java.util.concurrent.atomic.AtomicInteger) {
+        Thread({ pump(audio, writeSide, stop, written) }, "ot-stt-pipe").apply { isDaemon = true }.start()
     }
 
     /**
@@ -123,7 +127,7 @@ class AndroidOnDeviceStt(context: Context) : OnDeviceStt {
      * Stops between chunks once [stop] is set; a write blocked on a full pipe ends with an IOException when the
      * descriptors are closed or the recognizer's end goes away.
      */
-    private fun pump(audio: PcmAudio, writeSide: ParcelFileDescriptor, stop: AtomicBoolean) {
+    private fun pump(audio: PcmAudio, writeSide: ParcelFileDescriptor, stop: AtomicBoolean, written: java.util.concurrent.atomic.AtomicInteger) {
         try {
             ParcelFileDescriptor.AutoCloseOutputStream(writeSide).use { out ->
                 val chunk = ByteBuffer.allocate(PIPE_CHUNK_SAMPLES * 2).order(ByteOrder.LITTLE_ENDIAN)
@@ -135,10 +139,11 @@ class AndroidOnDeviceStt(context: Context) : OnDeviceStt {
                     for (k in 0 until n) chunk.putShort(samples[i + k])
                     out.write(chunk.array(), 0, n * 2)
                     i += n
+                    written.set(i)
                 }
             }
         } catch (e: java.io.IOException) {
-            // the recognizer closed its end or we were stopped; the recognizer's outcome decides
+            // the recognizer closed its end or we were stopped; `written` tells the caller whether speech was left over
             OtLog.d(TAG, "audio pipe closed")
         } catch (e: RuntimeException) {
             OtLog.w(TAG, "audio pipe failed", e)
@@ -154,24 +159,25 @@ class AndroidOnDeviceStt(context: Context) : OnDeviceStt {
     private val generation = AtomicLong()
 
     override suspend fun startLive(language: String?, hints: List<String>, onLevel: (Float) -> Unit, onEnded: () -> Unit) {
-        if (mode == OnDeviceMode.UNAVAILABLE) throw unavailable()
+        // Never the default recognition service: it is usually a network recognizer (see the class doc).
+        if (mode == OnDeviceMode.UNAVAILABLE || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) throw unavailable()
         cancelLive()
         val gen = generation.get()
         val state = RecognitionState(onEnded, onLevel)
         val intent = baseIntent(language).putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-        val session = wrapFailures {
-            withContext(Dispatchers.Main) {
-                val r = SpeechRecognizer.createSpeechRecognizer(ctx)
-                try {
-                    r.setRecognitionListener(listener(state))
-                    r.startListening(intent)
-                } catch (e: RuntimeException) {
-                    destroyNow(r)
-                    throw e
-                }
-                Live(r, state)
+        // withContext has a prompt cancellation guarantee: when the job is cancelled after the main-thread block
+        // finished but before this thread resumes, the `Live` result is discarded and nobody else knows the recognizer
+        // (cancelLive() sees `live == null`). So the recognizer is tracked here and destroyed on any failure.
+        val created = java.util.concurrent.atomic.AtomicReference<SpeechRecognizer?>()
+        val session = try {
+            wrapFailures {
+                withContext(Dispatchers.Main) { createLive(state, intent, created) }
             }
+        } catch (e: Throwable) {
+            destroy(created.getAndSet(null))
+            throw e
         }
+        created.set(null)
         if (generation.get() != gen) { // cancelLive() ran while the recognizer was being created
             state.cancel()
             destroy(session.recognizer)
@@ -180,6 +186,25 @@ class AndroidOnDeviceStt(context: Context) : OnDeviceStt {
         live = session
         // Return once the recognizer is listening, so the controller's start cue does not play over a cold start.
         if (!state.awaitReady(READY_WAIT_MS)) OtLog.w(TAG, "the recognizer was not ready after $READY_WAIT_MS ms")
+    }
+
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private fun createLive(
+        state: RecognitionState,
+        intent: Intent,
+        created: java.util.concurrent.atomic.AtomicReference<SpeechRecognizer?>,
+    ): Live {
+        val r = SpeechRecognizer.createOnDeviceSpeechRecognizer(ctx)
+        created.set(r)
+        try {
+            r.setRecognitionListener(listener(state))
+            r.startListening(intent)
+        } catch (e: RuntimeException) {
+            created.set(null)
+            destroyNow(r)
+            throw e
+        }
+        return Live(r, state)
     }
 
     override suspend fun stopLive(): String {
@@ -233,6 +258,10 @@ class AndroidOnDeviceStt(context: Context) : OnDeviceStt {
         override fun onResults(results: Bundle?) =
             state.onResults(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
 
+        override fun onSegmentResults(segmentResults: Bundle) =
+            state.onSegmentResults(segmentResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
+
+        override fun onEndOfSegmentedSession() = state.onEndOfSegmentedSession()
         override fun onPartialResults(partialResults: Bundle?) {}
         override fun onEvent(eventType: Int, params: Bundle?) {}
     }

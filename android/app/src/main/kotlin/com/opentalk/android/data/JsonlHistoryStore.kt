@@ -297,7 +297,7 @@ class JsonlHistoryStore(
         }
     }
 
-    private companion object {
+    companion object {
         const val FILE_NAME = "history.jsonl"
         const val TAG = "HistoryStore"
         const val TAIL_BYTES = 64L * 1024

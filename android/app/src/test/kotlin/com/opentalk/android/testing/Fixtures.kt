@@ -28,6 +28,7 @@ object Fixtures {
         showAppBubble = false,
         language = "de",
         micDeviceAndroid = 7,
+        micDeviceKey = "3|USB mic|usb-1",
         activationMode = "hold",
         stt = SttConfig(
             engine = "local",
