@@ -344,6 +344,23 @@ class DefaultTextPipelineTest {
     }
 
     @Test
+    fun theSystemPromptGetsAutoWhenNothingWasDetected() = runTest {
+        val langs = mutableListOf<String?>()
+        val c = object : com.opentalk.android.api.TextCore by core {
+            override fun cleanupSystemPrompt(customPrompt: String, lang: String?, hints: List<String>): String {
+                langs += lang
+                return "SYSTEM"
+            }
+        }
+        core.cleanupResult = { _, _, _, _ -> "hello there" }
+        val p = DefaultTextPipeline(c, llm, clock)
+        p.clean("a", null, 900, cfg(ai = true, language = "auto"))
+        p.clean("a", "fr", 900, cfg(ai = true, language = "auto"))
+        p.clean("a", "fr", 900, cfg(ai = true, language = "de"))
+        assertEquals(listOf<String?>("auto", "fr", "de"), langs)
+    }
+
+    @Test
     fun theDetectedLanguageAndSpeechMsReachTheDeterministicCleanup() = runTest {
         var seen: Pair<String?, Long?>? = null
         core.cleanupResult = { t, _, lang, ms -> seen = lang to ms; t }

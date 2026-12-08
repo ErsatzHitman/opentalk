@@ -61,11 +61,11 @@ class AppGraph(val app: Application) {
     val history: HistoryStore by lazy { JsonlHistoryStore(app.filesDir) }                                 // P5
     val http: HttpTransport by lazy { OkHttpTransport() }                                                 // P2
     val stt: SttService by lazy { DefaultSttService(http, secrets, core) }                                // P2
-    val llm: LlmClient by lazy { DefaultLlmClient(http, secrets) }                                        // P3
+    val llm: LlmClient by lazy { DefaultLlmClient(http, secrets) { core.registries() } }                                        // P3
     val text: TextPipeline by lazy { DefaultTextPipeline(core, llm) }                                     // P3
     val capture: AudioCapture by lazy { AudioRecordCapture(app) }                                         // P4
     val vad: VadAnalyzer by lazy { DefaultVadAnalyzer() }                                                 // P4
-    val cues: CuePlayer by lazy { AndroidCuePlayer(app) }                                                 // P4
+    val cues: CuePlayer by lazy { AndroidCuePlayer(app) { config.snapshot().audioCues } }                                                 // P4
     val haptics: Haptics by lazy { AndroidHaptics(app, config) }                                          // P4
     val mediaFocus: MediaFocus by lazy { AudioFocusMediaFocus(app) }                                      // P4
     val onDevice: OnDeviceStt by lazy { AndroidOnDeviceStt(app) }                                         // P4

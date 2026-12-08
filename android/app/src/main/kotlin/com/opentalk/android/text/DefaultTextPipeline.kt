@@ -38,6 +38,8 @@ class DefaultTextPipeline(
 
     private suspend fun run(raw: String, detectedLang: String?, speechMs: Long, cfg: OtConfig, t0: Long): CleanedText {
         val lang = if (cfg.language.trim().equals("auto", ignoreCase = true)) detectedLang else cfg.language
+        // Desktop hands the prompt builders "auto" when nothing was detected (an empty language means no instruction).
+        val promptLang = lang ?: cfg.language
         val det = core.cleanup(raw, cfg, detectedLang, speechMs)
 
         // Voice rewrite is detected on the deterministic text, before any LLM and before snippets. Filler-only or
@@ -61,7 +63,7 @@ class DefaultTextPipeline(
         when (detection.kind) {
             RewriteDetection.Kind.NO_MATCH -> if (det.isNotBlank() && cfg.aiCleanup.enabled) {
                 val t = clock.nowMs()
-                val system = core.cleanupSystemPrompt(cfg.aiCleanup.customPrompt, lang, cfg.dictionary)
+                val system = core.cleanupSystemPrompt(cfg.aiCleanup.customPrompt, promptLang, cfg.dictionary)
                 val user = core.userMessage(LlmTask.CLEANUP, det)
                 val outcome = LlmStep.ask(core, llm, LlmTask.CLEANUP, cfg, system, user, det, emptyMessage = "the model returned nothing")
                 val ms = clock.nowMs() - t
@@ -85,7 +87,7 @@ class DefaultTextPipeline(
                 state = r.state
             }
             RewriteDetection.Kind.MATCH -> {
-                val r = RewriteFlow.run(core, llm, cfg, lang, detection, clock)
+                val r = RewriteFlow.run(core, llm, cfg, promptLang, detection, clock)
                 text = r.text
                 state = r.state
                 original = r.original

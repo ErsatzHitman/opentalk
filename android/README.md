@@ -137,3 +137,20 @@ adb shell run-as com.opentalk.android cp /data/local/tmp/inject.wav files/inject
 
 Remove it with `adb shell run-as com.opentalk.android rm files/inject.wav`. The microphone and foreground-service
 checks still apply; only the OS silencing is bypassed.
+
+## Verification status (integration)
+
+Verified on the Windows build host (no device or emulator): Rust host tests, `cargo ndk` builds for arm64-v8a and
+x86_64, `assembleDebug`, `assembleRelease` (R8), all JVM and Robolectric unit tests, lint (0 errors), 25 JNI symbols
+and 0x4000 LOAD alignment in both `.so` files, and the 25 `OpenTalkCore` methods kept by R8 under their original names.
+
+NOT verified, needs a device (see PLAN section 17): spikes S1 (microphone FGS promotion on Android 14/15/16) and S2
+(Chrome web tree), S3 (overlay touch and gesture exclusion), the whole 17.3 checklist, plus these items found during
+implementation:
+
+* On-device `SpeechRecognizer` with `EXTRA_AUDIO_SOURCE`: does `onReadyForSpeech` fire (the pipe read end is closed
+  on that callback), and does the pump thread ("ot-stt-pipe") end promptly when the service stops reading (S1/17.3.4).
+* `ServiceCompat.startForeground` behaviour with `specialUse|microphone` on API 29-33.
+* Whether gesture exclusion rects are honoured for overlay windows (S3).
+* `BridgeNodeSource` finding a real focused node (Robolectric cannot model `findFocus`).
+* Whether the bubble resize protocol survives an accessibility-host switch mid-resize (rare, self-healing).
