@@ -1,0 +1,230 @@
+package com.opentalk.android.bubble
+
+import android.app.Application
+import android.os.Looper
+import androidx.test.core.app.ApplicationProvider
+import com.opentalk.android.model.DictationUiState
+import com.opentalk.android.model.Input
+import com.opentalk.android.model.OtConfig
+import com.opentalk.android.model.UiPhase
+import com.opentalk.android.service.TestBubbleDeps
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import java.time.Duration
+
+@RunWith(RobolectricTestRunner::class)
+class BubbleOverlayTest {
+    private class Recorder : OverlayActions {
+        val routes = mutableListOf<String>()
+        var hidden = 0
+        val commits = mutableListOf<Pair<SnapMath.Edge, Float>>()
+        val toasts = mutableListOf<com.opentalk.android.model.Toast>()
+        override fun openRoute(route: String) { routes += route }
+        override fun hideBubble() { hidden++ }
+        override fun commitPosition(edge: SnapMath.Edge, yFraction: Float) { commits += edge to yFraction }
+        override fun onToast(toast: com.opentalk.android.model.Toast) { toasts += toast }
+    }
+
+    private lateinit var app: Application
+    private lateinit var deps: TestBubbleDeps
+    private lateinit var actions: Recorder
+    private lateinit var overlay: BubbleOverlay
+
+    @Before
+    fun setUp() {
+        app = ApplicationProvider.getApplicationContext()
+        deps = TestBubbleDeps(app)
+        actions = Recorder()
+        overlay = BubbleOverlay(app, deps.overlayWindows(app), deps.fakeController, deps.icons, CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate), actions, deps.frames)
+        overlay.configure(OtConfig(), systemDark = false)
+    }
+
+    @After
+    fun tearDown() {
+        overlay.destroy()
+    }
+
+    private fun bubbleWindow() = deps.wm.entries.single { it.view is BubbleView }
+
+    /** Advances the clock and runs a frame every 16 ms, the way the display would. */
+    private fun runFrames(ms: Long) {
+        var t = 0L
+        while (t < ms) {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(16))
+            deps.manualFrames.runFrame()
+            t += 16
+        }
+    }
+
+    private fun idle() = shadowOf(Looper.getMainLooper()).idle()
+
+    @Test
+    fun showAddsOneWindowAndHideRemovesIt() {
+        assertTrue(overlay.show())
+        assertTrue(overlay.show())
+        assertEquals(1, deps.wm.entries.size)
+        assertTrue(overlay.isShown)
+        overlay.hide()
+        assertEquals(0, deps.wm.entries.size)
+        assertFalse(overlay.isShown)
+    }
+
+    @Test
+    fun showFailsQuietlyWithoutAHost() {
+        deps.canDraw = false
+        assertFalse(overlay.show())
+        assertEquals(0, deps.wm.entries.size)
+    }
+
+    @Test
+    fun theDockedBubbleExcludesItselfFromTheBackGesture() {
+        overlay.show()
+        val rects = overlay.contentView.systemGestureExclusionRects
+        assertEquals(1, rects.size)
+        assertEquals("the idle circle (40 dp at density 1)", 40, rects[0].width())
+        assertEquals(40, rects[0].height())
+    }
+
+    @Test
+    fun noTimersAreScheduledWhileIdle() {
+        overlay.show()
+        deps.fakeController.uiState.value = DictationUiState(phase = UiPhase.IDLE)
+        overlay.onState(DictationUiState(phase = UiPhase.IDLE))
+        idle()
+        assertEquals("nothing is posted for an idle, settled bubble", Duration.ZERO, shadowOf(Looper.getMainLooper()).nextScheduledTaskTime)
+        assertEquals("no frame callback while idle", 0, deps.manualFrames.posted)
+        assertEquals(null, deps.manualFrames.pending)
+    }
+
+    @Test
+    fun recordingGrowsTheWindowBeforeAnimatingThenShrinksBack() {
+        overlay.show()
+        val idleW = bubbleWindow().params.width
+        overlay.onState(DictationUiState(phase = UiPhase.RECORDING))
+        idle()
+        val recW = bubbleWindow().params.width
+        assertTrue("room for the capsule, the cancel button and the margins", recW > idleW + 80)
+        assertEquals(UiPhase.RECORDING, overlay.contentView.animator.phase)
+        overlay.onState(DictationUiState(phase = UiPhase.IDLE))
+        idle()
+        runFrames(3000)
+        assertEquals("the window shrinks to the tight box once settled", idleW, bubbleWindow().params.width)
+    }
+
+    @Test
+    fun dragMovesTheWindowAndRefreshesTheExclusionOnEveryMove() {
+        overlay.show()
+        val view = overlay.contentView
+        val x0 = view.placement.anchorX
+        val y0 = view.placement.anchorY
+        overlay.onDragStart(x0, y0)
+        var lastX = bubbleWindow().params.x
+        for (step in 1..5) {
+            overlay.onDragMove(x0 - 20f * step, y0 - 12f * step)
+            val p = bubbleWindow().params
+            assertTrue("the window follows the finger", p.x < lastX)
+            lastX = p.x
+            val r = view.systemGestureExclusionRects.single()
+            assertEquals("the exclusion stays on the circle: window origin + rect = circle", Math.round(view.geometry.pill.l) - view.originX, r.left)
+            assertEquals(Math.round(view.geometry.pill.t) - view.originY, r.top)
+            assertEquals(40, r.width())
+        }
+        assertEquals("the anchor moved with the finger", x0 - 100f, view.placement.anchorX, 0.5f)
+        assertEquals(y0 - 60f, view.placement.anchorY, 0.5f)
+    }
+
+    @Test
+    fun thePositionIsPersistedOnReleaseOnlyAndSnapsToTheNearestEdge() {
+        overlay.show()
+        val view = overlay.contentView
+        overlay.onDragStart(view.placement.anchorX, view.placement.anchorY)
+        for (i in 1..8) overlay.onDragMove(view.placement.anchorX - 25f, view.placement.anchorY)
+        assertEquals("nothing is written while dragging", 0, actions.commits.size)
+        overlay.onDragEnd(0f, 0f, cancelled = false)
+        assertEquals(1, actions.commits.size)
+        assertEquals(SnapMath.Edge.LEFT, actions.commits[0].first)
+        assertTrue(actions.commits[0].second in 0f..1f)
+        assertEquals(0, actions.hidden)
+    }
+
+    @Test
+    fun aCancelledDragStillSnapsButNeverHides() {
+        overlay.show()
+        val view = overlay.contentView
+        overlay.onDragStart(view.placement.anchorX, view.placement.anchorY)
+        overlay.onDragMove(view.placement.anchorX + 5f, view.placement.anchorY)
+        overlay.onDragEnd(0f, 0f, cancelled = true)
+        assertEquals(0, actions.hidden)
+        assertEquals(1, actions.commits.size)
+    }
+
+    @Test
+    fun tapsReachTheController() {
+        overlay.show()
+        overlay.onTap()
+        overlay.onCancelTap()
+        assertEquals(listOf<Input>(Input.BubbleTap, Input.CancelTap), deps.fakeController.inputs)
+    }
+
+    @Test
+    fun anExpiredToastIsDismissedInTheController() {
+        overlay.onToastExpired(42L)
+        assertEquals(listOf(42L), deps.fakeController.dismissed)
+    }
+
+    @Test
+    fun theLongPressMenuOpensInItsOwnWindowAndAnItemRunsItsAction() {
+        overlay.show()
+        overlay.onLongPress(100f, 100f)
+        assertEquals("the bubble and the menu", 2, deps.wm.entries.size)
+        val menu = deps.wm.entries.map { it.view }.first { it !== overlay.contentView }
+        assertNotNull(menu)
+        val tv = findText(menu as android.view.ViewGroup, app.getString(com.opentalk.android.R.string.bubble_menu_settings))
+        assertNotNull(tv)
+        tv!!.performClick()
+        assertEquals(listOf(com.opentalk.android.util.Routes.PREFS), actions.routes)
+        assertEquals("the menu closes with the choice", 1, deps.wm.entries.size)
+    }
+
+    @Test
+    fun cancelAppearsInTheMenuOnlyWhileBusy() {
+        overlay.show()
+        overlay.onLongPress(100f, 100f)
+        val idleMenu = deps.wm.entries.map { it.view }.first { it !== overlay.contentView } as android.view.ViewGroup
+        assertEquals(null, findText(idleMenu, app.getString(com.opentalk.android.R.string.bubble_menu_cancel)))
+        overlay.onState(DictationUiState(phase = UiPhase.RECORDING))
+        idle()
+        overlay.onLongPress(100f, 100f)
+        val busyMenu = deps.wm.entries.map { it.view }.first { it !== overlay.contentView } as android.view.ViewGroup
+        assertNotNull(findText(busyMenu, app.getString(com.opentalk.android.R.string.bubble_menu_cancel)))
+    }
+
+    @Test
+    fun hostChangeKeepsTheSingleWindow() {
+        overlay.show()
+        deps.fakeHost.setConnected(true)
+        overlay.onHostChanged()
+        assertEquals(1, deps.wm.entries.size)
+        assertEquals(android.view.WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, overlay.windowType)
+    }
+
+    private fun findText(root: android.view.ViewGroup, text: String): android.widget.TextView? {
+        for (i in 0 until root.childCount) {
+            val c = root.getChildAt(i)
+            if (c is android.widget.TextView && c.text.toString() == text) return c
+            if (c is android.view.ViewGroup) findText(c, text)?.let { return it }
+        }
+        return null
+    }
+}
