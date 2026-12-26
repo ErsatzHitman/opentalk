@@ -3,14 +3,15 @@
 //! clipboard snapshot/restore (HGLOBAL and standard GDI formats), clipboard-history exclusion formats,
 //! wait (<= 1.5 s) for physically held modifiers instead of injecting key-ups, restore focus to the
 //! captured HWND, Ctrl+Shift+V for terminals, UIPI (elevated target) detection, restore after 500 ms
-//! only if GetClipboardSequenceNumber is unchanged.
+//! only if GetClipboardSequenceNumber is unchanged. The order of these steps is `paste/flow.rs`, shared with
+//! macOS; this file supplies the Win32 side.
 
+mod flow;
 mod graphics;
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::thread::{self, JoinHandle};
+use std::sync::OnceLock;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
@@ -47,29 +48,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
 pub use super::paste_types::*;
+#[allow(unused_imports)] // `paste_text` is for callers without a cancel flag
+pub use flow::{discard_clipboard_snapshot, paste_text, paste_text_cancellable, prepare_clipboard_snapshot};
+#[cfg(test)]
+use flow::{PREFETCH, PrefetchState, RESTORE_DELAY, abandon_pending, acquire_pending, paste_inner};
+use flow::{ClipRead, ClipSource, PasteEnv, SEND_FAILED_REASON, SNAPSHOT_CAP, SendError};
 
 /// `dwExtraInfo` stamped on the keystrokes we inject ("OTPS"), so our own hook can recognise them.
 pub const PASTE_EXTRA_INFO: usize = 0x4F54_5053;
 
 const ELEVATED_REASON: &str = "Text copied \u{2014} the target app is running as administrator";
-const HELD_REASON: &str = "Release the hotkey to paste";
-const CLIPBOARD_BUSY_REASON: &str = "Text could not be placed on the clipboard";
-const NO_FOCUS_REASON: &str = "Text copied \u{2014} could not return to the original window";
-const SEND_FAILED_REASON: &str = "Text copied \u{2014} the paste keystroke was blocked";
-
-/// How long we wait for the user to let go of Ctrl/Alt/Shift/Win before giving up.
-const MODIFIER_WAIT: Duration = Duration::from_millis(1500);
-/// Delay before the previous clipboard contents are put back.
-const RESTORE_DELAY: Duration = Duration::from_millis(500);
-/// Clipboard snapshots above this size are not taken; automatic paste with restore enabled
-/// preserves the clipboard instead of destroying data it cannot back up.
-const SNAPSHOT_CAP: usize = 64 << 20;
-/// The prefetch taken at recording start keeps data only up to this size: it sits in memory for
-/// the whole recording and transcription, against the daemon's RAM budget (PLAN §1). A larger
-/// clipboard keeps only its sequence number, and the paste path reads it itself (still bounded by
-/// [`SNAPSHOT_CAP`]); that read is cheap because the prefetch pass already made a delay-rendering
-/// owner render every format.
-const PREFETCH_CAP: usize = 8 << 20;
 
 const TERMINAL_CLASSES: &[&str] = &[
     "ConsoleWindowClass",
@@ -100,10 +88,6 @@ pub fn is_terminal(class_name: &str, exe_name: &str) -> bool {
     TERMINAL_CLASSES.iter().any(|c| c.eq_ignore_ascii_case(class_name))
         || TERMINAL_EXES.iter().any(|e| e.eq_ignore_ascii_case(exe_name))
 }
-
-// ---------------------------------------------------------------------------------------------
-// Smart spacing
-// ---------------------------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------------------------
 // Target capture
@@ -479,16 +463,11 @@ impl Snapshot {
     pub(crate) fn format_count(&self) -> usize {
         self.formats.len()
     }
-}
 
-/// What one pass over the clipboard found.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ClipRead {
-    Data(Snapshot),
-    /// More than the caller's keep cap but within [`SNAPSHOT_CAP`]: nothing was copied.
-    Unkept,
-    /// More than [`SNAPSHOT_CAP`]: cannot be backed up for automatic paste.
-    TooBig,
+    /// Some data, for the shared tests.
+    pub(crate) fn sample(bytes: &[u8]) -> Snapshot {
+        Snapshot { formats: vec![(CF_UNICODETEXT, bytes.to_vec())] }
+    }
 }
 
 /// Read every restorable format. `None` when the clipboard can't be opened or holds too much data.
@@ -773,41 +752,6 @@ fn modifiers_held() -> bool {
     MODIFIER_VKS.iter().any(|vk| unsafe { GetAsyncKeyState(vk.0 as i32) } < 0)
 }
 
-/// Poll interval of the modifier wait (the only polling in the paste path).
-const MODIFIER_POLL: Duration = Duration::from_millis(5);
-
-#[derive(Debug, PartialEq, Eq)]
-enum ModifierWait {
-    Released,
-    /// Still held after the wait.
-    TimedOut,
-    /// The dictation was cancelled while waiting.
-    Cancelled,
-}
-
-/// Wait until `held()` turns false, polling every `poll` for at most `wait`. `cancelled()` is
-/// checked before the first probe and after every sleep, so a cancel ends the wait within one
-/// poll interval.
-fn wait_modifiers(held: &dyn Fn() -> bool, cancelled: &dyn Fn() -> bool, wait: Duration, poll: Duration) -> ModifierWait {
-    if cancelled() {
-        return ModifierWait::Cancelled;
-    }
-    if !held() {
-        return ModifierWait::Released;
-    }
-    let deadline = Instant::now() + wait;
-    while Instant::now() < deadline {
-        thread::sleep(poll);
-        if cancelled() {
-            return ModifierWait::Cancelled;
-        }
-        if !held() {
-            return ModifierWait::Released;
-        }
-    }
-    ModifierWait::TimedOut
-}
-
 fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     // SAFETY: MapVirtualKeyW has no preconditions.
     let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) } as u16;
@@ -841,13 +785,6 @@ fn paste_chord(terminal: bool) -> Vec<INPUT> {
     }
 }
 
-/// Why the paste keystroke could not be injected.
-enum SendError {
-    /// UIPI refused it: the foreground window is more privileged than we are.
-    Denied,
-    Failed,
-}
-
 fn send_chord(inputs: &[INPUT]) -> Result<(), SendError> {
     // SAFETY: `inputs` is a valid slice of fully initialised INPUT structs.
     let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) } as usize;
@@ -862,41 +799,23 @@ fn send_chord(inputs: &[INPUT]) -> Result<(), SendError> {
         // SAFETY: as above.
         unsafe { SendInput(&ups, std::mem::size_of::<INPUT>() as i32) };
     }
-    Err(if denied { SendError::Denied } else { SendError::Failed })
+    // Denied is UIPI: the foreground window is more privileged than we are.
+    Err(SendError(if denied { ELEVATED_REASON } else { SEND_FAILED_REASON }))
 }
 
 // ---------------------------------------------------------------------------------------------
 // Paste
 // ---------------------------------------------------------------------------------------------
 
-fn copied_only(reason: &str) -> PasteOutcome {
-    PasteOutcome::CopiedOnly { reason: reason.to_owned() }
-}
-
-/// Everything [`paste_with`] does to the outside world, so tests can stub the keyboard, the
-/// clipboard and the focus (see the `FakeEnv` in the tests).
-trait PasteEnv: Send + Sync {
-    fn capture_foreground(&self) -> Option<Target>;
-    fn write_text(&self, text: &str) -> bool;
-    fn sequence(&self) -> u32;
-    /// A Ctrl/Alt/Shift/Win key is physically down.
-    fn modifiers_held(&self) -> bool;
-    fn ensure_foreground(&self, target: &Target) -> bool;
-    /// Does the focused element take text? `None` when that cannot be told (see `focus`).
-    fn takes_text(&self) -> Option<bool>;
-    /// Inject the paste chord (the key injector).
-    fn send_paste(&self, terminal: bool) -> Result<(), SendError>;
-    fn acquire_pending(&self) -> Option<(u64, Arc<Snapshot>)>;
-    fn take_pending(&self, gen_id: u64) -> bool;
-    fn restore_if_unchanged(&self, snap: &Snapshot, expected: u32) -> bool;
-    fn discard_snapshot(&self);
-}
-
 struct SystemPaste;
 
 impl PasteEnv for SystemPaste {
     fn capture_foreground(&self) -> Option<Target> {
         capture_foreground()
+    }
+    fn blocked(&self, target: Option<&Target>) -> Option<String> {
+        // UIPI would silently drop our keystrokes.
+        target.is_some_and(|t| t.elevated).then(|| ELEVATED_REASON.to_owned())
     }
     fn write_text(&self, text: &str) -> bool {
         write_text(text)
@@ -914,211 +833,12 @@ impl PasteEnv for SystemPaste {
     fn takes_text(&self) -> Option<bool> {
         super::focus::text_input_focused()
     }
-    fn send_paste(&self, terminal: bool) -> Result<(), SendError> {
-        send_chord(&paste_chord(terminal))
-    }
-    fn acquire_pending(&self) -> Option<(u64, Arc<Snapshot>)> {
-        acquire_pending()
-    }
-    fn take_pending(&self, gen_id: u64) -> bool {
-        take_pending(gen_id)
+    fn send_paste(&self, target: Option<&Target>) -> Result<(), SendError> {
+        send_chord(&paste_chord(target.is_some_and(|t| t.is_terminal)))
     }
     fn restore_if_unchanged(&self, snap: &Snapshot, expected: u32) -> bool {
         restore_clipboard_if(snap, Some(expected))
     }
-    fn discard_snapshot(&self) {
-        discard_clipboard_snapshot();
-    }
-}
-
-/// Put the user's clipboard back after `delay`, on its own thread, unless a newer paste took the
-/// snapshot over or somebody touched the clipboard since our write (`seq`). `None` when no thread
-/// could be started: the snapshot is abandoned and the dictation text stays on the clipboard.
-fn spawn_restore(env: Arc<dyn PasteEnv>, gen_id: u64, snap: Arc<Snapshot>, seq: u32, delay: Duration) -> Option<JoinHandle<()>> {
-    let worker = env.clone();
-    let spawned = thread::Builder::new().name("clipboard-restore".into()).spawn(move || {
-        if !delay.is_zero() {
-            thread::sleep(delay);
-        }
-        // A newer paste took over this snapshot (or abandoned it): nothing to do here.
-        if !worker.take_pending(gen_id) {
-            return;
-        }
-        // Only if nobody (user, other app) has touched the clipboard since our write.
-        if !worker.restore_if_unchanged(&snap, seq) {
-            crate::log_warn!("paste: could not restore the previous clipboard contents");
-        }
-    });
-    match spawned {
-        Ok(h) => Some(h),
-        Err(_) => {
-            env.take_pending(gen_id);
-            crate::log_warn!("paste: could not start the clipboard restore thread");
-            None
-        }
-    }
-}
-
-/// Core of [`paste_text_cancellable`]; also returns the clipboard-restore thread so tests can
-/// join it.
-pub(crate) fn paste_inner(
-    text: &str,
-    target: Option<&Target>,
-    opts: PasteOptions,
-    cancelled: &dyn Fn() -> bool,
-) -> (PasteOutcome, Option<JoinHandle<()>>) {
-    paste_with(Arc::new(SystemPaste), text, target, opts, cancelled)
-}
-
-fn paste_with(
-    env: Arc<dyn PasteEnv>,
-    text: &str,
-    target: Option<&Target>,
-    opts: PasteOptions,
-    cancelled: &dyn Fn() -> bool,
-) -> (PasteOutcome, Option<JoinHandle<()>>) {
-    let text = if opts.smart_spacing { apply_smart_spacing(text) } else { text.to_owned() };
-    if text.is_empty() {
-        return (PasteOutcome::Pasted, None);
-    }
-    // Nothing has been touched yet: a cancel that already happened costs nothing to honour.
-    if cancelled() {
-        return (PasteOutcome::Cancelled, None);
-    }
-    let owned;
-    let target = match target {
-        Some(t) => Some(t),
-        None => {
-            owned = env.capture_foreground();
-            owned.as_ref()
-        }
-    };
-
-    // UIPI would silently drop our keystrokes: leave the text for a manual paste.
-    if target.is_some_and(|t| t.elevated) {
-        env.discard_snapshot();
-        let reason = if env.write_text(&text) { ELEVATED_REASON } else { CLIPBOARD_BUSY_REASON };
-        return (copied_only(reason), None);
-    }
-
-    let pending = if opts.restore_clipboard {
-        env.acquire_pending()
-    } else {
-        env.discard_snapshot();
-        None
-    };
-    if opts.restore_clipboard && pending.is_none() {
-        return (PasteOutcome::ClipboardPreserved, None);
-    }
-    // Any outcome other than a completed paste or a cancel leaves our text on the clipboard on
-    // purpose, so the user's previous contents are not put back over it.
-    let fail = |reason: &str| {
-        if let Some((gen_id, _)) = &pending {
-            env.take_pending(*gen_id);
-        }
-        (copied_only(reason), None)
-    };
-    if !env.write_text(&text) {
-        return fail(CLIPBOARD_BUSY_REASON);
-    }
-    let seq = env.sequence();
-    // A cancel after the clipboard write: nothing will be pasted, so put the user's clipboard back
-    // through the normal restore path, without the post-paste delay (no target is reading it).
-    // With no snapshot (restore off, or the clipboard too large) the text stays on the clipboard.
-    let cancel = || {
-        let restore = pending.clone().and_then(|(gen_id, snap)| spawn_restore(env.clone(), gen_id, snap, seq, Duration::ZERO));
-        (PasteOutcome::Cancelled, restore)
-    };
-
-    match wait_modifiers(&|| env.modifiers_held(), cancelled, MODIFIER_WAIT, MODIFIER_POLL) {
-        ModifierWait::Released => {}
-        ModifierWait::TimedOut => return fail(HELD_REASON),
-        ModifierWait::Cancelled => return cancel(),
-    }
-    if let Some(t) = target {
-        if !env.ensure_foreground(t) {
-            return fail(NO_FOCUS_REASON);
-        }
-    }
-    // Nowhere to paste: the text stays on the clipboard on purpose (no restore) and the pill says so.
-    if env.takes_text() == Some(false) {
-        if let Some((gen_id, _)) = &pending {
-            env.take_pending(*gen_id);
-        }
-        return (PasteOutcome::NoTextField, None);
-    }
-    // Give the clipboard-owner change a moment to settle before the target reads it.
-    thread::sleep(Duration::from_millis(10));
-    // Last chance to honour Esc: after this the keystroke is out and cannot be recalled.
-    if cancelled() {
-        return cancel();
-    }
-
-    let terminal = target.is_some_and(|t| t.is_terminal);
-    match env.send_paste(terminal) {
-        Ok(()) => {}
-        Err(SendError::Denied) => return fail(ELEVATED_REASON),
-        Err(SendError::Failed) => return fail(SEND_FAILED_REASON),
-    }
-
-    let restore = pending.and_then(|(gen_id, snap)| spawn_restore(env.clone(), gen_id, snap, seq, RESTORE_DELAY));
-    (PasteOutcome::Pasted, restore)
-}
-
-/// The user's clipboard as it was before the first of possibly several back-to-back pastes, with
-/// the generation of the paste currently responsible for restoring it.
-static PENDING: Mutex<Option<(u64, Arc<Snapshot>)>> = Mutex::new(None);
-static GENERATION: AtomicU64 = AtomicU64::new(1);
-
-/// Snapshot to restore after this paste. If an earlier paste has not restored yet, the clipboard
-/// holds its dictation text rather than the user's data, so that earlier snapshot is reused and
-/// the earlier restore is cancelled. Otherwise the snapshot taken at recording start is used when
-/// the clipboard has not changed since, keeping `GetClipboardData` off the paste's critical path.
-/// `None` when the clipboard could not be snapshotted.
-fn acquire_pending() -> Option<(u64, Arc<Snapshot>)> {
-    acquire_pending_with(&PENDING, &PREFETCH, &SystemClip)
-}
-
-fn acquire_pending_with(
-    pending: &Mutex<Option<(u64, Arc<Snapshot>)>>,
-    prefetch: &Prefetch,
-    src: &dyn ClipSource,
-) -> Option<(u64, Arc<Snapshot>)> {
-    let mut slot = pending.lock().unwrap_or_else(|e| e.into_inner());
-    let gen_id = GENERATION.fetch_add(1, Ordering::Relaxed);
-    let snap = match slot.take() {
-        Some((_, prev)) => {
-            // The clipboard holds our own text: a prefetch is not the user's data.
-            prefetch.clear();
-            prev
-        }
-        None => match prefetch.take_fresh(src, PREFETCH_WAIT) {
-            Prefetched::Usable(s) => s,
-            Prefetched::TooBig => return None,
-            // Read at paste time: bounded by SNAPSHOT_CAP, not the smaller prefetch cap.
-            Prefetched::Miss => match src.snapshot(SNAPSHOT_CAP)?.0 {
-                ClipRead::Data(s) => Arc::new(s),
-                ClipRead::Unkept | ClipRead::TooBig => return None,
-            },
-        },
-    };
-    *slot = Some((gen_id, snap.clone()));
-    Some((gen_id, snap))
-}
-
-// ---------------------------------------------------------------------------------------------
-// Clipboard prefetch (snapshot at recording start, off the paste's critical path)
-// ---------------------------------------------------------------------------------------------
-
-/// How long a paste waits for a prefetch that is still reading before it reads the clipboard
-/// itself (reading twice at once would only make both slower).
-const PREFETCH_WAIT: Duration = Duration::from_secs(5);
-
-/// Where clipboard state comes from (injectable for tests).
-trait ClipSource: Send + Sync {
-    fn sequence(&self) -> u32;
-    /// See [`read_clipboard_snapshot`].
-    fn snapshot(&self, keep_cap: usize) -> Option<(ClipRead, u32)>;
 }
 
 struct SystemClip;
@@ -1132,199 +852,6 @@ impl ClipSource for SystemClip {
         read_clipboard_snapshot(keep_cap)
     }
 }
-
-enum PrefetchState {
-    Empty,
-    /// A worker with this epoch is reading the clipboard.
-    Running(u64),
-    Ready { seq: u32, snap: PrefetchData },
-}
-
-/// What a finished prefetch holds.
-enum PrefetchData {
-    Snapshot(Arc<Snapshot>),
-    /// More than [`PREFETCH_CAP`]: the data was dropped and only the sequence number is kept, so
-    /// the paste path reads the clipboard itself.
-    Unkept,
-    /// More than [`SNAPSHOT_CAP`]: never restorable.
-    TooBig,
-}
-
-enum Prefetched {
-    Usable(Arc<Snapshot>),
-    /// The clipboard (unchanged) is too large to snapshot: paste without restoring.
-    TooBig,
-    /// Nothing usable: read the clipboard now.
-    Miss,
-}
-
-struct PrefetchInner {
-    /// Bumped by every clear so a worker that finishes late drops its result.
-    epoch: u64,
-    state: PrefetchState,
-}
-
-/// The clipboard snapshot taken when recording starts, kept until the paste uses it.
-struct Prefetch {
-    inner: Mutex<PrefetchInner>,
-    done: Condvar,
-}
-
-static PREFETCH: Prefetch = Prefetch::new();
-
-impl Prefetch {
-    const fn new() -> Prefetch {
-        Prefetch { inner: Mutex::new(PrefetchInner { epoch: 0, state: PrefetchState::Empty }), done: Condvar::new() }
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, PrefetchInner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Claim the right to prefetch. `None` when a worker is already reading or the stored
-    /// snapshot is still current.
-    fn begin(&self, src: &dyn ClipSource) -> Option<u64> {
-        let mut g = self.lock();
-        match &g.state {
-            PrefetchState::Running(_) => return None,
-            PrefetchState::Ready { seq, .. } if *seq == src.sequence() => return None,
-            _ => {}
-        }
-        g.epoch += 1;
-        let epoch = g.epoch;
-        g.state = PrefetchState::Running(epoch);
-        Some(epoch)
-    }
-
-    fn finish(&self, epoch: u64, result: Option<(ClipRead, u32)>) {
-        let mut g = self.lock();
-        if !matches!(g.state, PrefetchState::Running(e) if e == epoch) {
-            return; // cleared meanwhile: drop the data
-        }
-        g.state = match result {
-            Some((read, seq)) => PrefetchState::Ready {
-                seq,
-                snap: match read {
-                    ClipRead::Data(s) => PrefetchData::Snapshot(Arc::new(s)),
-                    ClipRead::Unkept => PrefetchData::Unkept,
-                    ClipRead::TooBig => PrefetchData::TooBig,
-                },
-            },
-            None => PrefetchState::Empty,
-        };
-        self.done.notify_all();
-    }
-
-    /// Drop the stored snapshot, or make a worker still reading drop its result.
-    fn clear(&self) {
-        let mut g = self.lock();
-        g.epoch += 1;
-        g.state = PrefetchState::Empty;
-        self.done.notify_all();
-    }
-
-    /// Consume the prefetch if the clipboard is unchanged since it was read, waiting up to `wait`
-    /// for a worker still reading.
-    fn take_fresh(&self, src: &dyn ClipSource, wait: Duration) -> Prefetched {
-        let deadline = Instant::now() + wait;
-        let mut g = self.lock();
-        while matches!(g.state, PrefetchState::Running(_)) {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                g.epoch += 1; // the late result is dropped
-                g.state = PrefetchState::Empty;
-                return Prefetched::Miss;
-            }
-            g = self.done.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
-        }
-        match std::mem::replace(&mut g.state, PrefetchState::Empty) {
-            PrefetchState::Ready { seq, snap } if seq == src.sequence() => match snap {
-                PrefetchData::Snapshot(s) => Prefetched::Usable(s),
-                PrefetchData::TooBig => Prefetched::TooBig,
-                PrefetchData::Unkept => Prefetched::Miss,
-            },
-            _ => Prefetched::Miss,
-        }
-    }
-}
-
-/// Start reading the clipboard on a worker thread, unless a current prefetch exists.
-fn prepare_with(prefetch: &'static Prefetch, src: Arc<dyn ClipSource>) -> Option<JoinHandle<()>> {
-    let epoch = prefetch.begin(&*src)?;
-    let spawned = thread::Builder::new().name("clipboard-prefetch".into()).spawn(move || {
-        // A panic must still end the `Running` state, or the paste would wait out PREFETCH_WAIT.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| src.snapshot(PREFETCH_CAP))).ok().flatten();
-        prefetch.finish(epoch, result);
-    });
-    match spawned {
-        Ok(h) => Some(h),
-        Err(_) => {
-            prefetch.clear();
-            None
-        }
-    }
-}
-
-/// Snapshot the user's clipboard now, on a worker thread, so [`paste_text`] does not read it on
-/// the critical path (a delay-rendering owner such as an Excel range renders every format
-/// synchronously inside `GetClipboardData`: hundreds of ms to seconds). Call it when recording
-/// starts, from a helper thread. The paste reuses the snapshot only while
-/// `GetClipboardSequenceNumber` is unchanged and otherwise reads the clipboard itself. Returns
-/// at once.
-pub fn prepare_clipboard_snapshot() {
-    // While an earlier paste has not restored yet, the clipboard holds its dictation text. A
-    // paste holding the lock (it may wait for a prefetch) means the same: never block here, this
-    // runs on the recording start path.
-    let busy = match PENDING.try_lock() {
-        Ok(g) => g.is_some(),
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().is_some(),
-        Err(std::sync::TryLockError::WouldBlock) => true,
-    };
-    if busy {
-        return;
-    }
-    let _ = prepare_with(&PREFETCH, Arc::new(SystemClip));
-}
-
-/// Drop the snapshot taken by [`prepare_clipboard_snapshot`] (dictation cancelled or failed), so
-/// large clipboard data is not kept in memory.
-pub fn discard_clipboard_snapshot() {
-    PREFETCH.clear();
-}
-
-/// Claim the restore for `gen_id`; false if a newer paste owns it or it was abandoned.
-fn take_pending(gen_id: u64) -> bool {
-    let mut slot = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    match slot.as_ref() {
-        Some((g, _)) if *g == gen_id => {
-            *slot = None;
-            true
-        }
-        _ => false,
-    }
-}
-
-#[cfg(test)]
-fn abandon_pending(gen_id: u64) {
-    take_pending(gen_id);
-}
-
-/// Paste `text` into `target` (or the current foreground window). Not cancellable.
-#[allow(dead_code)] // public entry point for callers without a cancel flag; the dictation worker uses the cancellable one
-pub fn paste_text(text: &str, target: Option<&Target>, opts: PasteOptions) -> PasteOutcome {
-    paste_text_cancellable(text, target, opts, &|| false)
-}
-
-/// Like [`paste_text`], but `cancelled` is polled while waiting for held modifier keys and once
-/// more right before the paste keystroke: when it turns true the keystroke is not sent, the
-/// user's clipboard is put back and [`PasteOutcome::Cancelled`] is returned. A paste whose
-/// keystroke is already out cannot be recalled.
-pub fn paste_text_cancellable(text: &str, target: Option<&Target>, opts: PasteOptions, cancelled: &dyn Fn() -> bool) -> PasteOutcome {
-    paste_inner(text, target, opts, cancelled).0
-}
-
-// ---------------------------------------------------------------------------------------------
-
 
 /// True when the interactive session is locked. On Windows 10/11 the lock screen (LockApp) runs on
 /// the normal desktop, so `OpenInputDesktop` still succeeds there while every key and click goes
@@ -1392,47 +919,12 @@ pub(crate) fn require_input_desktop(test: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread::JoinHandle;
     use windows::Win32::Foundation::{LRESULT, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
         DefWindowProcW, DispatchMessageW, GetMessageW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, WM_CLOSE,
         WM_DESTROY, WNDCLASSW,
     };
-
-    #[test]
-    fn spacing_appends_space() {
-        assert_eq!(apply_smart_spacing("hello"), "hello ");
-        assert_eq!(apply_smart_spacing("Hello, world."), "Hello, world. ");
-        assert_eq!(apply_smart_spacing("caf\u{e9}"), "caf\u{e9} ");
-        assert_eq!(apply_smart_spacing("\u{d55c}\u{ad6d}\u{c5b4}"), "\u{d55c}\u{ad6d}\u{c5b4} "); // Hangul keeps spacing
-    }
-
-    #[test]
-    fn spacing_keeps_whitespace_and_empty() {
-        assert_eq!(apply_smart_spacing(""), "");
-        assert_eq!(apply_smart_spacing("hi "), "hi ");
-        assert_eq!(apply_smart_spacing("hi\n"), "hi\n");
-        assert_eq!(apply_smart_spacing("hi\t"), "hi\t");
-        assert_eq!(apply_smart_spacing(" "), " ");
-        assert_eq!(apply_smart_spacing("hi\u{a0}"), "hi\u{a0}");
-    }
-
-    #[test]
-    fn spacing_skips_cjk() {
-        for s in [
-            "\u{4f60}\u{597d}",             // Han
-            "\u{3067}\u{3059}\u{3002}",     // hiragana + ideographic full stop
-            "\u{30b3}\u{30f3}\u{30d4}\u{30e5}\u{30fc}\u{30bf}\u{30fc}", // katakana ending in the long-vowel mark
-            "\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}",
-            "\u{ff01}",                     // fullwidth !
-            "\u{ff76}",                     // halfwidth katakana
-            "\u{20000}",                    // Han extension B
-            "\u{fe30}",                     // compatibility form
-        ] {
-            assert_eq!(apply_smart_spacing(s), s, "{s:?}");
-        }
-        // A latin tail after CJK still gets a space.
-        assert_eq!(apply_smart_spacing("\u{4f60}\u{597d} ok"), "\u{4f60}\u{597d} ok ");
-    }
 
     #[test]
     fn terminal_classes() {
@@ -1518,201 +1010,6 @@ mod tests {
     }
 
     #[test]
-    fn pending_restore_ownership() {
-        *PENDING.lock().unwrap() = Some((100, Arc::new(Snapshot::default())));
-        assert!(!take_pending(99), "wrong generation");
-        assert!(take_pending(100));
-        assert!(!take_pending(100), "already taken");
-        *PENDING.lock().unwrap() = Some((7, Arc::new(Snapshot::default())));
-        abandon_pending(7);
-        assert!(PENDING.lock().unwrap().is_none());
-    }
-
-    /// Clipboard stand-in that counts how often it is read.
-    struct FakeClip {
-        seq: std::sync::atomic::AtomicU32,
-        reads: std::sync::atomic::AtomicUsize,
-        delay: Duration,
-        too_big: bool,
-        /// Pretend clipboard size, compared with the cap the caller passes.
-        size: usize,
-    }
-
-    impl FakeClip {
-        fn new(seq: u32) -> Arc<FakeClip> {
-            Arc::new(FakeClip { seq: seq.into(), reads: 0.into(), delay: Duration::ZERO, too_big: false, size: 1 })
-        }
-        fn reads(&self) -> usize {
-            self.reads.load(Ordering::SeqCst)
-        }
-        fn set_seq(&self, seq: u32) {
-            self.seq.store(seq, Ordering::SeqCst);
-        }
-    }
-
-    impl ClipSource for FakeClip {
-        fn sequence(&self) -> u32 {
-            self.seq.load(Ordering::SeqCst)
-        }
-        fn snapshot(&self, keep_cap: usize) -> Option<(ClipRead, u32)> {
-            thread::sleep(self.delay);
-            self.reads.fetch_add(1, Ordering::SeqCst);
-            let read = if self.too_big {
-                ClipRead::TooBig
-            } else if self.size > keep_cap {
-                ClipRead::Unkept
-            } else {
-                ClipRead::Data(Snapshot { formats: vec![(CF_UNICODETEXT, vec![1, 2, 3])] })
-            };
-            Some((read, self.sequence()))
-        }
-    }
-
-    fn leaked_prefetch() -> &'static Prefetch {
-        Box::leak(Box::new(Prefetch::new()))
-    }
-
-    fn pending_slot() -> Mutex<Option<(u64, Arc<Snapshot>)>> {
-        Mutex::new(None)
-    }
-
-    #[test]
-    fn fresh_prefetch_means_no_snapshot_on_the_paste_path() {
-        let (pre, pending, clip) = (leaked_prefetch(), pending_slot(), FakeClip::new(5));
-        prepare_with(pre, clip.clone()).expect("started").join().unwrap();
-        assert_eq!(clip.reads(), 1);
-        let (_, snap) = acquire_pending_with(&pending, pre, &*clip).expect("snapshot");
-        assert_eq!(clip.reads(), 1, "the paste must not read the clipboard again");
-        assert_eq!(snap.format_count(), 1);
-        // The prefetch was consumed: a second paste (nothing pending) reads again.
-        pending.lock().unwrap().take();
-        acquire_pending_with(&pending, pre, &*clip).expect("snapshot");
-        assert_eq!(clip.reads(), 2);
-    }
-
-    #[test]
-    fn changed_sequence_snapshots_again() {
-        let (pre, pending, clip) = (leaked_prefetch(), pending_slot(), FakeClip::new(5));
-        prepare_with(pre, clip.clone()).expect("started").join().unwrap();
-        clip.set_seq(6); // the user copied something after recording started
-        assert!(acquire_pending_with(&pending, pre, &*clip).is_some());
-        assert_eq!(clip.reads(), 2, "stale prefetch must not be reused");
-    }
-
-    #[test]
-    fn no_prefetch_snapshots_on_the_paste_path() {
-        let (pre, pending, clip) = (leaked_prefetch(), pending_slot(), FakeClip::new(1));
-        assert!(acquire_pending_with(&pending, pre, &*clip).is_some());
-        assert_eq!(clip.reads(), 1);
-    }
-
-    #[test]
-    fn discarded_prefetch_is_not_used() {
-        let (pre, pending, clip) = (leaked_prefetch(), pending_slot(), FakeClip::new(1));
-        prepare_with(pre, clip.clone()).unwrap().join().unwrap();
-        pre.clear();
-        assert!(matches!(pre.lock().state, PrefetchState::Empty));
-        assert!(acquire_pending_with(&pending, pre, &*clip).is_some());
-        assert_eq!(clip.reads(), 2);
-    }
-
-    #[test]
-    fn current_prefetch_is_not_repeated_but_a_stale_one_is() {
-        let (pre, clip) = (leaked_prefetch(), FakeClip::new(1));
-        prepare_with(pre, clip.clone()).unwrap().join().unwrap();
-        assert!(prepare_with(pre, clip.clone()).is_none(), "still current");
-        clip.set_seq(2);
-        prepare_with(pre, clip.clone()).expect("stale").join().unwrap();
-        assert_eq!(clip.reads(), 2);
-    }
-
-    #[test]
-    fn earlier_pending_snapshot_wins_and_drops_the_prefetch() {
-        let (pre, pending, clip) = (leaked_prefetch(), pending_slot(), FakeClip::new(1));
-        let user = Arc::new(Snapshot { formats: vec![(CF_UNICODETEXT, vec![9])] });
-        *pending.lock().unwrap() = Some((1, user.clone()));
-        prepare_with(pre, clip.clone()).unwrap().join().unwrap();
-        let (_, snap) = acquire_pending_with(&pending, pre, &*clip).unwrap();
-        assert!(Arc::ptr_eq(&snap, &user));
-        assert!(matches!(pre.lock().state, PrefetchState::Empty));
-        assert_eq!(clip.reads(), 1);
-    }
-
-    #[test]
-    fn paste_waits_for_a_running_prefetch_instead_of_reading_twice() {
-        let (pre, pending) = (leaked_prefetch(), pending_slot());
-        let clip = Arc::new(FakeClip {
-            seq: 3.into(),
-            reads: 0.into(),
-            delay: Duration::from_millis(150),
-            too_big: false,
-            size: 1,
-        });
-        let worker = prepare_with(pre, clip.clone()).expect("started");
-        assert!(acquire_pending_with(&pending, pre, &*clip).is_some());
-        worker.join().unwrap();
-        assert_eq!(clip.reads(), 1);
-    }
-
-    #[test]
-    fn oversized_clipboard_is_remembered_and_not_read_again() {
-        let (pre, pending) = (leaked_prefetch(), pending_slot());
-        let clip = Arc::new(FakeClip { seq: 3.into(), reads: 0.into(), delay: Duration::ZERO, too_big: true, size: 1 });
-        prepare_with(pre, clip.clone()).unwrap().join().unwrap();
-        assert!(acquire_pending_with(&pending, pre, &*clip).is_none());
-        assert_eq!(clip.reads(), 1);
-        assert!(pending.lock().unwrap().is_none());
-    }
-
-    #[test]
-    fn late_prefetch_result_after_clear_is_dropped() {
-        let pre = leaked_prefetch();
-        let clip = FakeClip::new(1);
-        let epoch = pre.begin(&*clip).unwrap();
-        pre.clear();
-        pre.finish(epoch, clip.snapshot(PREFETCH_CAP));
-        assert!(matches!(pre.lock().state, PrefetchState::Empty));
-    }
-
-    #[test]
-    fn over_prefetch_cap_keeps_no_data_and_the_paste_reads_once() {
-        let (pre, pending) = (leaked_prefetch(), pending_slot());
-        let clip = Arc::new(FakeClip {
-            seq: 4.into(),
-            reads: 0.into(),
-            delay: Duration::ZERO,
-            too_big: false,
-            size: PREFETCH_CAP + 1,
-        });
-        prepare_with(pre, clip.clone()).expect("started").join().unwrap();
-        assert_eq!(clip.reads(), 1);
-        // The prefetch holds the sequence number and a marker, no clipboard data.
-        assert!(matches!(pre.lock().state, PrefetchState::Ready { seq: 4, snap: PrefetchData::Unkept }));
-        // A current prefetch is not repeated.
-        assert!(prepare_with(pre, clip.clone()).is_none());
-        // The paste path reads the clipboard itself, once, under the larger snapshot cap.
-        let (_, snap) = acquire_pending_with(&pending, pre, &*clip).expect("read at paste time");
-        assert_eq!(clip.reads(), 2);
-        assert_eq!(snap.format_count(), 1);
-        assert!(matches!(pre.lock().state, PrefetchState::Empty), "the marker is consumed");
-    }
-
-    #[test]
-    fn over_snapshot_cap_has_no_restorable_snapshot() {
-        let (pre, pending) = (leaked_prefetch(), pending_slot());
-        let clip = Arc::new(FakeClip {
-            seq: 4.into(),
-            reads: 0.into(),
-            delay: Duration::ZERO,
-            too_big: false,
-            size: SNAPSHOT_CAP + 1,
-        });
-        prepare_with(pre, clip.clone()).unwrap().join().unwrap();
-        assert!(acquire_pending_with(&pending, pre, &*clip).is_none());
-        assert!(pending.lock().unwrap().is_none());
-    }
-
-    #[test]
     fn open_schedule_is_bounded() {
         for (patience, total_ms) in [(OpenPatience::Fast, 90u128), (OpenPatience::Patient, 950)] {
             let mut attempts = 1;
@@ -1732,181 +1029,6 @@ mod tests {
         assert!((Duration::from_millis(900)..=Duration::from_millis(1100)).contains(&patient), "{patient:?}");
         assert_eq!(OpenPatience::Patient.delay_after(OpenPatience::ATTEMPTS - 1), None);
         assert_eq!(OpenPatience::Fast.delay_after(0), Some(Duration::from_millis(10)));
-    }
-
-    #[test]
-    fn modifier_wait_outcomes() {
-        let poll = Duration::from_millis(2);
-        let never = || false;
-        let always = || true;
-        assert_eq!(wait_modifiers(&never, &never, Duration::from_millis(50), poll), ModifierWait::Released);
-        assert_eq!(wait_modifiers(&always, &never, Duration::from_millis(30), poll), ModifierWait::TimedOut);
-        assert_eq!(wait_modifiers(&never, &always, Duration::from_millis(50), poll), ModifierWait::Cancelled);
-        // Released after a few probes.
-        let n = std::sync::atomic::AtomicUsize::new(0);
-        let held = || n.fetch_add(1, Ordering::SeqCst) < 3;
-        assert_eq!(wait_modifiers(&held, &never, Duration::from_secs(1), poll), ModifierWait::Released);
-    }
-
-    /// Stubs every outside effect of a paste and records what was asked of it.
-    #[derive(Default)]
-    struct FakeEnv {
-        /// A modifier key is held for as long as the test lasts.
-        held: bool,
-        /// Raise `cancel` on the n-th modifier probe (0 = never).
-        cancel_on_probe: usize,
-        /// Raise `cancel` while returning focus to the target.
-        cancel_in_foreground: bool,
-        /// A snapshot of the user's clipboard is pending.
-        pending: bool,
-        /// What the focus check answers (`None`: cannot tell).
-        text_field: Option<bool>,
-        cancel: Arc<std::sync::atomic::AtomicBool>,
-        cancelled_at: Mutex<Option<Instant>>,
-        probes: std::sync::atomic::AtomicUsize,
-        writes: std::sync::atomic::AtomicUsize,
-        sends: std::sync::atomic::AtomicUsize,
-        restores: std::sync::atomic::AtomicUsize,
-        takes: std::sync::atomic::AtomicUsize,
-        acquires: std::sync::atomic::AtomicUsize,
-    }
-
-    impl FakeEnv {
-        fn raise_cancel(&self) {
-            *self.cancelled_at.lock().unwrap() = Some(Instant::now());
-            self.cancel.store(true, Ordering::SeqCst);
-        }
-        fn count(c: &std::sync::atomic::AtomicUsize) -> usize {
-            c.load(Ordering::SeqCst)
-        }
-    }
-
-    impl PasteEnv for FakeEnv {
-        fn capture_foreground(&self) -> Option<Target> {
-            None
-        }
-        fn write_text(&self, _text: &str) -> bool {
-            self.writes.fetch_add(1, Ordering::SeqCst);
-            true
-        }
-        fn sequence(&self) -> u32 {
-            7
-        }
-        fn modifiers_held(&self) -> bool {
-            let n = self.probes.fetch_add(1, Ordering::SeqCst) + 1;
-            if self.cancel_on_probe != 0 && n == self.cancel_on_probe {
-                self.raise_cancel();
-            }
-            self.held
-        }
-        fn ensure_foreground(&self, _target: &Target) -> bool {
-            if self.cancel_in_foreground {
-                self.raise_cancel();
-            }
-            true
-        }
-        fn takes_text(&self) -> Option<bool> {
-            self.text_field
-        }
-        fn send_paste(&self, _terminal: bool) -> Result<(), SendError> {
-            self.sends.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-        fn acquire_pending(&self) -> Option<(u64, Arc<Snapshot>)> {
-            self.acquires.fetch_add(1, Ordering::SeqCst);
-            self.pending.then(|| (42, Arc::new(Snapshot::default())))
-        }
-        fn take_pending(&self, _gen_id: u64) -> bool {
-            self.takes.fetch_add(1, Ordering::SeqCst);
-            true
-        }
-        fn restore_if_unchanged(&self, _snap: &Snapshot, expected: u32) -> bool {
-            assert_eq!(expected, 7);
-            self.restores.fetch_add(1, Ordering::SeqCst);
-            true
-        }
-        fn discard_snapshot(&self) {}
-    }
-
-    fn run_paste(env: &Arc<FakeEnv>, restore_clipboard: bool) -> (PasteOutcome, Option<JoinHandle<()>>, Instant) {
-        let target = Target::default();
-        let opts = PasteOptions { restore_clipboard, smart_spacing: false };
-        let cancel = env.cancel.clone();
-        let (out, restore) = paste_with(env.clone(), "hello", Some(&target), opts, &|| cancel.load(Ordering::SeqCst));
-        (out, restore, Instant::now())
-    }
-
-    #[test]
-    fn cancel_mid_modifier_wait_returns_within_a_poll_without_injecting() {
-        let env = Arc::new(FakeEnv { held: true, cancel_on_probe: 3, pending: true, ..Default::default() });
-        let (out, restore, returned) = run_paste(&env, true);
-        assert_eq!(out, PasteOutcome::Cancelled);
-        assert_eq!(FakeEnv::count(&env.sends), 0, "the injector must not be called");
-        assert_eq!(FakeEnv::count(&env.probes), 3, "no probe after the cancel");
-        let lag = returned.duration_since(env.cancelled_at.lock().unwrap().expect("cancel was raised"));
-        // One 5 ms poll after the cancel (probe count above); the bound only has to beat the 1.5 s wait.
-        assert!(lag < MODIFIER_WAIT / 3, "returned {lag:?} after the cancel");
-        // The text was already on the clipboard: the user's data comes back through the restore path.
-        assert_eq!(FakeEnv::count(&env.writes), 1);
-        restore.expect("restore thread").join().unwrap();
-        assert_eq!((FakeEnv::count(&env.takes), FakeEnv::count(&env.restores)), (1, 1));
-    }
-
-    #[test]
-    fn no_text_field_leaves_the_text_on_the_clipboard_without_a_keystroke() {
-        let env = Arc::new(FakeEnv { text_field: Some(false), pending: true, ..Default::default() });
-        let (out, restore, _) = run_paste(&env, true);
-        assert_eq!(out, PasteOutcome::NoTextField);
-        assert_eq!(FakeEnv::count(&env.sends), 0, "no keystroke into nowhere");
-        assert_eq!(FakeEnv::count(&env.writes), 1, "the text is on the clipboard");
-        assert!(restore.is_none() && FakeEnv::count(&env.restores) == 0, "and stays there");
-        assert_eq!(FakeEnv::count(&env.takes), 1, "the snapshot is dropped");
-        // a field, or an answer nobody could give, pastes as before
-        for text_field in [Some(true), None] {
-            let env = Arc::new(FakeEnv { text_field, ..Default::default() });
-            assert_eq!(run_paste(&env, false).0, PasteOutcome::Pasted, "{text_field:?}");
-            assert_eq!(FakeEnv::count(&env.sends), 1);
-        }
-    }
-
-    #[test]
-    fn cancel_right_before_the_keystroke_does_not_inject() {
-        let env = Arc::new(FakeEnv { cancel_in_foreground: true, pending: true, ..Default::default() });
-        let (out, restore, _) = run_paste(&env, true);
-        assert_eq!(out, PasteOutcome::Cancelled);
-        assert_eq!(FakeEnv::count(&env.sends), 0);
-        restore.expect("restore thread").join().unwrap();
-        assert_eq!(FakeEnv::count(&env.restores), 1);
-    }
-
-    #[test]
-    fn cancel_before_the_clipboard_is_touched_does_nothing() {
-        let env = Arc::new(FakeEnv { pending: true, ..Default::default() });
-        env.cancel.store(true, Ordering::SeqCst);
-        let (out, restore, _) = run_paste(&env, true);
-        assert_eq!(out, PasteOutcome::Cancelled);
-        assert!(restore.is_none());
-        assert_eq!((FakeEnv::count(&env.writes), FakeEnv::count(&env.acquires), FakeEnv::count(&env.sends)), (0, 0, 0));
-    }
-
-    #[test]
-    fn cancel_without_a_snapshot_has_nothing_to_restore() {
-        let env = Arc::new(FakeEnv { cancel_in_foreground: true, ..Default::default() });
-        let (out, restore, _) = run_paste(&env, false);
-        assert_eq!(out, PasteOutcome::Cancelled);
-        assert!(restore.is_none());
-        assert_eq!(FakeEnv::count(&env.restores), 0);
-    }
-
-    #[test]
-    fn uncancelled_paste_injects_once_and_restores_later() {
-        let env = Arc::new(FakeEnv { pending: true, ..Default::default() });
-        let (out, restore, _) = run_paste(&env, true);
-        assert_eq!(out, PasteOutcome::Pasted);
-        assert_eq!(FakeEnv::count(&env.sends), 1);
-        assert_eq!(FakeEnv::count(&env.restores), 0, "restore waits for RESTORE_DELAY");
-        restore.expect("restore thread").join().unwrap();
-        assert_eq!(FakeEnv::count(&env.restores), 1);
     }
 
     #[test]
@@ -1948,14 +1070,6 @@ mod tests {
     #[test]
     fn integrity_is_known() {
         assert!(our_integrity() >= 0x1000);
-    }
-
-    #[test]
-    fn automatic_paste_preserves_clipboard_when_backup_fails() {
-        let env = Arc::new(FakeEnv { pending: false, ..Default::default() });
-        assert_eq!(run_paste(&env, true).0, PasteOutcome::ClipboardPreserved);
-        assert_eq!(FakeEnv::count(&env.writes), 0);
-        assert_eq!(FakeEnv::count(&env.sends), 0);
     }
 
     // ----- desktop tests: touch the real clipboard / windows. Run with `--ignored --test-threads=1`.

@@ -1,5 +1,5 @@
-//! App icons for History rows: the app's own Windows icon, resolved once per app on the popup thread
-//! and kept (32 px, 4 KB each). Only the cheap extraction paths are used ([`appicon::load_cheap`]).
+//! App icons for History rows: the app's own icon, resolved once per app on the popup thread and
+//! kept ([`PX`], 4 to 6 KB each). Only the cheap extraction paths are used ([`appicon::load_cheap`]).
 //! An entry recorded before paths were saved is resolved by exe name ([`appicon::find_exe`]).
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -7,8 +7,9 @@ use std::rc::Rc;
 
 use crate::daemon::appicon;
 
-/// Source size of a row icon (drawn at 20 logical px, so sharp up to 150% scaling).
-pub const PX: u32 = 32;
+/// Source size of a row icon, drawn at 20 logical px: sharp up to 150% scaling on Windows, and exact
+/// on the Mac's 2x displays.
+pub const PX: u32 = if cfg!(target_os = "macos") { 40 } else { 32 };
 
 /// Premultiplied RGBA, `size` x `size`.
 pub struct AppPix {

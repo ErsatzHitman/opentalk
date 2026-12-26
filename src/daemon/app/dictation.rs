@@ -157,6 +157,10 @@ fn restores_clipboard(cfg: &Config) -> bool {
 }
 
 fn friendly_exe(exe: &str) -> String {
+    // a Mac app is named as its maker writes it ("iTerm.app")
+    if let Some(name) = exe.strip_suffix(".app") {
+        return name.to_string();
+    }
     let stem = exe.trim_end_matches(".exe").trim_end_matches(".EXE");
     let mut c = stem.chars();
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
@@ -1106,6 +1110,8 @@ mod tests {
         assert_eq!(friendly_exe("notepad.exe"), "Notepad");
         assert_eq!(friendly_exe("chrome.EXE"), "Chrome");
         assert_eq!(friendly_exe(""), "");
+        assert_eq!(friendly_exe("iTerm.app"), "iTerm");
+        assert_eq!(friendly_exe("Visual Studio Code.app"), "Visual Studio Code");
         let t = Target { exe_name: "code.exe".into(), ..Target::default() };
         let a = app_info(Some(&t));
         assert_eq!((a.exe.as_deref(), a.name.as_deref()), (Some("code.exe"), Some("Code")));
