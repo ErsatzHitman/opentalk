@@ -398,13 +398,14 @@ where
 }
 
 /// The pill card (title, text) for an error from [`Recorder::start`]: what the user can do about it
-/// where that is known, else the general advice.
-#[cfg(target_os = "macos")]
+/// where that is known (macOS: the permission, a closed lid), else the general advice.
 pub fn start_error_card(error: &str) -> (&str, &str) {
-    match wasapi::error_title(error) {
-        Some(title) => (title, error),
-        None => ("Microphone unavailable", "Check that a microphone is connected and not in use, then try again."),
+    #[cfg(target_os = "macos")]
+    if let Some(title) = wasapi::error_title(error) {
+        return (title, error);
     }
+    let _ = error;
+    ("Microphone unavailable", "Check that a microphone is connected and not in use, then try again.")
 }
 
 /// Active capture endpoints with friendly names.

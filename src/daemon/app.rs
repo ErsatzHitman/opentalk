@@ -35,14 +35,6 @@ pub fn run(hidden: bool, initial: Option<crate::core::nav::Route>) -> i32 {
     host::run(hidden, initial)
 }
 
-/// Queue a message for the daemon on the main thread, from any thread (`PostMessage`).
-#[cfg(target_os = "macos")]
-pub fn post_message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) {
-    crate::core::mac::post_main(move || {
-        host::on_message(hwnd, msg, wparam, lparam);
-    });
-}
-
 pub fn cli_transcribe_file(args: &[String]) -> i32 {
     cli_cmds::transcribe_file(args)
 }

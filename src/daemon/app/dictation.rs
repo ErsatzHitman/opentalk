@@ -551,7 +551,8 @@ impl App {
                 }
                 crate::daemon::hotkey::set_esc_capture(self.machine.is_busy());
                 self.set_idle();
-                self.pill.show_error("Microphone unavailable", "Check that a microphone is connected and not in use, then try again.", false);
+                let (title, text) = crate::daemon::audio::start_error_card(&e);
+                self.pill.show_error(title, text, false);
             }
             Ok(recorder) => {
                 log_info!(
@@ -805,6 +806,9 @@ impl App {
         self.release_mute_blocking(muteaudio::QUIT_WAIT);
         self.cancel_recording();
         self.cancel_job();
+        // A resume that is still queued would die with the process and leave the music paused.
+        #[cfg(target_os = "macos")]
+        media::settle(Duration::from_millis(800));
     }
 }
 
@@ -953,6 +957,10 @@ fn run_job(job: Job) -> Outcome {
                 }
                 if cfg.save_discarded {
                     log_history(&privacy, discarded_entry(&cfg, &app, info.speech_ms));
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(why) = stats.silence {
+                    return Outcome::Failed { title: "No sound from the microphone".into(), message: why, retry: None };
                 }
                 return Outcome::Nothing;
             }

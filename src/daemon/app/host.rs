@@ -696,6 +696,9 @@ impl App {
     fn quit(&mut self) {
         log_info!("quit requested");
         self.cancel_everything();
+        // Text we put on the clipboard is a promise there; it must outlive the process.
+        #[cfg(target_os = "macos")]
+        crate::daemon::paste::flush_promise();
         crate::stt::local::shutdown();
         hotkey::stop();
         if let Some(tray) = self.tray.as_mut() {

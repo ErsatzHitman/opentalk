@@ -482,6 +482,7 @@ fn end_now() {
         hotkey::stop();
         crate::stt::local::shutdown();
         muteaudio::recover();
+        crate::daemon::paste::flush_promise();
     }
     log_info!("exited");
 }
@@ -511,7 +512,10 @@ pub fn dispatch_system(msg: u32, wparam: usize, _lparam: isize) -> Option<bool> 
         // Keys released on the lock screen never reach the tap: end the press.
         WM_LOCK => Some(with_app(|_| hotkey::reset())),
         WM_UNLOCK => Some(with_app(|a| a.restart_tap("unlock"))),
-        WM_KEYBOARD_LAYOUT => Some(with_app(|a| a.restart_tap("keyboard layout"))),
+        WM_KEYBOARD_LAYOUT => {
+            hotkey::refresh_layout();
+            Some(true)
+        }
         WM_APPEARANCE => Some(with_app(|a| a.refresh_appearance())),
         WM_SCREENS => Some(with_app(|a| a.pill.follow_cursor_display())),
         WM_PERMISSIONS => Some(with_app(|a| a.on_permissions())),
