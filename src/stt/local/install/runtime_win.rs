@@ -31,6 +31,9 @@ static ORT: Artifact = Artifact {
 /// Approximate size of the runtime download (both packages), for the confirmation text.
 pub const RUNTIME_DOWNLOAD_MB: u32 = 27;
 
+/// The patched import tables already confine the servers when they start (see `patch_imports`).
+pub const CONFINED_MARKER: Option<&str> = None;
+
 /// Downloaded in this order.
 pub static PACKAGES: [&Artifact; 2] = [&WHEEL, &ORT];
 
@@ -46,8 +49,17 @@ pub fn tar_exe() -> PathBuf {
     sys.join("System32").join("tar.exe")
 }
 
-/// Start a helper without flashing a console window.
-pub fn quiet(cmd: &mut Command) {
+/// The runtime's folder.
+pub fn dir_name() -> String {
+    format!("runtime-{RUNTIME_VERSION}")
+}
+
+/// Unpack without flashing a console window.
+pub fn prepare_tar(cmd: &mut Command) {
+    quiet(cmd);
+}
+
+fn quiet(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     cmd.creation_flags(CREATE_NO_WINDOW);

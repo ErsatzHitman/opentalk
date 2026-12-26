@@ -1,4 +1,4 @@
-//! Local speech-to-text: models that run on this PC with the sherpa-onnx runtime, no API key, and
+//! Local speech-to-text: models that run on this computer with the sherpa-onnx runtime, no API key, and
 //! no audio leaving the machine. `stt::transcribe`, `stt::start_stream` and `stt::prewarm` route
 //! here when `cfg.stt.engine` is `Local`.
 pub mod catalog;
@@ -13,6 +13,9 @@ use crate::core::config::{Config, SttEngine};
 use crate::stt::{Audio, SttError, SttErrorCode, StreamingSession, Transcript};
 use catalog::LocalModel;
 use install::Manifest;
+
+/// How the interface names the computer the models run on.
+pub const THIS_COMPUTER: &str = if cfg!(target_os = "macos") { "this Mac" } else { "this PC" };
 
 pub fn is_local(cfg: &Config) -> bool {
     cfg.stt.engine == SttEngine::Local
@@ -133,12 +136,12 @@ mod tests {
         assert!(matches!(start_stream(&cfg), Some(Err(_))), "a missing model is an error, not a silent batch fallback");
     }
 
-    /// The whole engine on a real Windows runtime: download (from a local mirror), hash check,
-    /// unpack, import patch, model install, server start, the offline protocol, splitting a long
+    /// The whole engine on the real runtime: download (from a local mirror), hash check, unpack,
+    /// import patch (Windows), model install, server start, the offline protocol, splitting a long
     /// dictation and joining the pieces. `OPENTALK_TEST_LOCAL_MIRROR` is an http:// folder with the
     /// two runtime packages and `ot-test-ctc.tar.bz2` (a synthetic CTC model that spells "hello
     /// world" for any audio, built by `tools/make_test_ctc.py`); `OPENTALK_TAR` may point at a tar
-    /// when Windows' own is missing (Wine).
+    /// when Windows' own is missing (Wine). `tools/ci/local_models_mac.sh` sets all this up on a Mac.
     #[test]
     #[ignore = "needs OPENTALK_TEST_LOCAL_MIRROR (see the doc comment)"]
     fn local_engine_end_to_end() {
@@ -196,9 +199,86 @@ mod tests {
         let first = server::running().expect("the server stays warm");
         transcribe_with(m, &manifest, &cfg, &tone(1)).unwrap();
         assert_eq!(server::running(), Some(first), "and is reused");
+        #[cfg(target_os = "macos")]
+        mac_engine(|| transcribe_with(m, &manifest, &cfg, &tone(1)).expect("transcribes").text);
         server::stop();
         assert_eq!(server::running(), None);
         install::remove(m.id).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `address:port` of every TCP socket the process listens on.
+    #[cfg(target_os = "macos")]
+    fn listeners(pid: u32) -> Vec<String> {
+        let out = std::process::Command::new("/usr/sbin/lsof").args(["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fn", "-p", &pid.to_string()]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.strip_prefix('n')).map(str::to_string).collect()
+    }
+
+    /// The macOS part of the end-to-end test, with the server of `hello` (one dictation) running.
+    #[cfg(target_os = "macos")]
+    fn mac_engine(hello: impl Fn() -> String) {
+        let (pid, port) = server::running_process().unwrap();
+        assert_eq!(listeners(pid), [format!("127.0.0.1:{port}")], "it listens on the loopback interface only");
+        server::stop();
+        // SAFETY: signal 0 only checks that the process exists.
+        assert_ne!(unsafe { libc::kill(pid as i32, 0) }, 0, "a stopped server is gone");
+        // both servers start confined; the online one has no synthetic model to run
+        let runtime = install::runtime_dir();
+        let mut online = std::process::Command::new(runtime.join(install::ONLINE_SERVER));
+        install::runtime::prepare_server(&mut online, &runtime);
+        let out = online.arg("--help").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && text.lines().next() == install::runtime::CONFINED_MARKER, "{}: {text}", out.status);
+        // as after a migration: the models are here, the engine belongs to another Mac
+        let foreign = install::root().join("runtime-0.0.1-x86_64");
+        std::fs::rename(&runtime, &foreign).unwrap();
+        assert_eq!(hello(), "hello world", "the engine comes back by itself");
+        assert!(install::runtime_ready() && !foreign.exists(), "and the foreign one is gone");
+    }
+
+    /// Runs until it is killed, holding a server open for the checks that
+    /// `tools/ci/local_models_mac.sh` makes from outside. The script sets the folder and the mirror.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "runs until it is killed (tools/ci/local_models_mac.sh)"]
+    fn local_engine_held_open() {
+        assert!(std::env::var_os("OPENTALK_LOCAL_DIR").is_some(), "set OPENTALK_LOCAL_DIR and OPENTALK_LOCAL_MIRROR");
+        let p = install::Progress { on: &|_, _, _| {}, cancel: &std::sync::atomic::AtomicBool::new(false) };
+        install::install_runtime(&p).expect("runtime installs");
+        let m = &catalog::TEST_MODEL;
+        let manifest = install::install_model(m, &p).expect("model installs");
+        server::ensure(m, &manifest, "auto").expect("the server starts");
+        let (pid, port) = server::running_process().unwrap();
+        println!("\nHELD {pid} {port}");
+        std::thread::sleep(std::time::Duration::from_secs(300));
+    }
+
+    /// Real speech through real models: the smallest catalog model on the offline server, and a small
+    /// streaming one on the online server. `OPENTALK_TEST_LOCAL_MIRROR` as above, plus both archives.
+    #[test]
+    #[ignore = "needs OPENTALK_TEST_LOCAL_MIRROR (see the doc comment)"]
+    fn local_engine_with_real_models() {
+        let mirror = std::env::var("OPENTALK_TEST_LOCAL_MIRROR").expect("OPENTALK_TEST_LOCAL_MIRROR");
+        let root = std::env::temp_dir().join(format!("ot-local-real-{}", std::process::id()));
+        // SAFETY: an ignored test run on its own.
+        unsafe {
+            std::env::set_var("OPENTALK_LOCAL_DIR", &root);
+            std::env::set_var("OPENTALK_LOCAL_MIRROR", &mirror);
+        }
+        let p = install::Progress { on: &|_, _, _| {}, cancel: &std::sync::atomic::AtomicBool::new(false) };
+        install::install_runtime(&p).expect("runtime installs");
+        let audio = Audio::from_wav(include_bytes!("../../../tests/fixtures/tts_clean.wav")).expect("the fixture parses");
+        for m in [catalog::get("moonshine-tiny").unwrap(), &catalog::TEST_STREAMING_MODEL] {
+            let manifest = install::install_model(m, &p).expect("model installs");
+            let started = std::time::Instant::now();
+            server::ensure(m, &manifest, "auto").expect("the server starts");
+            let loaded = started.elapsed();
+            let text = transcribe_with(m, &manifest, &Config::default(), &audio).expect("transcribes").text;
+            println!("{}: loaded in {loaded:.1?}, {} threads, {:.1?} for {:.1} s of audio: {text}", m.id, server::threads(), started.elapsed() - loaded, audio.samples.len() as f32 / audio.sample_rate as f32);
+            let text = text.to_lowercase();
+            assert!(text.contains("quarterly report") && text.contains("end of day"), "{}: {text}", m.id);
+        }
+        server::stop();
         let _ = std::fs::remove_dir_all(&root);
     }
 

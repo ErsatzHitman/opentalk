@@ -8,7 +8,7 @@ use crate::core::config::SttEngine;
 use crate::daemon::tray::page::{ConfirmId, Cx, Effect, Event, Icon, Item, ItemId, Lead, PageModel, Row, TestKind, TestResult, Tone, Trailing};
 use crate::stt::local::catalog::{self, LocalModel, Tag};
 use crate::stt::local::downloads::{self, Status};
-use crate::stt::local::install;
+use crate::stt::local::{THIS_COMPUTER, install};
 
 /// Model rows are `ID_MODEL0 + catalog index`.
 pub const ID_MODEL0: ItemId = 100;
@@ -91,7 +91,7 @@ impl PageModel for LocalModelsPage {
 
     fn items(&self, cx: &Cx) -> Vec<Item> {
         let cfg = &*cx.cfg;
-        let mut v = vec![note("Runs on this PC: no API key, and your audio never leaves it. Tap a model to download it once.")];
+        let mut v = vec![note(&format!("Runs on {THIS_COMPUTER}: no API key, and your audio never leaves it. Tap a model to download it once."))];
         if !install::runtime_ready() && !downloads::any_active() {
             v.push(note(&format!("The first download also fetches the local engine ({} MB).", install::RUNTIME_DOWNLOAD_MB)));
         }
@@ -142,7 +142,7 @@ impl PageModel for LocalModelsPage {
                 let community = if m.tags.contains(&Tag::Community) { " It is a community build, not packaged by sherpa-onnx itself." } else { "" };
                 vec![Effect::Confirm {
                     title: format!("Download {}?", m.name),
-                    body: format!("About {}{runtime}. It runs on this PC, and OpenTalk switches to it when the download finishes.{community}", m.size_label()),
+                    body: format!("About {}{runtime}. It runs on {THIS_COMPUTER}, and OpenTalk switches to it when the download finishes.{community}", m.size_label()),
                     action: "Download".into(),
                     destructive: false,
                     on_confirm: ConfirmId::LocalDownload(idx),
