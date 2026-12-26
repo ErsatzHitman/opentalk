@@ -376,6 +376,7 @@ impl App {
             Some(HotkeyEvent::Down) => Input::HotkeyDown,
             Some(HotkeyEvent::Up) => Input::HotkeyUp,
             Some(HotkeyEvent::Escape) => Input::Escape,
+            Some(HotkeyEvent::Interrupted) => Input::Interrupted,
             // Hotkey capture (Settings > Hotkeys): the popup shows it, the dictation is untouched.
             Some(e @ (HotkeyEvent::CaptureUpdate | HotkeyEvent::CaptureDone | HotkeyEvent::CaptureCancel)) => {
                 if let Some(msg) = hotkey::capture_msg(e) {
@@ -739,7 +740,7 @@ fn event_from_code(code: usize) -> Option<PillEvent> {
 
 /// Handle one message of the daemon window on the main thread. `false`: not ours. A message that
 /// finds the app busy is parked and replayed by the outermost call.
-fn on_message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> bool {
+pub(super) fn on_message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> bool {
     let t0 = now_ms();
     match dispatch(hwnd, msg, wparam, lparam, t0) {
         Some(true) => true,
