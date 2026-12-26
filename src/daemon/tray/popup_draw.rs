@@ -812,7 +812,8 @@ mod tests {
             let mut cv = Canvas::new(&mut pm, 1.0);
             draw_icon(&mut cv, icon, 4.0, 12.0, WHITE, 1.0);
             let lit = pm.pixels().iter().filter(|p| p.alpha() > 100).count();
-            assert!(lit > 12, "{icon:?} draws ({lit} px)");
+            // The thinnest: the tick of Segoe MDL2 Assets (Windows 10 and Server) lights 12.
+            assert!(lit > 8, "{icon:?} draws ({lit} px)");
             // Nothing leaks outside the 16 px box (plus the antialiasing pixel).
             for y in 0..24u32 {
                 for x in 0..24u32 {
