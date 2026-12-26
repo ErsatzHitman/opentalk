@@ -1,6 +1,6 @@
-//! OpenTalk — ultra-light Windows dictation (cloud STT only).
+//! OpenTalk — ultra-light dictation for Windows and macOS.
 //!
-//! One executable, several modes:
+//! One executable, several modes (on macOS it is `OpenTalk.app/Contents/MacOS/OpenTalk`):
 //!   opentalk.exe                      daemon (tray + pill + hotkey), single instance
 //!   opentalk.exe --hidden             daemon, launched at login (never opens UI)
 //!   opentalk.exe --settings [page]    open the tray popup at a page (settings[:section] | history |
