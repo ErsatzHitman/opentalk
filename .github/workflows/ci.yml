@@ -125,21 +125,20 @@ jobs:
           if-no-files-found: ignore
 
   macos-local-models:
-    name: macos local models
-    runs-on: macos-26
+    name: local models ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15-intel]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-        if: ${{ hashFiles('tools/ci/local_models_mac.sh') != '' }}
         with:
-          key: macos-26
-          save-if: false
+          key: ${{ matrix.os }}
       - name: Local models
-        if: ${{ hashFiles('tools/ci/local_models_mac.sh') != '' }}
-        run: |
-          cargo build --locked
-          bash tools/ci/local_models_mac.sh target/debug/opentalk
+        run: tools/ci/local_models_mac.sh
 
   windows:
     name: windows
