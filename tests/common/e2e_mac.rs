@@ -227,7 +227,12 @@ impl TextEdit {
         open(&["-F", "-a", "TextEdit", file.to_str().expect("utf-8 path")]);
         assert!(wait_for(secs(30), || pid_of("TextEdit").is_some()), "TextEdit did not start");
         let app = TextEdit(pid_of("TextEdit").expect("just seen"));
-        assert!(wait_for(secs(30), || front_pid() == Some(app.0) && app.text().as_deref() == Some("")), "TextEdit did not show the empty file (text {:?}, in front: {:?})", app.text(), front_pid());
+        // its first start on a new Mac can take a minute
+        if !wait_for(secs(120), || front_pid() == Some(app.0) && app.text().as_deref() == Some("")) {
+            screenshot("textedit-not-ready");
+            let stacks = Command::new("/usr/bin/sample").args([&app.0.to_string(), "1", "-file", "/dev/stdout"]).output().map(|o| String::from_utf8_lossy(&o.stdout).lines().take(80).collect::<Vec<_>>().join("\n"));
+            panic!("TextEdit ({}) did not show the empty file (text {:?}, in front: {:?})\n{stacks:?}", app.0, app.text(), front_pid());
+        }
         app
     }
 

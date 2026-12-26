@@ -202,7 +202,12 @@ fn desktop_pill_lets_clicks_through_where_nothing_is_drawn() {
     click(pill);
     assert_eq!(demo.events(300), ["Clicked"], "the pill itself takes clicks again");
     click(empty);
-    assert_eq!(demo.events(300), ["Backdrop"]);
+    let got = demo.events(300);
+    if got != ["Backdrop"] {
+        click(empty);
+        let again = demo.events(300);
+        panic!("a click on a transparent corner, right after one on the pill: {got:?}, and once more: {again:?}\n{:#?}", demo.lines);
+    }
 }
 
 #[test]

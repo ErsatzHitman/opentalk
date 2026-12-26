@@ -827,8 +827,10 @@ mod tests {
             .expect("session");
         let mut session = session;
         let audio = fixture("tts_fillers.wav");
+        // as fast as someone speaks: only 3 s are kept until the connection is open
         for chunk in audio.samples.chunks(1600) {
             session.push(chunk);
+            std::thread::sleep(Duration::from_millis(100));
         }
         let transcript = session.finish().expect("finish");
         assert_eq!(transcript.text, FILLER_SENTENCE);

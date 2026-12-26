@@ -36,7 +36,11 @@ jobs:
         id: build
         run: cargo build --locked
       - name: Tests
-        run: cargo test --locked --no-fail-fast 2>&1 | tee test.txt; exit ${PIPESTATUS[0]}
+        timeout-minutes: 15
+        run: |
+          # a test that hangs shows where
+          (sleep 600; for p in $(pgrep -f target/debug/); do sample "$p" 3 -mayDie -file "/tmp/hang-$p.txt" >/dev/null 2>&1; head -n 400 "/tmp/hang-$p.txt"; done) &
+          cargo test --locked --no-fail-fast 2>&1 | tee test.txt; exit ${PIPESTATUS[0]}
       # The desktop tests drive the runner's real screen, keyboard, sound and clipboard. Everything a step
       # starts has the Accessibility, microphone and screen recording permissions of the runner's agent.
       - name: Prepare the desktop
