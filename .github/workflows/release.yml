@@ -1,9 +1,13 @@
-# Builds opentalk.exe (cross-compiled on Linux with mingw-w64, the same path as README
-# "Cross-compile and test on Linux") and publishes it as a GitHub Release asset.
+# Builds opentalk.exe (cross-compiled on Linux with mingw-w64, the same path as docs/DEVELOPMENT.md
+# "Cross-compile and test on Linux") and OpenTalk.dmg (universal, on a macOS 26 runner), and publishes
+# both as GitHub Release assets.
 #   - every push to main updates the rolling "latest" pre-release
 #   - a pushed tag v* (e.g. v1.0.0) creates a normal release for that tag, with the notes in
 #     docs/releases/<tag>.md when that file exists
 #   - "Run workflow" on the Actions tab does the same as a push to main
+#
+# The Mac app is signed with what the repository secrets offer: a Developer ID certificate (and
+# notarized), else a self-signed one, else ad hoc. See "Signing" in docs/DEVELOPMENT.md.
 name: release
 
 on:
@@ -13,14 +17,14 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  build:
+  windows:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -53,18 +57,69 @@ jobs:
           name: opentalk-exe
           path: dist/*
 
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-bundle
+
+      - name: Import the signing certificate
+        env:
+          MACOS_DEVELOPER_ID_P12: ${{ secrets.MACOS_DEVELOPER_ID_P12 }}
+          MACOS_DEVELOPER_ID_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD }}
+          MACOS_SELF_SIGNED_P12: ${{ secrets.MACOS_SELF_SIGNED_P12 }}
+          MACOS_SELF_SIGNED_PASSWORD: ${{ secrets.MACOS_SELF_SIGNED_PASSWORD }}
+        run: tools/macos/import_cert.sh
+
+      - name: Build, sign and package
+        env:
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: tools/macos/bundle.sh
+
+      - name: Check
+        run: tools/macos/check.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opentalk-dmg
+          path: |
+            target/macos/OpenTalk.dmg
+            target/macos/OpenTalk.dmg.sha256
+
+  # One job for both, because it deletes and recreates "latest".
+  publish:
+    needs: [windows, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: opentalk-*
+          path: dist
+          merge-multiple: true
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          (cd dist && sha256sum -c opentalk.exe.sha256 OpenTalk.dmg.sha256)
+          files=(dist/opentalk.exe dist/opentalk.exe.sha256 dist/OpenTalk.dmg dist/OpenTalk.dmg.sha256)
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             notes="docs/releases/${GITHUB_REF_NAME}.md"
             if [[ -f "$notes" ]]; then set -- --notes-file "$notes"; else set -- --generate-notes; fi
-            gh release create "$GITHUB_REF_NAME" dist/opentalk.exe dist/opentalk.exe.sha256 \
-              --title "OpenTalk $GITHUB_REF_NAME" --latest "$@"
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" --title "OpenTalk $GITHUB_REF_NAME" --latest "$@"
           else
             gh release delete latest --yes --cleanup-tag || true
-            gh release create latest dist/opentalk.exe dist/opentalk.exe.sha256 \
+            gh release create latest "${files[@]}" \
               --prerelease --latest=false --target "$GITHUB_SHA" --title "Latest build (main)" \
-              --notes "Built from ${GITHUB_SHA::7} on main. Unsigned: Windows SmartScreen may warn on first run (More info > Run anyway)."
+              --notes "Built from ${GITHUB_SHA::7} on main. Windows: opentalk.exe. macOS 13 or later: OpenTalk.dmg. Windows and macOS may warn on the first start; the README explains what to click."
           fi
