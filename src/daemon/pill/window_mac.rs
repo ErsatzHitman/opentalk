@@ -622,8 +622,10 @@ pub(super) struct Inner {
     pos: (f64, f64),
     custom_pos: Option<(f64, f64)>,
     visible: bool,
-    /// Present while clicks fall through: the watch on the cursor that ends it.
-    passing: Option<Vec<Retained<AnyObject>>>,
+    /// Clicks go to the window below: the cursor is over a transparent part.
+    passing: bool,
+    /// Watches the cursor while it is within the window's frame; see [`Inner::sync_pass`].
+    watch: Option<Vec<Retained<AnyObject>>>,
     down: Option<Down>,
     /// Frames handled: every present call that had something to show, whether it was drawn or
     /// skipped because nothing visible changed (tests and diagnostics).
@@ -724,7 +726,7 @@ impl Inner {
             if self.visible {
                 self.view.panel.orderOut(None);
                 self.visible = false;
-                self.set_passing(false);
+                self.set_mouse(false, false);
             }
             self.layers.reset();
             self.quiet.reset();
@@ -880,28 +882,32 @@ impl Inner {
     }
 
     /// Let clicks through while the cursor is over a transparent part of the window. macOS decides per
-    /// window, not per pixel, and a window that lets clicks through hears nothing about the mouse, so
-    /// for as long as that lasts (only while the cursor is within the window's frame) the cursor is
-    /// watched globally. A press is never cut short.
+    /// window, not per pixel. A window that lets clicks through hears nothing about the mouse, and one
+    /// that stops doing so under the cursor still does not until the cursor comes in anew. So for as
+    /// long as the cursor is within the window's frame it is watched globally. A press is never cut
+    /// short.
     fn sync_pass(&mut self) {
         if self.down.is_none() {
             let p = cursor(self.mtm);
-            self.set_passing(self.visible && self.in_window(p) && self.hit_at(p) == Hit::None);
+            let inside = self.visible && self.in_window(p);
+            self.set_mouse(inside, inside && self.hit_at(p) == Hit::None);
         }
     }
 
-    fn set_passing(&mut self, on: bool) {
-        if on == self.passing.is_some() {
+    /// `inside`: the cursor is within the window's frame. `passing`: clicks go to the window below.
+    fn set_mouse(&mut self, inside: bool, passing: bool) {
+        if passing != self.passing {
+            self.passing = passing;
+            self.view.panel.setIgnoresMouseEvents(passing);
+        }
+        if inside == self.watch.is_some() {
             return;
         }
-        self.view.panel.setIgnoresMouseEvents(on);
-        if let Some(watch) = self.passing.take() {
-            for m in watch {
-                // SAFETY: a monitor AppKit returned, removed once.
-                unsafe { NSEvent::removeMonitor(&m) };
-            }
+        for m in self.watch.take().into_iter().flatten() {
+            // SAFETY: a monitor AppKit returned, removed once.
+            unsafe { NSEvent::removeMonitor(&m) };
         }
-        if on {
+        if inside {
             let (mtm, a, b) = (self.mtm, self.me.clone(), self.me.clone());
             let moved = move |me: &Weak<Shared>| {
                 if let Some(s) = me.upgrade() {
@@ -918,7 +924,7 @@ impl Inner {
             watch.extend(NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &elsewhere));
             // SAFETY: the handler returns the event it was given.
             watch.extend(unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &in_app) });
-            self.passing = Some(watch);
+            self.watch = Some(watch);
         }
     }
 
@@ -943,15 +949,16 @@ impl Inner {
                     // it moves without a button: a press that never ended must not become a drag
                     self.end_press();
                 }
-                let hit = if self.visible && self.in_window(p) { self.hit_at(p) } else { Hit::None };
-                self.set_passing(self.visible && hit == Hit::None && self.in_window(p));
+                let inside = self.visible && self.in_window(p);
+                let hit = if inside { self.hit_at(p) } else { Hit::None };
+                self.set_mouse(inside, inside && hit == Hit::None);
                 self.update_pointer(hit);
             }
             Msg::Leave => {
                 if self.down.is_none() {
                     // may be old news: ending a pass-through also reports the cursor as gone
                     let p = cursor(self.mtm);
-                    let hit = if self.passing.is_none() && self.in_window(p) { self.hit_at(p) } else { Hit::None };
+                    let hit = if !self.passing && self.in_window(p) { self.hit_at(p) } else { Hit::None };
                     self.update_pointer(hit);
                 }
             }
@@ -1245,7 +1252,8 @@ impl Window {
                 pos: (0.0, 0.0),
                 custom_pos: None,
                 visible: false,
-                passing: None,
+                passing: false,
+                watch: None,
                 down: None,
                 frames: 0,
                 skipped: 0,
@@ -1360,7 +1368,7 @@ impl Drop for Window {
         if let Ok(mut i) = self.shared.inner.try_borrow_mut() {
             i.disarm();
             i.clock = Clock::Off;
-            i.set_passing(false);
+            i.set_mouse(false, false);
             i.view.panel.close();
         }
     }

@@ -32,6 +32,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.os }}
+      # On this image the system's icon service does not answer: even TextEdit then hangs at its first window.
+      - name: Restart the icon service
+        if: matrix.os == 'macos-26-intel'
+        run: sudo killall -9 iconservicesagent iconservicesd || true
       - name: Build
         id: build
         run: cargo build --locked
@@ -89,6 +93,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: macos-bundle-${{ matrix.os }}
+      # On this image the system's icon service does not answer: even TextEdit then hangs at its first window.
+      - name: Restart the icon service
+        if: matrix.os == 'macos-26-intel'
+        run: sudo killall -9 iconservicesagent iconservicesd || true
       - name: Bundle
         run: tools/macos/bundle.sh
       - name: Check the bundle
