@@ -1,6 +1,7 @@
 //! Tray popup, rendering: a flat popover (solid surface, 1 px border, soft shadow) drawn with the
 //! pill's software rasteriser (SDF shapes on a premultiplied pixmap) and GDI text. No glass, no
-//! backdrop capture: it is the one popup that is deliberately plain. Icons are small vector shapes
+//! backdrop capture: it is the one popup that is deliberately plain. On macOS the window supplies the
+//! card (the system's own material, shadow and corners) and only the flat rows are drawn (`card` off). Icons are small vector shapes
 //! (no icon font, so Windows 10 without Segoe Fluent Icons looks the same).
 //!
 //! Pure apart from the GDI text: the same picture is produced by `--render-tray-popup` and by the
@@ -47,6 +48,23 @@ pub fn theme(dark: bool) -> Theme {
     }
 }
 
+/// The tokens for rows on the system's own material (macOS): hairlines let it through, and the muted
+/// text is stronger because the material behind it varies.
+pub fn theme_on_material(dark: bool) -> Theme {
+    let th = theme(dark);
+    Theme {
+        border: th.overlay.with_alpha(if dark { 0.16 } else { 0.12 }),
+        border_hover: th.overlay.with_alpha(if dark { 0.30 } else { 0.24 }),
+        muted: if dark { Rgba::hex(0xc4c4ca) } else { Rgba::hex(0x454548) },
+        ..th
+    }
+}
+
+/// The theme of a popup that draws its own card, or of one that sits on the window's material.
+pub(crate) fn theme_for(dark: bool, card: bool) -> Theme {
+    if card { theme(dark) } else { theme_on_material(dark) }
+}
+
 /// Everything the picture depends on.
 pub struct View<'a> {
     pub content: &'a Content,
@@ -56,6 +74,8 @@ pub struct View<'a> {
     pub scale: f32,
     /// Draw the GDI text (off for the deterministic structural goldens).
     pub text: bool,
+    /// Draw the card itself (shadow, border, surface); off when the window supplies it.
+    pub card: bool,
 }
 
 /// Window size in device px for a layout at `scale`.
@@ -180,6 +200,8 @@ pub fn icon_for(t: Target, phase: Phase) -> Icon {
         Target::History => Icon::History,
         Target::Dictionary => Icon::Book,
         Target::Settings => Icon::Gear,
+        #[cfg(target_os = "macos")]
+        Target::Setup => Icon::Shield,
         Target::Recent(_) => Icon::Copy,
         Target::TogglePill => Icon::Pill,
         Target::Retry => Icon::Retry,
@@ -394,15 +416,17 @@ pub fn render(v: &View) -> Option<Pixmap> {
     use_system_icons(v.text);
     let (w, h) = pixel_size(v.layout, v.scale);
     let mut pm = Pixmap::new(w.max(1), h.max(1))?;
-    let th = theme(v.dark);
+    let th = theme_for(v.dark, v.card);
     let mut cv = Canvas::new(&mut pm, v.scale);
     let card = Rect::from_xywh(MARGIN, MARGIN, v.layout.card_w, v.layout.card_h);
 
-    // Soft shadow, then the 1 px border and the solid surface.
-    cv.shadow_rect(card, RADIUS, (0.0, 6.0), 20.0, 0.0, Rgba::new(0.0, 0.0, 0.0, 1.0), th.shadow_alpha);
-    cv.shadow_rect(card, RADIUS, (0.0, 1.0), 3.0, 0.0, Rgba::new(0.0, 0.0, 0.0, 1.0), th.shadow_alpha * 0.55);
-    rr(&mut cv, card, RADIUS, th.border, 1.0);
-    rr(&mut cv, card.inflate(-1.0), RADIUS - 1.0, th.popover, 1.0);
+    if v.card {
+        // Soft shadow, then the 1 px border and the solid surface.
+        cv.shadow_rect(card, RADIUS, (0.0, 6.0), 20.0, 0.0, Rgba::new(0.0, 0.0, 0.0, 1.0), th.shadow_alpha);
+        cv.shadow_rect(card, RADIUS, (0.0, 1.0), 3.0, 0.0, Rgba::new(0.0, 0.0, 0.0, 1.0), th.shadow_alpha * 0.55);
+        rr(&mut cv, card, RADIUS, th.border, 1.0);
+        rr(&mut cv, card.inflate(-1.0), RADIUS - 1.0, th.popover, 1.0);
+    }
 
     for (i, row) in v.layout.rows.iter().enumerate() {
         let rect = to_rect(row.rect, MARGIN, MARGIN);
@@ -594,8 +618,10 @@ pub fn cli_render(args: &[String]) -> i32 {
         },
         floating_pill_visible: !flag("--pill-hidden"),
         can_retry: flag("--retry"),
-        hotkey: "Ctrl + Win".into(),
+        hotkey: crate::daemon::hotkey::label("Control+Super"),
         recent: if flag("--recent") { SAMPLE_RECENT.iter().map(|s| s.to_string()).collect() } else { Vec::new() },
+        #[cfg(target_os = "macos")]
+        needs_setup: flag("--setup"),
     };
     let layout = popup::layout(&content);
     let mut nav = if flag("--focus") { Nav::for_keyboard(&layout) } else { Nav::default() };
@@ -610,7 +636,7 @@ pub fn cli_render(args: &[String]) -> i32 {
     }
     let dark = flag("--dark");
     let scale: f32 = value("--scale").and_then(|s| s.parse().ok()).unwrap_or(1.0f32).clamp(0.5, 8.0);
-    let view = View { content: &content, layout: &layout, nav, dark, scale, text: !flag("--no-text") };
+    let view = View { content: &content, layout: &layout, nav, dark, scale, text: !flag("--no-text"), card: true };
     let Some(mut pm) = render(&view) else {
         eprintln!("could not render");
         return 1;
@@ -640,12 +666,20 @@ mod tests {
     use crate::daemon::tray::popup::CARD_W;
 
     fn content() -> Content {
-        Content { phase: Phase::Ready, floating_pill_visible: true, can_retry: true, hotkey: "Ctrl + Win".into(), recent: SAMPLE_RECENT.iter().map(|s| s.to_string()).collect() }
+        Content {
+            phase: Phase::Ready,
+            floating_pill_visible: true,
+            can_retry: true,
+            hotkey: "Ctrl + Win".into(),
+            recent: SAMPLE_RECENT.iter().map(|s| s.to_string()).collect(),
+            #[cfg(target_os = "macos")]
+            needs_setup: false,
+        }
     }
 
     fn render_with(c: &Content, nav: Nav, dark: bool, scale: f32) -> Pixmap {
         let layout = popup::layout(c);
-        render(&View { content: c, layout: &layout, nav, dark, scale, text: false }).expect("pixmap")
+        render(&View { content: c, layout: &layout, nav, dark, scale, text: false, card: true }).expect("pixmap")
     }
 
     fn px(pm: &Pixmap, x: u32, y: u32) -> [u8; 4] {
@@ -691,6 +725,20 @@ mod tests {
             let below = at(MARGIN as u32 + 100, MARGIN as u32 + popup::layout(&c).card_h as u32 + 3);
             assert!(below[3] > 3, "dark={dark}: shadow under the card");
             assert!(at(MARGIN as u32 + 100, h - 1)[3] < below[3]);
+        }
+    }
+
+    #[test]
+    fn without_a_card_only_the_rows_are_drawn() {
+        let c = content();
+        let layout = popup::layout(&c);
+        for dark in [false, true] {
+            let pm = render(&View { content: &c, layout: &layout, nav: Nav::default(), dark, scale: 1.0, text: false, card: false }).expect("pixmap");
+            assert_eq!(px(&pm, MARGIN as u32 + CARD_W as u32 - 3, MARGIN as u32 + 60)[3], 0, "dark={dark}: no surface");
+            assert_eq!(px(&pm, MARGIN as u32 + 100, MARGIN as u32)[3], 0, "dark={dark}: no border");
+            assert_eq!(px(&pm, MARGIN as u32 + 100, MARGIN as u32 + layout.card_h as u32 + 3)[3], 0, "dark={dark}: no shadow");
+            let r = layout.rows[1].rect;
+            assert_eq!(px(&pm, (MARGIN + r.l + 140.0) as u32, (MARGIN + r.t + 3.0) as u32)[3], 255, "dark={dark}: the primary row stays solid");
         }
     }
 
@@ -807,7 +855,7 @@ mod tests {
     #[test]
     fn tray_popup_goldens_match() {
         let update = std::env::var("UPDATE_GOLDENS").is_ok();
-        let ready = Content { phase: Phase::Ready, floating_pill_visible: true, can_retry: false, hotkey: "Ctrl + Win".into(), recent: Vec::new() };
+        let ready = Content { can_retry: false, recent: Vec::new(), ..content() };
         let rec = Content { phase: Phase::Recording, ..content() };
         let cases: Vec<(&str, Content, bool, Option<&str>)> = vec![
             ("tray_popup_light", ready.clone(), false, None),
@@ -825,7 +873,7 @@ mod tests {
                 nav.active = layout.rows.iter().position(|r| r.label == h);
                 nav.keyboard = name.contains("focus");
             }
-            let pm = render(&View { content: &c, layout: &layout, nav, dark, scale: 1.0, text: false }).expect("render");
+            let pm = render(&View { content: &c, layout: &layout, nav, dark, scale: 1.0, text: false, card: true }).expect("render");
             let path = golden_dir().join(format!("{name}.png"));
             if update || !path.exists() {
                 pm.save_png(&path).unwrap();

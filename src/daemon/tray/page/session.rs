@@ -75,6 +75,7 @@ impl KeyEv {
 }
 
 /// The page key for a virtual-key code.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn key_from_vk(vk: u32, ctrl: bool) -> Option<K> {
     Some(match vk {
         0x26 => K::Up,

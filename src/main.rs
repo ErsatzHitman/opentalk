@@ -9,6 +9,7 @@
 //!   opentalk.exe --transcribe-file F  headless pipeline: STT + cleanup, prints text
 //!   opentalk.exe --render-pill S T O  render pill state S at t=T ms to PNG O (goldens)
 //!   opentalk.exe --render-tray-popup O  render the tray popup to PNG O (screenshots, goldens)
+//!   opentalk --popup-demo R N         macOS: show the live popup on route R for N s (screenshots)
 //!   opentalk.exe --bench ...          benchmark helpers (see bench/bench.ps1)
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 // rustc embeds its own default manifest next to ours (build.rs); GNU ld reports the pair.
@@ -32,7 +33,7 @@ fn main() {
     let log_name = match args.first().map(String::as_str) {
         Some(mode @ ("--transcribe-file" | "--render-pill" | "--render-tray-popup" | "--bench")) => mode,
         #[cfg(target_os = "macos")]
-        Some(mode @ "--pill-demo") => mode,
+        Some(mode @ ("--pill-demo" | "--popup-demo")) => mode,
         _ => "daemon",
     };
     core::logging::init(log_name);
@@ -48,6 +49,8 @@ fn main() {
         #[cfg(target_os = "macos")]
         Some("--pill-demo") => daemon::cli::pill_demo(&args[1..]),
         Some("--render-tray-popup") => daemon::cli::render_tray_popup(&args[1..]),
+        #[cfg(target_os = "macos")]
+        Some("--popup-demo") => daemon::cli::popup_demo(&args[1..]),
         Some("--bench") => daemon::cli::bench(&args[1..]),
         _ => daemon::run(args.iter().any(|a| a == "--hidden")),
     };

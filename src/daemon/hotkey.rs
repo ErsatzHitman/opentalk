@@ -1243,6 +1243,8 @@ mod sys;
 #[cfg(target_os = "macos")]
 #[path = "hotkey/mac.rs"]
 mod sys;
+#[cfg(target_os = "macos")]
+pub(crate) use sys::post_message;
 
 /// The keyboard layout and secure input are asked of the shell directly.
 #[cfg(target_os = "macos")]

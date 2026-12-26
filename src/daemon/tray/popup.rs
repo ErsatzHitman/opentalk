@@ -42,6 +42,9 @@ pub struct Content {
     pub hotkey: String,
     /// Newest first, at most [`MAX_RECENT`], already single-line.
     pub recent: Vec<String>,
+    /// A macOS permission is missing: show the row that leads to the setup page.
+    #[cfg(target_os = "macos")]
+    pub needs_setup: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -66,6 +69,9 @@ impl Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     Dictation,
+    /// The macOS permissions page.
+    #[cfg(target_os = "macos")]
+    Setup,
     History,
     Dictionary,
     Settings,
@@ -77,18 +83,20 @@ pub enum Target {
 }
 
 impl Target {
-    /// The page this row opens inside the popup (History, Dictionary, Settings); the others run a
+    /// The page this row opens inside the popup (History, Dictionary, Settings, ...); the others run a
     /// command and close.
     pub fn route(self) -> Option<Route> {
         match self {
             Target::History => Some(Route::History),
             Target::Dictionary => Some(Route::Dictionary),
             Target::Settings => Some(Route::SettingsIndex),
+            #[cfg(target_os = "macos")]
+            Target::Setup => Some(Route::Setup),
             _ => None,
         }
     }
 
-    /// The tray command this row maps to (`None` for the clipboard row, handled by the popup).
+    /// The tray command this row maps to (`None` for the clipboard and setup rows, handled by the popup).
     pub fn cmd(self) -> Option<TrayCmd> {
         Some(match self {
             Target::Dictation => TrayCmd::ToggleListening,
@@ -99,6 +107,8 @@ impl Target {
             Target::Retry => TrayCmd::RetryLast,
             Target::Quit => TrayCmd::Quit,
             Target::Recent(_) => return None,
+            #[cfg(target_os = "macos")]
+            Target::Setup => return None,
         })
     }
 }
@@ -236,6 +246,10 @@ pub fn layout(c: &Content) -> Layout {
     s.y += PAD;
     s.row(Kind::Primary, PRIMARY_H, Some(Target::Dictation), dictation_label(c.phase)).enabled = c.phase != Phase::Transcribing;
     s.y += 4.0;
+    #[cfg(target_os = "macos")]
+    if c.needs_setup {
+        s.item(Target::Setup, "Finish setup");
+    }
     s.item(Target::History, "History");
     s.item(Target::Dictionary, "Dictionary");
     s.item(Target::Settings, "Settings");
@@ -399,6 +413,7 @@ impl IRect {
     pub fn is_empty(&self) -> bool {
         self.r <= self.l || self.b <= self.t
     }
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn intersects(&self, o: &IRect) -> bool {
         self.l < o.r && o.l < self.r && self.t < o.b && o.t < self.b
     }
@@ -409,6 +424,7 @@ impl IRect {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub enum Edge {
     Left,
     Top,
@@ -419,6 +435,7 @@ pub enum Edge {
 /// The screen edge the taskbar sits on, from the monitor and its work area: the side with the
 /// biggest inset. An auto-hidden taskbar leaves the whole monitor as work area; then the shell's
 /// own answer (`ABM_GETTASKBARPOS`) is used, and failing that the bottom.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn taskbar_edge(monitor: IRect, work: IRect, reported: Option<Edge>) -> Edge {
     let insets = [(Edge::Left, work.l - monitor.l), (Edge::Top, work.t - monitor.t), (Edge::Right, monitor.r - work.r), (Edge::Bottom, monitor.b - work.b)];
     let (edge, inset) = insets.iter().copied().fold((Edge::Bottom, 0), |best, e| if e.1 > best.1 { e } else { best });
@@ -486,12 +503,14 @@ pub fn decide(opened_at: Option<u64>, closed_at: Option<u64>, now_ms: u64) -> De
 /// Whether the shell's rectangle for the tray icon can anchor the popup: non-empty, on this monitor
 /// and not inside the work area (the icon lives on the taskbar, outside it). A rectangle inside the
 /// work area is the overflow flyout's, and the popup goes to the corner instead.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn anchor_usable(rect: IRect, monitor: IRect, work: IRect) -> bool {
     !rect.is_empty() && rect.intersects(&monitor) && !(rect.l >= work.l && rect.t >= work.t && rect.r <= work.r && rect.b <= work.b)
 }
 
 /// The work area of a monitor whose taskbar is hidden (it reports the whole monitor): shrink it by
 /// the taskbar's thickness on `edge` so the popup still clears the bar when it slides in.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn work_without_hidden_bar(monitor: IRect, work: IRect, edge: Edge, bar: IRect) -> IRect {
     if work != monitor {
         return work;
@@ -505,6 +524,7 @@ pub fn work_without_hidden_bar(monitor: IRect, work: IRect, edge: Edge, bar: IRe
 }
 
 /// The popup key for a virtual-key code (`shift`: Shift is held), or `None` for keys it ignores.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn key_from_vk(vk: u32, shift: bool) -> Option<Key> {
     Some(match vk {
         0x26 => Key::Up,
@@ -530,7 +550,15 @@ mod tests {
     use super::*;
 
     fn full() -> Content {
-        Content { phase: Phase::Ready, floating_pill_visible: true, can_retry: true, hotkey: "Ctrl + Win".into(), recent: vec!["One".into(), "Two".into()] }
+        Content {
+            phase: Phase::Ready,
+            floating_pill_visible: true,
+            can_retry: true,
+            hotkey: "Ctrl + Win".into(),
+            recent: vec!["One".into(), "Two".into()],
+            #[cfg(target_os = "macos")]
+            needs_setup: false,
+        }
     }
 
     fn labels(l: &Layout) -> Vec<&str> {
@@ -548,6 +576,15 @@ mod tests {
         );
         let rec = layout(&Content { phase: Phase::Recording, ..Content::default() });
         assert_eq!(rec.rows[1].label, "Stop dictation");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_missing_permission_adds_a_row_to_the_setup_page() {
+        let l = layout(&Content { needs_setup: true, ..Content::default() });
+        assert_eq!(labels(&l), ["Start dictation", "Finish setup", "History", "Dictionary", "Settings", "Show floating pill", "Quit OpenTalk"]);
+        let target = l.rows[2].target.unwrap();
+        assert_eq!((target.route(), target.cmd()), (Some(Route::Setup), None));
     }
 
     #[test]

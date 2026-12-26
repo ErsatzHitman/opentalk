@@ -18,7 +18,7 @@ use super::session::{FieldEdit, Session, text_area, text_origin};
 use super::{BtnStyle, CARD_W_PAGE, FieldKind, Item, Lead, PAGE_HEADER_H, Row, Tone, ToolTone, Trailing};
 use crate::daemon::pill::kit::{Canvas, Rect, Rgba, sd_round_box};
 use crate::daemon::tray::popup::{MARGIN, R, RADIUS};
-use crate::daemon::tray::popup_draw::{Icon, Theme, WHITE, draw_icon, rr, theme};
+use crate::daemon::tray::popup_draw::{Icon, Theme, WHITE, draw_icon, rr, theme_for};
 
 /// Window size in device px for a page card of height `card_h`.
 pub fn window_px(card_h: f32, scale: f32) -> (u32, u32) {
@@ -31,6 +31,8 @@ pub struct Frame<'a> {
     pub scale: f32,
     /// Draw the GDI text (off for the deterministic structural goldens).
     pub text: bool,
+    /// Draw the card itself (shadow, border, surface); off when the window supplies it.
+    pub card: bool,
     pub m: &'a dyn TextMetrics,
 }
 
@@ -44,6 +46,7 @@ struct ChromeKey {
     h: u32,
     scale: u32,
     dark: bool,
+    card: bool,
     card_h: u32,
 }
 
@@ -61,21 +64,23 @@ pub fn release_caches() {
 
 /// The static card (shadow, border, surface, header rule) for a size / scale / theme: built once,
 /// cloned per frame (the shadow and the big rounded fills are the expensive part of a frame).
-fn chrome(card_h: f32, scale: f32, dark: bool) -> Option<Pixmap> {
+fn chrome(card_h: f32, scale: f32, dark: bool, own_card: bool) -> Option<Pixmap> {
     let (w, h) = window_px(card_h, scale);
-    let key = ChromeKey { w, h, scale: scale.to_bits(), dark, card_h: card_h.to_bits() };
+    let key = ChromeKey { w, h, scale: scale.to_bits(), dark, card: own_card, card_h: card_h.to_bits() };
     if let Some(pm) = CHROME.with(|c| c.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, pm)| pm.clone())) {
         return Some(pm);
     }
     let mut pm = Pixmap::new(w.max(1), h.max(1))?;
-    let th = theme(dark);
+    let th = theme_for(dark, own_card);
     {
         let mut cv = Canvas::new(&mut pm, scale);
-        let card = Rect::from_xywh(MARGIN, MARGIN, CARD_W_PAGE, card_h);
-        cv.shadow_rect(card, RADIUS, (0.0, 6.0), 20.0, 0.0, Rgba::new(0.0, 0.0, 0.0, 1.0), th.shadow_alpha);
-        cv.shadow_rect(card, RADIUS, (0.0, 1.0), 3.0, 0.0, Rgba::new(0.0, 0.0, 0.0, 1.0), th.shadow_alpha * 0.55);
-        rr(&mut cv, card, RADIUS, th.border, 1.0);
-        rr(&mut cv, card.inflate(-1.0), RADIUS - 1.0, th.popover, 1.0);
+        if own_card {
+            let card = Rect::from_xywh(MARGIN, MARGIN, CARD_W_PAGE, card_h);
+            cv.shadow_rect(card, RADIUS, (0.0, 6.0), 20.0, 0.0, Rgba::new(0.0, 0.0, 0.0, 1.0), th.shadow_alpha);
+            cv.shadow_rect(card, RADIUS, (0.0, 1.0), 3.0, 0.0, Rgba::new(0.0, 0.0, 0.0, 1.0), th.shadow_alpha * 0.55);
+            rr(&mut cv, card, RADIUS, th.border, 1.0);
+            rr(&mut cv, card.inflate(-1.0), RADIUS - 1.0, th.popover, 1.0);
+        }
         let y = MARGIN + PAGE_HEADER_H;
         rr(&mut cv, Rect::new(MARGIN + 1.0, y, MARGIN + CARD_W_PAGE - 1.0, y + 1.0), 0.0, th.border, 1.0);
     }
@@ -114,8 +119,8 @@ impl Off {
 pub fn render(f: &Frame) -> Option<Pixmap> {
     let pg = f.pager;
     let scale = f.scale;
-    let mut pm = chrome(pg.card_h, scale, pg.dark)?;
-    let th = theme(pg.dark);
+    let mut pm = chrome(pg.card_h, scale, pg.dark, f.card)?;
+    let th = theme_for(pg.dark, f.card);
     let sess = pg.top();
 
     // Body first (it is composited under the header and strip, which never overlap it).
@@ -126,10 +131,10 @@ pub fn render(f: &Frame) -> Option<Pixmap> {
     let mut p = Painter::new(Canvas::new(&mut pm, scale), th, f.text, f.m);
     draw_header(&mut p, pg, sess);
     if let Some(t) = &pg.toast {
-        draw_strip(&mut p, pg, t);
+        draw_strip(&mut p, pg, t, f.card);
     }
     if let Some(c) = &pg.confirm {
-        draw_confirm(&mut p, pg, c, f.m);
+        draw_confirm(&mut p, pg, c, f);
     }
     Some(pm)
 }
@@ -151,22 +156,29 @@ fn draw_header(p: &mut Painter, pg: &Pager, sess: Option<&Session>) {
     p.text(&title, 15.0, 600, MARGIN + 52.0, MARGIN + PAGE_HEADER_H * 0.5, th.fg, 1.0);
 }
 
-fn draw_strip(p: &mut Painter, pg: &Pager, text: &str) {
+/// The surface inside the border and its corner radius; a window that supplies the card clips the
+/// corners itself.
+fn surface(card_h: f32, own_card: bool) -> (Rect, f32) {
+    let card = Rect::from_xywh(MARGIN, MARGIN, CARD_W_PAGE, card_h);
+    if own_card { (card.inflate(-1.0), RADIUS - 1.0) } else { (card, 0.0) }
+}
+
+fn draw_strip(p: &mut Painter, pg: &Pager, text: &str, own_card: bool) {
     let th = p.th;
     let top = MARGIN + pg.card_h - STRIP_H;
-    let inner = Rect::from_xywh(MARGIN + 1.0, MARGIN + 1.0, CARD_W_PAGE - 2.0, pg.card_h - 2.0);
+    let (inner, radius) = surface(pg.card_h, own_card);
     let (cx, cy, hw, hh) = (inner.cx(), inner.cy(), inner.w() * 0.5, inner.h() * 0.5);
-    p.cv.fill_sdf(Rect::new(inner.l, top - 1.0, inner.r, inner.b + 1.0), th.overlay, th.hover_alpha * 0.7, |x, y| sd_round_box(x, y, cx, cy, hw, hh, RADIUS - 1.0).max(top - y));
+    p.cv.fill_sdf(Rect::new(inner.l, top - 1.0, inner.r, inner.b + 1.0), th.overlay, th.hover_alpha * 0.7, |x, y| sd_round_box(x, y, cx, cy, hw, hh, radius).max(top - y));
     p.hline(MARGIN + 1.0, MARGIN + CARD_W_PAGE - 1.0, top, th.border, 1.0);
     let t = p.fit(text, FS_SMALL, 400, CARD_W_PAGE - 2.0 * PAD_X);
     p.text(&t, FS_SMALL, 400, MARGIN + PAD_X, top + (STRIP_H - 1.0) * 0.5, th.fg, 0.9);
 }
 
-fn draw_confirm(p: &mut Painter, pg: &Pager, c: &Confirm, m: &dyn TextMetrics) {
+fn draw_confirm(p: &mut Painter, pg: &Pager, c: &Confirm, f: &Frame) {
     let th = p.th;
-    let inner = Rect::from_xywh(MARGIN + 1.0, MARGIN + 1.0, CARD_W_PAGE - 2.0, pg.card_h - 2.0);
-    p.fill(inner, RADIUS - 1.0, Rgba::new(0.0, 0.0, 0.0, 1.0), if pg.dark { 0.55 } else { 0.34 });
-    let g = confirm_geo(c, pg.card_h, m);
+    let (inner, radius) = surface(pg.card_h, f.card);
+    p.fill(inner, radius, Rgba::new(0.0, 0.0, 0.0, 1.0), if pg.dark { 0.55 } else { 0.34 });
+    let g = confirm_geo(c, pg.card_h, f.m);
     let d = card(g.dlg);
     p.cv.shadow_rect(d, 10.0, (0.0, 6.0), 18.0, 0.0, Rgba::new(0.0, 0.0, 0.0, 1.0), th.shadow_alpha);
     p.fill(d, 10.0, th.border, 1.0);
@@ -469,14 +481,19 @@ fn draw_item(p: &mut Painter, o: Off, item: &Item, pl: &Placed, st: &St) {
 // Fields
 // ---------------------------------------------------------------------------------------------
 
-/// Friendly key names for the hotkey box ("Control+Super" -> Ctrl, Win).
+/// Friendly key names for the hotkey box ("Control+Super" -> Ctrl, Win; on a Mac Ctrl, Cmd).
 pub fn hotkey_caps(accel: &str) -> Vec<String> {
+    const MAC: bool = cfg!(target_os = "macos");
     accel
         .split('+')
         .filter(|s| !s.is_empty())
         .map(|k| match k {
             "Control" | "Ctrl" | "CommandOrControl" => "Ctrl".to_string(),
-            "Super" | "Meta" | "Win" => "Win".to_string(),
+            "Super" | "Meta" | "Win" => if MAC { "Cmd" } else { "Win" }.to_string(),
+            "Alt" if MAC => "Option".to_string(),
+            "Enter" if MAC => "Return".to_string(),
+            "Backspace" if MAC => "Delete".to_string(),
+            "Delete" if MAC => "Forward Delete".to_string(),
             other => other.to_string(),
         })
         .collect()
@@ -815,7 +832,7 @@ pub fn render_page_cli(name: &str, o: &PageCli) -> Result<Pixmap, String> {
         pg.run(fx, m, &mut clip, &mut r);
     }
     pg.fit(m);
-    render(&Frame { pager: &pg, scale: o.scale, text: o.text, m }).ok_or_else(|| "could not render".to_string())
+    render(&Frame { pager: &pg, scale: o.scale, text: o.text, card: true, m }).ok_or_else(|| "could not render".to_string())
 }
 
 #[cfg(test)]
@@ -825,6 +842,7 @@ mod tests {
     use crate::daemon::tray::page::metrics::FixedMetrics;
     use crate::daemon::tray::page::session::MemClip;
     use crate::daemon::tray::page::{Cx, Effect, Event, ItemId, PageModel, noop_waker};
+    use crate::daemon::tray::popup_draw::theme;
 
     struct Static(Vec<Item>);
 
@@ -848,7 +866,7 @@ mod tests {
     }
 
     fn shot(p: &Pager, scale: f32) -> Pixmap {
-        render(&Frame { pager: p, scale, text: false, m: &FixedMetrics }).expect("pixmap")
+        render(&Frame { pager: p, scale, text: false, card: true, m: &FixedMetrics }).expect("pixmap")
     }
 
     fn px(pm: &Pixmap, x: f32, y: f32, scale: f32) -> [u8; 4] {
@@ -885,6 +903,23 @@ mod tests {
         }
         let (a, b) = (shot(&pager_with(toggles(3), false, 480.0), 1.0), shot(&pager_with(toggles(3), true, 480.0), 1.0));
         assert_ne!(a.data(), b.data());
+    }
+
+    #[test]
+    fn without_a_card_the_window_shows_through_and_the_chrome_is_not_mixed_up() {
+        let mut p = pager_with(toggles(3), false, 480.0);
+        let own = shot(&p, 1.0);
+        let bare = |p: &Pager| render(&Frame { pager: p, scale: 1.0, text: false, card: false, m: &FixedMetrics }).expect("pixmap");
+        let pm = bare(&p);
+        assert_eq!(px(&pm, MARGIN + 340.0, MARGIN + 470.0, 1.0)[3], 0, "no surface");
+        assert_eq!(px(&pm, MARGIN + 340.0, MARGIN + 482.0, 1.0)[3], 0, "no shadow");
+        assert!(px(&pm, MARGIN + 200.0, MARGIN + PAGE_HEADER_H, 1.0)[3] > 0, "the header rule stays");
+        assert_eq!(shot(&p, 1.0).data(), own.data(), "the card comes back");
+        // A confirmation dims the whole card: the window rounds the corners.
+        let mut r = super::super::pager::PResp::default();
+        let ask = Effect::Confirm { title: "T".into(), body: "B".into(), action: "A".into(), destructive: false, on_confirm: crate::daemon::tray::page::ConfirmId::HistoryClear };
+        p.run(vec![ask], &FixedMetrics, &mut MemClip::default(), &mut r);
+        assert!(px(&bare(&p), MARGIN + 0.5, MARGIN + 0.5, 1.0)[3] > 60);
     }
 
     #[test]
@@ -1062,7 +1097,8 @@ mod tests {
 
     #[test]
     fn hotkey_caps_use_friendly_names() {
-        assert_eq!(hotkey_caps("Control+Super"), ["Ctrl", "Win"]);
+        assert_eq!(hotkey_caps("Control+Super"), ["Ctrl", if cfg!(target_os = "macos") { "Cmd" } else { "Win" }]);
+        assert_eq!(hotkey_caps("Alt+R"), [if cfg!(target_os = "macos") { "Option" } else { "Alt" }, "R"]);
         assert_eq!(hotkey_caps("Control+Shift+K"), ["Ctrl", "Shift", "K"]);
         assert_eq!(hotkey_caps("F8"), ["F8"]);
         assert!(hotkey_caps("").is_empty());

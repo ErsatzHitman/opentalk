@@ -43,7 +43,7 @@ ls -l "$mirror"
 python3 -u -m http.server 0 --bind 127.0.0.1 --directory "$mirror" >"$work/web.txt" 2>&1 &
 web=$!
 web_port=''
-for _ in $(seq 100); do
+for _ in $(seq 600); do # the server looks its own host name up first, which can take a while
     web_port=$(sed -n 's/^Serving HTTP on .* port \([0-9]*\) .*/\1/p' "$work/web.txt")
     [ -z "$web_port" ] || break
     sleep 0.1
@@ -97,7 +97,7 @@ fi
 kill -9 "$held"
 wait "$held" 2>/dev/null || true
 held=''
-for _ in $(seq 100); do
+for _ in $(seq 600); do # the server looks its own host name up first, which can take a while
     kill -0 "$pid" 2>/dev/null || break
     sleep 0.1
 done

@@ -17,6 +17,9 @@ pub mod local;
 pub mod pickers;
 pub mod prefs;
 pub mod privacy;
+#[cfg(target_os = "macos")]
+#[path = "setup_mac.rs"]
+pub mod setup;
 pub mod stt;
 pub mod stt_home;
 

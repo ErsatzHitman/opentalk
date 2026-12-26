@@ -5,6 +5,9 @@
 use crate::core::config::Config;
 use crate::daemon::tray::page::{BtnStyle, Effect, Event, FieldKind, Icon, Item, ItemId, Tool, ToolTone};
 
+/// The computer, in on-screen text.
+pub use crate::stt::local::THIS_COMPUTER;
+
 pub fn group(s: &str) -> Item {
     Item::Group(s.into())
 }
@@ -160,9 +163,24 @@ fn tail(desc: &str) -> String {
     if desc.is_empty() { String::new() } else { format!(" -- {desc}") }
 }
 
-/// Compare `actual` with the committed snapshot (tests only).
+/// Where the macOS pages read differently from the Windows snapshot files (Windows text, Mac text).
+#[cfg(all(test, target_os = "macos"))]
+const MAC_TEXT: &[(&str, &str)] = &[
+    ("this PC", "this Mac"),
+    ("Ctrl + Win", "Ctrl + Cmd"),
+    ("Works anywhere in Windows", "Works in every app"),
+    ("\n## Behaviour\n  [x] #5 Suppress the Start menu -- When the hotkey uses the Windows key\n", "\n## Behaviour\n"),
+    ("in the tray when you sign in to Windows", "in the menu bar when you log in"),
+    ("the Windows default input device", "the Mac's default input device"),
+];
+
+/// Compare `actual` with the committed snapshot (tests only). The files hold the Windows wording;
+/// macOS expects the same text with [`MAC_TEXT`] applied.
 #[cfg(test)]
 pub fn check_snapshot(name: &str, actual: &str, expected: &str) {
+    #[cfg(target_os = "macos")]
+    let expected = &MAC_TEXT.iter().fold(expected.to_string(), |s, (win, mac)| s.replace(win, mac));
+    #[cfg(not(target_os = "macos"))]
     if std::env::var("OPENTALK_UPDATE_SNAPSHOTS").is_ok_and(|v| v == "1") {
         let path = format!("{}/src/daemon/tray/page/settings/snapshots/{name}.txt", env!("CARGO_MANIFEST_DIR"));
         std::fs::write(&path, actual).unwrap_or_else(|e| panic!("{path}: {e}"));

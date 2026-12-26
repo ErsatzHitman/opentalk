@@ -38,6 +38,12 @@ pub fn render_tray_popup(args: &[String]) -> i32 {
     super::tray::cli_render_popup(args)
 }
 
+/// `--popup-demo <route> <seconds> [--dark|--light]`: the live menu bar popup with sample content.
+#[cfg(target_os = "macos")]
+pub fn popup_demo(args: &[String]) -> i32 {
+    super::tray::cli_popup_demo(args)
+}
+
 /// `--bench <scenario> ...` — see bench/bench.ps1.
 pub fn bench(args: &[String]) -> i32 {
     attach_console();

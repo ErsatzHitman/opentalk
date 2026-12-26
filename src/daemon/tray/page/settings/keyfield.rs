@@ -211,7 +211,7 @@ impl KeyField {
             (OFF_REMOVE, Event::Pressed) => {
                 out.effects = vec![Effect::Confirm {
                     title: format!("Remove the {}?", self.noun),
-                    body: format!("The saved {} is deleted from this PC. Features that use it stop working until you add it again.", self.noun),
+                    body: format!("The saved {} is deleted from {}. Features that use it stop working until you add it again.", self.noun, super::kit::THIS_COMPUTER),
                     action: "Remove".into(),
                     destructive: true,
                     on_confirm: ConfirmId::RemoveKey(base),

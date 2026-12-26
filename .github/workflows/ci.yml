@@ -47,6 +47,7 @@ jobs:
         timeout-minutes: 20
         env:
           OPENTALK_SHOTS: ${{ github.workspace }}/target/e2e-shots
+          OPENTALK_REQUIRE_BLACKHOLE: "1"
         run: cargo test --locked --no-fail-fast -- --ignored --test-threads=1 desktop_ 2>&1 | tee desktop.txt; exit ${PIPESTATUS[0]}
       - name: Screenshots
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -68,6 +69,7 @@ jobs:
           path: |
             target/e2e-shots/
             target/screenshots/
+            target/pill-shots/
           if-no-files-found: ignore
 
   macos-bundle:
@@ -162,7 +164,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Tests
         shell: bash
-        run: cargo test --locked --no-fail-fast 2>&1 | tee test.txt; exit ${PIPESTATUS[0]}
+        run: cargo test --locked --no-fail-fast -- --test-threads=1 2>&1 | tee test.txt; exit ${PIPESTATUS[0]}
       - uses: actions/upload-artifact@v4
         if: always()
         with:

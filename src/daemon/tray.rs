@@ -1,4 +1,5 @@
-//! System tray icon (Shell_NotifyIconW) and the popup it opens.
+//! System tray icon (Shell_NotifyIconW) and the popup it opens. On macOS: the menu bar item and the
+//! same popup under it (`icon_mac`, `popup_mac`).
 //!
 //! Activating the icon (left click, right click, keyboard Enter / Space, also from the hidden
 //! overflow area) opens a small flat popup near the tray instead of a classic menu: see [`popup`]
@@ -27,6 +28,8 @@ mod icon;
 pub use icon::*;
 
 pub use popup_draw::cli_render as cli_render_popup;
+#[cfg(target_os = "macos")]
+pub use popup_win::run_demo as cli_popup_demo;
 pub use popup_win::{WM_TRAY_POPUP_ACT, WM_TRAY_POPUP_CMD};
 
 use tiny_skia::{LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform};
@@ -72,6 +75,8 @@ impl TrayState {
             can_retry: self.can_retry,
             hotkey: self.hotkey.clone(),
             recent: self.recent.iter().map(|t| popup::preview_line(t)).filter(|t| !t.is_empty()).take(popup::MAX_RECENT).collect(),
+            #[cfg(target_os = "macos")]
+            needs_setup: page::settings::setup::needed(),
         }
     }
 }
@@ -246,12 +251,15 @@ pub(crate) fn render_logo(size: u32, light_glyph: bool) -> Vec<u8> {
 /// The page that walks through the macOS permissions (microphone and control of the Mac).
 #[cfg(target_os = "macos")]
 pub fn setup_route() -> page::Route {
-    page::Route::Home
+    page::Route::Setup
 }
 
-/// A permission was granted or taken away: redraw the setup page if it is showing.
+/// A permission was granted or taken away: show that in the open popup (the setup page, or the Home
+/// row that leads to it). Call on the UI thread.
 #[cfg(target_os = "macos")]
-pub fn permissions_changed() {}
+pub fn permissions_changed() {
+    popup_win::permissions_changed(page::settings::setup::needed());
+}
 
 #[cfg(test)]
 mod tests {
