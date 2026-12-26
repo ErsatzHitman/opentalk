@@ -55,6 +55,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
+      - run: git config --global core.autocrlf false # the text snapshots are LF
       - uses: actions/checkout@v4
         with:
           ref: ${{ matrix.ref && 'main' || '' }}
