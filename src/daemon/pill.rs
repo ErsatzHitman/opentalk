@@ -9,14 +9,16 @@
 //! Layout of this module:
 //! - `model`   — `RenderState`: all visual state as CSS-transition-style tracks (pure, testable)
 //! - `render`  — `render(state, t_ms) -> Pixmap`, no Win32 (deterministic goldens)
+//! - `layers`  — the same picture without its glass, in layers around the system's own (macOS)
 //! - `raster`  — SDF rasteriser (capsules, rings, soft shadows)
 //! - `glow`    — the Signal glow (analytic conic ring + pre-blurred halo/comet sprites)
-//! - `text`    — GDI `DrawTextW` into grayscale masks
+//! - `text`    — GDI `DrawTextW` or Core Text into grayscale masks
 //! - `icons`   — small shared glyphs (the Retry arrow)
 //! - `anim`    — easing, tracks, waveform envelope + delay line, looping keyframes
 //! - `diag`    — per-recording timing diagnostics (one log line)
 //! - `theme`   — design tokens and system theme lookup
-//! - `window`  — Win32 layer: layered window, DPI, hit-testing, drag, menu, animation timer
+//! - `window`  — Win32 layer: layered window, DPI, hit-testing, drag, menu, animation timer; on macOS
+//!   (`window_mac.rs`) a panel with Liquid Glass shapes, or a blur before macOS 26
 //! - `preview` — `--render-pill` CLI and golden scenarios
 use super::appicon::AppIcon;
 use crate::core::config::{PanelPosition, Theme};
@@ -29,14 +31,24 @@ mod anim;
 #[cfg(windows)]
 mod capture;
 mod icons;
+#[cfg(any(test, target_os = "macos"))]
+mod layers;
+// On macOS the system draws the glass and paces the frames: there the software glass, its frame cache
+// and the Windows pacer serve only the preview and the tests.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 mod diag;
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 mod glass;
 mod glow;
 mod model;
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 mod pacer;
 mod preview;
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 mod raster;
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 mod render;
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 mod text;
 mod theme;
 mod place;
@@ -133,6 +145,12 @@ impl Pill {
 /// States: idle, hover, preparing, recording, thinking, unavailable, cancel, error, tooltip.
 pub fn cli_render(args: &[String]) -> i32 {
     preview::cli_render(args)
+}
+
+/// `--pill-demo <state> <seconds>`: the real window in that state, over the desktop (macOS).
+#[cfg(target_os = "macos")]
+pub fn cli_demo(args: &[String]) -> i32 {
+    window::demo::run(args)
 }
 
 /// The software-render helpers the tray popup (`daemon::tray`) shares with the pill, so it does not
