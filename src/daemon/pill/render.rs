@@ -73,7 +73,7 @@ pub fn render_layers(st: &RenderState, t: f64, pm: &mut Pixmap, mask: u8) {
 }
 
 /// 1. Signal glow sits behind everything.
-fn draw_glow(cv: &mut Canvas, st: &RenderState, g: &Geometry, t: f64) {
+pub(super) fn draw_glow(cv: &mut Canvas, st: &RenderState, g: &Geometry, t: f64) {
     let glow_op = st.glow.value(t);
     if glow_op > 0.002 {
         let Some(sprites) = Sprites::get(st.scale) else { return };
@@ -125,7 +125,6 @@ fn draw_under(cv: &mut Canvas, st: &RenderState, g: &Geometry, t: f64) {
 /// Everything drawn after the waveform: unavailable ring, cancel glyph, tooltip.
 fn draw_over(cv: &mut Canvas, st: &RenderState, g: &Geometry, t: f64) {
     let pal = st.pal;
-    let p = g.pill;
 
     draw_unavailable_ring(cv, st, g, t);
 
@@ -144,16 +143,25 @@ fn draw_over(cv: &mut Canvas, st: &RenderState, g: &Geometry, t: f64) {
         }
 
     // 8. tooltip
-    if (st.pointer().pill || st.pointer().bubble)
-        && let Some(txt) = tooltip_for(st) {
-            let anchor = if st.pointer().bubble && g.bubble_t > 0.3 {
-                let (bx, by, br) = g.bubble;
-                (Rect::new(bx - br, by - br, bx + br, by + br), Align::Center)
-            } else {
-                (p, align_for(st.position))
-            };
-            draw_tooltip(cv, st, &txt, anchor.0, anchor.1);
-        }
+    if let Some((txt, r, align)) = tooltip(st, g) {
+        draw_tooltip(cv, st, &txt, r, align);
+    }
+}
+
+/// The tooltip showing now, if any: its text, box and alignment to the pill (or the app bubble).
+pub(super) fn tooltip(st: &RenderState, g: &Geometry) -> Option<(String, Rect, Align)> {
+    if !(st.pointer().pill || st.pointer().bubble) {
+        return None;
+    }
+    let txt = tooltip_for(st)?;
+    let (anchor, align) = if st.pointer().bubble && g.bubble_t > 0.3 {
+        let (bx, by, br) = g.bubble;
+        (Rect::new(bx - br, by - br, bx + br, by + br), Align::Center)
+    } else {
+        (g.pill, align_for(st.position))
+    };
+    let r = tooltip_box(st, &txt, anchor, align);
+    Some((txt, r, align))
 }
 
 fn tooltip_for(st: &RenderState) -> Option<String> {
@@ -164,7 +172,7 @@ fn tooltip_for(st: &RenderState) -> Option<String> {
 }
 
 /// `bg-gradient-to-br from-foreground/10 to-transparent` clipped to the padding box.
-fn draw_hover_gradient(cv: &mut Canvas, r: Rect, fg: Rgba, opacity: f32) {
+pub(super) fn draw_hover_gradient(cv: &mut Canvas, r: Rect, fg: Rgba, opacity: f32) {
     let (cx, cy, w, h) = (r.cx(), r.cy(), r.w() - 2.0, r.h() - 2.0);
     cv.shade_sdf(
         r,
@@ -206,7 +214,7 @@ fn contents_layout(g: &Geometry, divider: f32) -> Contents {
     }
 }
 
-fn draw_logo_and_divider(cv: &mut Canvas, st: &RenderState, g: &Geometry, t: f64) {
+pub(super) fn draw_logo_and_divider(cv: &mut Canvas, st: &RenderState, g: &Geometry, t: f64) {
     let pal = st.pal;
     let divider = st.divider.value(t).clamp(0.0, 1.0);
     let ct = contents_layout(g, divider);
@@ -224,7 +232,7 @@ fn draw_logo_and_divider(cv: &mut Canvas, st: &RenderState, g: &Geometry, t: f64
 }
 
 /// The waveform lane: `hs` are the live bar heights (see [`Waveform::heights`]).
-fn draw_bars(cv: &mut Canvas, st: &RenderState, g: &Geometry, t: f64, hs: &[f32; WAVE_BARS]) {
+pub(super) fn draw_bars(cv: &mut Canvas, st: &RenderState, g: &Geometry, t: f64, hs: &[f32; WAVE_BARS]) {
     let pal = st.pal;
     let ct = contents_layout(g, st.divider.value(t).clamp(0.0, 1.0));
     if ct.lane_w > 0.5 {
@@ -247,7 +255,7 @@ fn draw_bars(cv: &mut Canvas, st: &RenderState, g: &Geometry, t: f64, hs: &[f32;
 }
 
 /// Unavailable: pulsing 2 px ring just inside the border.
-fn draw_unavailable_ring(cv: &mut Canvas, st: &RenderState, g: &Geometry, t: f64) {
+pub(super) fn draw_unavailable_ring(cv: &mut Canvas, st: &RenderState, g: &Geometry, t: f64) {
     if st.look() != Look::Unavailable {
         return;
     }
@@ -295,7 +303,7 @@ pub fn draw_logo(cv: &mut Canvas, x: f32, cy: f32, color: Rgba, opacity: f32) {
 }
 
 /// Cancel glyph: X at 13 px (Nucleo `Xmark` 24-box, stroke 2.5).
-fn draw_x_glyph(cv: &mut Canvas, cx: f32, cy: f32, color: Rgba, alpha: f32) {
+pub(super) fn draw_x_glyph(cv: &mut Canvas, cx: f32, cy: f32, color: Rgba, alpha: f32) {
     let k = 13.0 / 24.0;
     let e = 7.0 * k;
     let sw = 2.5 * k;
@@ -322,7 +330,7 @@ fn draw_bubble(cv: &mut Canvas, st: &RenderState, ctx: &Ctx, g: &Geometry, app: 
     blit_icon(cv, &a.icon, (bx, by), st.scale, alpha * mix);
 }
 
-fn blit_icon(cv: &mut Canvas, ic: &Pixmap, (bx, by): (f32, f32), s: f32, alpha: f32) {
+pub(super) fn blit_icon(cv: &mut Canvas, ic: &Pixmap, (bx, by): (f32, f32), s: f32, alpha: f32) {
     if alpha <= 0.0 {
         return;
     }
@@ -346,13 +354,13 @@ fn blit_icon(cv: &mut Canvas, ic: &Pixmap, (bx, by): (f32, f32), s: f32, alpha: 
 
 /// Opacity of the button's glass while it slides out (`cancel_t` 0..1): opaque early, so the liquid
 /// neck that still joins it to the pill reads as glass.
-fn cancel_alpha(t: f32) -> f32 {
+pub(super) fn cancel_alpha(t: f32) -> f32 {
     let c = (t / 0.45).clamp(0.0, 1.0);
     c * c * (3.0 - 2.0 * c)
 }
 
 /// Opacity of the X glyph: it joins in the second half of the emergence.
-fn cancel_glyph_alpha(t: f32) -> f32 {
+pub(super) fn cancel_glyph_alpha(t: f32) -> f32 {
     ((t - 0.35) / 0.65).clamp(0.0, 1.0)
 }
 
@@ -363,13 +371,13 @@ const NECK_END: f32 = 0.85;
 
 /// Fillet of the neck at emergence `e`: none while the button is still inside the pill, strongest
 /// halfway out, gone (detached) at [`NECK_END`] and through the spring's bounce after it.
-fn neck_k(e: f32) -> f32 {
+pub(super) fn neck_k(e: f32) -> f32 {
     let c = (e / NECK_END).clamp(0.0, 1.0);
     NECK_K * 4.0 * c * (1.0 - c)
 }
 
 /// Polynomial smooth minimum: the union of two distance fields with a fillet of size `k`.
-fn smin(a: f32, b: f32, k: f32) -> f32 {
+pub(super) fn smin(a: f32, b: f32, k: f32) -> f32 {
     if k <= 0.0 {
         return a.min(b);
     }
@@ -462,7 +470,7 @@ fn toast_error_color(dark: bool) -> Rgba {
 }
 
 /// Icon + label (+ the Retry arrow), centred in the capsule.
-fn draw_toast_content(cv: &mut Canvas, st: &RenderState, toast: &Toast, c: Rect, alpha: f32) {
+pub(super) fn draw_toast_content(cv: &mut Canvas, st: &RenderState, toast: &Toast, c: Rect, alpha: f32) {
     let s = st.scale;
     let font = toast_font(s);
     let tw = text::measure(&toast.label, font) / s;
@@ -499,11 +507,14 @@ fn draw_toast_content(cv: &mut Canvas, st: &RenderState, toast: &Toast, c: Rect,
 
 // --- tooltip -----------------------------------------------------------------------------
 
-fn draw_tooltip(cv: &mut Canvas, st: &RenderState, txt: &str, anchor: Rect, align: Align) {
-    let pal = st.pal;
+/// The tooltip's label font.
+fn tooltip_font(scale: f32) -> Font {
+    Font::new(10.0, scale, 400)
+}
+
+fn tooltip_box(st: &RenderState, txt: &str, anchor: Rect, align: Align) -> Rect {
     let s = st.scale;
-    let font = Font::new(10.0, s, 400);
-    let tw = text::measure(txt, font) / s;
+    let tw = text::measure(txt, tooltip_font(s)) / s;
     let w = tw + 12.0 + 2.0; // px-1.5 + border
     let h = 15.0 + 8.0 + 2.0; // text-[10px] * 1.5 line-height + py-1 + border
     let bottom = anchor.t - TOOLTIP_GAP;
@@ -514,10 +525,28 @@ fn draw_tooltip(cv: &mut Canvas, st: &RenderState, txt: &str, anchor: Rect, alig
     };
     let (ww, _) = window_size(st);
     l = l.clamp(2.0, (ww - w - 2.0).max(2.0));
-    let r = Rect::from_xywh(l, bottom - h, w, h);
-    // shadow-lg
-    cv.shadow_rect(r, h * 0.5, (0.0, 10.0), 15.0, -3.0, Rgba::new(0.0, 0.0, 0.0, 0.1), 1.0);
-    cv.shadow_rect(r, h * 0.5, (0.0, 4.0), 6.0, -4.0, Rgba::new(0.0, 0.0, 0.0, 0.1), 1.0);
+    Rect::from_xywh(l, bottom - h, w, h)
+}
+
+/// `shadow-lg` under the tooltip box `r`.
+pub(super) fn draw_tooltip_shadow(cv: &mut Canvas, r: Rect) {
+    cv.shadow_rect(r, r.h() * 0.5, (0.0, 10.0), 15.0, -3.0, Rgba::new(0.0, 0.0, 0.0, 0.1), 1.0);
+    cv.shadow_rect(r, r.h() * 0.5, (0.0, 4.0), 6.0, -4.0, Rgba::new(0.0, 0.0, 0.0, 0.1), 1.0);
+}
+
+pub(super) fn draw_tooltip_text(cv: &mut Canvas, st: &RenderState, txt: &str, r: Rect) {
+    let s = st.scale;
+    let font = tooltip_font(s);
+    if let Some(m) = text::mask(txt, font) {
+        let cell = text::content_height(font) / s;
+        text::draw(cv, &m, r.l + 1.0 + 6.0, r.t + 1.0 + 4.0 + (15.0 - cell) * 0.5, st.pal.fg, 1.0);
+    }
+}
+
+fn draw_tooltip(cv: &mut Canvas, st: &RenderState, txt: &str, r: Rect, align: Align) {
+    let pal = st.pal;
+    let s = st.scale;
+    draw_tooltip_shadow(cv, r);
     // body + border: the menu tier of the glass (frosted backdrop under a wash, no refraction)
     let outer = |x: f32, y: f32| sd_capsule(x, y, r.cx(), r.cy(), r.w(), r.h());
     let backdrop = st.backdrop_or_neutral();
@@ -538,10 +567,7 @@ fn draw_tooltip(cv: &mut Canvas, st: &RenderState, txt: &str, anchor: Rect, alig
             [p[0] * c, p[1] * c, p[2] * c, c]
         },
     );
-    if let Some(m) = text::mask(txt, font) {
-        let cell = text::content_height(font) / s;
-        text::draw(cv, &m, r.l + 1.0 + 6.0, r.t + 1.0 + 4.0 + (15.0 - cell) * 0.5, pal.fg, 1.0);
-    }
+    draw_tooltip_text(cv, st, txt, r);
 }
 
 /// Signed distance to the tooltip arrow: top edge (ax, ay)-(ax+4, ay), apex (ax+2, ay+2).
@@ -563,7 +589,7 @@ pub enum FrameOutcome {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     /// Recording with every non-waveform animation settled: only the 52x24 lane moves.
     Lane,
     /// Thinking with the entrance settled: only the glow (a disc around the pill) moves.
@@ -605,7 +631,7 @@ impl Fnv {
 
 /// Is the frame at `t` one of the two steady shapes? Everything except the lane (resp. the glow) is a
 /// pure function of the state, not of `t`: no track is moving, nothing pulses, no toast.
-fn classify(st: &RenderState, t: f64) -> Option<Kind> {
+pub(super) fn classify(st: &RenderState, t: f64) -> Option<Kind> {
     if st.pulse_since.is_some() || st.toast_showing(t) {
         return None;
     }
@@ -631,7 +657,7 @@ fn has_overlay(st: &RenderState, g: &Geometry) -> bool {
 }
 
 /// Hash of everything that decides the static pixels of a steady frame.
-fn signature(st: &RenderState, t: f64, g: &Geometry, size: (u32, u32), kind: Kind) -> u64 {
+pub(super) fn signature(st: &RenderState, t: f64, g: &Geometry, size: (u32, u32), kind: Kind) -> u64 {
     let mut h = Fnv::new();
     h.write_u8(kind as u8);
     h.write_u32(size.0);
@@ -677,7 +703,7 @@ fn signature(st: &RenderState, t: f64, g: &Geometry, size: (u32, u32), kind: Kin
 }
 
 /// Device rect covering every pixel the waveform bars can touch (the 52x24 lane plus AA slack).
-fn lane_rect(st: &RenderState, g: &Geometry, t: f64, w: i32, h: i32) -> DevRect {
+pub(super) fn lane_rect(st: &RenderState, g: &Geometry, t: f64, w: i32, h: i32) -> DevRect {
     let ct = contents_layout(g, st.divider.value(t).clamp(0.0, 1.0));
     let lane = Rect::from_xywh(ct.lane_x, ct.cy - LANE_H * 0.5, ct.lane_w, LANE_H);
     DevRect::of(lane.inflate(2.0), st.scale, w, h)

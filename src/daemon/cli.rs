@@ -25,6 +25,12 @@ pub fn render_pill(args: &[String]) -> i32 {
     super::pill::cli_render(args)
 }
 
+/// `--pill-demo <state> <seconds> [...]`: the real pill window over the desktop, for screenshots.
+#[cfg(target_os = "macos")]
+pub fn pill_demo(args: &[String]) -> i32 {
+    super::pill::cli_demo(args)
+}
+
 /// `--render-tray-popup <out.png> [--dark] [--recording|--transcribing] [--recent] [--retry]
 /// [--pill-hidden] [--hover <row>] [--focus] [--scale 1.0] [--transparent] [--no-text]`
 pub fn render_tray_popup(args: &[String]) -> i32 {

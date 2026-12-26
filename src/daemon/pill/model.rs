@@ -852,6 +852,7 @@ impl RenderState {
     }
 
     /// `true` while the pill's footprint is changing at `t` (expand, shrink, cancel bud, app bubble).
+    #[cfg(windows)]
     pub fn is_resizing(&self, t: f64) -> bool {
         self.compact.is_active(t) || self.cancel.is_active(t) || self.bubble.is_active(t) || self.toast_e.is_active(t)
     }

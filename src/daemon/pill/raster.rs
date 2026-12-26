@@ -73,6 +73,7 @@ impl DevRect {
         self.x1 <= self.x0 || self.y1 <= self.y0
     }
 
+    #[cfg(windows)]
     pub fn is_full(&self, w: i32, h: i32) -> bool {
         *self == DevRect::full(w, h)
     }
@@ -292,6 +293,25 @@ impl<'a> Canvas<'a> {
                 let c = cov(sdf(lx, ly) * s);
                 if c > 0.0 {
                     self.blend(x, y, [pm[0] * c, pm[1] * c, pm[2] * c, pm[3] * c]);
+                }
+            }
+        }
+    }
+
+    /// Cut `sdf` out of what is already drawn (destination-out with the shape's coverage).
+    #[cfg(any(test, target_os = "macos"))]
+    pub fn erase_sdf(&mut self, bbox: Rect, sdf: impl Fn(f32, f32) -> f32) {
+        let s = self.scale;
+        let inv = 1.0 / s;
+        let (x0, y0, x1, y1) = self.dev_range(bbox);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let keep = 1.0 - cov(sdf((x as f32 + 0.5) * inv, (y as f32 + 0.5) * inv) * s);
+                if keep < 1.0 {
+                    let i = ((y * self.w + x) * 4) as usize;
+                    for d in &mut self.data[i..i + 4] {
+                        *d = (*d as f32 * keep + 0.5) as u8;
+                    }
                 }
             }
         }

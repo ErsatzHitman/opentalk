@@ -31,6 +31,8 @@ fn main() {
     #[allow(clippy::manual_unwrap_or)]
     let log_name = match args.first().map(String::as_str) {
         Some(mode @ ("--transcribe-file" | "--render-pill" | "--render-tray-popup" | "--bench")) => mode,
+        #[cfg(target_os = "macos")]
+        Some(mode @ "--pill-demo") => mode,
         _ => "daemon",
     };
     core::logging::init(log_name);
@@ -43,6 +45,8 @@ fn main() {
         }
         Some("--transcribe-file") => daemon::cli::transcribe_file(&args[1..]),
         Some("--render-pill") => daemon::cli::render_pill(&args[1..]),
+        #[cfg(target_os = "macos")]
+        Some("--pill-demo") => daemon::cli::pill_demo(&args[1..]),
         Some("--render-tray-popup") => daemon::cli::render_tray_popup(&args[1..]),
         Some("--bench") => daemon::cli::bench(&args[1..]),
         _ => daemon::run(args.iter().any(|a| a == "--hidden")),
