@@ -11,6 +11,9 @@
 //! injection). The hook callback only does O(1), allocation-free work: one `try_lock`, a few
 //! `GetAsyncKeyState` reads and a `PostMessageW`.
 //!
+//! On macOS the shell is an event tap (`hotkey/mac.rs`) and the Win key is Command. Two things exist
+//! only there: the Fn / Globe key as a hotkey, and [`HotkeyEvent::Interrupted`].
+//!
 //! Every event is posted with the time the hook saw it in `lParam` ([`encode_stamp`]), so the
 //! latency figures count the time the message then waits in the daemon's queue ([`event_time`]).
 
@@ -28,6 +31,9 @@ pub enum HotkeyEvent {
     CaptureDone = 5,
     /// Capture mode: Esc alone, or the capture timed out; capture is over.
     CaptureCancel = 6,
+    /// macOS only: another key went down right after a modifier-only (or Fn) hotkey, so the keys
+    /// belong to somebody else's shortcut (Ctrl+Cmd+Q locks the screen).
+    Interrupted = 7,
 }
 
 impl HotkeyEvent {
@@ -39,6 +45,7 @@ impl HotkeyEvent {
             4 => Some(Self::CaptureUpdate),
             5 => Some(Self::CaptureDone),
             6 => Some(Self::CaptureCancel),
+            7 => Some(Self::Interrupted),
             _ => None,
         }
     }
@@ -129,7 +136,14 @@ const VK_OEM_5: u32 = 0xDC;
 const VK_OEM_6: u32 = 0xDD;
 const VK_OEM_7: u32 = 0xDE;
 /// Unassigned VK used to cancel the Start menu (same one AutoHotkey's #MenuMaskKey defaults to).
+#[cfg(windows)]
 const VK_MASK: u32 = 0xE8;
+/// The Fn / Globe key of a Mac keyboard: our own code, unassigned on Windows and never named there.
+const VK_FN: u32 = 0x97;
+
+fn is_fn_key(vk: u32) -> bool {
+    cfg!(target_os = "macos") && vk == VK_FN
+}
 
 // ---------------------------------------------------------------------------------------------
 // Accelerator parsing / labels
@@ -189,6 +203,21 @@ const KEY_LABELS: &[(u32, &str)] = &[
     (VK_OEM_5, "\\"),
     (VK_OEM_6, "]"),
     (VK_OEM_7, "'"),
+];
+
+/// What a Mac keyboard calls the keys it labels differently; looked up before [`KEY_LABELS`].
+#[cfg(target_os = "macos")]
+const MAC_KEY_LABELS: &[(u32, &str)] = &[
+    (VK_BACK, "Delete"),
+    (VK_DELETE, "Forward Delete"),
+    (VK_RETURN, "Return"),
+    (VK_INSERT, "Help"),
+    (VK_NUMLOCK, "Clear"),
+    (VK_LWIN, "Left Cmd"),
+    (VK_RWIN, "Right Cmd"),
+    (VK_LMENU, "Left Option"),
+    (VK_RMENU, "Right Option"),
+    (VK_FN, "Fn"),
 ];
 
 /// Resolve a non-modifier-category key name (case-insensitive) to a virtual-key code.
@@ -283,6 +312,7 @@ fn key_by_name(name: &str) -> Option<u32> {
         "comma" => VK_OEM_COMMA,
         "period" | "dot" => VK_OEM_PERIOD,
         "slash" => VK_OEM_2,
+        "fn" | "globe" if cfg!(target_os = "macos") => VK_FN,
         // Side-specific modifiers used as the main key.
         "rightalt" | "rightoption" | "ralt" => VK_RMENU,
         "leftalt" | "leftoption" | "lalt" => VK_LMENU,
@@ -357,6 +387,10 @@ pub fn parse(spec: &str) -> Result<HotkeySpec, String> {
 
 /// Display name of one virtual key.
 fn vk_name(vk: u32) -> String {
+    #[cfg(target_os = "macos")]
+    if let Some((_, n)) = MAC_KEY_LABELS.iter().find(|(k, _)| *k == vk) {
+        return (*n).to_string();
+    }
     if let Some((_, n)) = KEY_LABELS.iter().find(|(k, _)| *k == vk) {
         return (*n).to_string();
     }
@@ -368,7 +402,11 @@ fn vk_name(vk: u32) -> String {
     }
 }
 
-/// Human label, e.g. "Ctrl + Win", "Ctrl + Shift + Space".
+/// Names of the Alt and Win modifiers on this system.
+const ALT_LABEL: &str = if cfg!(target_os = "macos") { "Option" } else { "Alt" };
+const WIN_LABEL: &str = if cfg!(target_os = "macos") { "Cmd" } else { "Win" };
+
+/// Human label, e.g. "Ctrl + Win" ("Ctrl + Cmd" on a Mac), "Ctrl + Shift + Space".
 pub fn label(spec: &str) -> String {
     let Ok(p) = parse(spec) else {
         return spec.trim().to_string();
@@ -378,13 +416,13 @@ pub fn label(spec: &str) -> String {
         parts.push("Ctrl".into());
     }
     if p.alt {
-        parts.push("Alt".into());
+        parts.push(ALT_LABEL.into());
     }
     if p.shift {
         parts.push("Shift".into());
     }
     if p.win {
-        parts.push("Win".into());
+        parts.push(WIN_LABEL.into());
     }
     if let Some(vk) = p.vk {
         parts.push(vk_name(vk));
@@ -593,6 +631,7 @@ pub fn key_name(vk: u32) -> Option<String> {
         VK_OEM_5 => "\\".into(),
         VK_OEM_6 => "]".into(),
         VK_OEM_7 => "'".into(),
+        _ if is_fn_key(vk) => "Fn".into(),
         _ => return None,
     })
 }
@@ -642,21 +681,27 @@ fn is_nameable(vk: u32) -> bool {
             | VK_OEM_5
             | VK_OEM_6
             | VK_OEM_7
-    )
+    ) || is_fn_key(vk)
 }
 
 /// Why an accelerator cannot be used as the dictation hotkey (`None` = fine).
 pub fn validate(accel: &str) -> Option<&'static str> {
     let parts: Vec<&str> = accel.split('+').collect();
+    #[cfg(target_os = "macos")]
+    if parts.contains(&"Capslock") {
+        return Some("Caps Lock only switches on and off on a Mac, so it cannot be held. Choose another key.");
+    }
     if parts.len() >= 2 {
         return None;
     }
     let k = parts.first().copied().unwrap_or("");
     let is_f = k.len() >= 2 && k.starts_with('F') && k[1..].chars().all(|c| c.is_ascii_digit());
-    if is_f {
+    if is_f || (cfg!(target_os = "macos") && k == "Fn") {
         None
     } else if matches!(k, "Control" | "Alt" | "Shift" | "Super") {
         Some("A single modifier would trigger constantly. Combine it with another key.")
+    } else if cfg!(target_os = "macos") {
+        Some("Add a modifier (Ctrl, Option, Shift or Cmd) so normal typing is not captured.")
     } else {
         Some("Add a modifier (Ctrl, Alt, Shift or Win) so normal typing is not captured.")
     }
@@ -808,6 +853,10 @@ impl Capture {
     }
 }
 
+/// A key joining a modifier-only hotkey later than this after its press is a slip while talking, not
+/// a shortcut.
+const INTERRUPT_MS: f64 = 1000.0;
+
 pub struct Matcher<K: KeyState = SysKeys> {
     keys: K,
     spec: HotkeySpec,
@@ -838,6 +887,10 @@ pub struct Matcher<K: KeyState = SysKeys> {
     /// Hotkey capture mode (Settings > Hotkeys): the keys are recorded and swallowed instead of
     /// matched against `spec`.
     cap: Capture,
+    /// Report [`HotkeyEvent::Interrupted`] (macOS, where Ctrl+Cmd starts many system shortcuts).
+    interrupts: bool,
+    /// `now_ms()` up to which another key interrupts the current press (0 = no longer).
+    interrupt_until: f64,
 }
 
 impl<K: KeyState> Matcher<K> {
@@ -857,6 +910,8 @@ impl<K: KeyState> Matcher<K> {
             esc_swallowed: false,
             last_down: 0,
             cap: Capture::new(),
+            interrupts: false,
+            interrupt_until: 0.0,
         }
     }
 
@@ -889,6 +944,28 @@ impl<K: KeyState> Matcher<K> {
 
     pub fn set_allow_injected(&mut self, on: bool) {
         self.allow_injected = on;
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    pub fn set_interrupts(&mut self, on: bool) {
+        self.interrupts = on;
+    }
+
+    /// Does the Fn key belong to us right now, whatever else is held? Its Globe action (a separate
+    /// key event) must then not reach macOS.
+    #[cfg(target_os = "macos")]
+    pub fn claims_fn(&self, injected: bool) -> bool {
+        let fn_alone = self.spec.vk == Some(VK_FN) && !self.spec.has_modifiers();
+        (self.cap.active || fn_alone) && (self.allow_injected || !injected)
+    }
+
+    /// A press begins: tell the daemon.
+    fn press(&mut self, out: &mut Outcome) {
+        self.active = true;
+        if self.interrupts && self.spec.vk.is_none_or(is_fn_key) {
+            self.interrupt_until = crate::core::timing::now_ms() + INTERRUPT_MS;
+        }
+        out.push(HotkeyEvent::Down);
     }
 
     /// Start capture mode: from now on keys are recorded (and swallowed) instead of matched.
@@ -952,6 +1029,7 @@ impl<K: KeyState> Matcher<K> {
     /// in flight (the caller posts it).
     pub fn reset(&mut self) -> Option<HotkeyEvent> {
         let was_active = std::mem::take(&mut self.active);
+        self.interrupt_until = 0.0;
         self.win_used = false;
         self.alt_used = false;
         self.main_swallowed = false;
@@ -1014,7 +1092,9 @@ impl<K: KeyState> Matcher<K> {
             return out;
         }
         let prev_down = self.last_down;
-        if down && (mod_bit(vk) == 0 || self.spec.vk == Some(vk)) {
+        // Fn, like a modifier, is held together with other keys (the F-keys of a Mac need it).
+        let real_key_down = down && mod_bit(vk) == 0 && !is_fn_key(vk);
+        if real_key_down || (down && self.spec.vk == Some(vk)) {
             self.last_down = vk;
         }
 
@@ -1059,18 +1139,25 @@ impl<K: KeyState> Matcher<K> {
             if self.active
                 && let Some(t) = self.spec.vk
                 && vk != t
-                && if self.main_swallowed { down && bit == 0 } else { !self.keys.is_down(t) }
+                // (Fn is the exception: every Mac key event says whether it is held.)
+                && if self.main_swallowed && !is_fn_key(t) { real_key_down } else { !self.keys.is_down(t) }
             {
                 self.active = false;
                 out.push(HotkeyEvent::Up);
             }
+            if self.active && self.interrupt_until > 0.0 && real_key_down && self.spec.vk != Some(vk) {
+                if crate::core::timing::now_ms() < self.interrupt_until {
+                    out.push(HotkeyEvent::Interrupted);
+                }
+                self.interrupt_until = 0.0;
+            }
 
             match self.spec.vk {
                 None => {
-                    // Modifier-only: any key-down while all required modifiers are held.
-                    if down && !self.active && self.required_ok() {
-                        self.active = true;
-                        out.push(HotkeyEvent::Down);
+                    // Modifier-only: any key-down while all required modifiers are held. (On macOS
+                    // only a modifier's own: another key would mean a shortcut, see `interrupts`.)
+                    if down && !self.active && (bit != 0 || !self.interrupts) && self.required_ok() {
+                        self.press(&mut out);
                     }
                 }
                 Some(t) if vk == t => {
@@ -1092,8 +1179,7 @@ impl<K: KeyState> Matcher<K> {
                             out.push(HotkeyEvent::Up);
                         }
                         if !self.active && self.required_ok() {
-                            self.active = true;
-                            out.push(HotkeyEvent::Down);
+                            self.press(&mut out);
                         }
                         // Matched (down or repeat), or repeating a down already eaten.
                         if eatable && (self.active || repeat_of_swallowed) {
@@ -1157,6 +1243,16 @@ mod sys;
 #[cfg(target_os = "macos")]
 #[path = "hotkey/mac.rs"]
 mod sys;
+
+/// The keyboard layout and secure input are asked of the shell directly.
+#[cfg(target_os = "macos")]
+pub use sys::{refresh_layout, secure_input_owner};
+
+/// The error of [`start`] when macOS does not (or no longer) let us watch the keyboard: no other
+/// hotkey would work either, so the answer is the setup page. The hotkey is kept; call [`start`]
+/// again once the permission is there.
+#[cfg(target_os = "macos")]
+pub const NO_PERMISSION: &str = "macOS has not allowed OpenTalk to control this Mac";
 
 static MATCHER: Mutex<Matcher<SysKeys>> = Mutex::new(Matcher::with_keys(SysKeys, HotkeySpec::EMPTY));
 static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -1222,10 +1318,14 @@ pub fn start(hwnd: isize, msg: u32, spec: &str) -> Result<(), String> {
         if std::env::var("OPENTALK_ALLOW_INJECTED").is_ok_and(|v| v == "1") {
             m.set_allow_injected(true);
         }
+        #[cfg(target_os = "macos")]
+        m.set_interrupts(true);
         TARGET_HWND.store(hwnd, Ordering::SeqCst);
         TARGET_MSG.store(msg, Ordering::SeqCst);
         cut = m.set_spec(parsed);
     }
+    #[cfg(target_os = "macos")]
+    refresh_layout();
     // A press cut short by the new spec (a reinstall mid-hold) still needs its Up.
     if let Some(ev) = cut {
         post(ev);
@@ -1283,6 +1383,16 @@ pub fn reset() {
 }
 
 pub fn set_esc_capture(on: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let was_on = lock_matcher().esc_capture;
+        if on
+            && !was_on
+            && let Some(app) = secure_input_owner()
+        {
+            crate::log_warn!("secure keyboard entry is on in {app}: macOS hides Esc from us, so it cannot cancel this dictation");
+        }
+    }
     lock_matcher().set_esc_capture(on);
 }
 
@@ -1293,7 +1403,7 @@ pub fn set_start_menu_mask(on: bool) {
 // ---- capture API (called by the popup / host) ----
 
 /// Pass every key through untouched (tests; capture mode replaced the Settings-process suspend).
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub fn set_suspended(on: bool) {
     let cut = lock_matcher().set_suspended(on);
     if let Some(ev) = cut {
@@ -1562,15 +1672,37 @@ mod tests {
 
     #[test]
     fn labels() {
-        assert_eq!(label("Control+Super"), "Ctrl + Win");
-        assert_eq!(label("Super+Control"), "Ctrl + Win");
+        assert_eq!(label("Control+Super"), format!("Ctrl + {WIN_LABEL}"));
+        assert_eq!(label("Super+Control"), format!("Ctrl + {WIN_LABEL}"));
         assert_eq!(label("CommandOrControl+Shift+Space"), "Ctrl + Shift + Space");
         assert_eq!(label("F8"), "F8");
-        assert_eq!(label("ctrl+alt+shift+win+a"), "Ctrl + Alt + Shift + Win + A");
-        assert_eq!(label("RightAlt"), "Right Alt");
+        assert_eq!(label("ctrl+alt+shift+win+a"), format!("Ctrl + {ALT_LABEL} + Shift + {WIN_LABEL} + A"));
+        assert_eq!(label("RightAlt"), format!("Right {ALT_LABEL}"));
         assert_eq!(label("Ctrl+`"), "Ctrl + `");
         assert_eq!(label("Ctrl+Num5"), "Ctrl + Num 5");
         assert_eq!(label("not a key"), "not a key");
+        assert_eq!((ALT_LABEL, WIN_LABEL), if cfg!(target_os = "macos") { ("Option", "Cmd") } else { ("Alt", "Win") });
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn mac_labels_and_names() {
+        for (accel, want) in [
+            ("Control+Super", "Ctrl + Cmd"),
+            ("Alt+Backspace", "Option + Delete"),
+            ("Super+Delete", "Cmd + Forward Delete"),
+            ("Control+Enter", "Ctrl + Return"),
+            ("RightCommand", "Right Cmd"),
+            ("Fn", "Fn"),
+            ("Globe", "Fn"),
+            ("Control+Fn", "Ctrl + Fn"),
+        ] {
+            assert_eq!(label(accel), want, "{accel}");
+        }
+        assert_eq!(key_name(VK_FN).as_deref(), Some("Fn"));
+        assert_eq!(validate("Fn"), None);
+        assert!(validate("Capslock").is_some() && validate("Control+Capslock").is_some());
+        assert!(validate("A").is_some_and(|m| m.contains("Option") && m.contains("Cmd")));
     }
 
     // ---- modifier-only combos ----
@@ -1652,6 +1784,94 @@ mod tests {
         assert_eq!(h.release_ev(VK_LMENU), vec![U]);
         // Right Alt also counts.
         assert_eq!(h.press_ev(VK_RMENU), vec![D]);
+    }
+
+    // ---- interruption (macOS) ----
+
+    #[test]
+    fn another_key_interrupts_a_modifier_only_press_once() {
+        let mut h = harness("Control+Super");
+        h.m.set_interrupts(true);
+        h.press_ev(VK_LCONTROL);
+        assert_eq!(h.press_ev(VK_LWIN), vec![D]);
+        assert!(h.press_ev(VK_LSHIFT).is_empty(), "a modifier may still be part of the shortcut");
+        assert_eq!(h.press(b'Q' as u32), (vec![HotkeyEvent::Interrupted], false), "Ctrl+Cmd+Q still reaches macOS");
+        assert!(h.press_ev(b'Q' as u32).is_empty(), "repeat");
+        assert_eq!(h.release_ev(VK_LWIN), vec![U]);
+        // The next press can be interrupted again.
+        assert_eq!(h.press_ev(VK_LWIN), vec![D]);
+        assert_eq!(h.press_ev(b'F' as u32), vec![HotkeyEvent::Interrupted]);
+        // With the modifiers still held (a reset in between), a letter does not start a press.
+        assert_eq!(h.m.reset(), Some(U));
+        assert!(h.press_ev(b'N' as u32).is_empty());
+    }
+
+    #[test]
+    fn a_late_key_is_a_slip_not_an_interruption() {
+        let mut h = harness("Control+Super");
+        h.m.set_interrupts(true);
+        h.press_ev(VK_LCONTROL);
+        h.press_ev(VK_LWIN);
+        h.m.interrupt_until = 0.001;
+        assert!(h.press_ev(b'Q' as u32).is_empty());
+        assert!(h.m.is_active());
+        assert_eq!(h.release_ev(VK_LWIN), vec![U]);
+    }
+
+    #[test]
+    fn only_modifier_only_hotkeys_are_interrupted_and_only_where_enabled() {
+        let mut h = harness("Control+Shift+Space");
+        h.m.set_interrupts(true);
+        h.press_ev(VK_LCONTROL);
+        h.press_ev(VK_LSHIFT);
+        assert_eq!(h.press_ev(VK_SPACE), vec![D]);
+        assert_eq!(h.press_ev(b'Q' as u32), vec![U], "the missed key-up rule, as on Windows");
+        let mut h = harness("Control+Super");
+        h.press_ev(VK_LCONTROL);
+        h.press_ev(VK_LWIN);
+        assert!(h.press_ev(b'Q' as u32).is_empty(), "Windows never reports it");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn fn_is_a_swallowed_hotkey_of_its_own() {
+        let mut h = harness("Fn");
+        h.m.set_interrupts(true);
+        // The Fn state comes with every event, even though the press itself is swallowed.
+        let hold = |h: &H, on: bool| {
+            let mut d = h.down.borrow_mut();
+            if on { d.insert(VK_FN) } else { d.remove(&VK_FN) }
+        };
+        assert_eq!(h.press(VK_FN), (vec![D], true));
+        hold(&h, true);
+        assert_eq!(h.release(VK_FN), (vec![U], true));
+        assert_eq!(h.press(VK_FN), (vec![D], true));
+        hold(&h, true);
+        assert_eq!(h.press(b'E' as u32), (vec![HotkeyEvent::Interrupted], false), "Fn+E is a macOS shortcut");
+        h.release(b'E' as u32);
+        assert!(h.press_ev(b'X' as u32).is_empty() && h.m.is_active(), "a slip does not end a held Fn");
+        assert_eq!(h.release(VK_FN), (vec![U], true));
+        // A missed Fn key-up shows in the next key.
+        h.press(VK_FN);
+        hold(&h, false);
+        assert_eq!(h.press_ev(b'A' as u32), vec![U]);
+        assert!(h.m.claims_fn(false) && !h.m.claims_fn(true));
+        assert!(!harness("Control+Fn").m.claims_fn(false), "Globe alone still belongs to macOS");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn fn_brushed_during_a_hold_changes_nothing() {
+        for (spec, keys) in [("Control+Super", [VK_LCONTROL, VK_LWIN]), ("Control+F9", [VK_LCONTROL, 0x78])] {
+            let mut h = harness(spec);
+            h.m.set_interrupts(true);
+            h.press_ev(keys[0]);
+            assert_eq!(h.press_ev(keys[1]), vec![D], "{spec}");
+            assert_eq!(h.press(VK_FN), (vec![], false), "{spec}");
+            assert_eq!(h.release(VK_FN), (vec![], false), "{spec}");
+            assert!(h.press_ev(keys[1]).is_empty(), "{spec}: auto-repeat, not a new press");
+            assert_eq!(h.release_ev(keys[1]), vec![U], "{spec}");
+        }
     }
 
     // ---- compound keys ----
@@ -2327,11 +2547,11 @@ mod tests {
 
     #[test]
     fn hotkey_event_roundtrip() {
-        for e in [D, U, E, HotkeyEvent::CaptureUpdate, HotkeyEvent::CaptureDone, HotkeyEvent::CaptureCancel] {
+        for e in [D, U, E, HotkeyEvent::CaptureUpdate, HotkeyEvent::CaptureDone, HotkeyEvent::CaptureCancel, HotkeyEvent::Interrupted] {
             assert_eq!(HotkeyEvent::from_wparam(e as usize), Some(e));
         }
         assert_eq!(HotkeyEvent::from_wparam(0), None);
-        assert_eq!(HotkeyEvent::from_wparam(7), None);
+        assert_eq!(HotkeyEvent::from_wparam(8), None);
     }
 
     // ---- event stamps ----
@@ -2887,6 +3107,18 @@ mod capture_tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn fn_alone_is_recorded_but_not_with_another_key() {
+        let mut m = capturing("F8");
+        press(&mut m, &[VK_FN]);
+        assert_eq!(result(&m), Some(Captured::Combo("Fn".into())));
+        // The F-keys of a Mac need Fn held.
+        let mut m = capturing("F8");
+        press(&mut m, &[VK_FN, 0x78]);
+        assert_eq!(result(&m), Some(Captured::Combo("F9".into())));
+    }
+
+    #[test]
     fn escape_alone_cancels_but_with_modifier_is_a_key() {
         let mut m = capturing("F8");
         let evs: Vec<_> = m.step(VK_ESCAPE, true, false).events().collect();
@@ -2989,6 +3221,9 @@ mod capture_tests {
     fn an_expired_capture_ends_itself_and_lets_the_key_through() {
         let down: Down = Rc::default();
         let mut m = Matcher::with_keys(Fake(down), parse("F8").unwrap());
+        // The clock starts at its first reading, and a deadline of 0 or less means "none".
+        crate::core::timing::now_ms();
+        std::thread::sleep(std::time::Duration::from_millis(2));
         m.begin_capture(-1.0); // already past
         let o = m.step(0x41, true, false);
         assert!(!o.swallow);
@@ -3048,7 +3283,7 @@ mod capture_tests {
 
     #[test]
     fn labels_and_validation() {
-        assert_eq!(label("Control+Super"), "Ctrl + Win");
+        assert_eq!(label("Control+Super"), format!("Ctrl + {WIN_LABEL}"));
         assert!(validate("Control+Super").is_none());
         assert!(validate("F8").is_none());
         assert!(validate("A").is_some());
@@ -3065,11 +3300,11 @@ mod capture_tests {
 
     #[test]
     fn capture_events_round_trip_through_wparam() {
-        for ev in [HotkeyEvent::Down, HotkeyEvent::Up, HotkeyEvent::Escape, HotkeyEvent::CaptureUpdate, HotkeyEvent::CaptureDone, HotkeyEvent::CaptureCancel] {
+        for ev in [HotkeyEvent::Down, HotkeyEvent::Up, HotkeyEvent::Escape, HotkeyEvent::CaptureUpdate, HotkeyEvent::CaptureDone, HotkeyEvent::CaptureCancel, HotkeyEvent::Interrupted] {
             assert_eq!(HotkeyEvent::from_wparam(ev as usize), Some(ev));
         }
         assert_eq!(HotkeyEvent::from_wparam(0), None);
-        assert_eq!(HotkeyEvent::from_wparam(7), None);
+        assert_eq!(HotkeyEvent::from_wparam(8), None);
     }
 
     /// Real hook + synthetic keys (Windows desktop only).

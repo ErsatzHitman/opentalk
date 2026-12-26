@@ -6,6 +6,7 @@
 //! Idle --down(hold)--> Arming --150 ms--> Recording(hold) --up--> Thinking
 //!                        '--up (early)--> Idle (cancelled)
 //! Recording/Thinking --Esc/cancel--> Idle
+//! Arming/Recording --interrupted--> Idle         (macOS: the keys were another shortcut)
 //! Idle --start--> Recording --stop--> Thinking   (idempotent; toggle flips whatever it finds)
 //! ```
 use crate::core::config::ActivationMode;
@@ -30,6 +31,9 @@ pub enum Phase {
 pub enum Input {
     HotkeyDown,
     HotkeyUp,
+    /// Another key joined the hotkey right after it went down (only macOS sends this): the press was
+    /// the start of a different shortcut, so whatever it began is undone.
+    Interrupted,
     /// The arming timer fired.
     ArmTimer,
     /// The recording safety cap fired.
@@ -112,7 +116,7 @@ impl Machine {
                 A::None
             }
 
-            (P::Arming, I::HotkeyUp | I::Cancel | I::Escape) => {
+            (P::Arming, I::HotkeyUp | I::Cancel | I::Escape | I::Interrupted) => {
                 self.phase = P::Idle;
                 A::CancelArming
             }
@@ -124,7 +128,7 @@ impl Machine {
             (P::Recording { hold }, I::HotkeyDown) if !hold => self.stop(),
             (P::Recording { hold }, I::HotkeyUp) if hold => self.stop(),
             (P::Recording { .. }, I::PillClick | I::Toggle | I::CapTimer | I::Stop) => self.stop(),
-            (P::Recording { .. }, I::Escape | I::CancelClick | I::Cancel) => {
+            (P::Recording { .. }, I::Escape | I::CancelClick | I::Cancel | I::Interrupted) => {
                 self.phase = P::Idle;
                 A::CancelRecording
             }
@@ -236,6 +240,28 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_press_is_undone_but_never_a_transcription() {
+        let mut m = hold();
+        m.step(I::HotkeyDown);
+        assert_eq!(m.step(I::Interrupted), A::CancelArming);
+        assert_eq!(m.phase, Phase::Idle);
+        assert_eq!(m.step(I::HotkeyUp), A::None);
+        m.step(I::HotkeyDown);
+        m.step(I::ArmTimer);
+        assert_eq!(m.step(I::Interrupted), A::CancelRecording);
+        let mut m = tap();
+        m.step(I::HotkeyDown);
+        assert_eq!(m.step(I::Interrupted), A::CancelRecording);
+        assert_eq!(m.phase, Phase::Idle);
+        // The press that stops a recording: what was said is kept.
+        m.step(I::HotkeyDown);
+        m.step(I::HotkeyUp);
+        assert_eq!(m.step(I::HotkeyDown), A::StopRecording);
+        assert_eq!(m.step(I::Interrupted), A::None);
+        assert_eq!(m.phase, Phase::Thinking);
+    }
+
+    #[test]
     fn escape_when_idle_does_nothing() {
         let mut m = tap();
         assert_eq!(m.step(I::Escape), A::None);
@@ -322,7 +348,7 @@ mod tests {
     #[test]
     fn stale_events_are_ignored_when_idle() {
         let mut m = tap();
-        for i in [I::HotkeyUp, I::ArmTimer, I::CapTimer, I::JobDone, I::StartFailed, I::Cancel, I::Stop] {
+        for i in [I::HotkeyUp, I::Interrupted, I::ArmTimer, I::CapTimer, I::JobDone, I::StartFailed, I::Cancel, I::Stop] {
             assert_eq!(m.step(i), A::None, "{i:?}");
             assert_eq!(m.phase, Phase::Idle);
         }
