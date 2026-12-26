@@ -143,19 +143,11 @@ jobs:
         run: tools/ci/local_models_mac.sh
 
   windows:
-    name: windows ${{ matrix.ref }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # temporary: the code before the macOS work, as the baseline
-        ref: ["", a76fe72a]
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
       - run: git config --global core.autocrlf false # the text snapshots are LF
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ matrix.ref && 'main' || '' }}
       # The GNU host toolchain: with the MSVC one the resource compiler writes a .lib the MinGW
       # linker cannot read.
       - run: |
@@ -164,9 +156,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Tests
         shell: bash
-        run: cargo test --locked --no-fail-fast -- --test-threads=1 2>&1 | tee test.txt; exit ${PIPESTATUS[0]}
+        run: cargo test --locked --no-fail-fast 2>&1 | tee test.txt; exit ${PIPESTATUS[0]}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: tests-windows${{ matrix.ref }}
+          name: tests-windows
           path: test.txt

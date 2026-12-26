@@ -17,7 +17,7 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ,
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoIncrementMTAUsage, CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ,
 };
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, GetCurrentThread, GetThreadTimes, SetEvent,
@@ -155,6 +155,12 @@ pub(crate) fn enumerator() -> Result<IMMDeviceEnumerator, String> {
     let mut slot = ENUMERATOR.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(e) = slot.as_ref() {
         return Ok(e.enumerator.clone());
+    }
+    // The cached object outlives this thread: without a lasting reference, COM (and the DLL behind the
+    // object) goes away with the last thread that uses it, and the next use would crash.
+    // SAFETY: plain call; the cookie is dropped because the reference is never given back.
+    if let Err(err) = unsafe { CoIncrementMTAUsage() } {
+        log_warn!("audio: cannot keep COM loaded: {err}");
     }
     let e = create_enumerator()?;
     let notifier: IMMNotificationClient = Notifier.into();
