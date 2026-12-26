@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use objc2_app_kit::NSRunningApplication;
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement};
-use objc2_core_foundation::{CFArray, CFRetained, CFString, CFType};
+use objc2_core_foundation::{CFArray, CFMessagePort, CFRetained, CFString, CFType};
 use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGEventType};
 use objc2_foundation::NSString;
 
@@ -69,25 +69,20 @@ pub fn daemon_ready(home: &Home) -> bool {
     wait_for(secs(15), || phase(home) == "idle")
 }
 
-/// Send IPC messages. Several are delivered back to back: the daemon is paused while they are sent,
-/// so it finds them all in its queue.
-pub fn post_to_daemon(home: &Home, daemon: &Child, msgs: &[Msg]) -> bool {
-    // SAFETY: plain signal to a child that has not been waited for, so the pid is still its own.
-    let signal = |sig| unsafe { libc::kill(daemon.id() as libc::pid_t, sig) } == 0;
-    let send = || {
+/// Send IPC messages (`core::ipc`: WM_APP + 4 toggle, + 5 cancel) straight to the daemon's port, so
+/// that they arrive back to back.
+pub fn post_to_daemon(_home: &Home, _daemon: &Child, msgs: &[Msg]) -> bool {
+    let port = CFMessagePort::new_remote(None, Some(&CFString::from_static_str("com.opentalk.OpenTalk.daemon")));
+    port.is_some_and(|port| {
         msgs.iter().all(|m| {
-            let name = match m {
-                Msg::Toggle => "toggle",
-                Msg::Cancel => "cancel",
+            let id = match m {
+                Msg::Toggle => 0x8000 + 4,
+                Msg::Cancel => 0x8000 + 5,
             };
-            bench(home, &[name]).0 == 0
+            // SAFETY: no reply mode and no reply pointer make this a one-way send.
+            unsafe { port.send_request(id, None, 2.0, 0.0, None, std::ptr::null_mut()) == 0 }
         })
-    };
-    if msgs.len() == 1 {
-        return send();
-    }
-    let sent = signal(libc::SIGSTOP) && send();
-    signal(libc::SIGCONT) && sent
+    })
 }
 
 /// A daemon that dictates `tts_fillers.wav`; killed on drop if the test did not quit it.

@@ -1,6 +1,6 @@
 # Local models
   note: Runs on this PC: no API key, and your audio never leaves it. Tap a model to download it once.
-  note: The first download also fetches the local engine (27 MB).
+  note: The first download also fetches the local engine (<n> MB).
 
 ## Recommended
   row #100 NVIDIA Parakeet TDT 0.6B v3 -- 465 MB · 25 European languages

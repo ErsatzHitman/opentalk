@@ -236,7 +236,9 @@ mod tests {
     fn page_text_snapshot() {
         let mut cfg = Config::default();
         let p = page();
-        snapshot!("local_models", dump(&p.title(), &p.items(&Cx::new(&mut cfg, 0))));
+        let text = dump(&p.title(), &p.items(&Cx::new(&mut cfg, 0)));
+        // the engine's size differs per system
+        snapshot!("local_models", text.replace(&format!("({} MB)", install::RUNTIME_DOWNLOAD_MB), "(<n> MB)"));
     }
 
     #[test]

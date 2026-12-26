@@ -195,8 +195,9 @@ define_class!(
         }
 
         #[unsafe(method(mouseEntered:))]
-        fn mouse_entered(&self, e: &NSEvent) {
-            self.send(Msg::Move(at(e, self.mtm())));
+        fn mouse_entered(&self, _e: &NSEvent) {
+            // made up by AppKit, so there may be no position in it
+            self.send(Msg::Move(cursor(self.mtm())));
         }
 
         #[unsafe(method(mouseMoved:))]

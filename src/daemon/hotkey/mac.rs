@@ -22,7 +22,7 @@ use objc2::MainThreadMarker;
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSRunningApplication;
 use objc2_core_foundation::{
-    CFData, CFDictionary, CFMachPort, CFNumber, CFRetained, CFRunLoop, CFString, CFType, kCFRunLoopCommonModes,
+    CFData, CFDictionary, CFMachPort, CFNumber, CFRetained, CFRunLoop, CFRunLoopActivity, CFRunLoopObserver, CFString, CFType, kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGEventTapOptions,
@@ -214,6 +214,17 @@ fn enable_tap(on: bool) {
     }
 }
 
+/// Switch a tap on again that the system switched off.
+fn revive_tap() {
+    let Some(tap) = TAP.get() else { return };
+    // SAFETY: as in `enable_tap`.
+    if !REVOKED.get() && !CGEvent::tap_is_enabled(unsafe { tap.as_ref() }) && check_access() {
+        log_warn!("hotkey: macOS had switched the keyboard tap off; it is on again");
+        super::reset();
+        enable_tap(true);
+    }
+}
+
 fn stop_loop() {
     if let Some(rl) = CFRunLoop::current() {
         rl.stop();
@@ -350,6 +361,13 @@ pub fn hook_thread_main(ready: mpsc::Sender<Result<(), String>>) {
     let mode = unsafe { kCFRunLoopCommonModes };
     rl.add_source(Some(&source), mode);
     enable_tap(true);
+    // The system switches a tap off that kept a key waiting, but says so only with the next key, which
+    // is lost. So look for that whenever this thread has done its work; that is once per key.
+    // SAFETY: the block captures nothing.
+    let watchdog = unsafe {
+        CFRunLoopObserver::with_handler(None, CFRunLoopActivity::BeforeWaiting.0, true, 0, Some(&RcBlock::new(|_: *mut CFRunLoopObserver, _: CFRunLoopActivity| revive_tap())))
+    };
+    rl.add_observer(watchdog.as_deref(), mode);
     let notify = TapLoop(rl.clone());
     let watch = permissions::on_privacy_change(move || {
         notify.run(|| {
@@ -361,6 +379,7 @@ pub fn hook_thread_main(ready: mpsc::Sender<Result<(), String>>) {
 
     CFRunLoop::run(); // parked until a key, a permission change or `quit_hook_thread`
 
+    rl.remove_observer(watchdog.as_deref(), mode);
     enable_tap(false);
     TAP.set(None);
     rl.remove_source(Some(&source), mode);

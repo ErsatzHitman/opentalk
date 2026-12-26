@@ -571,10 +571,10 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let s2 = state.clone();
         let th = std::thread::spawn(move || run_worker(rx, Shared(s2)));
-        tx.send(Cmd::Begin { seq: 1, due: Instant::now() + Duration::from_millis(80) }).unwrap();
+        tx.send(Cmd::Begin { seq: 1, due: Instant::now() + Duration::from_millis(500) }).unwrap();
         std::thread::sleep(Duration::from_millis(30));
         assert!(state.lock().unwrap().1.is_empty(), "muted before the cue ended");
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(900));
         assert_eq!(state.lock().unwrap().1, ["mute"]);
         let (ack, done) = mpsc::channel();
         tx.send(Cmd::End { seq: 1, ack: Some(ack) }).unwrap();

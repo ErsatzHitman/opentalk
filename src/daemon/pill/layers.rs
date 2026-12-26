@@ -35,12 +35,11 @@ pub struct Finish {
     pub contrast: bool,
 }
 
-/// Scrim alpha under real glass, light and dark. Regular glass shows its backdrop as about
-/// `0.71 * backdrop + 34` (0..255, measured on macOS 26), and that has to stay where the foreground
-/// keeps 4.5:1: at least 128 over black in light mode, at most 105 over white in dark mode. That needs
-/// 0.52 and 0.64; the desktop test measures the result.
-const SCRIM_LIGHT: f32 = 0.54;
-const SCRIM_DARK: f32 = 0.66;
+/// Scrim alpha under real glass, light and dark. The glass itself keeps to its theme (light glass over
+/// black stays above 160 of 255, dark glass over white below 100), which leaves the foreground 4.5:1. So the scrim only calms a busy desktop a
+/// little; more of it would hide what makes the glass look like glass. The desktop test measures it.
+const SCRIM_LIGHT: f32 = 0.10;
+const SCRIM_DARK: f32 = 0.15;
 /// Wash over the blur, which already carries the theme's own tone.
 const WASH: f32 = 0.5;
 /// Either one with Reduce Transparency on.
@@ -437,13 +436,15 @@ mod tests {
     fn foreground_stays_legible_over_white_and_black() {
         let lin = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
         let lum = |r: f32, g: f32, b: f32| 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+        // Regular glass over a grey (0..1), measured on macOS 26 from the pictures of the desktop test.
+        let glass_over = |dark: bool, v: f32| if dark { 0.25 * v + 29.0 / 255.0 } else { 0.33 * v + 167.0 / 255.0 };
         for dark in [false, true] {
             let st = RenderState::new(Palette::get(dark), 2.0, PanelPosition::BottomRight);
             let l = layers(&st, 0.0, GLASS);
             let p = st.geometry(0.0).pill;
             let under = at(&l.below, p.l + 4.0, p.cy());
             for desktop in [0.0, 1.0] {
-                let glass = |c: usize| (under[c] as f32 / 255.0 + desktop * (1.0 - under[3] as f32 / 255.0)) * 0.71 + 34.0 / 255.0;
+                let glass = |c: usize| glass_over(dark, under[c] as f32 / 255.0 + desktop * (1.0 - under[3] as f32 / 255.0));
                 let (bg, fg) = (lum(glass(0), glass(1), glass(2)), lum(st.pal.fg.r, st.pal.fg.g, st.pal.fg.b));
                 let ratio = (bg.max(fg) + 0.05) / (bg.min(fg) + 0.05);
                 assert!(ratio >= 4.5, "dark {dark}, desktop {desktop}: {ratio}");
