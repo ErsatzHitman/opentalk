@@ -243,6 +243,16 @@ pub(crate) fn render_logo(size: u32, light_glyph: bool) -> Vec<u8> {
     out
 }
 
+/// The page that walks through the macOS permissions (microphone and control of the Mac).
+#[cfg(target_os = "macos")]
+pub fn setup_route() -> page::Route {
+    page::Route::Home
+}
+
+/// A permission was granted or taken away: redraw the setup page if it is showing.
+#[cfg(target_os = "macos")]
+pub fn permissions_changed() {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
