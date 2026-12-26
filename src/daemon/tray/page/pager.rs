@@ -45,6 +45,7 @@ pub struct PResp {
     /// `cx.cfg` was saved: re-theme if the theme changed.
     pub saved: bool,
     /// The key was consumed (an unused Alt combination keeps its system meaning).
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub handled: bool,
 }
 

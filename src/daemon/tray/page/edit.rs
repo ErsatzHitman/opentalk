@@ -155,7 +155,23 @@ pub fn word_left(chars: &[char], mut i: usize) -> usize {
     i
 }
 
+/// End of the next word after `i` (skips spaces, then a run), where Option+Right goes on a Mac.
+#[cfg(target_os = "macos")]
+pub fn word_right(chars: &[char], mut i: usize) -> usize {
+    while i < chars.len() && class(chars[i]) == 0 {
+        i += 1;
+    }
+    if i < chars.len() {
+        let c = class(chars[i]);
+        while i < chars.len() && class(chars[i]) == c {
+            i += 1;
+        }
+    }
+    i
+}
+
 /// Start of the next word after `i` (skips the current run, then spaces).
+#[cfg(not(target_os = "macos"))]
 pub fn word_right(chars: &[char], mut i: usize) -> usize {
     if i < chars.len() {
         let c = class(chars[i]);
@@ -556,10 +572,12 @@ impl Editor {
 
 /// Combines UTF-16 units from `WM_CHAR` into chars (a surrogate pair arrives as two messages).
 #[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub struct Utf16Acc {
     high: Option<u16>,
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 impl Utf16Acc {
     /// Feed one unit; returns the completed char. A stray low surrogate or an unpaired high one is
     /// dropped (U+FFFD would pollute the field).
@@ -662,13 +680,15 @@ mod tests {
     }
 
     #[test]
-    fn word_moves_follow_windows_conventions() {
+    fn word_moves_follow_the_conventions_of_the_system() {
         let t: Vec<char> = "foo  bar.baz qux".chars().collect();
-        // Ctrl+Right lands on the start of the next word.
-        assert_eq!(word_right(&t, 0), 5);
+        // Ctrl+Right lands on the start of the next word; Option+Right on a Mac on the end of this one.
+        let mac = cfg!(target_os = "macos");
+        assert_eq!(word_right(&t, 0), if mac { 3 } else { 5 });
+        assert_eq!(word_right(&t, 3), if mac { 8 } else { 5 });
         assert_eq!(word_right(&t, 5), 8, "punctuation is its own word");
         assert_eq!(word_right(&t, 8), 9);
-        assert_eq!(word_right(&t, 9), 13);
+        assert_eq!(word_right(&t, 9), if mac { 12 } else { 13 });
         assert_eq!(word_right(&t, 13), 16);
         assert_eq!(word_right(&t, 16), 16);
         // Ctrl+Left lands on the start of the word before.
@@ -697,9 +717,11 @@ mod tests {
         e.nav(NavKey::Right, true, false, &M);
         assert_eq!(e.selection(), Some((0, 2)));
         e.nav(NavKey::Right, true, true, &M);
-        assert_eq!(e.selection(), Some((0, 6)), "Ctrl+Shift+Right selects by word");
+        // A Mac stops at the end of the word, before the space.
+        let word = if cfg!(target_os = "macos") { 5 } else { 6 };
+        assert_eq!(e.selection(), Some((0, word)), "Ctrl+Shift+Right selects by word");
         e.nav(NavKey::Left, true, false, &M);
-        assert_eq!(e.selection(), Some((0, 5)));
+        assert_eq!(e.selection(), Some((0, word - 1)));
         // Plain Left collapses to the selection's left edge, plain Right to its right edge.
         e.nav(NavKey::Left, false, false, &M);
         assert_eq!((e.caret, e.selection()), (0, None));

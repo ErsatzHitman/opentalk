@@ -1,5 +1,5 @@
 //! Settings > Hotkeys: the dictation hotkey (captured inside the daemon's own keyboard hook),
-//! Tap/Push to talk, Start-menu suppression.
+//! Tap/Push to talk, Start-menu suppression (Windows), the Globe key's own action (macOS).
 use super::kit::{ToggleDef, apply_toggle, group, note, saved};
 use crate::core::config::ActivationMode;
 use crate::daemon::hotkey;
@@ -9,10 +9,20 @@ pub const ID_HOTKEY: ItemId = 1;
 pub const ID_RESET: ItemId = 2;
 pub const ID_TAP: ItemId = 3;
 pub const ID_HOLD: ItemId = 4;
+#[cfg(not(target_os = "macos"))]
 pub const ID_START_MENU: ItemId = 5;
 
 pub const DEFAULT_HOTKEY: &str = "Control+Super";
 
+const WHERE: &str = if cfg!(target_os = "macos") { "Works in every app" } else { "Works anywhere in Windows" };
+const RESET: &str = if cfg!(target_os = "macos") { "Reset to Ctrl + Cmd" } else { "Reset to Ctrl + Win" };
+/// macOS runs its own action for a Globe (Fn) press next to our hotkey, unless the user turns it off.
+#[cfg(target_os = "macos")]
+const GLOBE_NOTE: &str = "The Globe key also has a macOS action. To keep it to OpenTalk, open System Settings > Keyboard and set \"Press Globe key to\" to \"Do Nothing\".";
+
+#[cfg(target_os = "macos")]
+const BEHAVIOUR: &[ToggleDef] = &[];
+#[cfg(not(target_os = "macos"))]
 const BEHAVIOUR: &[ToggleDef] = &[ToggleDef {
     id: ID_START_MENU,
     label: "Suppress the Start menu",
@@ -41,7 +51,7 @@ impl PageModel for HotkeysPage {
     fn items(&self, cx: &Cx) -> Vec<Item> {
         let cfg = &*cx.cfg;
         let mut v = vec![group("Dictation hotkey")];
-        v.push(note("Works anywhere in Windows"));
+        v.push(note(WHERE));
         v.push(Item::Field {
             id: ID_HOTKEY,
             label: "Hotkey".into(),
@@ -51,7 +61,11 @@ impl PageModel for HotkeysPage {
             error: self.error.clone(),
             max_chars: 0,
         });
-        v.push(super::kit::button(ID_RESET, "Reset to Ctrl + Win", BtnStyle::Link, cfg.hotkey != DEFAULT_HOTKEY));
+        #[cfg(target_os = "macos")]
+        if cfg.hotkey.split('+').any(|k| k.trim().eq_ignore_ascii_case("fn")) {
+            v.push(note(GLOBE_NOTE));
+        }
+        v.push(super::kit::button(ID_RESET, RESET, BtnStyle::Link, cfg.hotkey != DEFAULT_HOTKEY));
         v.push(group("Activation"));
         v.push(super::kit::radio(ID_TAP, "Tap to talk", "Press once to start, again to stop", cfg.activation_mode == ActivationMode::Tap));
         v.push(super::kit::radio(
@@ -213,6 +227,18 @@ mod tests {
         assert_eq!(cx.cfg.activation_mode, ActivationMode::Tap);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_globe_note_shows_only_for_an_fn_hotkey() {
+        for (hotkey, want) in [("Fn", true), ("Fn+Space", true), ("Control+Super", false), ("F8", false)] {
+            let mut cfg = Config { hotkey: hotkey.into(), ..Config::default() };
+            let cx = Cx::new(&mut cfg, 0);
+            let shown = HotkeysPage::default().items(&cx).iter().any(|i| matches!(i, Item::Note(t) if t == GLOBE_NOTE));
+            assert_eq!(shown, want, "{hotkey}");
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn start_menu_toggle_saves() {
         let mut cfg = Config::default();

@@ -1157,6 +1157,8 @@ mod sys;
 #[cfg(target_os = "macos")]
 #[path = "hotkey/mac.rs"]
 mod sys;
+#[cfg(target_os = "macos")]
+pub(crate) use sys::post_message;
 
 static MATCHER: Mutex<Matcher<SysKeys>> = Mutex::new(Matcher::with_keys(SysKeys, HotkeySpec::EMPTY));
 static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);

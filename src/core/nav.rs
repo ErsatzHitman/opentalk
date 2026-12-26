@@ -118,6 +118,9 @@ pub enum Route {
     SttCloud,
     /// Speech-to-Text > Use a local model (the model list).
     SttLocal,
+    /// The macOS permissions (microphone, control of the Mac) and how to grant them.
+    #[cfg(target_os = "macos")]
+    Setup,
 }
 
 /// Marks a wparam as a route code, so a stray message with wparam 0 is not read as a route.
@@ -143,6 +146,8 @@ impl Route {
             "settings" => Route::SettingsIndex,
             "stt:cloud" | "stt-cloud" | "byok" | "settings:stt:cloud" => Route::SttCloud,
             "stt:local" | "stt-local" | "local" | "local-models" | "settings:stt:local" => Route::SttLocal,
+            #[cfg(target_os = "macos")]
+            "setup" | "permissions" => Route::Setup,
             s => {
                 if let Some(sec) = s.strip_prefix("settings:").or_else(|| s.strip_prefix("settings/")) {
                     Section::parse(sec).map_or(Route::SettingsIndex, Route::Settings)
@@ -169,6 +174,8 @@ impl Route {
             Route::Picker(p) => (8, PickerId::ALL.iter().position(|x| *x == p).unwrap_or(0) as u64),
             Route::SttCloud => (9, 0),
             Route::SttLocal => (10, 0),
+            #[cfg(target_os = "macos")]
+            Route::Setup => (11, 0),
         }
     }
 
@@ -198,6 +205,8 @@ impl Route {
             8 => PickerId::ALL.get(payload as usize).map(|p| Route::Picker(*p)),
             9 => no_payload(Route::SttCloud),
             10 => no_payload(Route::SttLocal),
+            #[cfg(target_os = "macos")]
+            11 => no_payload(Route::Setup),
             _ => None,
         }
     }
@@ -223,6 +232,8 @@ mod tests {
         v.extend(Section::ALL.iter().map(|s| Route::Settings(*s)));
         v.extend(PickerId::ALL.iter().map(|p| Route::Picker(*p)));
         v.extend([Route::SttCloud, Route::SttLocal]);
+        #[cfg(target_os = "macos")]
+        v.push(Route::Setup);
         v
     }
 
@@ -232,6 +243,14 @@ mod tests {
         assert_eq!(Route::parse(Some("settings:stt:cloud")), Route::SttCloud);
         assert_eq!(Route::parse(Some("byok")), Route::SttCloud);
         assert_eq!(Route::parse(Some("stt")), Route::Settings(Section::SpeechToText), "the chooser");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_setup_page_parses() {
+        assert_eq!(Route::parse(Some("setup")), Route::Setup);
+        assert_eq!(Route::parse(Some("--permissions")), Route::Setup);
+        assert_eq!(Route::decode(Route::Setup.encode()), Some(Route::Setup));
     }
 
     #[test]
@@ -303,7 +322,9 @@ mod tests {
     fn route_code_rejects_junk() {
         assert_eq!(Route::decode(0), None, "no valid bit");
         assert_eq!(Route::decode(1), None);
-        assert_eq!(Route::decode(VALID | 11), None, "unknown tag");
+        assert_eq!(Route::decode(VALID | 12), None, "unknown tag");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(Route::decode(VALID | 11), None, "the setup page exists on macOS only");
         assert_eq!(Route::decode(VALID | 9 | 1 << 16), None, "the STT sub-pages take no payload");
         assert_eq!(Route::decode(VALID | 0xFF), None);
         assert_eq!(Route::decode(VALID | 1 << 9), None, "stray flag bits");

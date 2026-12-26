@@ -485,6 +485,8 @@ pub fn model_for(route: &Route) -> Option<Box<dyn PageModel>> {
         Route::Picker(p) => settings::picker_model(p),
         Route::SttCloud => settings::stt::SttPage::boxed(),
         Route::SttLocal => settings::local::LocalModelsPage::boxed(),
+        #[cfg(target_os = "macos")]
+        Route::Setup => settings::setup::SetupPage::boxed(),
     })
 }
 
@@ -531,6 +533,8 @@ mod tests {
         v.extend(Section::ALL.iter().map(|s| Route::Settings(*s)));
         v.extend(PickerId::ALL.iter().map(|p| Route::Picker(*p)));
         v.extend([Route::SttCloud, Route::SttLocal]);
+        #[cfg(target_os = "macos")]
+        v.push(Route::Setup);
         v
     }
 

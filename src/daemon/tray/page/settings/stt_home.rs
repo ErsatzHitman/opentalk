@@ -2,6 +2,7 @@
 //! cloud provider, the page that was Speech-to-Text before) and "Use a local model" (the model
 //! list). The one in use carries an "In use" chip. Opening a row changes nothing by itself: the
 //! switch happens on the sub-page (pick a local model, or "Use the cloud provider").
+use super::kit::THIS_DEVICE;
 use crate::core::config::SttEngine;
 use crate::daemon::tray::page::{Cx, Effect, Event, Icon, Item, ItemId, Lead, PageModel, Route, Row, Tone, Trailing};
 use crate::stt::local::{catalog, install};
@@ -41,9 +42,9 @@ impl PageModel for SttHomePage {
         let cloud_sub = format!("{provider} \u{b7} {}", cfg.stt_model());
         let installed = catalog::MODELS.iter().filter(|m| install::installed(m.id).is_some()).count();
         let local_sub = match catalog::get(&cfg.stt.local_model) {
-            Some(m) if local => format!("{} \u{b7} on this PC", m.name),
+            Some(m) if local => format!("{} \u{b7} on {THIS_DEVICE}", m.name),
             _ if installed > 0 => format!("{installed} downloaded \u{b7} no API key"),
-            _ => "Runs on this PC \u{b7} no API key, audio stays here".into(),
+            _ => format!("Runs on {THIS_DEVICE} \u{b7} no API key, audio stays here"),
         };
         vec![
             row(ID_CLOUD, Icon::Link, "Bring your own key", cloud_sub, !local),

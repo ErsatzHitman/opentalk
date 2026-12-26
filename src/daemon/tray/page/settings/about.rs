@@ -75,10 +75,8 @@ mod tests {
         let mut cfg = Config::default();
         let cx = Cx::new(&mut cfg, 0);
         let text = dump("About", &AboutPage.items(&cx))
-            .lines()
-            .map(|l| if l.contains("live in ") { "  note: Settings, history and logs live in <data folder>".to_string() } else { l.replace(env!("CARGO_PKG_VERSION"), "<version>") })
-            .collect::<Vec<_>>()
-            .join("\n");
+            .replace(&crate::core::paths::app_dir().display().to_string(), "<data folder>")
+            .replace(env!("CARGO_PKG_VERSION"), "<version>");
         snapshot!("about", text);
     }
 

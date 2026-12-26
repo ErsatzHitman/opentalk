@@ -90,7 +90,7 @@ impl PageModel for PrefsPage {
         v.push(choice(ID_LANGUAGE, "Transcription language", label_of(&cfg.language)));
         v.push(note("Pick one for better accuracy"));
         v.push(group("Startup"));
-        v.push(super::kit::toggle(ID_AUTOSTART, "Launch at login", "Start OpenTalk in the tray when you sign in to Windows.", self.autostart.unwrap_or(false)));
+        v.push(super::kit::toggle(ID_AUTOSTART, "Launch at login", AUTOSTART_DESC, self.autostart.unwrap_or(false)));
         v.push(group("Microphone"));
         v.push(choice(ID_MIC, "Input device", &device_label(cfg)));
         v.push(choice(ID_WARM, "Keep microphone warm", WARM_CHOICES[warm_index(cfg.mic_warm_hold_secs)].0));
@@ -122,6 +122,9 @@ impl PageModel for PrefsPage {
         }
     }
 }
+
+const AUTOSTART_DESC: &str =
+    if cfg!(target_os = "macos") { "Start OpenTalk in the menu bar when you log in." } else { "Start OpenTalk in the tray when you sign in to Windows." };
 
 #[cfg(test)]
 mod tests {

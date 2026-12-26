@@ -11,5 +11,5 @@
   [ ] #4 Save discarded dictations -- Cancelled or silent ones too
 
 ## Your data
-  tools #10 Data folder -- C:\users\root\AppData\Roaming\OpenTalk [Open data folder]
+  tools #10 Data folder -- <data folder> [Open data folder]
   tools #11 Clear history [Clear history]

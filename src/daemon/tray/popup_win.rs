@@ -600,8 +600,8 @@ fn present(p: &mut Popup) {
     }
     resize_view(p);
     let pm = match &p.pager {
-        Some(pg) => page_draw::render(&Frame { pager: pg, scale: p.scale, text: true, m: &p.metrics }),
-        None => popup_draw::render(&View { content: &p.content, layout: &p.layout, nav: p.nav, dark: p.dark, scale: p.scale, text: true }),
+        Some(pg) => page_draw::render(&Frame { pager: pg, scale: p.scale, text: true, card: true, m: &p.metrics }),
+        None => popup_draw::render(&View { content: &p.content, layout: &p.layout, nav: p.nav, dark: p.dark, scale: p.scale, text: true, card: true }),
     };
     let Some(pm) = pm else { return };
     if (pm.width() as i32, pm.height() as i32) != (p.dib.w, p.dib.h) {

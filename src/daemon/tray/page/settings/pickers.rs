@@ -12,6 +12,8 @@ const ID_REFRESH: ItemId = 2;
 /// Option rows are `ID_OPT0 + index`.
 const ID_OPT0: ItemId = 100;
 
+const DEFAULT_DEVICE_DESC: &str = if cfg!(target_os = "macos") { "Follows the Mac's default input device." } else { "Follows the Windows default input device." };
+
 /// Capture devices as (endpoint id, display name).
 pub type Devices = Vec<(String, String)>;
 
@@ -42,7 +44,7 @@ impl PickerPage {
         PickerPage { id, filter: String::new(), devices: None, slot: Arc::default(), loader }
     }
 
-    /// List the capture devices on a worker (WASAPI enumeration can take a moment) and wake the page.
+    /// List the capture devices on a worker (enumeration can take a moment) and wake the page.
     fn load_devices(&mut self, cx: &Cx) {
         self.devices = None;
         let slot = self.slot.clone();
@@ -71,7 +73,7 @@ impl PickerPage {
                 }
             }
             PickerId::InputDevice => {
-                rows.push((0, "System default".into(), "Follows the Windows default input device.".into(), cfg.mic_device_id.is_none()));
+                rows.push((0, "System default".into(), DEFAULT_DEVICE_DESC.into(), cfg.mic_device_id.is_none()));
                 let list = self.devices.as_deref().unwrap_or(&[]);
                 for (i, (id, name)) in list.iter().enumerate() {
                     rows.push((i + 1, name.clone(), String::new(), cfg.mic_device_id.as_deref() == Some(id)));

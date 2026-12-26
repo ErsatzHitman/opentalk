@@ -7,8 +7,9 @@ use std::rc::Rc;
 
 use crate::daemon::appicon;
 
-/// Source size of a row icon (drawn at 20 logical px, so sharp up to 150% scaling).
-pub const PX: u32 = 32;
+/// Source size of a row icon (drawn at 20 logical px, so sharp up to 150% scaling, and at the 200% of
+/// a Mac's Retina display).
+pub const PX: u32 = if cfg!(target_os = "macos") { 40 } else { 32 };
 
 /// Premultiplied RGBA, `size` x `size`.
 pub struct AppPix {

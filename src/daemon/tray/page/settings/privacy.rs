@@ -1,6 +1,6 @@
 //! Settings > Privacy & Data: history, retention, failed recordings, discarded dictations,
 //! the data folder and clearing history.
-use super::kit::{ToggleDef, apply_toggle, choice, group, icon_line, note, pressed, saved};
+use super::kit::{THIS_DEVICE, ToggleDef, apply_toggle, choice, group, icon_line, note, pressed, saved};
 use crate::core::settings_logic::{RETENTION, retention_index};
 use crate::daemon::tray::page::{ConfirmId, Cx, Effect, Event, Icon, Item, ItemId, PageModel, PickerId, PopupAction, Route, ToolTone};
 
@@ -51,7 +51,7 @@ impl PageModel for PrivacyPage {
         let kept = &RETENTION[retention_index(cfg.history_retention_days)];
         let mut v = vec![
             group("History"),
-            note("Stored only on this PC"),
+            note(&format!("Stored only on {THIS_DEVICE}")),
             TOGGLES[0].item(cfg),
             choice(ID_RETENTION, "Keep transcripts for", kept.0),
         ];
@@ -105,10 +105,10 @@ mod tests {
 
     #[test]
     fn page_text_snapshot() {
-        // The data folder differs per machine: dump the page with the path line neutralised.
+        // The data folder differs per machine: dump the page with the path neutralised.
         let mut cfg = Config::default();
         let cx = Cx::new(&mut cfg, 0);
-        let text = dump("Privacy & Data", &PrivacyPage.items(&cx)).lines().map(|l| if l.contains("Everything lives in") { "  note: Everything lives in <data folder>".to_string() } else { l.to_string() }).collect::<Vec<_>>().join("\n");
+        let text = dump("Privacy & Data", &PrivacyPage.items(&cx)).replace(&crate::core::paths::app_dir().display().to_string(), "<data folder>");
         snapshot!("privacy", text);
     }
 
