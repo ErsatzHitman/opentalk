@@ -26,24 +26,119 @@ jobs:
       matrix:
         os: [macos-26, macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.os }}
       - name: Build
+        id: build
         run: cargo build --locked
       - name: Tests
         run: cargo test --locked --no-fail-fast 2>&1 | tee test.txt; exit ${PIPESTATUS[0]}
+      # The desktop tests drive the runner's real screen, keyboard, sound and clipboard. Everything a step
+      # starts has the Accessibility, microphone and screen recording permissions of the runner's agent.
+      - name: Prepare the desktop
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: tools/ci/prepare_mac.sh --loopback
+      - name: Desktop tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 20
+        env:
+          OPENTALK_SHOTS: ${{ github.workspace }}/target/e2e-shots
+        run: cargo test --locked --no-fail-fast -- --ignored --test-threads=1 desktop_ 2>&1 | tee desktop.txt; exit ${PIPESTATUS[0]}
+      - name: Screenshots
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 10
+        run: tools/ci/screenshots_mac.sh target/debug/opentalk target/screenshots
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: ${{ !cancelled() }}
         with:
           name: tests-${{ matrix.os }}
           path: |
             test.txt
+            desktop.txt
             tests/golden/macos/
           if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: screenshots-${{ matrix.os }}
+          path: |
+            target/e2e-shots/
+            target/screenshots/
+          if-no-files-found: ignore
+
+  macos-bundle:
+    name: macos bundle
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-bundle
+      - name: Bundle
+        run: tools/macos/bundle.sh
+      - name: Check the bundle
+        run: tools/macos/check.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opentalk-macos
+          path: |
+            target/macos/OpenTalk.dmg
+            target/macos/OpenTalk.dmg.sha256
+      # The same dictation as in the desktop tests, with the signed universal release build.
+      - name: Dictate with the bundled app
+        timeout-minutes: 15
+        env:
+          OPENTALK_E2E_EXE: ${{ github.workspace }}/target/macos/OpenTalk.app/Contents/MacOS/OpenTalk
+          OPENTALK_SHOTS: ${{ github.workspace }}/target/e2e-shots
+        run: |
+          tools/ci/prepare_mac.sh
+          cargo test --locked --test e2e -- --ignored --test-threads=1 desktop_e2e_
+      # No signing secret is needed for this: it makes a throwaway certificate.
+      - name: A self-signed certificate survives an update
+        run: |
+          tools/macos/make_self_signed.sh "$RUNNER_TEMP/id.p12" throwaway
+          MACOS_SELF_SIGNED_P12="$(base64 -i "$RUNNER_TEMP/id.p12")" MACOS_SELF_SIGNED_PASSWORD=throwaway \
+            GITHUB_ENV="$RUNNER_TEMP/identity" tools/macos/import_cert.sh
+          . "$RUNNER_TEMP/identity"
+          for v in 1 2; do
+            app="$RUNNER_TEMP/build$v/OpenTalk.app"
+            ditto target/macos/OpenTalk.app "$app"
+            plutil -replace CFBundleVersion -string "$v" "$app/Contents/Info.plist"
+            codesign --force --identifier com.opentalk.OpenTalk --options runtime --timestamp=none \
+              --entitlements assets/macos/OpenTalk.entitlements --sign "$OPENTALK_SIGN_IDENTITY" "$app"
+          done
+          # What macOS stores with a permission is build 1's requirement; build 2 has to meet it.
+          requirement="$(codesign -d -r- "$RUNNER_TEMP/build1/OpenTalk.app" 2>/dev/null | sed -n 's/^.*designated => //p')"
+          echo "$requirement"
+          [[ "$requirement" == *certificate* ]]
+          codesign --verify --strict -R="$requirement" "$RUNNER_TEMP/build2/OpenTalk.app"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: screenshots-bundle
+          path: target/e2e-shots/
+          if-no-files-found: ignore
+
+  macos-local-models:
+    name: local models ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}
+      - name: Local models
+        run: tools/ci/local_models_mac.sh
 
   windows:
     name: windows ${{ matrix.ref }}

@@ -1,7 +1,38 @@
 # Developing OpenTalk
 
-How to build, test and benchmark OpenTalk, and what still has to be checked on a real Windows desktop. For using the
-app, see the [README](../README.md).
+How to build, test and benchmark OpenTalk, and what still has to be checked on a real Windows or Mac desktop. For using
+the app, see the [README](../README.md).
+
+- [One crate, two systems](#one-crate-two-systems)
+- [Build on Windows](#build-on-windows), [on Linux](#cross-compile-and-test-on-linux), [on a Mac](#build-on-a-mac)
+- [Tests on a Mac](#tests-on-a-mac), [Signing](#signing-the-mac-app), [CI and releases](#ci-and-releases)
+
+## One crate, two systems
+
+Almost everything is shared: the state machine, cleanup, providers, history, the pill's animation model and the popup's
+pages. What talks to the system sits in sibling files with the same functions and types, and `cfg` picks one:
+
+| Part | Windows | macOS |
+|---|---|---|
+| Hotkey | `daemon/hotkey/win.rs` (low-level hook) | `daemon/hotkey/mac.rs` (event tap) |
+| Microphone | `daemon/audio/wasapi.rs` | `daemon/audio/coreaudio.rs` |
+| Paste, focus, foreground app, app icon | `paste.rs`, `focus.rs`, `foreground/tracker_win.rs`, `appicon.rs` | the `*_mac.rs` next to each |
+| Pill and its glass | `pill/window.rs` (layered window, own glass) | `pill/window_mac.rs` (panel, system glass) |
+| Tray icon and popup | `tray/popup_win.rs` | `tray/icon_mac.rs`, `tray/popup_mac.rs` |
+| Media, mute, sounds | `media.rs`, `muteaudio/win.rs`, `sound.rs` | `media_mac.rs`, `muteaudio/mac.rs`, `sound/mac.rs` |
+| Messages to a running daemon, login start, secrets | `core/ipc/win.rs`, `core/autostart.rs`, `core/secrets/win.rs` | `core/ipc/mac.rs`, `core/autostart_mac.rs`, `core/secrets/mac.rs` |
+| Local model engine | `stt/local/install/runtime_win.rs` | `stt/local/install/runtime_mac.rs` |
+
+The Windows file is the specification: a change to one usually needs the same change in the other. Helpers that only the
+Mac needs are in `core/mac.rs` (bundle id, system version, main thread) and `daemon/mac/` (permissions).
+
+From Linux both can at least be type-checked:
+
+```sh
+rustup target add aarch64-apple-darwin x86_64-pc-windows-gnu
+cargo check --tests --target aarch64-apple-darwin
+cargo check --tests --target x86_64-pc-windows-gnu     # needs mingw-w64
+```
 
 ## Build on Windows
 
@@ -88,6 +119,97 @@ the `desktop_pill_*backdrop*` / `capture_*` desktop tests fail), out-of-context 
 acrylic, real audio devices, and the network from the Windows binaries when the host only has an HTTPS proxy (the app
 does not read `HTTPS_PROXY`), so the `live_*` tests cannot reach OpenRouter there.
 
+## Build on a Mac
+
+Rust stable and Xcode 26 on macOS 26 or later (elsewhere the layered app icon is left out). The app runs on macOS 13+.
+
+```sh
+cargo build                                   # target/debug/opentalk, for tests and --bench
+tools/macos/bundle.sh                         # target/macos/OpenTalk.app + OpenTalk.dmg, Apple silicon and Intel
+tools/macos/bundle.sh --host-only --no-dmg    # quicker: this Mac's architecture, app only
+tools/macos/check.sh                          # signature, plist, minimum system, SDK, size, disk image
+```
+
+- **Run it from the bundle.** macOS ties the permissions to the app, and ends a program that uses the microphone without
+  the text in `Info.plist`. A bare `target/debug/opentalk` started in a terminal uses the terminal's permissions.
+- **Icon:** `cargo run --example make_icon` writes `assets/macos/OpenTalk.iconset` (macOS 13 to 15) from the same logo as
+  the Windows icon. `assets/macos/OpenTalk.icon` is the layered icon for macOS 26 and later; open it in Icon Composer.
+
+## Tests on a Mac
+
+```sh
+cargo test                                                    # unit and headless end-to-end tests
+cargo test -- --ignored --test-threads=1 desktop_             # real desktop, one at a time
+cargo test --test e2e -- --ignored --test-threads=1 desktop_e2e_  # only the dictations into TextEdit and Finder
+tools/ci/screenshots_mac.sh                                   # pill and popup over a desktop picture -> target/screenshots
+```
+
+The desktop tests move real things: they post keys, use the clipboard, open TextEdit and change the volume. Quit OpenTalk
+and TextEdit first. The app that starts them (your terminal) needs the control permission, the microphone and Screen
+Recording; a missing one fails the test, it is never skipped. The capture tests need the loopback device BlackHole
+(`brew install --cask blackhole-2ch`, then `sudo killall coreaudiod`).
+
+`desktop_e2e_textedit` is the counterpart of `tests/e2e.ps1`: the real daemon with a scratch `OPENTALK_HOME`, a WAV as the
+microphone and the mock server; Control + Command posted as keyboard events; the text read back from TextEdit, and the
+clipboard, history and exit code checked. `OPENTALK_SHOTS=<folder>` saves screenshots on the way, and
+`OPENTALK_E2E_EXE=<path>` tests another build, such as the one inside `OpenTalk.app`.
+
+CI cannot cover the following, so it needs a person with a Mac: the permission dialogs and the pages of macOS 27, taking a
+permission away while OpenTalk runs, Gatekeeper on a downloaded DMG, an update over an older version, login start, sleep
+and lock, Bluetooth microphones, a notch, several displays and Retina scaling, full-screen apps, the Fn/Globe key and
+keyboards other than US.
+
+## Signing the Mac app
+
+`tools/macos/bundle.sh` always signs with the hardened runtime and the microphone entitlement. Which identity it uses
+decides what users go through:
+
+| Identity | Gatekeeper | Microphone and control permission after an update | Saved API keys after an update |
+|---|---|---|---|
+| Ad hoc (no secrets, today) | blocks the first start | lost: remove the entry, add it again | asks for the login password once |
+| Self-signed certificate (free) | blocks the first start | kept | asks for the login password once |
+| Developer ID, notarized (Apple Developer Program) | opens normally | kept | kept |
+
+macOS stores a permission together with a description of who signed the app. An ad-hoc signature has no signer, so the
+description is the exact build, and every new build is a stranger. A certificate gives it something that stays the same.
+(An ad-hoc signature can also claim "anything named com.opentalk.OpenTalk". We do not do that: any program on the Mac
+could then take over the microphone and keyboard permissions by using the name.)
+
+**To add a self-signed certificate** (do this before many people use the Mac version):
+
+```sh
+tools/macos/make_self_signed.sh opentalk-signing.p12 'a long password'
+base64 -i opentalk-signing.p12 | gh secret set MACOS_SELF_SIGNED_P12
+gh secret set MACOS_SELF_SIGNED_PASSWORD
+```
+
+Keep the `.p12` and its password somewhere safe, outside the repository. A new certificate would again lose every user's
+permissions.
+
+**To use a Developer ID** set these secrets; they win over the self-signed ones:
+
+- `MACOS_DEVELOPER_ID_P12`: the *Developer ID Application* certificate with its key, exported from Keychain Access as
+  `.p12`, in base64, and `MACOS_DEVELOPER_ID_PASSWORD`.
+- For notarization, an App Store Connect API key: `NOTARY_KEY_P8` (the text of the `.p8` file), `NOTARY_KEY_ID` and
+  `NOTARY_ISSUER_ID`.
+
+The first release with another identity loses the permissions one last time. Locally, `OPENTALK_SIGN_IDENTITY=<name or
+hash>` signs with an identity from your own keychain.
+
+Untested so far: the Developer ID and notarization steps, because no such certificate exists yet. CI tests the self-signed
+way with a throwaway certificate.
+
+## CI and releases
+
+- [`ci.yml`](../.github/workflows/ci.yml), on every push and pull request: unit tests, desktop tests and screenshots on
+  macOS 26 and 15 (Apple silicon) and 15 (Intel); the bundle with its checks, and a dictation with the bundled app; the
+  local model engine; unit tests on Windows. Screenshots and the DMG are attached to the run.
+- [`release.yml`](../.github/workflows/release.yml), on `main` and on `v*` tags: builds `opentalk.exe` and `OpenTalk.dmg`,
+  and publishes them together with their SHA-256 when both succeeded.
+
+The runners have Reduce Transparency and Reduce Motion on, so `tools/ci/prepare_mac.sh` turns them off first; without that
+the glass is drawn opaque.
+
 ## Checks that need a real Windows desktop
 
 Everything below needs a real, unlocked Windows 10/11 desktop (not Wine, not a locked session) and has not been run on the
@@ -171,7 +293,8 @@ accuracy is not part of this test; run the app with each model on Windows.
 
 ## Command line
 
-Command line (the exe is a GUI-subsystem program, so run these from a terminal and capture the output with a pipe):
+On Windows the exe is a GUI-subsystem program, so run these from a terminal and capture the output with a pipe. On a Mac
+the program is `target/debug/opentalk` or `OpenTalk.app/Contents/MacOS/OpenTalk`.
 
 | Command | What it does |
 |---|---|
@@ -180,12 +303,14 @@ Command line (the exe is a GUI-subsystem program, so run these from a terminal a
 | `opentalk.exe --transcribe-file x.wav [--provider id] [--model m] [--local <model id>] [--llm\|--no-llm] [--rewrite-trigger "phrase"\|--no-rewrite]` | Run the full pipeline headless, print JSON `{raw, text, provider, model, stt_ms, cleanup_ms, total_ms, ai_cleaned, rewrite, rewritten, rewrite_error, original}` |
 | `opentalk.exe --render-pill <state> <t_ms> out.png [--dark] [--backdrop white\|black\|gradient\|busy-text [--composite]] [--upscale N]` | Render a pill state to PNG (visual goldens), optionally over a backdrop fixture (`--composite` shows the window over the fixture it sits on) |
 | `opentalk.exe --render-tray-popup out.png [--dark] [--recording\|--transcribing] [--recent] [--retry] [--hover <row>] [--focus] [--page <page>]` | Render the tray popup (Home, or a page) to PNG (screenshots, structural goldens) |
+| `opentalk --pill-demo <state> <seconds>`, `--popup-demo <route> <seconds>` | macOS: show the real pill or popup for a while (screenshots) |
 | `opentalk.exe --bench ...` | Benchmark helpers: `toggle`, `start`, `stop`, `cancel`, `retry`, `reload`, `quit`, `settings [page]`, `dictate <n> <wav>`, `latency`, `mock-stt`, `info` (see `bench/bench.ps1`) |
 
 Automation hooks: `OPENTALK_HOME` (data directory), `OPENTALK_INJECT_WAV` (play a WAV instead of the microphone),
 `OPENTALK_STT_BASE_URL` (point every STT provider at a local server), `OPENTALK_LLM_BASE_URL` (the same for the cleanup /
 rewrite LLM; `--bench mock-stt` also answers `/chat/completions`, see `--llm-text`, `--llm-status`, `--llm-delay-ms`),
-`OPENTALK_SECRET_<NAME>` (API key without touching the secret store), `OPENTALK_LOG=debug`,
+`OPENTALK_SECRET_<NAME>` (API key without touching the secret store), `OPENTALK_ALLOW_INJECTED=1` (accept a hotkey posted
+by another program), `OPENTALK_LOG=debug`,
 `OPENTALK_NO_GLASS_CAPTURE=1` (no screen capture for the pill's glass, for A/B timing).
 
 ## Source layout
@@ -193,11 +318,13 @@ rewrite LLM; `--bench mock-stt` also answers `/chat/completions`, see `--llm-tex
 ```
 src/main.rs            mode dispatch (daemon | --settings | --transcribe-file | --render-pill | --render-tray-popup | --bench)
 src/daemon/app/        state machine, message window, dictation worker, pipeline, latency log, CLI modes
-src/daemon/            hotkey hook, WASAPI capture + VAD, paste, pill, sounds, media pause
-src/daemon/tray/       tray icon and popup: Home menu, page renderer (layout, text editor, scrolling), page models
+src/daemon/            hotkey hook, microphone capture + VAD, paste, pill, sounds, media pause
+src/daemon/tray/       tray or menu bar icon and popup: Home menu, page renderer (layout, text editor, scrolling), page models
 src/stt/ src/llm/      cloud providers (batch + streaming), error classification, cleanup LLMs
-src/core/              config, DPAPI secrets, history, deterministic cleanup, dictionary, HTTP
-bench/ tests/          benchmark and end-to-end scripts, fixtures
+src/core/              config, encrypted secrets, history, deterministic cleanup, dictionary, HTTP
+bench/ tests/          benchmark and end-to-end tests, fixtures
+assets/macos/ tools/macos/    icon, Info.plist and entitlements; bundle, signing and disk image
+tools/ci/              what only the CI runners need
 docs/                  PLAN, SPEC, BENCHMARK
 ```
 
