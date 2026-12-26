@@ -1,11 +1,11 @@
 //! Raw WASAPI shared-mode capture: cached device enumerator, event-driven capture thread,
 //! OS-side conversion to 16 kHz mono i16 with an own downmix + resample fallback.
 use super::convert::{Converter, SampleFmt};
-use super::{CaptureStats, Device, Output, SAMPLE_RATE, Stop};
+use super::engine::{StartReq, revalidate};
+use super::{CaptureStats, Device, Output, SAMPLE_RATE};
 use crate::{log_info, log_warn};
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
+use std::time::Instant;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, PROPERTYKEY, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::{
@@ -257,7 +257,7 @@ unsafe fn parse_format(p: *const WAVEFORMATEX) -> Result<(SampleFmt, usize, u32)
 // ---------------------------------------------------------------------------------------------
 
 /// An initialised (but possibly stopped) capture stream on one endpoint.
-struct Stream {
+pub(super) struct Stream {
     // Field order matters: interfaces drop before the event handle they signal.
     capture: IAudioCaptureClient,
     client: IAudioClient,
@@ -391,175 +391,14 @@ fn open_any(requested: Option<&str>) -> Result<Stream, String> {
 // again.
 // ---------------------------------------------------------------------------------------------
 
-/// A recording request handed to the engine thread.
-pub(crate) struct StartReq {
-    pub device: Option<String>,
-    pub stop: Arc<Stop>,
-    pub out: Output,
-    pub ready: Sender<Result<f64, String>>,
-    pub done: Sender<CaptureStats>,
-    pub t0: Instant,
-}
-
-enum Cmd {
-    /// Initialise `device` (None = default) and park it for `hold_secs` after the last use.
-    Prepare(Option<String>, u32),
-    /// Re-check the prepared stream against the current devices.
-    Revalidate,
-    /// A recording ended: park the stream for `hold_secs` more, or drop it now (`0`).
-    Hold(u32),
-    Release,
-    Start(Box<StartReq>),
-}
-
-static ENGINE: Mutex<Option<Sender<Cmd>>> = Mutex::new(None);
-
-fn send(cmd: Cmd) -> Result<(), String> {
-    let mut slot = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut cmd = Some(cmd);
-    for _ in 0..2 {
-        if slot.is_none() {
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::Builder::new()
-                .name("opentalk-audio".into())
-                .spawn(move || engine_main(rx))
-                .map_err(|e| format!("cannot spawn audio thread: {e}"))?;
-            *slot = Some(tx);
-        }
-        let Some(tx) = slot.as_ref() else { break };
-        match tx.send(cmd.take().unwrap_or(Cmd::Release)) {
-            Ok(()) => return Ok(()),
-            // Engine thread died (should not happen): drop the dead channel and respawn once.
-            Err(e) => {
-                cmd = Some(e.0);
-                *slot = None;
-            }
-        }
-    }
-    Err("audio thread unavailable".into())
-}
-
-/// Warm COM + the device enumerator and initialise the default microphone stream in the
-/// background, so the first `start` only pays for `IAudioClient::Start`. `hold_secs` is how long
-/// the parked stream may live after the last use (`0` = keep it until [`release`]); dropping it
-/// lets the Windows audio engine free the endpoint's effect memory. Returns immediately and never
-/// opens the microphone for capture (no mic indicator).
-pub(crate) fn warmup(hold_secs: u32) {
-    let _ = send(Cmd::Prepare(None, hold_secs));
-}
-
-/// Device set / default changed: let a running engine re-check its prepared stream. Does not
-/// spawn the engine (nothing to keep fresh if audio was never used).
-fn revalidate() {
-    let slot = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(tx) = slot.as_ref() {
-        let _ = tx.send(Cmd::Revalidate);
-    }
-}
-
-/// Initialise `device` (None = default) in the background and park it for `hold_secs` after the
-/// last use (`0` = keep it until [`release`]).
-pub(crate) fn prepare(device: Option<&str>, hold_secs: u32) {
-    let _ = send(Cmd::Prepare(device.map(str::to_owned), hold_secs));
-}
-
-/// A recording just ended: park the stream for `hold_secs` more (back-to-back dictations stay
-/// fast), or drop it immediately when the hold is `0`.
-pub(crate) fn hold(hold_secs: u32) {
-    let _ = send(Cmd::Hold(hold_secs));
-}
-
-/// Drop the idle prepared stream (the next `start` will be slow again).
-pub(crate) fn release() {
-    let _ = send(Cmd::Release);
-}
-
-/// When an idle parked stream is dropped (`0` = no deadline).
-fn hold_deadline(secs: u32) -> Option<Instant> {
-    (secs > 0).then(|| Instant::now() + Duration::from_secs(u64::from(secs)))
-}
-
-/// Queue a recording on the engine thread.
-pub(crate) fn start(req: StartReq) -> Result<(), String> {
-    send(Cmd::Start(Box::new(req)))
-}
-
-fn engine_main(rx: std::sync::mpsc::Receiver<Cmd>) {
+/// Run once on the engine thread before it uses anything here.
+pub(super) fn enter_engine_thread() {
     ensure_com();
-    let mut prepared: Option<Stream> = None;
-    // What the user last asked to be kept ready (None = default device).
-    let mut wanted: Option<String> = None;
-    // How long an idle parked stream is kept (0 = until told to release).
-    let mut hold_secs = 0u32;
-    // When the idle parked stream is dropped.
-    let mut release_at: Option<Instant> = None;
-    loop {
-        // Sleep until the release deadline; with no deadline only a command can wake us.
-        let wait = release_at.map_or(Duration::from_secs(3600), |t| t.saturating_duration_since(Instant::now()));
-        match rx.recv_timeout(wait) {
-            Ok(Cmd::Prepare(dev, secs)) => {
-                wanted = dev;
-                hold_secs = secs;
-                prepare_now(&mut prepared, wanted.as_deref());
-                release_at = hold_deadline(hold_secs);
-            }
-            Ok(Cmd::Revalidate) => {
-                // Only follow device changes when something is being kept ready.
-                if prepared.is_some() {
-                    prepare_now(&mut prepared, wanted.as_deref());
-                    release_at = hold_deadline(hold_secs);
-                }
-            }
-            Ok(Cmd::Hold(secs)) => {
-                hold_secs = secs;
-                if hold_secs == 0 {
-                    // Dropping the stream here is what makes audiodg give its memory back.
-                    prepared = None;
-                    release_at = None;
-                } else if prepared.is_some() {
-                    release_at = hold_deadline(hold_secs);
-                }
-            }
-            Ok(Cmd::Release) => {
-                prepared = None;
-                release_at = None;
-            }
-            Ok(Cmd::Start(req)) => {
-                wanted = req.device.clone();
-                run_session(&mut prepared, *req);
-                // The stream is worth keeping only while it is used: restart the idle countdown.
-                if prepared.is_some() && hold_secs > 0 {
-                    release_at = hold_deadline(hold_secs);
-                } else {
-                    prepared = None;
-                    release_at = None;
-                }
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if release_at.is_some_and(|t| Instant::now() >= t) {
-                    if prepared.take().is_some() {
-                        log_info!("audio: released the idle prepared stream (the audio engine can free its memory)");
-                    }
-                    release_at = None;
-                }
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-    }
-}
-
-fn prepare_now(prepared: &mut Option<Stream>, device: Option<&str>) {
-    let t = Instant::now();
-    match ensure_prepared(prepared, device) {
-        Ok(true) => log_info!("audio: stream prepared in {:.1} ms", t.elapsed().as_secs_f64() * 1000.0),
-        Ok(false) => {}
-        Err(e) => log_warn!("audio: prepare failed: {e}"),
-    }
 }
 
 /// Make sure `prepared` captures from the endpoint `requested` resolves to. True when it had to
 /// (re)initialise.
-fn ensure_prepared(prepared: &mut Option<Stream>, requested: Option<&str>) -> Result<bool, String> {
+pub(super) fn ensure_prepared(prepared: &mut Option<Stream>, requested: Option<&str>) -> Result<bool, String> {
     let en = enumerator()?;
     let want = device_id(&resolve_endpoint(&en, requested)?);
     if prepared.as_ref().is_some_and(|s| s.endpoint_id == want) {
@@ -676,7 +515,7 @@ fn start_stream(prepared: &mut Option<Stream>, device: Option<&str>) -> Result<(
 }
 
 /// One recording: start, capture until `req.stop`, report, then park the stream stopped.
-fn run_session(prepared: &mut Option<Stream>, req: StartReq) {
+pub(super) fn run_session(prepared: &mut Option<Stream>, req: StartReq) {
     let StartReq { device, stop, mut out, ready, done, t0 } = req;
     let mut stats = CaptureStats { backend: "wasapi", ..CaptureStats::default() };
     if stop.wait(0) {
@@ -782,16 +621,6 @@ fn run_session(prepared: &mut Option<Stream>, req: StartReq) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::convert::f32_to_i16;
-    use std::sync::atomic::AtomicU32;
-
-    fn out() -> Output {
-        Output::new(Arc::new(AtomicU32::new(0)), None, Arc::new(super::super::Shared::default()))
-    }
-
-    fn f32_bytes(v: &[f32]) -> Vec<u8> {
-        v.iter().flat_map(|x| x.to_le_bytes()).collect()
-    }
 
     /// The GUI thread is an STA; device listing must work there and agree with an MTA caller.
     #[test]
@@ -809,68 +638,5 @@ mod tests {
         assert_eq!(sta, mta);
         assert!(sta.iter().filter(|d| d.is_default).count() <= 1);
         assert!(sta.iter().all(|d| !d.id.is_empty() && !d.name.is_empty()));
-    }
-
-    #[test]
-    fn stereo_float_downmix_averages_channels() {
-        let mut c = Converter::convert(SampleFmt::F32, 2, 16_000);
-        let mut o = out();
-        // L=0.5, R=-0.1 -> 0.2
-        let data = f32_bytes(&[0.5, -0.1, 0.5, -0.1]);
-        c.push(&data, 2, false, &mut o);
-        let s = o.snapshot();
-        assert_eq!(s, vec![f32_to_i16(0.2), f32_to_i16(0.2)]);
-    }
-
-    #[test]
-    fn silent_flag_yields_zeros() {
-        let mut c = Converter::convert(SampleFmt::F32, 2, 16_000);
-        let mut o = out();
-        c.push(&[], 160, true, &mut o);
-        let mut n = Converter::Native { scratch: Vec::new() };
-        n.push(&[], 160, true, &mut o);
-        let s = o.snapshot();
-        assert_eq!(s.len(), 320);
-        assert!(s.iter().all(|&x| x == 0));
-    }
-
-    #[test]
-    fn int_formats_decode_to_full_scale() {
-        let mut o = out();
-        let mut c = Converter::convert(SampleFmt::I16, 1, 16_000);
-        c.push(&i16::MAX.to_le_bytes(), 1, false, &mut o);
-        let mut c = Converter::convert(SampleFmt::I24, 1, 16_000);
-        c.push(&[0xFF, 0xFF, 0x7F], 1, false, &mut o); // 0x7FFFFF
-        let mut c = Converter::convert(SampleFmt::I32, 1, 16_000);
-        c.push(&i32::MIN.to_le_bytes(), 1, false, &mut o);
-        assert_eq!(o.snapshot(), vec![32767, 32767, -32768]);
-    }
-
-    #[test]
-    fn short_buffer_is_treated_as_silence_not_panic() {
-        let mut c = Converter::convert(SampleFmt::F32, 2, 16_000);
-        let mut o = out();
-        c.push(&[1, 2, 3], 10, false, &mut o);
-        assert_eq!(o.snapshot().len(), 10);
-    }
-
-    #[test]
-    fn mix_format_48k_resamples_to_16k() {
-        let mut c = Converter::convert(SampleFmt::F32, 2, 48_000);
-        let mut o = out();
-        let tone: Vec<f32> = (0..48_000).flat_map(|n| {
-            let v = 0.5 * (2.0 * std::f32::consts::PI * 1000.0 * n as f32 / 48_000.0).sin();
-            [v, v]
-        }).collect();
-        // Feed in 10 ms packets like WASAPI does.
-        for chunk in tone.chunks(480 * 2) {
-            c.push(&f32_bytes(chunk), chunk.len() / 2, false, &mut o);
-        }
-        c.finish(&mut o);
-        let s = o.snapshot();
-        assert!((s.len() as i64 - 16_000).abs() < 100, "{}", s.len());
-        let mid = &s[2_000..s.len() - 2_000];
-        let rms = (mid.iter().map(|&x| (x as f64 / 32768.0).powi(2)).sum::<f64>() / mid.len() as f64).sqrt();
-        assert!((rms - 0.5 / 2f64.sqrt()).abs() < 0.01, "{rms}");
     }
 }

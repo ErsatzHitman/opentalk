@@ -1,5 +1,6 @@
 //! Microphone capture via raw WASAPI (shared mode, event-driven, AUTOCONVERTPCM to 16 kHz mono
-//! i16 so the OS does the resampling; own downmix + windowed-sinc resampler as fallback).
+//! i16 so the OS does the resampling; own downmix + windowed-sinc resampler as fallback), or via
+//! the CoreAudio HAL on macOS (`coreaudio.rs`, always with the own downmix and resampler).
 //!
 //! - `Recorder::start` returns as soon as the stream runs; device activation cost is logged.
 //! - The capture thread runs a streaming [`meter::Meter`] over each packet and publishes the
@@ -14,6 +15,13 @@ pub mod meter;
 mod resample;
 pub mod vad;
 mod convert;
+mod engine;
+#[cfg(target_os = "macos")]
+pub(crate) mod hal;
+#[cfg(target_os = "macos")]
+mod lid;
+#[cfg(target_os = "macos")]
+mod ring;
 #[cfg_attr(target_os = "macos", path = "audio/coreaudio.rs")]
 pub(crate) mod wasapi;
 
@@ -47,7 +55,7 @@ pub type PcmSink = Box<dyn FnMut(&[i16]) + Send>;
 /// Measurements from one capture session (logged, and used by benchmarks / desktop tests).
 #[derive(Clone, Debug, Default)]
 pub struct CaptureStats {
-    /// `"wasapi"` or `"inject"`.
+    /// `"wasapi"`, `"coreaudio"` or `"inject"`.
     #[allow(dead_code)] // diagnostic label: set by both backends, read by tests and Debug output
     pub backend: &'static str,
     /// Human readable stream format.
@@ -60,7 +68,7 @@ pub struct CaptureStats {
     pub max_gap_ms: f64,
     /// CPU time (kernel + user) consumed by the capture loop, ms (tick-granular; prefer cycles).
     pub thread_cpu_ms: f64,
-    /// Exact CPU cycles consumed by the capture loop (see `cycles_per_ms`).
+    /// Exact CPU cycles (macOS: nanoseconds) consumed by the capture loop (see `cycles_per_ms`).
     pub thread_cycles: u64,
     pub discontinuities: u64,
     /// Total 16 kHz samples captured.
@@ -71,6 +79,10 @@ pub struct CaptureStats {
     pub gate_open_pct: f32,
     /// Adaptive noise floor at the end of the recording, dBFS.
     pub floor_dbfs: f32,
+    /// macOS: why every sample was exactly zero (no permission, closed lid, muted or virtual
+    /// device), for the user. `None` for a recording with any sound in it.
+    #[cfg(target_os = "macos")]
+    pub silence: Option<String>,
 }
 
 /// State shared between the capture thread and the `Recorder` handle.
@@ -251,7 +263,7 @@ pub struct Recorder {
     stop: Arc<Stop>,
     shared: Arc<Shared>,
     level: Arc<AtomicU32>,
-    /// Only injected recordings own a thread; WASAPI sessions run on the shared audio thread.
+    /// Only injected recordings own a thread; device sessions run on the shared audio thread.
     join: Option<JoinHandle<()>>,
     done: Receiver<CaptureStats>,
     activation_ms: f64,
@@ -267,9 +279,11 @@ impl Recorder {
         if let Some(path) = inject_path() {
             return inject_wav(&path, level, sink);
         }
+        #[cfg(target_os = "macos")]
+        wasapi::check_permission()?;
         let device = device_id.map(str::to_owned);
         begin(level, sink, move |stop, out, ready, done, t0| {
-            wasapi::start(wasapi::StartReq { device, stop, out, ready, done, t0 })?;
+            engine::start(engine::StartReq { device, stop, out, ready, done, t0 })?;
             Ok(None)
         })
     }
@@ -280,17 +294,17 @@ impl Recorder {
     /// mic indicator. Call after the user changes the microphone setting; `warmup` already does it
     /// for the default.
     pub fn prepare(device_id: Option<&str>, hold_secs: u32) {
-        wasapi::prepare(device_id, hold_secs);
+        engine::prepare(device_id, hold_secs);
     }
 
     /// A recording ended: park the stream for `hold_secs` more, or release it at once (`0`).
     pub fn hold_prepared(hold_secs: u32) {
-        wasapi::hold(hold_secs);
+        engine::hold(hold_secs);
     }
 
     /// Release the prepared stream (the next `start` is slow again). Normally never needed.
     pub fn release_prepared() {
-        wasapi::release();
+        engine::release();
     }
 
     /// Stop and return everything captured (16 kHz mono).
@@ -383,6 +397,16 @@ where
     }
 }
 
+/// The pill card (title, text) for an error from [`Recorder::start`]: what the user can do about it
+/// where that is known, else the general advice.
+#[cfg(target_os = "macos")]
+pub fn start_error_card(error: &str) -> (&str, &str) {
+    match wasapi::error_title(error) {
+        Some(title) => (title, error),
+        None => ("Microphone unavailable", "Check that a microphone is connected and not in use, then try again."),
+    }
+}
+
 /// Active capture endpoints with friendly names.
 pub fn list_devices() -> Vec<Device> {
     wasapi::list_devices()
@@ -392,7 +416,7 @@ pub fn list_devices() -> Vec<Device> {
 /// `hold_secs` after the last use (`0` = keep it), so the first `start` is fast. Does not open the
 /// microphone for capture.
 pub fn warmup(hold_secs: u32) {
-    wasapi::warmup(hold_secs);
+    engine::warmup(hold_secs);
 }
 
 /// Read the published level.
@@ -811,7 +835,10 @@ mod tests {
 
         assert!(!stats.device_lost);
         assert!((14_000..=19_000).contains(&audio.samples.len()), "unexpected sample count {}", audio.samples.len());
+        assert!(stats.packets > 20, "only {} packets in a second", stats.packets);
         assert_eq!(sink_samples.load(Ordering::Relaxed), audio.samples.len() as u64);
-        assert!(start_ms < 100.0, "prepared start took {start_ms:.1} ms");
+        // On macOS the hardware itself starts here, and the start waits for its first audio.
+        let limit = if cfg!(target_os = "macos") { 2000.0 } else { 100.0 };
+        assert!(start_ms < limit, "prepared start took {start_ms:.1} ms");
     }
 }
