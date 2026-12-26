@@ -15,6 +15,7 @@ use windows::core::{HSTRING, PCWSTR};
 
 use super::{on_message, query_phase, with_app};
 use crate::core::ipc;
+use crate::core::nav::Route;
 use crate::daemon::hotkey;
 use crate::log_warn;
 
@@ -61,6 +62,26 @@ pub fn quit_loop() {
     unsafe { PostQuitMessage(0) };
 }
 
+/// The hotkey to use when the configured one cannot be registered.
+pub fn fallback_hotkey() -> String {
+    "F8".into()
+}
+
+/// Windows needs no permission for the hook: a hotkey that does not start is unusable.
+pub fn hotkey_waits(_hwnd: isize, _spec: &str) -> bool {
+    false
+}
+
+/// Windows asks for no permissions, so there is no page to start with.
+pub fn setup_route(_hidden: bool, _initial: Option<Route>) -> Option<Route> {
+    None
+}
+
+/// Nothing to check up front: a microphone Windows withholds fails to start.
+pub fn microphone_blocked() -> Option<(String, String)> {
+    None
+}
+
 /// Process-wide setup before the first window.
 pub fn init_process() {
     // SAFETY: process-wide DPI mode; the manifest normally set it already, in which case this fails harmlessly.
@@ -86,7 +107,8 @@ pub fn destroy_window(hwnd: isize) {
     }
 }
 
-pub fn run_loop() {
+/// IPC arrives through the window, so the instance lock has no part in it.
+pub fn run_loop(_instance: &ipc::SingleInstanceGuard) {
     let mut msg = MSG::default();
     // SAFETY: standard message loop; GetMessageW blocks, so an idle daemon uses no CPU.
     unsafe {
@@ -112,10 +134,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 pub fn dispatch_system(msg: u32, wparam: usize, lparam: isize) -> Option<bool> {
     match msg {
         WM_TIMER => Some(with_app(|a| a.on_timer(wparam))),
-        WM_POWERBROADCAST if wparam == PBT_APMRESUMEAUTOMATIC => Some(with_app(|a| a.reinstall_hook("resume"))),
+        WM_POWERBROADCAST if wparam == PBT_APMRESUMEAUTOMATIC => Some(with_app(|a| { a.reinstall_hook("resume"); })),
         // A swallowed hotkey released on the secure desktop never sends its key-up: end the press.
         WM_WTSSESSION_CHANGE if wparam == WTS_SESSION_LOCK => Some(with_app(|_| hotkey::reset())),
-        WM_WTSSESSION_CHANGE if wparam == WTS_SESSION_UNLOCK => Some(with_app(|a| a.reinstall_hook("unlock"))),
+        WM_WTSSESSION_CHANGE if wparam == WTS_SESSION_UNLOCK => Some(with_app(|a| { a.reinstall_hook("unlock"); })),
         // The light/dark theme changed: re-add the tray icon so its glyph follows the taskbar
         // (the pill window receives the broadcast itself).
         WM_SETTINGCHANGE if is_color_set_change(LPARAM(lparam)) => Some(with_app(|a| {

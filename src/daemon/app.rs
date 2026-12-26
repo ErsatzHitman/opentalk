@@ -26,6 +26,11 @@ pub mod machine;
 pub mod micpolicy;
 pub mod pipeline;
 
+/// Post a message to the daemon from any thread: how the hotkey tap, the menu bar item and the popup
+/// reach the host (on Windows they post to its window).
+#[cfg(target_os = "macos")]
+pub use host::post_message;
+
 pub fn run(hidden: bool, initial: Option<crate::core::nav::Route>) -> i32 {
     host::run(hidden, initial)
 }

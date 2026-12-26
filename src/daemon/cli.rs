@@ -1,6 +1,7 @@
-//! Command-line helper modes (no UI). The exe is a GUI-subsystem binary, so each helper
+//! Command-line helper modes (no UI). On Windows the exe is a GUI-subsystem binary, so each helper
 //! first attaches to the parent console (`AttachConsole(ATTACH_PARENT_PROCESS)`) to print.
 
+/// A macOS executable started from a terminal prints there as it is.
 #[cfg(unix)]
 pub fn attach_console() {}
 

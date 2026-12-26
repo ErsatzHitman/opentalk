@@ -1,6 +1,7 @@
-//! The daemon's hidden top-level window (class `ipc::DAEMON_WINDOW_CLASS`), its message loop and
-//! the [`App`] that owns every component. Everything here runs on the main thread; the hook,
-//! capture, animation and worker threads reach it only through posted messages.
+//! The daemon's hidden top-level window (class `ipc::DAEMON_WINDOW_CLASS`; a message queue on
+//! macOS, see `host/mac.rs`), its message loop and the [`App`] that owns every component. Everything
+//! here runs on the main thread; the hook, capture, animation and worker threads reach it only
+//! through posted messages.
 //!
 //! Re-entrancy: the window procedure keeps the `App` in a [`Gate`]. A message that arrives while
 //! it is borrowed (a nested loop inside a popup menu, a COM call that pumps) is parked in a
@@ -18,6 +19,10 @@ mod shell;
 #[cfg(target_os = "macos")]
 #[path = "host/mac.rs"]
 mod shell;
+
+#[cfg(target_os = "macos")]
+pub use shell::post_message;
+pub(super) use shell::microphone_blocked;
 
 use super::dictation::{ActiveJob, Failed, RecSession};
 use super::machine::{Action, Input, Machine, Phase};
@@ -278,7 +283,8 @@ fn pill_options(cfg: &Config) -> PillOptions {
 /// True when no speech-to-text provider has credentials yet (first run).
 pub(super) fn needs_setup(cfg: &Config) -> bool {
     let any_key = crate::stt::registry::PROVIDERS.iter().any(|p| p.id != SttProviderId::Custom && secrets::get(p.secret).is_some());
-    !any_key && cfg.stt.custom_base_url.trim().is_empty()
+    // Keys that wait for the user's consent (macOS keychain) are there all the same.
+    !any_key && !secrets::waiting() && cfg.stt.custom_base_url.trim().is_empty()
 }
 
 /// The differences between two configs that need a one-off live action (the rest, such as the
@@ -514,14 +520,17 @@ impl App {
 
     /// Windows silently drops a low-level hook whose callback once took too long (typically
     /// around sleep or under heavy load), so the hook is reinstalled after resume and unlock.
-    fn reinstall_hook(&mut self, why: &str) {
+    /// Returns whether the hotkey works again.
+    fn reinstall_hook(&mut self, why: &str) -> bool {
         hotkey::stop();
-        match hotkey::start(self.hwnd, WM_HOTKEY_EVT, &self.cfg.hotkey) {
+        let started = hotkey::start(self.hwnd, WM_HOTKEY_EVT, &self.cfg.hotkey);
+        match &started {
             Ok(()) => log_info!("hotkey hook reinstalled ({why})"),
             Err(e) => log_warn!("hotkey hook reinstall failed ({why}): {e}"),
         }
         hotkey::set_start_menu_mask(self.cfg.suppress_start_menu);
         hotkey::set_esc_capture(self.machine.is_busy());
+        started.is_ok()
     }
 
     /// `config.json` changed on disk (an external edit or tool): re-apply everything that can
@@ -711,11 +720,6 @@ impl App {
     }
 }
 
-/// True when `OPENTALK_HOME` redirects the app's files (a test or benchmark instance).
-fn isolated_home() -> bool {
-    std::env::var_os("OPENTALK_HOME").is_some_and(|v| !v.is_empty())
-}
-
 /// Drop history entries older than `days` (0 = keep forever). Blocking; call off the UI thread.
 fn prune_history_now(days: u32) {
     if days == 0 {
@@ -847,7 +851,7 @@ fn open_route_released(hwnd: isize, route: Route) -> bool {
 /// owns the tray, it is asked to open that view (Home when `None`) and this process exits; a
 /// login launch (`hidden`) just exits.
 pub fn run(hidden: bool, initial: Option<Route>) -> i32 {
-    let Some(_instance) = ipc::acquire_single_instance() else {
+    let Some(instance) = ipc::acquire_single_instance() else {
         if !hidden && !ipc::notify_daemon(IpcMsg::OpenPage(initial.unwrap_or(Route::Home))) {
             log_warn!("another instance holds the lock but has no window yet");
         }
@@ -880,15 +884,20 @@ pub fn run(hidden: bool, initial: Option<Route>) -> i32 {
     app.pill.set_mode(PillMode::Idle);
     match hotkey::start(hwnd, WM_HOTKEY_EVT, &app.cfg.hotkey) {
         Ok(()) => {}
+        Err(_) if shell::hotkey_waits(hwnd, &app.cfg.hotkey) => {}
         Err(e) => {
-            log_warn!("hotkey '{}' unavailable ({e}); falling back to F8", app.cfg.hotkey);
-            if let Err(e2) = hotkey::start(hwnd, WM_HOTKEY_EVT, "F8") {
-                log_err!("fallback hotkey failed: {e2}");
-                app.pill.show_error("Hotkey unavailable", &format!("{e}. Choose another hotkey in Settings."), false);
-            } else {
-                app.cfg.hotkey = "F8".into();
-                let opts = pill_options(&app.cfg);
-                app.pill.set_options(opts);
+            let fallback = shell::fallback_hotkey();
+            log_warn!("hotkey '{}' unavailable ({e}); falling back to {fallback}", app.cfg.hotkey);
+            match hotkey::start(hwnd, WM_HOTKEY_EVT, &fallback) {
+                Err(e2) if !shell::hotkey_waits(hwnd, &fallback) => {
+                    log_err!("fallback hotkey failed: {e2}");
+                    app.pill.show_error("Hotkey unavailable", &format!("{e}. Choose another hotkey in Settings."), false);
+                }
+                _ => {
+                    app.cfg.hotkey = fallback;
+                    let opts = pill_options(&app.cfg);
+                    app.pill.set_options(opts);
+                }
             }
         }
     }
@@ -906,15 +915,20 @@ pub fn run(hidden: bool, initial: Option<Route>) -> i32 {
     // Shell_NotifyIconW is a synchronous call into Explorer (occasionally ~200 ms): add the tray
     // icon from the message loop, after the hotkey is already live.
     post(hwnd, WM_CREATE_TRAY, 0);
-    // Queued behind the tray icon, so the popup finds the icon's position.
-    if let Some(route) = start_route(hidden, initial, first_run) {
-        if first_run {
+    // Queued behind the tray icon, so the popup finds the icon's position. The permissions macOS
+    // wants the user to give come before everything else.
+    let setup = shell::setup_route(hidden, initial);
+    if let Some(route) = setup.or_else(|| start_route(hidden, initial, first_run)) {
+        if first_run && setup.is_none() {
             log_info!("no speech-to-text key yet: opening Settings > Speech-to-Text");
         }
         post(hwnd, ipc::WM_OT_OPEN_PAGE, route.encode());
     }
     let retention = app.cfg.history_retention_days;
     APP.with(|gate| gate.set(app));
+    // From here on this thread waits for no other until the loop runs, so helpers may hand it work.
+    #[cfg(target_os = "macos")]
+    crate::core::mac::set_main_loop_running(true);
 
     // Warm-ups run on one short-lived thread so the message loop (and the hotkey) is live at once.
     // None of them opens the microphone: a prepared stream is initialised but not started, so the
@@ -931,7 +945,7 @@ pub fn run(hidden: bool, initial: Option<Route>) -> i32 {
         }
         // An isolated instance (tests, benchmarks: OPENTALK_HOME set) must never re-point the
         // user's real launch-at-login entry at its own executable.
-        if !isolated_home()
+        if crate::core::paths::home_override().is_none()
             && let Err(e) = autostart::sync()
         {
             log_warn!("autostart sync failed: {e}");
@@ -944,7 +958,7 @@ pub fn run(hidden: bool, initial: Option<Route>) -> i32 {
     shell::set_timer(hwnd, TIMER_PRUNE, PRUNE_EVERY_MS);
     log_info!("ready in {:.0} ms", now_ms());
 
-    shell::run_loop();
+    shell::run_loop(&instance);
     // Teardown: drop the app (pill window, tray) before the window goes away.
     drop(APP.with(|gate| gate.take()));
     shell::destroy_window(hwnd);

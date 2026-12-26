@@ -1,6 +1,6 @@
-//! Signalling to a running daemon (a second launch, `--settings [page]`, `--bench`) via window
-//! messages to its hidden window (class `DAEMON_WINDOW_CLASS`). Config/history live in files;
-//! messages only notify.
+//! Signalling to a running daemon (a second launch, `--settings [page]`, `--bench`): on Windows via window
+//! messages to its hidden window (class `DAEMON_WINDOW_CLASS`), on macOS via its named message port.
+//! Config/history live in files; messages only notify.
 use crate::core::nav::Route;
 
 #[cfg(windows)]

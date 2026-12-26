@@ -13,12 +13,13 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use super::host::{App, TIMER_CAP, WM_NOTE, post};
+use super::host::{App, TIMER_CAP, WM_NOTE, microphone_blocked, post};
 use super::latency::{self, Sample};
 use super::machine::{Input, MAX_RECORDING_MS, Phase};
 use super::pipeline::{self, Cleaned, RewriteState};
 use crate::core::config::Config;
 use crate::core::history::{Entry, Status};
+use crate::core::secrets;
 use crate::core::timing::{now_ms, unix_ms};
 use crate::daemon::appicon::{self, AppIcon};
 use crate::daemon::foreground::{self, Change};
@@ -139,7 +140,15 @@ fn preflight(cfg: &Config) -> Option<(String, String)> {
     if id == crate::core::config::SttProviderId::Custom {
         return creds.base_url.is_none().then(|| ("Set up speech-to-text".to_string(), "Enter your server address in Settings > Speech-to-Text.".to_string()));
     }
-    creds.api_key.is_none().then(|| (format!("Add your {} key", info.name), "Open Settings > Speech-to-Text to add it.".to_string()))
+    if creds.api_key.is_some() {
+        return None;
+    }
+    if secrets::waiting() {
+        // The key is there, but the user has yet to let macOS hand it out.
+        secrets::request_access();
+        return Some(("Allow keychain access".into(), "macOS asks whether OpenTalk may read your saved keys. Choose Always Allow, then dictate again.".into()));
+    }
+    Some((format!("Add your {} key", info.name), "Open Settings > Speech-to-Text to add it.".to_string()))
 }
 
 /// The paste will put the user's clipboard back afterwards, so it needs a snapshot of it.
@@ -153,9 +162,18 @@ fn friendly_exe(exe: &str) -> String {
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
+/// The name to show for an app until its icon brings the real one. A macOS bundle is already named the
+/// way the user knows it (`Visual Studio Code.app`, `iTerm.app`), so it is not touched up.
+fn friendly_name(t: &Target) -> String {
+    match t.exe_path.trim_end_matches('/').strip_suffix(".app") {
+        Some(bundle) => bundle.rsplit('/').next().unwrap_or(bundle).to_string(),
+        None => friendly_exe(&t.exe_name),
+    }
+}
+
 fn app_info(target: Option<&Target>) -> AppInfo {
     target
-        .map(|t| AppInfo { exe: Some(t.exe_name.clone()), name: Some(friendly_exe(&t.exe_name)), path: Some(t.exe_path.clone()).filter(|p| !p.is_empty()) })
+        .map(|t| AppInfo { exe: Some(t.exe_name.clone()), name: Some(friendly_name(t)), path: Some(t.exe_path.clone()).filter(|p| !p.is_empty()) })
         .unwrap_or_default()
 }
 
@@ -290,7 +308,7 @@ impl App {
         // shell surface: then the app the user was last in (see `foreground::resolve`).
         let target = self.front_target();
         let cfg = self.cfg.clone();
-        if let Some((title, msg)) = preflight(&cfg) {
+        if let Some((title, msg)) = preflight(&cfg).or_else(microphone_blocked) {
             self.machine.step(Input::StartFailed);
             self.set_idle();
             self.pill.show_error(&title, &msg, false);
@@ -352,10 +370,14 @@ impl App {
             let started = result.is_ok();
             let cue_started = Instant::now();
             notify(hwnd, Note::RecStarted { seq, result });
+            // On macOS a pause takes most of a second: the mute, which only queues, goes first there.
+            if cfg!(target_os = "macos") && started && mute {
+                muteaudio::begin(seq, cue_started, cue);
+            }
             if started && pause && media::pause_if_playing() {
                 notify(hwnd, Note::MediaPaused { seq });
             }
-            if started && mute {
+            if !cfg!(target_os = "macos") && started && mute {
                 muteaudio::begin(seq, cue_started, cue);
             }
         });
@@ -1088,6 +1110,10 @@ mod tests {
         let a = app_info(Some(&t));
         assert_eq!((a.exe.as_deref(), a.name.as_deref()), (Some("code.exe"), Some("Code")));
         assert!(app_info(None).exe.is_none());
+        for (path, name) in [("/Applications/Visual Studio Code.app", "Visual Studio Code"), ("/Applications/iTerm.app/", "iTerm"), ("/System/Applications/Notes.app", "Notes")] {
+            let t = Target { exe_name: "x.app".into(), exe_path: path.into(), ..Target::default() };
+            assert_eq!(app_info(Some(&t)).name.as_deref(), Some(name));
+        }
     }
 
     #[test]

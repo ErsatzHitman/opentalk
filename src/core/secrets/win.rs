@@ -31,6 +31,13 @@ unsafe fn take_blob(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
     }
 }
 
+/// DPAPI needs nobody's consent, so saved values never wait for the user (macOS: they can).
+pub fn waiting() -> bool {
+    false
+}
+
+pub fn request_access() {}
+
 /// Encrypt for the current Windows user.
 pub fn protect(data: &[u8]) -> io::Result<Vec<u8>> {
     let input = blob(data);
