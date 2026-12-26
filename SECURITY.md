@@ -9,11 +9,20 @@ release.
 
 ## What OpenTalk protects
 
-- **API keys** are encrypted with Windows DPAPI (current user) in `%APPDATA%\OpenTalk\secrets.json`, never logged, and
-  sent only to the provider they belong to, over HTTPS.
+- **API keys** are encrypted in `secrets.json` in OpenTalk's data folder, never logged, and sent only to the provider
+  they belong to, over HTTPS. On Windows the encryption is DPAPI (current user); on macOS it is XChaCha20-Poly1305 with a
+  random key that is stored in your login keychain.
 - **Audio** is never written to disk and is sent only to the speech-to-text provider you configured.
-- **The clipboard** used for pasting is excluded from Windows clipboard history and restored afterwards.
+- **The clipboard** used for pasting is restored afterwards. On Windows it is excluded from clipboard history; on macOS
+  it is marked as transient (nspasteboard.org), which clipboard managers can ignore.
+- **macOS permissions:** the control permission (*Accessibility*, or its new names on macOS 27) lets OpenTalk see key
+  presses to find your hotkey, and press Command + V. Keys are matched in memory and never stored, logged or sent.
 - There is no telemetry and no update check: OpenTalk only contacts the providers you configure.
+
+## Downloads
+
+`opentalk.exe` and `OpenTalk.dmg` are built from this repository by GitHub Actions, and each release lists their SHA-256.
+Neither has a certificate that Windows or Apple trusts yet, so both systems warn on the first start.
 
 ## For contributors
 

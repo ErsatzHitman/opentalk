@@ -37,7 +37,7 @@ appearance() {
   if [ "$1" = dark ]; then defaults write -g AppleInterfaceStyle Dark; else defaults delete -g AppleInterfaceStyle 2>/dev/null || true; fi
 }
 
-old_picture="$(desktop_picture)"
+old_picture="$(desktop_picture || true)"
 old_appearance=light
 if [ "$(defaults read -g AppleInterfaceStyle 2>/dev/null || true)" = Dark ]; then old_appearance=dark; fi
 restore() {
