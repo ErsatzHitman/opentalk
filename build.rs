@@ -1,17 +1,23 @@
 //! Embeds the app icon, the application manifest (PerMonitorV2 DPI, asInvoker, Win10/11,
 //! long paths, UTF-8 code page) and version info into `opentalk.exe`.
 //! The resource script is generated here so the version always follows Cargo.toml.
-use std::path::PathBuf;
+//!
+//! Both systems also get the embedded library that keeps the local model servers on the loopback
+//! interface (`tools/loopback`).
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/opentalk.ico");
     println!("cargo:rerun-if-changed=assets/opentalk.manifest");
     println!("cargo:rerun-if-env-changed=OPENTALK_NO_RESOURCES");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        return;
-    }
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("windows") => {}
+        Ok("macos") => return macos_loopback(&out.join("ot-net.dylib")),
+        _ => return,
+    }
     println!("cargo:rerun-if-changed=tools/loopback/socket.c");
     println!("cargo:rerun-if-changed=tools/loopback/socket.def");
     let compiler = std::env::var("CC_x86_64_pc_windows_gnu").or_else(|_| std::env::var("CC"))
@@ -76,4 +82,26 @@ END
     let rc_path = out.join("opentalk.rc");
     std::fs::write(&rc_path, rc).expect("write opentalk.rc");
     embed_resource::compile(&rc_path, embed_resource::NONE).manifest_required().expect("embed Windows resources (windres on PATH?)");
+}
+
+/// Compile and sign the macOS loopback library. Always universal: the servers follow the Mac's own CPU,
+/// also when the Intel half of the app runs under Rosetta.
+fn macos_loopback(dylib: &Path) {
+    const SOURCE: &str = "tools/loopback/socket_macos.c";
+    println!("cargo:rerun-if-changed={SOURCE}");
+    if !cfg!(target_os = "macos") {
+        // `cargo check` on another system: nothing is linked, so an empty file will do. macOS would not
+        // start a server with it, so it can never leave one unprotected.
+        std::fs::write(dylib, []).expect("write the loopback placeholder");
+        return;
+    }
+    let run = |cmd: &mut Command| {
+        let ok = cmd.status().is_ok_and(|s| s.success());
+        assert!(ok, "could not build the local-model loopback library ({cmd:?}). Install Apple's command line tools: xcode-select --install");
+    };
+    run(Command::new("xcrun")
+        .args(["--sdk", "macosx", "clang", "-dynamiclib", "-arch", "arm64", "-arch", "x86_64", "-mmacosx-version-min=13.0"])
+        .args(["-Os", "-Wall", "-Wextra", "-Werror", "-fvisibility=hidden", "-install_name", "ot-net.dylib", SOURCE, "-o"])
+        .arg(dylib));
+    run(Command::new("codesign").args(["--force", "--sign", "-", "--timestamp=none"]).arg(dylib));
 }

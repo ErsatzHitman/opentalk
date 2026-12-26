@@ -105,7 +105,7 @@ impl Tag {
             Tag::BestOverall => "Best overall",
             Tag::MostAccurate => "Most accurate",
             Tag::MostLanguages => "Most languages",
-            Tag::LowEnd => "Low-end PCs",
+            Tag::LowEnd => if cfg!(target_os = "macos") { "Low-end Macs" } else { "Low-end PCs" },
             Tag::BestEnglishOnly => "Best English-only",
             Tag::LowEndEnglish => "Low-end · English",
             Tag::Fastest => "Fastest",
@@ -321,6 +321,20 @@ pub const TEST_MODEL: LocalModel = LocalModel {
     kind: Kind::TestCtc,
     source: release("ot-test-ctc.tar.bz2", "ot-test-ctc"),
     download_mb: 1,
+    languages: "English",
+    english_only: true,
+    tags: &[],
+};
+
+/// The smallest streaming transducer that takes the same flags as Nemotron, for the streaming
+/// end-to-end test.
+#[cfg(test)]
+pub const TEST_STREAMING_MODEL: LocalModel = LocalModel {
+    id: "ot-test-streaming",
+    name: "Test streaming",
+    kind: Kind::StreamingTransducer,
+    source: release("sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-480ms-int8.tar.bz2", "sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-480ms-int8"),
+    download_mb: 106,
     languages: "English",
     english_only: true,
     tags: &[],

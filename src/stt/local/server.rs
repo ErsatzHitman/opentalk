@@ -3,7 +3,8 @@
 //! One server process at a time, started for the selected model (and, for multilingual Whisper,
 //! the chosen language) and kept warm, so only the first dictation after a start waits for the
 //! model to load. It listens on 127.0.0.1 only, on a port picked at start. The process belongs to
-//! a kill-on-close job object: if OpenTalk exits or crashes, Windows ends the server too.
+//! a kill-on-close job object: if OpenTalk exits or crashes, Windows ends the server too. On macOS
+//! the library that confines the server to 127.0.0.1 also ends it with OpenTalk.
 //!
 //! Protocols (sherpa-onnx `offline-websocket-server-impl.cc`, `online-websocket-server-impl.cc`):
 //! - offline: binary `[i32 sample_rate][i32 byte_count][f32 samples...]`, which may span several
@@ -59,10 +60,14 @@ static SERVER: Mutex<Option<Server>> = Mutex::new(None);
 static START: Mutex<()> = Mutex::new(());
 
 /// ONNX intra-op threads for one decode: three quarters of the cores, at most four (more threads
-/// stop helping a single stream and starve the rest of the machine).
+/// stop helping a single stream and starve the rest of the machine). On a Mac only the fast cores
+/// count: every parallel step waits for its slowest thread.
 pub fn threads() -> usize {
-    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-    (cores * 3 / 4).clamp(1, 4)
+    #[cfg(windows)]
+    let n = std::thread::available_parallelism().map_or(2, |n| n.get()) * 3 / 4;
+    #[cfg(target_os = "macos")]
+    let n = install::runtime::fast_cores();
+    n.clamp(1, 4)
 }
 
 /// The language Whisper is told to expect: "" detects it; English-only models need none.
@@ -153,7 +158,11 @@ fn free_port() -> Result<u16, SttError> {
 fn spawn(m: &LocalModel, manifest: &Manifest, key: &Key) -> Result<Server, SttError> {
     install::ensure_runtime_isolation().map_err(|e| err(SttErrorCode::Unavailable, "The local engine could not be secured. Download it again.", e))?;
     if !install::runtime_ready() {
-        return Err(err(SttErrorCode::NotConfigured, "The local engine is not installed. Download a model in Settings > Speech-to-Text.", "runtime missing"));
+        #[cfg(windows)]
+        let restored: Result<(), String> = Err("runtime missing".into());
+        #[cfg(target_os = "macos")]
+        let restored = install::restore_runtime();
+        restored.map_err(|e| err(SttErrorCode::NotConfigured, "The local engine is not installed. Download a model in Settings > Speech-to-Text.", e))?;
     }
     let port = free_port()?;
     let dir = install::model_dir(m.id);
@@ -161,57 +170,93 @@ fn spawn(m: &LocalModel, manifest: &Manifest, key: &Key) -> Result<Server, SttEr
     let runtime = install::runtime_dir();
     let mut cmd = Command::new(runtime.join(exe));
     install::runtime::prepare_server(&mut cmd, &runtime);
+    cmd.args(&args).current_dir(&runtime);
+    launch(cmd, m, key, port)
+}
+
+/// How a start ended, as the server's stderr tells it.
+#[derive(Debug, PartialEq)]
+enum Start {
+    Ready,
+    /// It ended; its last lines.
+    Exited(String),
+    /// It is running without the loopback protection (see `CONFINED_MARKER`); the line that shows it.
+    Unconfined(String),
+}
+
+/// Start the server `cmd` and wait until it listens.
+fn launch(mut cmd: Command, m: &LocalModel, key: &Key, port: u16) -> Result<Server, SttError> {
+    let exe = std::path::Path::new(cmd.get_program()).file_name().unwrap_or_default().display().to_string();
     let mut child = cmd
-        .args(&args)
-        .current_dir(&runtime)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| err(SttErrorCode::Unavailable, "The local model could not start.", format!("spawn {exe}: {e}")))?;
     install::runtime::tie_to_parent(&child);
-    // Watch stderr for "Listening on:", then keep draining it so the server never blocks on a
-    // full pipe. The last lines explain a failed start.
     let stderr = child.stderr.take().expect("stderr is piped");
-    let (tx, rx) = mpsc::channel::<Result<(), String>>();
+    let (tx, rx) = mpsc::channel::<Start>();
     let name = m.id.to_string();
-    let _ = std::thread::Builder::new().name("local-stt-log".into()).spawn(move || {
-        let mut tail: Vec<String> = Vec::new();
-        let mut ready = false;
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            let line = line.trim().to_string();
-            if !ready && line.contains("Listening on:") {
-                ready = true;
-                let _ = tx.send(Ok(()));
-            }
-            if !line.is_empty() && !line.contains("winediag") {
-                crate::log_debug!("local-stt[{name}] {}", line.chars().take(300).collect::<String>());
-                tail.push(line);
-                if tail.len() > 6 {
-                    tail.remove(0);
-                }
-            }
-        }
-        if !ready {
-            let _ = tx.send(Err(tail.join(" | ")));
-        }
-    });
+    let _ = std::thread::Builder::new().name("local-stt-log".into()).spawn(move || follow(stderr, &name, install::runtime::CONFINED_MARKER, &tx));
     let started = Instant::now();
     let outcome = rx.recv_timeout(START_TIMEOUT);
     let mut server = Server { key: key.clone(), port, child };
     match outcome {
-        Ok(Ok(())) => {
+        Ok(Start::Ready) => {
             crate::log_info!("local model {} ready on port {port} in {:.1} s", m.id, started.elapsed().as_secs_f32());
             Ok(server)
         }
-        Ok(Err(tail)) => {
-            let code = server.child.wait().ok().and_then(|s| s.code());
-            Err(err(SttErrorCode::Unavailable, format!("{} could not start. Try downloading it again.", m.name), format!("exit {code:?}: {tail}")))
+        Ok(Start::Exited(tail)) => {
+            let status = server.child.wait().ok();
+            // on macOS the signal matters: the system kills an executable whose signature is broken
+            let how = match status {
+                Some(s) if cfg!(unix) => s.to_string(),
+                s => format!("exit {:?}", s.and_then(|s| s.code())),
+            };
+            Err(err(SttErrorCode::Unavailable, format!("{} could not start. Try downloading it again.", m.name), format!("{how}: {tail}")))
+        }
+        Ok(Start::Unconfined(line)) => {
+            drop(server); // still running: end it before it listens to the network
+            Err(err(SttErrorCode::Unavailable, "The local engine could not be secured. Download it again.", format!("not confined to loopback: {line}")))
         }
         Err(_) => {
             drop(server);
             Err(err(SttErrorCode::Timeout, format!("{} took too long to load.", m.name), "no 'Listening on' within the start timeout"))
         }
+    }
+}
+
+/// Watch the server's stderr for "Listening on:", then keep draining it so the server never blocks on
+/// a full pipe. The last lines explain a failed start. With a `marker`, that line must come before
+/// anything the server itself prints; it prints its settings long before it opens a socket.
+fn follow(stderr: impl std::io::Read, name: &str, marker: Option<&str>, tx: &mpsc::Sender<Start>) {
+    let mut tail: Vec<String> = Vec::new();
+    let mut ready = false;
+    let mut confined = marker.is_none();
+    for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+        let line = line.trim().to_string();
+        if !confined {
+            confined = marker == Some(line.as_str());
+            // the system's loader may speak first
+            if !confined && !line.is_empty() && !line.starts_with("dyld[") && !line.starts_with("objc[") {
+                let _ = tx.send(Start::Unconfined(line));
+                return;
+            }
+        }
+        if !ready && line.contains("Listening on:") {
+            ready = true;
+            let _ = tx.send(Start::Ready);
+        }
+        if !line.is_empty() && !line.contains("winediag") {
+            crate::log_debug!("local-stt[{name}] {}", line.chars().take(300).collect::<String>());
+            tail.push(line);
+            if tail.len() > 6 {
+                tail.remove(0);
+            }
+        }
+    }
+    if !ready {
+        let _ = tx.send(Start::Exited(tail.join(" | ")));
     }
 }
 
@@ -250,6 +295,12 @@ pub fn stop() {
 /// The model the running server holds, if any.
 pub fn running() -> Option<Key> {
     SERVER.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|s| s.key.clone())
+}
+
+/// The process id and port of the running server.
+#[cfg(all(test, target_os = "macos"))]
+pub fn running_process() -> Option<(u32, u16)> {
+    SERVER.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|s| (s.child.id(), s.port))
 }
 
 // --- client -------------------------------------------------------------------------------------
@@ -453,11 +504,12 @@ mod tests {
 
     #[test]
     fn command_lines_per_kind() {
-        let dir = std::path::Path::new("C:\\m");
+        let dir = std::path::Path::new(if cfg!(windows) { "C:\\m" } else { "/m" });
         let turbo = catalog::get("whisper-large-v3-turbo").unwrap();
         let (exe, args) = command(turbo, &manifest(&["encoder", "decoder", "tokens"]), dir, "de-DE", 7001).unwrap();
         assert_eq!(exe, install::OFFLINE_SERVER);
-        assert!(args.contains(&"--whisper-encoder=C:\\m\\encoder.bin".to_string()), "{args:?}");
+        let encoder = if cfg!(windows) { "--whisper-encoder=C:\\m\\encoder.bin" } else { "--whisper-encoder=/m/encoder.bin" };
+        assert!(args.contains(&encoder.to_string()), "{args:?}");
         assert!(args.contains(&"--whisper-language=de".to_string()));
         assert!(args.contains(&"--port=7001".to_string()));
         assert!(args.contains(&"--max-utterance-length=900".to_string()));
@@ -578,6 +630,52 @@ mod tests {
         let t = s.finish().unwrap();
         assert_eq!(t.text, "hello world");
         assert_eq!(h.join().unwrap().len(), 30 * 320, "staged audio is flushed before Done");
+    }
+
+    /// Everything `follow` reports for a server that printed `stderr` and ended.
+    fn followed(stderr: &str, marker: Option<&str>) -> Vec<Start> {
+        let (tx, rx) = mpsc::channel();
+        follow(stderr.as_bytes(), "test", marker, &tx);
+        drop(tx);
+        rx.iter().collect()
+    }
+
+    #[test]
+    fn a_start_is_ready_once_the_server_listens() {
+        assert_eq!(followed("config\n\nListening on: 7001\nmore\n", None), [Start::Ready]);
+        assert_eq!(followed("config\n\nno such file\n", None), [Start::Exited("config | no such file".into())]);
+        assert_eq!(followed("", None), [Start::Exited(String::new())]);
+        let seven = (1..=7).map(|i| format!("{i}\n")).collect::<String>();
+        assert_eq!(followed(&seven, None), [Start::Exited("2 | 3 | 4 | 5 | 6 | 7".into())], "the last six lines");
+    }
+
+    #[test]
+    fn a_server_that_does_not_first_say_it_is_confined_is_refused() {
+        let marker = Some("ot-net: loopback only");
+        assert_eq!(followed("ot-net: loopback only\nconfig\nListening on: 7001\n", marker), [Start::Ready]);
+        assert_eq!(followed("objc[7]: duplicate class\ndyld[7]: note\n\not-net: loopback only\nListening on: 1\n", marker), [Start::Ready]);
+        assert_eq!(followed("config\not-net: loopback only\nListening on: 7001\n", marker), [Start::Unconfined("config".into())]);
+        assert_eq!(followed("Listening on: 7001\n", marker), [Start::Unconfined("Listening on: 7001".into())]);
+        assert_eq!(followed("dyld[7]: terminating\n", marker), [Start::Exited("dyld[7]: terminating".into())]);
+    }
+
+    /// A server that starts without the loopback library is ended at once, not waited for.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_unconfined_server_is_ended() {
+        let pid_file = std::env::temp_dir().join(format!("ot-unconfined-{}", std::process::id()));
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "echo $$ > \"$1\"; echo 'Listening on: 1' >&2; exec sleep 300", "sh"]).arg(&pid_file);
+        let key = Key { model: "m".into(), language: String::new() };
+        let started = Instant::now();
+        let e = launch(cmd, catalog::get("moonshine-tiny").unwrap(), &key, 1).err().expect("refused");
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(e.message, "The local engine could not be secured. Download it again.");
+        assert!(e.detail.contains("Listening on: 1"), "{}", e.detail);
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        // SAFETY: signal 0 only checks that the process exists.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "it was killed and reaped");
+        let _ = std::fs::remove_file(pid_file);
     }
 
     #[test]

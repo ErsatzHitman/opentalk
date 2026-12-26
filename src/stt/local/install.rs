@@ -1,4 +1,5 @@
-//! Install the sherpa-onnx runtime and the local models under `%APPDATA%\OpenTalk\local`.
+//! Install the sherpa-onnx runtime and the local models under `%APPDATA%\OpenTalk\local`
+//! (`~/Library/Application Support/OpenTalk/local` on macOS).
 //!
 //! Layout:
 //! ```text
@@ -11,6 +12,9 @@
 //! package `sherpa-onnx-win-x64` (its `onnxruntime.dll`). Model archives are unpacked with the
 //! `tar.exe` that Windows 10 1803+ ships (libarchive: zip, gzip and bzip2). A model folder only
 //! appears once it is complete, so a cancelled or failed install leaves nothing half-done behind.
+//!
+//! On macOS the folder is `runtime-1.13.8-arm64` or `-x86_64`, both packages are PyPI wheels, nothing
+//! is patched, and `/usr/bin/tar` unpacks (see `install/runtime_mac.rs`).
 use super::catalog::{Kind, LocalModel, Source};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -38,7 +42,7 @@ pub struct Artifact {
     pub members: &'static [(&'static str, &'static str)],
 }
 
-/// `OPENTALK_LOCAL_DIR` (tests), else `%APPDATA%\OpenTalk\local`.
+/// `OPENTALK_LOCAL_DIR` (tests), else `local` in the app's data folder.
 pub fn root() -> PathBuf {
     match std::env::var_os("OPENTALK_LOCAL_DIR").filter(|v| !v.is_empty()) {
         Some(p) => PathBuf::from(p),
@@ -47,7 +51,7 @@ pub fn root() -> PathBuf {
 }
 
 pub fn runtime_dir() -> PathBuf {
-    root().join(format!("runtime-{RUNTIME_VERSION}"))
+    root().join(runtime::dir_name())
 }
 
 pub fn models_dir() -> PathBuf {
@@ -215,7 +219,7 @@ fn extract(archive: &Path, into: &Path, members: &[&str]) -> Result<(), String> 
     let log = archive.with_extension("tar-log");
     let err_file = std::fs::File::create(&log).map_err(|e| format!("cannot write {}: {e}", log.display()))?;
     let mut cmd = std::process::Command::new(&tar);
-    runtime::quiet(&mut cmd);
+    runtime::prepare_tar(&mut cmd);
     let status = cmd
         .arg("-xf")
         .arg(archive)
@@ -244,6 +248,15 @@ fn fresh_dir(p: &Path) -> Result<(), String> {
 
 /// Download, verify, unpack and patch the runtime (no-op when already there).
 pub fn install_runtime(p: &Progress) -> Result<(), String> {
+    // `restore_runtime` and a download in Settings may both get here
+    #[cfg(target_os = "macos")]
+    static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    #[cfg(target_os = "macos")]
+    let _one = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(target_os = "macos")]
+    if let Err(e) = std::fs::create_dir_all(root()).map_err(|e| e.to_string()).and_then(|()| runtime::exclude_from_backup(&root())) {
+        crate::log_warn!("cannot keep the local models out of backups: {e}");
+    }
     ensure_runtime_isolation()?;
     if runtime_ready() {
         return Ok(());
@@ -270,15 +283,26 @@ pub fn install_runtime(p: &Progress) -> Result<(), String> {
     }
     std::fs::rename(&staged, &dest).map_err(|e| format!("cannot finish the runtime install: {e}"))?;
     let _ = std::fs::remove_dir_all(&work);
+    #[cfg(target_os = "macos")]
+    runtime::remove_others(&dest);
     Ok(())
 }
 
-/// Upgrade an already-installed runtime before it can be started. The completion marker is
-/// written last, and each executable is replaced atomically; interrupted upgrades are retried.
+/// Install the runtime for models that are here without one: Migration Assistant brings an Intel Mac's
+/// models and engine to an Apple silicon Mac, which needs its own engine.
+#[cfg(target_os = "macos")]
+pub fn restore_runtime() -> Result<(), String> {
+    crate::log_info!("the local engine for this Mac is missing; downloading it");
+    install_runtime(&Progress { on: &|_, _, _| {}, cancel: &AtomicBool::new(false) })
+}
+
+/// Upgrade an already-installed runtime before it can be started. On Windows the completion marker
+/// is written last, and each executable is replaced atomically; interrupted upgrades are retried.
 pub fn ensure_runtime_isolation() -> Result<(), String> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = runtime_dir();
+    #[cfg(windows)]
     if runtime_ready() { return Ok(()); }
     runtime::ensure_isolation_in(&dir)
 }
@@ -353,7 +377,7 @@ fn download_repo(repo: &str, revision: &str, into: &Path, p: &Progress) -> Resul
     let total: u64 = files.iter().map(|f| f.1).sum();
     let mut before = 0u64;
     for (path, size) in &files {
-        let dest = into.join(path.replace('/', "\\"));
+        let dest = into.join(path.split('/').collect::<PathBuf>());
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -377,7 +401,7 @@ fn list_files(dir: &Path) -> Vec<String> {
                     walk(base, &path, out, depth + 1);
                 }
             } else if let Ok(rel) = path.strip_prefix(base) {
-                out.push(rel.to_string_lossy().replace('\\', "/"));
+                out.push(rel.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"));
             }
         }
     }
