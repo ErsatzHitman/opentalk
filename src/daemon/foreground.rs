@@ -12,13 +12,14 @@
 //!   is turned off. Keeping it for the daemon's lifetime is what makes the very first press instant;
 //!   the cost is one `PostMessage`-sized callback per focus change (a human-paced event).
 //!
+//! On macOS the event is NSWorkspace's "application activated" notification and a target is an app, not
+//! a window (`foreground/tracker_mac.rs`); everything else is the same.
+//!
 //! The paste-target rule lives here too, as pure functions: [`resolve`] and [`Follow`].
 use std::cell::RefCell;
 use std::sync::{Mutex, MutexGuard};
 
-
-use super::appicon;
-use super::paste::{self, Target};
+use super::paste::Target;
 
 // ---------------------------------------------------------------------------------------------
 // The rule: which windows can be a paste target
@@ -28,6 +29,7 @@ use super::paste::{self, Target};
 /// their way to an app: the taskbar and its tray overflow flyouts, the Alt-Tab / Task View
 /// switchers, the input-method switcher. (`explorer.exe`'s real windows, class `CabinetWClass`,
 /// are ordinary targets, so this is by class and not by process.)
+#[cfg(windows)]
 const TRANSIENT_CLASSES: &[&str] = &[
     "Shell_TrayWnd",
     "Shell_SecondaryTrayWnd",
@@ -45,7 +47,31 @@ const TRANSIENT_CLASSES: &[&str] = &[
 
 /// Processes that only host shell flyouts (Start, Search, the Calendar / Quick Settings / Action
 /// Center panes, the emoji panel). Lower-case file names.
+#[cfg(windows)]
 const TRANSIENT_EXES: &[&str] = &["startmenuexperiencehost.exe", "searchhost.exe", "searchapp.exe", "shellexperiencehost.exe", "textinputhost.exe"];
+
+/// The same surfaces on macOS, by bundle id: the Dock (with Mission Control), the menu bar's extras,
+/// Control Center and notifications, Spotlight and Launchpad / Apps, the window tiler, the input menu
+/// and the emoji panel, the lock screen and the screen saver.
+#[cfg(target_os = "macos")]
+const TRANSIENT_CLASSES: &[&str] = &[
+    "com.apple.dock",
+    "com.apple.systemuiserver",
+    "com.apple.controlcenter",
+    "com.apple.notificationcenterui",
+    "com.apple.UserNotificationCenter",
+    "com.apple.Spotlight",
+    "com.apple.launchpad.launcher",
+    "com.apple.apps.launcher",
+    "com.apple.WindowManager",
+    "com.apple.TextInputMenuAgent",
+    "com.apple.TextInputSwitcher",
+    "com.apple.CharacterPaletteIM",
+    "com.apple.loginwindow",
+    "com.apple.ScreenSaver.Engine",
+];
+#[cfg(target_os = "macos")]
+const TRANSIENT_EXES: &[&str] = &[];
 
 /// A transient shell surface (never a paste target; the previous target stays).
 pub fn is_transient(class_name: &str, exe_name: &str) -> bool {
@@ -208,7 +234,27 @@ mod tests {
 
     const OWN: u32 = 4242;
 
+    /// Class and program of a shell surface that takes the foreground for a moment.
+    #[cfg(windows)]
+    const SHELL: (&str, &str) = ("Shell_TrayWnd", "explorer.exe");
+    #[cfg(target_os = "macos")]
+    const SHELL: (&str, &str) = ("com.apple.dock", "Dock.app");
+
     #[test]
+    #[cfg(target_os = "macos")]
+    fn system_surfaces_and_own_windows_are_ignored() {
+        for id in TRANSIENT_CLASSES {
+            assert!(is_ignored(&win(7, 7, "Some.app", id), OWN), "{id}");
+        }
+        assert!(is_ignored(&win(7, 7, "Dock.app", "com.apple.Dock"), OWN), "ids ignore case");
+        assert!(is_ignored(&win(OWN as isize, OWN, "OpenTalk.app", crate::core::mac::BUNDLE_ID), OWN));
+        for (id, app) in [("com.apple.finder", "Finder.app"), ("com.apple.TextEdit", "TextEdit.app"), ("", "tool")] {
+            assert!(!is_ignored(&win(7, 7, app, id), OWN), "{id} / {app}");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn shell_surfaces_and_own_windows_are_ignored() {
         for (class, exe) in [
             ("Shell_TrayWnd", "explorer.exe"),
@@ -251,7 +297,7 @@ mod tests {
     fn the_front_window_wins_unless_it_is_ignorable() {
         let notepad = win(10, 7, "notepad.exe", "Notepad");
         let chrome = win(20, 8, "chrome.exe", "Chrome_WidgetWin_1");
-        let taskbar = win(30, 9, "explorer.exe", "Shell_TrayWnd");
+        let taskbar = win(30, 9, SHELL.1, SHELL.0);
         // a real app in front replaces the previous one
         assert_eq!(resolve(Some(chrome.clone()), Some(&notepad), OWN), Some(chrome.clone()));
         // a shell surface in front keeps the previous target
@@ -314,6 +360,7 @@ mod tests {
     #[cfg(windows)]
     #[ignore]
     fn desktop_tracker_prefetches_publishes_and_ignores_the_taskbar() {
+        use crate::daemon::{appicon, paste};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::{Duration, Instant};

@@ -1,5 +1,7 @@
 //! What the paste modules of every platform share: the target, the outcome and smart spacing.
 
+/// Where a paste goes. On macOS that is an app rather than a window: `hwnd` is its process id,
+/// `class_name` its bundle id, `exe_path` its `.app` folder and `exe_name` that folder's name.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Target {
     pub hwnd: isize,
@@ -65,5 +67,46 @@ pub fn apply_smart_spacing(text: &str) -> String {
             s.push(' ');
             s
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spacing_appends_space() {
+        assert_eq!(apply_smart_spacing("hello"), "hello ");
+        assert_eq!(apply_smart_spacing("Hello, world."), "Hello, world. ");
+        assert_eq!(apply_smart_spacing("caf\u{e9}"), "caf\u{e9} ");
+        assert_eq!(apply_smart_spacing("\u{d55c}\u{ad6d}\u{c5b4}"), "\u{d55c}\u{ad6d}\u{c5b4} "); // Hangul keeps spacing
+    }
+
+    #[test]
+    fn spacing_keeps_whitespace_and_empty() {
+        assert_eq!(apply_smart_spacing(""), "");
+        assert_eq!(apply_smart_spacing("hi "), "hi ");
+        assert_eq!(apply_smart_spacing("hi\n"), "hi\n");
+        assert_eq!(apply_smart_spacing("hi\t"), "hi\t");
+        assert_eq!(apply_smart_spacing(" "), " ");
+        assert_eq!(apply_smart_spacing("hi\u{a0}"), "hi\u{a0}");
+    }
+
+    #[test]
+    fn spacing_skips_cjk() {
+        for s in [
+            "\u{4f60}\u{597d}",             // Han
+            "\u{3067}\u{3059}\u{3002}",     // hiragana + ideographic full stop
+            "\u{30b3}\u{30f3}\u{30d4}\u{30e5}\u{30fc}\u{30bf}\u{30fc}", // katakana ending in the long-vowel mark
+            "\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}",
+            "\u{ff01}",                     // fullwidth !
+            "\u{ff76}",                     // halfwidth katakana
+            "\u{20000}",                    // Han extension B
+            "\u{fe30}",                     // compatibility form
+        ] {
+            assert_eq!(apply_smart_spacing(s), s, "{s:?}");
+        }
+        // A latin tail after CJK still gets a space.
+        assert_eq!(apply_smart_spacing("\u{4f60}\u{597d} ok"), "\u{4f60}\u{597d} ok ");
     }
 }
