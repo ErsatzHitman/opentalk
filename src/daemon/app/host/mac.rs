@@ -16,7 +16,7 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationDidChangeScreenParametersNotification,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
     NSApplicationTerminateReply, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuDidBeginTrackingNotification,
     NSMenuDidEndTrackingNotification, NSMenuItem, NSWorkspace,
     NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification,
@@ -47,7 +47,6 @@ const WM_LOCK: u32 = WM_TIMER + 2;
 const WM_UNLOCK: u32 = WM_TIMER + 3;
 /// Light / dark, or Reduce Transparency / Reduce Motion / Increase Contrast.
 const WM_APPEARANCE: u32 = WM_TIMER + 4;
-const WM_SCREENS: u32 = WM_TIMER + 5;
 const WM_KEYBOARD_LAYOUT: u32 = WM_TIMER + 6;
 /// The microphone or control permission may have changed.
 const WM_PERMISSIONS: u32 = WM_TIMER + 7;
@@ -267,7 +266,6 @@ fn system_message(name: &str) -> Option<u32> {
         "com.apple.screenIsLocked" | "NSWorkspaceSessionDidResignActiveNotification" => WM_LOCK,
         "com.apple.screenIsUnlocked" | "NSWorkspaceSessionDidBecomeActiveNotification" => WM_UNLOCK,
         "AppleInterfaceThemeChangedNotification" | "NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification" => WM_APPEARANCE,
-        "NSApplicationDidChangeScreenParametersNotification" => WM_SCREENS,
         "com.apple.Carbon.TISNotifySelectedKeyboardInputSourceChanged" => WM_KEYBOARD_LAYOUT,
         _ => return None,
     })
@@ -295,12 +293,6 @@ fn observe(delegate: &Delegate) {
         ] {
             workspace.addObserver_selector_name_object(observer, sel!(onSystem:), Some(name), None);
         }
-        NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
-            observer,
-            sel!(onSystem:),
-            Some(NSApplicationDidChangeScreenParametersNotification),
-            None,
-        );
         for name in [NSMenuDidBeginTrackingNotification, NSMenuDidEndTrackingNotification] {
             NSNotificationCenter::defaultCenter().addObserver_selector_name_object(observer, sel!(onMenu:), Some(name), None);
         }
@@ -517,7 +509,6 @@ pub fn dispatch_system(msg: u32, wparam: usize, _lparam: isize) -> Option<bool> 
             Some(true)
         }
         WM_APPEARANCE => Some(with_app(|a| a.refresh_appearance())),
-        WM_SCREENS => Some(with_app(|a| a.pill.follow_cursor_display())),
         WM_PERMISSIONS => Some(with_app(|a| a.on_permissions())),
         // Pages that showed a saved key as missing read it again.
         WM_KEYCHAIN => Some(with_app(|a| tray::sync_config(&a.cfg))),
@@ -629,16 +620,15 @@ mod tests {
     #[test]
     fn every_observed_notification_has_its_message() {
         // SAFETY: immutable constants of AppKit.
-        let (wake, away, back, access, screens) = unsafe {
+        let (wake, away, back, access) = unsafe {
             (
                 NSWorkspaceDidWakeNotification,
                 NSWorkspaceSessionDidResignActiveNotification,
                 NSWorkspaceSessionDidBecomeActiveNotification,
                 NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
-                NSApplicationDidChangeScreenParametersNotification,
             )
         };
-        for (name, msg) in [(wake, WM_WAKE), (away, WM_LOCK), (back, WM_UNLOCK), (access, WM_APPEARANCE), (screens, WM_SCREENS)] {
+        for (name, msg) in [(wake, WM_WAKE), (away, WM_LOCK), (back, WM_UNLOCK), (access, WM_APPEARANCE)] {
             assert_eq!(system_message(&name.to_string()), Some(msg), "{name}");
         }
         for name in DISTRIBUTED {

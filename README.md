@@ -35,14 +35,15 @@ That's it: there is no installer, and nothing else is needed.
 1. Download `OpenTalk.dmg` from the [latest release](https://github.com/ErsatzHitman/opentalk/releases/latest) (1.0.0 has
    none: take the [latest build](https://github.com/ErsatzHitman/opentalk/releases/tag/latest) until the next version is
    out). Open it and drag OpenTalk to **Applications**. Start it from there, not from the disk image or Downloads.
-2. **Get past Gatekeeper.** The app is not notarized by Apple, so on macOS 15, 26 and 27 the first start is blocked:
-   *"OpenTalk" Not Opened*.
+2. **Get past Gatekeeper.** The app is not notarized by Apple, so macOS blocks the first start. On macOS 15 and later it
+   says *"OpenTalk" Not Opened*:
    1. Click **Done** (not *Move to Trash*).
    2. Open **System Settings → Privacy & Security** and scroll down to *Security*. Next to *"OpenTalk" was blocked…*
       click **Open Anyway**. The button stays for about an hour after the attempt.
    3. Click **Open Anyway** again and confirm with your password or Touch ID.
 
-   Control-click → *Open* has not worked for this since macOS 15. If you prefer the terminal:
+   On macOS 13 and 14 it is shorter: Control-click OpenTalk in Applications, choose *Open*, then *Open* again (this no
+   longer works since macOS 15). If you prefer the terminal:
    `xattr -dr com.apple.quarantine /Applications/OpenTalk.app`.
 3. **Allow two things** when OpenTalk asks:
    - **Microphone:** click *Allow*.
@@ -67,7 +68,8 @@ OpenTalk has no Dock icon: it lives in the menu bar.
 
 ## Set up (one minute)
 
-On first launch OpenTalk opens **Settings → Speech-to-Text** in the popup. Choose one option:
+On first launch OpenTalk opens **Settings → Speech-to-Text** in the popup (on a Mac, first the Permissions page, which
+leads there). Choose one option:
 
 - **Bring your own key** (cloud):
   1. **Pick a provider:** Groq, OpenAI, Deepgram, Gemini, Mistral, xAI, AssemblyAI, Corti, Tinfoil, OpenRouter, or a

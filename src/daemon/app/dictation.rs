@@ -134,6 +134,10 @@ struct Job {
 
 /// Why dictation cannot start at all (nothing to record for).
 fn preflight(cfg: &Config) -> Option<(String, String)> {
+    if stt::local::is_local(cfg) {
+        // no key needed, only a downloaded model
+        return stt::local::selected(cfg).err().map(|e| ("Set up speech-to-text".to_string(), e.message));
+    }
     let id = cfg.stt.provider;
     let info = stt::registry::provider(id);
     let creds = stt::credentials(cfg);
@@ -806,9 +810,9 @@ impl App {
         self.release_mute_blocking(muteaudio::QUIT_WAIT);
         self.cancel_recording();
         self.cancel_job();
-        // A resume that is still queued would die with the process and leave the music paused.
+        // A pause or resume still under way would die with the process and leave the music paused.
         #[cfg(target_os = "macos")]
-        media::settle(Duration::from_millis(800));
+        media::settle(Duration::from_secs(2));
     }
 }
 
@@ -1153,6 +1157,15 @@ mod tests {
         if std::env::var_os(crate::stt::ENV_BASE_URL).is_none() {
             assert!(preflight(&cfg).is_some());
         }
+    }
+
+    #[test]
+    fn preflight_wants_a_model_not_a_key_from_the_local_engine() {
+        let mut cfg = Config::default();
+        cfg.stt.engine = crate::core::config::SttEngine::Local;
+        cfg.stt.local_model = "no-such-model".into();
+        let (title, message) = preflight(&cfg).expect("no such model");
+        assert!(!title.contains("key") && message.contains("model"), "{title}: {message}");
     }
 
     #[test]

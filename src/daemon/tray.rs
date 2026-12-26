@@ -137,6 +137,14 @@ pub fn popup_is_open() -> bool {
     popup_win::is_open()
 }
 
+/// Close the popup if it is open; returns whether it was. Main thread.
+#[cfg(target_os = "macos")]
+pub fn close_popup() -> bool {
+    let open = popup_win::is_open();
+    popup_win::close();
+    open
+}
+
 /// Show `state` in the open popup (no-op when it is closed).
 pub fn refresh_popup(state: &TrayState) {
     popup_win::refresh(state.content(), state.recent.clone());

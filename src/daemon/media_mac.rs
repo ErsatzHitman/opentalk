@@ -99,12 +99,13 @@ pub fn resume() {
     send(Cmd::Resume);
 }
 
-/// Wait (at most `wait`) until everything asked for so far is done. For quitting: a resume that is
-/// still only queued would be lost with the process.
+/// For quitting: resume what is still paused by us and wait (at most `wait`) until that is done. A
+/// resume only queued, or a pause just landing that nobody hears of any more, would leave the player
+/// paused for good.
 pub fn settle(wait: Duration) {
     let (tx, rx) = mpsc::channel();
     // Never used: nothing to wait for, and no reason to start the worker.
-    if WORKER.get().is_some() && send(Cmd::Settle(tx)) {
+    if WORKER.get().is_some() && send(Cmd::Resume) && send(Cmd::Settle(tx)) {
         let _ = rx.recv_timeout(wait);
     }
 }

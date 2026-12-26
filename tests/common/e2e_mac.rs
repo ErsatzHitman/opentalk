@@ -340,6 +340,13 @@ fn dictate_into_textedit(tag: &str, streaming: bool) {
     let daemon = Daemon::start(&home, &mock, streaming);
     let app = TextEdit::open(&home);
     for round in 1..=2 {
+        if round == 2 {
+            // Our own popup has the keyboard now; the text must still go to TextEdit.
+            let asked = Command::new(exe()).args(["--settings", "dictionary"]).env("OPENTALK_HOME", &home.0).status().expect("run opentalk --settings");
+            assert!(asked.success(), "--settings failed");
+            std::thread::sleep(secs(1));
+            screenshot(&format!("{tag}-popup"));
+        }
         let entry = dictate(&home, "textedit", &format!("{tag}-{round}"), streaming);
         assert_eq!(entry["app_name"], "TextEdit", "{entry}");
         // The second dictation follows the first, separated by a space.

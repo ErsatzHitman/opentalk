@@ -138,6 +138,10 @@ fn wait_front(pid: libc::pid_t, limit: Duration) -> bool {
 /// Bring the target's app back to the front if another one is there. Returns whether it is. Worker
 /// threads only: macOS updates "the app in front" from the main loop.
 fn ensure_foreground(target: &Target) -> bool {
+    // Our popup has the keyboard without being the app in front: hand it back first.
+    if on_main(crate::daemon::tray::close_popup) {
+        thread::sleep(Duration::from_millis(50));
+    }
     let pid = target.pid as libc::pid_t;
     if pid == 0 || front_pid() == Some(pid) {
         return true;
@@ -149,7 +153,7 @@ fn ensure_foreground(target: &Target) -> bool {
         if app.isHidden() {
             app.unhide();
         }
-        // macOS 14+: only the active app can give the front away, which we are while our popup is open.
+        // macOS 14+: only the active app can give the front away, should that be us.
         if os_at_least(14, 0) {
             on_main(|| {
                 if let Some(mtm) = MainThreadMarker::new() {
@@ -262,6 +266,9 @@ impl PasteEnv for SystemPaste {
         }
         on_main(refresh_v_key);
         !keys::input_method_active()
+    }
+    fn backup_denied(&self) -> bool {
+        !board::can_back_up()
     }
     fn type_text(&self, target: Option<&Target>, text: &str) -> Result<(), SendError> {
         let pid = target.map(|t| t.pid as libc::pid_t).or_else(front_pid);

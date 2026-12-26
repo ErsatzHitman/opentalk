@@ -696,6 +696,14 @@ impl App {
     fn quit(&mut self) {
         log_info!("quit requested");
         self.cancel_everything();
+        // Closing the popup commits the field being edited, and no message is served after this.
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(tray) = self.tray.as_mut() {
+                tray.remove();
+            }
+            self.on_popup_actions();
+        }
         // Text we put on the clipboard is a promise there; it must outlive the process.
         #[cfg(target_os = "macos")]
         crate::daemon::paste::flush_promise();

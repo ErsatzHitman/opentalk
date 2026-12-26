@@ -63,6 +63,8 @@ fn wait_modifiers(held: &dyn Fn() -> bool, cancelled: &dyn Fn() -> bool, wait: D
     ModifierWait::TimedOut
 }
 
+const BACKUP_DENIED_REASON: &str = "Text copied. To have it pasted, allow OpenTalk under Privacy & Security > Paste from Other Apps.";
+
 /// Why the text could not be handed to the app (user-facing).
 pub(super) struct SendError(pub(super) &'static str);
 
@@ -106,6 +108,10 @@ pub(super) trait PasteEnv: Send + Sync {
     /// The text has to be typed into `target` instead of pasted (macOS only: a browser that loses
     /// the chord, or a clipboard we may not read and so could not put back).
     fn types_instead(&self, _target: Option<&Target>, _text: &str, _restore_clipboard: bool) -> bool {
+        false
+    }
+    /// The system does not let us read the clipboard, so it can never be backed up (macOS only).
+    fn backup_denied(&self) -> bool {
         false
     }
     /// Insert the text as keyboard input.
@@ -205,6 +211,9 @@ fn paste_with(
         None
     };
     if opts.restore_clipboard && pending.is_none() {
+        if env.backup_denied() {
+            return (leave_on_clipboard(&*env, &text, copied_only(BACKUP_DENIED_REASON)), None);
+        }
         return (PasteOutcome::ClipboardPreserved, None);
     }
     // Any outcome other than a completed paste or a cancel leaves our text on the clipboard on
@@ -795,6 +804,8 @@ mod tests {
         blocked: Option<String>,
         /// The clipboard can tell that no app read the text.
         unread: bool,
+        /// The system does not let us read the clipboard.
+        denied: bool,
         /// The text has to be typed; whether that works.
         typed: Option<bool>,
         cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -861,6 +872,9 @@ mod tests {
         }
         fn types_instead(&self, _target: Option<&Target>, _text: &str, _restore_clipboard: bool) -> bool {
             self.typed.is_some()
+        }
+        fn backup_denied(&self) -> bool {
+            self.denied
         }
         fn type_text(&self, _target: Option<&Target>, _text: &str) -> Result<(), SendError> {
             self.types.fetch_add(1, Ordering::SeqCst);
@@ -968,6 +982,16 @@ mod tests {
         let env = Arc::new(FakeEnv { pending: false, ..Default::default() });
         assert_eq!(run_paste(&env, true).0, PasteOutcome::ClipboardPreserved);
         assert_eq!(FakeEnv::count(&env.writes), 0);
+        assert_eq!(FakeEnv::count(&env.sends), 0);
+    }
+
+    /// Saving the clipboard elsewhere would not help here, so the text must not be lost.
+    #[test]
+    fn a_clipboard_we_may_not_read_gets_the_text() {
+        let env = Arc::new(FakeEnv { pending: false, denied: true, ..Default::default() });
+        assert!(matches!(run_paste(&env, true).0, PasteOutcome::CopiedOnly { .. }));
+        assert_eq!(FakeEnv::count(&env.writes), 1);
+        assert_eq!(FakeEnv::count(&env.keeps), 1);
         assert_eq!(FakeEnv::count(&env.sends), 0);
     }
 
