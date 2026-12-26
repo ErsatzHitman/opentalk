@@ -107,6 +107,13 @@ fn post(c: Cue) {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[path = "sound/mac.rs"]
+mod sys;
+#[cfg(target_os = "macos")]
+use sys::play;
+
+#[cfg(windows)]
 fn play(wav: &'static [u8]) {
     use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
     // SAFETY: with SND_MEMORY the "name" is a pointer to an in-memory WAV image. It must stay

@@ -690,6 +690,7 @@ dependencies = [
  "base64 0.23.1",
  "embed-resource",
  "hmac",
+ "libc",
  "native-tls",
  "png",
  "rsa",

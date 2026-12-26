@@ -10,13 +10,17 @@ use std::sync::Mutex;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use windows::Win32::Foundation::{HLOCAL, LocalFree};
-use windows::Win32::Security::Cryptography::{
-    CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
-};
-use windows::core::w;
 
 use super::paths;
+
+#[cfg(windows)]
+#[path = "secrets/win.rs"]
+mod sys;
+#[cfg(target_os = "macos")]
+#[path = "secrets/mac.rs"]
+mod sys;
+
+pub use sys::{protect, unprotect};
 
 pub struct SecretName;
 #[allow(dead_code)] // full secret-name catalog / listing API; not every name has a caller yet
@@ -40,10 +44,6 @@ impl SecretName {
     pub const AWS_SECRET_ACCESS_KEY: &'static str = "aws_secret_access_key";
     pub const VERTEX_SERVICE_ACCOUNT_JSON: &'static str = "vertex_service_account_json";
 }
-
-/// Extra DPAPI entropy: a blob copied from another app's file can't be opened by a plain
-/// `CryptUnprotectData` call without it.
-const ENTROPY: &[u8] = b"OpenTalk";
 
 /// Serializes read-modify-write cycles on `secrets.json` within this process.
 static FILE_LOCK: Mutex<()> = Mutex::new(());
@@ -146,53 +146,6 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
-}
-
-fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
-    CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 }
-}
-
-/// Copy a DPAPI-allocated output blob into a `Vec`, zeroing and freeing the original.
-///
-/// SAFETY: `out` must have been filled in by a successful `CryptProtectData` /
-/// `CryptUnprotectData` call, so `pbData` is a `LocalAlloc` block of `cbData` bytes.
-unsafe fn take_blob(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
-    if out.pbData.is_null() {
-        return Vec::new();
-    }
-    unsafe {
-        let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
-        std::ptr::write_bytes(out.pbData, 0, out.cbData as usize);
-        let _ = LocalFree(Some(HLOCAL(out.pbData as *mut _)));
-        v
-    }
-}
-
-/// Encrypt for the current Windows user.
-pub fn protect(data: &[u8]) -> io::Result<Vec<u8>> {
-    let input = blob(data);
-    let entropy = blob(ENTROPY);
-    let mut out = CRYPT_INTEGER_BLOB::default();
-    // SAFETY: `input`/`entropy` point at live slices for the call; `out` receives a
-    // LocalAlloc'd buffer that `take_blob` frees.
-    unsafe {
-        CryptProtectData(&input, w!("OpenTalk"), Some(&entropy), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
-            .map_err(|e| io::Error::other(format!("CryptProtectData: {e}")))?;
-        Ok(take_blob(out))
-    }
-}
-
-/// Decrypt a blob produced by [`protect`] under the same Windows user.
-pub fn unprotect(data: &[u8]) -> io::Result<Vec<u8>> {
-    let input = blob(data);
-    let entropy = blob(ENTROPY);
-    let mut out = CRYPT_INTEGER_BLOB::default();
-    // SAFETY: as in `protect`.
-    unsafe {
-        CryptUnprotectData(&input, None, Some(&entropy), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
-            .map_err(|e| io::Error::other(format!("CryptUnprotectData: {e}")))?;
-        Ok(take_blob(out))
-    }
 }
 
 #[cfg(test)]

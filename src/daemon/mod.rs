@@ -1,15 +1,22 @@
 //! Background daemon: tray, floating pill, global hotkey, capture, transcription, paste.
 //! Threads: main (message loop + pill + tray + state machine), hook, capture, anim, workers.
 pub mod app;
+#[cfg_attr(target_os = "macos", path = "appicon_mac.rs")]
 pub mod appicon;
 pub mod audio;
 pub mod cli;
+#[cfg_attr(target_os = "macos", path = "focus_mac.rs")]
 pub mod focus;
 pub mod foreground;
 pub mod hotkey;
+#[cfg(target_os = "macos")]
+pub mod mac;
+#[cfg_attr(target_os = "macos", path = "media_mac.rs")]
 pub mod media;
 pub mod muteaudio;
+#[cfg_attr(target_os = "macos", path = "paste_mac.rs")]
 pub mod paste;
+mod paste_types;
 pub mod pill;
 pub mod sound;
 pub mod tray;

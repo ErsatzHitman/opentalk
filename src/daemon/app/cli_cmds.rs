@@ -506,6 +506,7 @@ pub fn summarize(samples: &[Sample]) -> Value {
 }
 
 /// `--bench info`: what the embedded manifest actually did to this process.
+#[cfg(windows)]
 fn bench_info() -> i32 {
     use windows::Win32::Globalization::GetACP;
     use windows::Win32::UI::HiDpi::{AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetThreadDpiAwarenessContext};
@@ -514,6 +515,13 @@ fn bench_info() -> i32 {
         (GetACP(), AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).as_bool())
     };
     print_json(&json!({ "version": env!("CARGO_PKG_VERSION"), "acp": acp, "per_monitor_v2": per_monitor_v2 }));
+    0
+}
+
+/// `--bench info`: the version and the OS this process sees.
+#[cfg(target_os = "macos")]
+fn bench_info() -> i32 {
+    print_json(&json!({ "version": env!("CARGO_PKG_VERSION"), "os": "macos", "arch": std::env::consts::ARCH }));
     0
 }
 

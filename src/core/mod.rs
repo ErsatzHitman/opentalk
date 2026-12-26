@@ -1,4 +1,5 @@
 //! Platform-light core shared by the daemon and the settings UI (tray pages).
+#[cfg_attr(target_os = "macos", path = "autostart_mac.rs")]
 pub mod autostart;
 pub mod cleanup;
 pub mod config;

@@ -1014,6 +1014,7 @@ fn desktop_tls_loopback_roundtrip() {
     assert_eq!(seen, ["bin:1600", "bin:1600", "bin:1600", r#"txt:{"type":"Finalize"}"#, r#"txt:{"type":"CloseStream"}"#]);
 }
 
+#[cfg(windows)]
 fn process_cpu_ms() -> f64 {
     use windows::Win32::Foundation::FILETIME;
     use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
@@ -1022,6 +1023,18 @@ fn process_cpu_ms() -> f64 {
     unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u).expect("GetProcessTimes") };
     let ticks = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 10_000.0;
     ticks(k) + ticks(u)
+}
+
+#[cfg(unix)]
+fn process_cpu_ms() -> f64 {
+    // SAFETY: `ru` is a valid out-pointer; all-zero is a valid rusage.
+    let ru = unsafe {
+        let mut ru: libc::rusage = std::mem::zeroed();
+        assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut ru), 0);
+        ru
+    };
+    let ms = |t: libc::timeval| t.tv_sec as f64 * 1000.0 + t.tv_usec as f64 / 1000.0;
+    ms(ru.ru_utime) + ms(ru.ru_stime)
 }
 
 /// CPU cost of a live session pushing real-time audio (the whole test process, so the mock

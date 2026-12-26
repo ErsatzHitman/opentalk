@@ -13,6 +13,8 @@
 pub mod meter;
 mod resample;
 pub mod vad;
+mod convert;
+#[cfg_attr(target_os = "macos", path = "audio/coreaudio.rs")]
 pub(crate) mod wasapi;
 
 use crate::stt::Audio;
@@ -239,6 +241,7 @@ impl Stop {
     pub(crate) fn wait(&self, ms: u32) -> bool {
         self.0.wait(ms)
     }
+    #[cfg(windows)]
     pub(crate) fn event_handle(&self) -> windows::Win32::Foundation::HANDLE {
         (self.0).0
     }
@@ -423,7 +426,7 @@ fn load_wav_16k(path: &Path) -> Result<Vec<i16>, String> {
     let mut out = Vec::with_capacity(input.len() * SAMPLE_RATE as usize / audio.sample_rate as usize + 64);
     rs.process(&input, &mut out);
     rs.finish(&mut out);
-    Ok(out.into_iter().map(wasapi::f32_to_i16).collect())
+    Ok(out.into_iter().map(convert::f32_to_i16).collect())
 }
 
 /// Start a recorder that plays `path` (a PCM16 WAV) in real time instead of using the microphone.

@@ -175,8 +175,8 @@ fn worker() -> Option<&'static Mutex<Sender<Cmd>>> {
         .get_or_init(|| {
             let (tx, rx) = mpsc::channel();
             match std::thread::Builder::new().name("mute-audio".into()).spawn(move || {
-                crate::daemon::audio::wasapi::ensure_com();
-                run_worker(rx, Wasapi);
+                sys::init_thread();
+                run_worker(rx, sys::Device);
             }) {
                 Ok(_) => {
                     STARTED.store(true, Ordering::Release);
@@ -228,66 +228,37 @@ pub fn end_nowait(seq: u64) -> Option<mpsc::Receiver<()>> {
 
 /// At daemon start: undo a mute that a previous run left behind. Call from a background thread.
 pub fn recover() {
-    let mut b = Wasapi;
+    let mut b = sys::Device;
     if b.marker_read().is_some() {
-        crate::daemon::audio::wasapi::ensure_com();
+        sys::init_thread();
         Engine::default().recover(&mut b);
     }
 }
 
 // ---------------------------------------------------------------------------------------------
-// Windows backend
+// System backend: `Device` implements [`Backend`]
 
-struct Wasapi;
+#[cfg(windows)]
+#[path = "muteaudio/win.rs"]
+mod sys;
+#[cfg(target_os = "macos")]
+#[path = "muteaudio/mac.rs"]
+mod sys;
 
 fn marker_file() -> PathBuf {
     crate::core::paths::app_dir().join("muted-device.txt")
 }
 
-impl Wasapi {
-    fn volume(id: &str) -> Option<windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume> {
-        use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-        use windows::Win32::System::Com::CLSCTX_ALL;
-        use windows::core::HSTRING;
-        let en = crate::daemon::audio::wasapi::enumerator().ok()?;
-        // SAFETY: documented interface calls on objects we own.
-        unsafe {
-            let dev = en.GetDevice(&HSTRING::from(id)).ok()?;
-            dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()
-        }
-    }
+fn marker_write(id: &str) {
+    let _ = std::fs::write(marker_file(), id);
 }
 
-impl Backend for Wasapi {
-    fn default_render(&mut self) -> Option<String> {
-        use windows::Win32::Media::Audio::{eConsole, eRender};
-        let en = crate::daemon::audio::wasapi::enumerator().ok()?;
-        // SAFETY: documented call; the device is dropped after reading its id.
-        let dev = unsafe { en.GetDefaultAudioEndpoint(eRender, eConsole) }.ok()?;
-        Some(crate::daemon::audio::wasapi::device_id(&dev)).filter(|s| !s.is_empty())
-    }
-    fn muted(&mut self, id: &str) -> Option<bool> {
-        // SAFETY: GetMute on an activated endpoint volume.
-        unsafe { Self::volume(id)?.GetMute() }.ok().map(|b| b.as_bool())
-    }
-    fn set_muted(&mut self, id: &str, muted: bool) -> bool {
-        let Some(v) = Self::volume(id) else { return false };
-        // SAFETY: a null event context is allowed.
-        let r = unsafe { v.SetMute(muted, std::ptr::null()) };
-        if let Err(e) = &r {
-            log_warn!("mute: SetMute({muted}) failed: {e}");
-        }
-        r.is_ok()
-    }
-    fn marker_write(&mut self, id: &str) {
-        let _ = std::fs::write(marker_file(), id);
-    }
-    fn marker_read(&mut self) -> Option<String> {
-        std::fs::read_to_string(marker_file()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-    }
-    fn marker_clear(&mut self) {
-        let _ = std::fs::remove_file(marker_file());
-    }
+fn marker_read() -> Option<String> {
+    std::fs::read_to_string(marker_file()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn marker_clear() {
+    let _ = std::fs::remove_file(marker_file());
 }
 
 #[cfg(test)]
@@ -606,12 +577,12 @@ mod tests {
         assert!(t0 + cue + CUE_MARGIN > t0 + cue);
     }
 
-    /// Really mutes and unmutes the default playback device (Windows desktop only).
+    /// Really mutes and unmutes the default playback device.
     #[test]
     #[ignore = "desktop: mutes the default playback device for about a second"]
     fn desktop_mute_roundtrip_restores_the_device() {
-        crate::daemon::audio::wasapi::ensure_com();
-        let mut w = Wasapi;
+        sys::init_thread();
+        let mut w = sys::Device;
         let Some(id) = w.default_render() else {
             println!("SKIPPED: no default playback device (headless machine or Wine without audio)");
             return;

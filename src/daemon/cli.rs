@@ -1,6 +1,10 @@
 //! Command-line helper modes (no UI). The exe is a GUI-subsystem binary, so each helper
 //! first attaches to the parent console (`AttachConsole(ATTACH_PARENT_PROCESS)`) to print.
 
+#[cfg(unix)]
+pub fn attach_console() {}
+
+#[cfg(windows)]
 pub fn attach_console() {
     // SAFETY: plain call without preconditions; it fails harmlessly when there is no parent console.
     unsafe {

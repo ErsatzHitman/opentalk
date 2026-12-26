@@ -124,6 +124,7 @@ pub const SIGNAL_DEEP: Rgba = Rgba::hex(0x6366f1);
 pub const SIGNAL_HEAD: Rgba = Rgba::hex(0xeaf6ff);
 
 /// `true` when Windows apps use the dark theme (`AppsUseLightTheme == 0`).
+#[cfg(windows)]
 pub fn system_prefers_dark() -> bool {
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows::core::w;
@@ -142,6 +143,12 @@ pub fn system_prefers_dark() -> bool {
         )
     };
     r.is_ok() && data == 0
+}
+
+/// The system appearance is Dark.
+#[cfg(target_os = "macos")]
+pub fn system_prefers_dark() -> bool {
+    crate::daemon::mac::system_prefers_dark()
 }
 
 /// Resolve the configured theme to dark/light.

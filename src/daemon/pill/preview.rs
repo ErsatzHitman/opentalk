@@ -15,7 +15,7 @@ use super::glass::{self, Backdrop, Cells};
 use super::model::{AppBubble, Pointer, RenderState, ToastKind};
 use super::render::{pixel_size, render_frame, render_into};
 use super::theme::Palette;
-use super::window::place_window;
+use super::place::place_window;
 use crate::core::config::PanelPosition;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -286,7 +286,14 @@ pub fn load_icon(path: &str, px: u32) -> Option<(String, Vec<u8>, u32)> {
     Some((name, rgba, size))
 }
 
+/// The shared loader is the only one here.
+#[cfg(not(windows))]
+fn extract_icon_rgba(_path: &str, _px: i32) -> Option<(Vec<u8>, u32)> {
+    None
+}
+
 /// Fallback: PrivateExtractIconsW + GetDIBits -> straight RGBA.
+#[cfg(windows)]
 fn extract_icon_rgba(path: &str, px: i32) -> Option<(Vec<u8>, u32)> {
     use windows::Win32::Graphics::Gdi::{BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW, HGDIOBJ, ReleaseDC};
     use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO, PrivateExtractIconsW};
@@ -555,6 +562,16 @@ mod golden {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("golden")
     }
 
+    /// Why the text pictures cannot match here, if they cannot (Wine without Segoe UI).
+    #[cfg(windows)]
+    fn wine_reason() -> Option<String> {
+        crate::testenv::wine_text_skip_reason(crate::daemon::pill::text::FONT_FACE)
+    }
+    #[cfg(not(windows))]
+    fn wine_reason() -> Option<String> {
+        None
+    }
+
     fn icon() -> Option<(String, Vec<u8>, u32)> {
         load_icon(dir().join("fixtures").join("explorer_icon.png").to_str()?, 48).map(|(_, r, s)| ("Windows Explorer".to_string(), r, s))
     }
@@ -674,9 +691,11 @@ mod golden {
                 scene.icon = Some(ic);
             }
             let pm = render_scene(&scene).expect("scene");
-            let path = dir().join(format!("{}.png", g.name));
+            // Text is drawn with the platform's own face, so those pictures are per platform.
+            let folder = if g.text && cfg!(target_os = "macos") { dir().join("macos") } else { dir() };
+            let path = folder.join(format!("{}.png", g.name));
             if update || !path.exists() {
-                std::fs::create_dir_all(dir()).unwrap();
+                std::fs::create_dir_all(&folder).unwrap();
                 pm.save_png(&path).unwrap();
                 continue;
             }
@@ -693,7 +712,7 @@ mod golden {
                 // DrawTextW substitutes another face, so only those cases are skipped there (with the
                 // reason); every non-text golden is still asserted, and on Windows nothing is skipped.
                 if g.text
-                    && let Some(reason) = wine_skip.get_or_insert_with(|| crate::testenv::wine_text_skip_reason(crate::daemon::pill::text::FONT_FACE)) {
+                    && let Some(reason) = wine_skip.get_or_insert_with(wine_reason) {
                         println!("SKIPPED (Wine: {reason}) golden {}: {count} px differ (max {max}, allowed {allowed})", g.name);
                         skipped += 1;
                         continue;

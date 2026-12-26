@@ -15,7 +15,6 @@
 //! latency figures count the time the message then waits in the daemon's queue ([`event_time`]).
 
 use std::sync::Mutex;
-use std::sync::TryLockError;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -402,14 +401,12 @@ pub trait KeyState {
     fn is_down(&self, vk: u32) -> bool;
 }
 
-/// `GetAsyncKeyState`-backed [`KeyState`].
+/// The OS's own [`KeyState`] (`GetAsyncKeyState` on Windows, the HID event state on macOS).
 pub struct SysKeys;
 
 impl KeyState for SysKeys {
     fn is_down(&self, vk: u32) -> bool {
-        // SAFETY: GetAsyncKeyState has no preconditions; any VK value is accepted.
-        let s = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk as i32) };
-        (s as u16) & 0x8000 != 0
+        sys::key_is_down(vk)
     }
 }
 
@@ -1151,32 +1148,19 @@ impl<K: KeyState> Matcher<K> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Win32 shell
+// OS shell: the hook thread and its entry points
 // ---------------------------------------------------------------------------------------------
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-    LLKHF_LOWER_IL_INJECTED, MSG, PostMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
-};
-
-/// `dwExtraInfo` stamped on our own mask key so the hook never reacts to it ("OTK1").
-const OWN_MAGIC: usize = 0x4F54_4B31;
-
-/// Should the hook feed an event to the matcher? Our own keystrokes (the Start-menu mask and the
-/// paste/focus taps from `paste.rs`) are never processed, even when injected input is allowed.
-fn hook_accepts(extra_info: usize) -> bool {
-    extra_info != OWN_MAGIC && extra_info != crate::daemon::paste::PASTE_EXTRA_INFO
-}
+#[cfg(windows)]
+#[path = "hotkey/win.rs"]
+mod sys;
+#[cfg(target_os = "macos")]
+#[path = "hotkey/mac.rs"]
+mod sys;
 
 static MATCHER: Mutex<Matcher<SysKeys>> = Mutex::new(Matcher::with_keys(SysKeys, HotkeySpec::EMPTY));
 static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static TARGET_MSG: AtomicU32 = AtomicU32::new(0);
-static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 /// Join handle of the running hook thread; also serialises `start`/`stop`.
 static HOOK_JOIN: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
@@ -1222,83 +1206,7 @@ fn post(ev: HotkeyEvent) {
         return;
     }
     let stamp = encode_stamp(crate::core::timing::now_ms());
-    // SAFETY: PostMessageW is thread-safe; a stale/invalid HWND only makes it fail.
-    let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), msg, WPARAM(ev as usize), LPARAM(stamp)) };
-}
-
-/// Inject VK 0xE8 down/up so Windows sees "another key was pressed" and skips the Start menu.
-fn inject_mask() {
-    let key = |flags: KEYBD_EVENT_FLAGS| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(VK_MASK as u16),
-                wScan: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: OWN_MAGIC,
-            },
-        },
-    };
-    let inputs = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
-    // SAFETY: `inputs` is a valid slice of fully-initialised INPUT structs; size matches.
-    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-}
-
-unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && lparam.0 != 0 {
-        // SAFETY: for HC_ACTION the OS passes a valid KBDLLHOOKSTRUCT in lParam for the call.
-        let kbd = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        let w = wparam.0 as u32;
-        let down = w == WM_KEYDOWN || w == WM_SYSKEYDOWN;
-        let up = w == WM_KEYUP || w == WM_SYSKEYUP;
-        if (down || up) && hook_accepts(kbd.dwExtraInfo) {
-            let injected = kbd.flags.0 & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED.0) != 0;
-            let out = match MATCHER.try_lock() {
-                Ok(mut m) => m.step(kbd.vkCode, down, injected),
-                Err(TryLockError::Poisoned(p)) => p.into_inner().step(kbd.vkCode, down, injected),
-                // A setter holds the lock for microseconds; passing one key through is fine.
-                Err(TryLockError::WouldBlock) => Outcome::default(),
-            };
-            for ev in out.events() {
-                post(ev);
-            }
-            if out.mask {
-                inject_mask();
-            }
-            if out.swallow {
-                return LRESULT(1);
-            }
-        }
-    }
-    // SAFETY: forwarding the unmodified hook arguments.
-    unsafe { CallNextHookEx(None, code, wparam, lparam) }
-}
-
-fn hook_thread_main(ready: std::sync::mpsc::Sender<Result<(), String>>) {
-    // SAFETY: standard LL hook installation; the callback is a valid `extern "system"` fn and
-    // this thread pumps messages for as long as the hook lives.
-    let hook = match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), None, 0) } {
-        Ok(h) => h,
-        Err(e) => {
-            let _ = ready.send(Err(format!("SetWindowsHookExW failed: {e}")));
-            return;
-        }
-    };
-    // SAFETY: GetCurrentThreadId has no preconditions.
-    let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-    HOOK_THREAD.store(tid, Ordering::SeqCst);
-    let _ = ready.send(Ok(()));
-    let mut msg = MSG::default();
-    // SAFETY: plain message loop on the thread that owns the hook.
-    unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        let _ = UnhookWindowsHookEx(hook);
-    }
-    HOOK_THREAD.store(0, Ordering::SeqCst);
+    sys::post_message(hwnd, msg, ev as usize, stamp);
 }
 
 /// Install the hook thread. Events are posted as
@@ -1332,7 +1240,7 @@ pub fn start(hwnd: isize, msg: u32, spec: &str) -> Result<(), String> {
     let (tx, rx) = std::sync::mpsc::channel();
     let handle = std::thread::Builder::new()
         .name("hotkey-hook".into())
-        .spawn(move || hook_thread_main(tx))
+        .spawn(move || sys::hook_thread_main(tx))
         .map_err(|e| format!("cannot spawn hook thread: {e}"))?;
     match rx.recv().unwrap_or_else(|_| Err("hook thread exited early".into())) {
         Ok(()) => {
@@ -1351,11 +1259,7 @@ pub fn start(hwnd: isize, msg: u32, spec: &str) -> Result<(), String> {
 pub fn stop() {
     let mut slot = HOOK_JOIN.lock().unwrap_or_else(|p| p.into_inner());
     let Some(handle) = slot.take() else { return };
-    let tid = HOOK_THREAD.load(Ordering::SeqCst);
-    if tid != 0 {
-        // SAFETY: posting WM_QUIT to a thread id; failure just means the thread is gone.
-        let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
-    }
+    sys::quit_hook_thread();
     let _ = handle.join();
 }
 
@@ -2244,14 +2148,6 @@ mod tests {
         assert!(m.on_key(VK_SPACE, true, false).0.is_empty());
     }
 
-    #[test]
-    fn hook_filter_skips_own_keystrokes() {
-        assert!(!hook_accepts(OWN_MAGIC));
-        assert!(!hook_accepts(crate::daemon::paste::PASTE_EXTRA_INFO));
-        assert!(hook_accepts(0));
-        assert!(hook_accepts(0x1234));
-    }
-
     // ---- Start-menu mask ----
 
     #[test]
@@ -2514,6 +2410,7 @@ mod tests {
 
     // ---- desktop smoke (real hook + SendInput) ----
 
+    #[cfg(windows)]
     mod desktop {
         use super::super::*;
         use std::sync::Mutex;
@@ -3177,6 +3074,7 @@ mod capture_tests {
 
     /// Real hook + synthetic keys (Windows desktop only).
     #[test]
+    #[cfg(windows)]
     #[ignore = "installs the global keyboard hook and injects keys"]
     fn desktop_matcher_capture_ctrl_win_and_f8() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, keybd_event};

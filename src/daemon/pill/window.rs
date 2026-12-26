@@ -6,6 +6,7 @@ use super::anim::{QuietRun, SLOW_TICK_MS, TICK_MS};
 use super::capture::{GlassHost, Refresh, ScreenEvents, WM_APP_GLASS, WM_APP_SCREEN_EVENT};
 use super::model::{Hit, RenderState, TickOutcome, ToastKind};
 use super::diag::Series;
+use super::place::place_window;
 use super::pacer::{Hint, PaceSnapshot, PaceStats, Vsync};
 use super::raster::DevRect;
 use super::render::{FrameCache, FrameOutcome, pixel_size};
@@ -96,20 +97,6 @@ fn glass_period_ms(shown_and_capturing: bool, fast: bool, busy: bool, recording:
 /// Device scale for an effective DPI (96 = 1.0).
 pub fn scale_from_dpi(dpi: u32) -> f32 {
     (dpi.max(48) as f32 / 96.0).clamp(0.5, 8.0)
-}
-
-/// Top-left of a `w x h` window (device px) inside the work area `(l, t, r, b)`: 4 px margin to the
-/// bottom, and to the docked side for corner placements; centred for `BottomCenter`.
-pub fn place_window(work: (i32, i32, i32, i32), win: (i32, i32), pos: PanelPosition, scale: f32) -> (i32, i32) {
-    let margin = (4.0 * scale).round() as i32;
-    let (l, t, r, b) = work;
-    let _ = t;
-    let x = match pos {
-        PanelPosition::BottomRight => r - margin - win.0,
-        PanelPosition::BottomLeft => l + margin,
-        PanelPosition::BottomCenter => l + (r - l - win.0) / 2,
-    };
-    (x, b - margin - win.1)
 }
 
 // --- animation timer -------------------------------------------------------------------------

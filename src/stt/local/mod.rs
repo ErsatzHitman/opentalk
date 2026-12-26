@@ -4,6 +4,7 @@
 pub mod catalog;
 pub mod downloads;
 pub mod install;
+#[cfg(windows)]
 pub mod pe;
 pub mod segment;
 pub mod server;
@@ -156,10 +157,13 @@ mod tests {
         let p = install::Progress { on: &on, cancel: &cancel };
         install::install_runtime(&p).expect("runtime installs");
         assert!(install::runtime_ready());
-        let exe = std::fs::read(install::runtime_dir().join(install::OFFLINE_SERVER)).unwrap();
-        let imports = pe::imports(&exe).unwrap();
-        assert!(imports.iter().any(|n| n == install::ORT_PRIVATE_NAME) && !imports.iter().any(|n| n.eq_ignore_ascii_case("onnxruntime.dll")), "{imports:?}");
-        assert!(imports.iter().any(|n| n == install::LOOPBACK_DLL) && !imports.iter().any(|n| n.eq_ignore_ascii_case("WS2_32.dll")), "{imports:?}");
+        #[cfg(windows)]
+        {
+            let exe = std::fs::read(install::runtime_dir().join(install::OFFLINE_SERVER)).unwrap();
+            let imports = pe::imports(&exe).unwrap();
+            assert!(imports.iter().any(|n| n == install::runtime::ORT_PRIVATE_NAME) && !imports.iter().any(|n| n.eq_ignore_ascii_case("onnxruntime.dll")), "{imports:?}");
+            assert!(imports.iter().any(|n| n == install::runtime::LOOPBACK_DLL) && !imports.iter().any(|n| n.eq_ignore_ascii_case("WS2_32.dll")), "{imports:?}");
+        }
         let m: &'static LocalModel = &catalog::TEST_MODEL;
         let manifest = install::install_model(m, &p).expect("model installs");
         assert_eq!(install::installed(m.id), Some(manifest.clone()));

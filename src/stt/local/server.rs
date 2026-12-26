@@ -150,27 +150,7 @@ fn free_port() -> Result<u16, SttError> {
         .map_err(|e| err(SttErrorCode::Unavailable, "The local model could not start.", format!("no free port: {e}")))
 }
 
-/// A kill-on-close job object for the server process (created once, held for the app's life).
-fn job() -> Option<windows::Win32::Foundation::HANDLE> {
-    use std::sync::OnceLock;
-    use windows::Win32::System::JobObjects::{
-        CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
-    };
-    static JOB: OnceLock<Option<usize>> = OnceLock::new();
-    JOB.get_or_init(|| unsafe {
-        let h = CreateJobObjectW(None, None).ok()?;
-        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(h, JobObjectExtendedLimitInformation, &info as *const _ as *const _, std::mem::size_of_val(&info) as u32).ok()?;
-        Some(h.0 as usize)
-    })
-    .map(|h| windows::Win32::Foundation::HANDLE(h as *mut _))
-}
-
 fn spawn(m: &LocalModel, manifest: &Manifest, key: &Key) -> Result<Server, SttError> {
-    use std::os::windows::io::AsRawHandle;
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     install::ensure_runtime_isolation().map_err(|e| err(SttErrorCode::Unavailable, "The local engine could not be secured. Download it again.", e))?;
     if !install::runtime_ready() {
         return Err(err(SttErrorCode::NotConfigured, "The local engine is not installed. Download a model in Settings > Speech-to-Text.", "runtime missing"));
@@ -179,19 +159,17 @@ fn spawn(m: &LocalModel, manifest: &Manifest, key: &Key) -> Result<Server, SttEr
     let dir = install::model_dir(m.id);
     let (exe, args) = command(m, manifest, &dir, &key.language, port).map_err(|e| err(SttErrorCode::NotConfigured, format!("{} is incomplete. Download it again.", m.name), e))?;
     let runtime = install::runtime_dir();
-    let mut child = Command::new(runtime.join(exe))
+    let mut cmd = Command::new(runtime.join(exe));
+    install::runtime::prepare_server(&mut cmd, &runtime);
+    let mut child = cmd
         .args(&args)
         .current_dir(&runtime)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| err(SttErrorCode::Unavailable, "The local model could not start.", format!("spawn {exe}: {e}")))?;
-    if let Some(job) = job() {
-        let process = windows::Win32::Foundation::HANDLE(child.as_raw_handle());
-        let _ = unsafe { windows::Win32::System::JobObjects::AssignProcessToJobObject(job, process) };
-    }
+    install::runtime::tie_to_parent(&child);
     // Watch stderr for "Listening on:", then keep draining it so the server never blocks on a
     // full pipe. The last lines explain a failed start.
     let stderr = child.stderr.take().expect("stderr is piped");

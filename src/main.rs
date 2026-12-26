@@ -18,7 +18,7 @@ mod core;
 mod daemon;
 mod llm;
 mod stt;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod testenv;
 
 fn main() {

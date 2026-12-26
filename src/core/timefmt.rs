@@ -101,9 +101,14 @@ pub fn local_offset_secs(ts_ms: i64) -> i64 {
     local_secs - secs
 }
 
-#[cfg(not(windows))]
-pub fn local_offset_secs(_ts_ms: i64) -> i64 {
-    0
+#[cfg(unix)]
+pub fn local_offset_secs(ts_ms: i64) -> i64 {
+    let secs = ts_ms.div_euclid(1000) as libc::time_t;
+    // SAFETY: `tm` is plain data that localtime_r fills in; both pointers are valid for the call.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&secs, &mut tm).is_null() { 0 } else { tm.tm_gmtoff as i64 }
+    }
 }
 
 /// (year, month, day) -> days since 1970-01-01.

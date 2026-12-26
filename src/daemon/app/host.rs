@@ -9,20 +9,15 @@
 //! run with the `App` released.
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::AtomicU32;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
-use windows::Win32::UI::WindowsAndMessaging::{
-    ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
-    MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage, WINDOW_EX_STYLE,
-    WM_DESTROY, WM_ENDSESSION, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_POPUP,
-};
-use windows::core::{HSTRING, PCWSTR};
+#[cfg(windows)]
+#[path = "host/win.rs"]
+mod shell;
+#[cfg(target_os = "macos")]
+#[path = "host/mac.rs"]
+mod shell;
 
 use super::dictation::{ActiveJob, Failed, RecSession};
 use super::machine::{Action, Input, Machine, Phase};
@@ -53,16 +48,6 @@ pub(super) const TIMER_ARM: usize = 1;
 pub(super) const TIMER_CAP: usize = 2;
 const TIMER_PRUNE: usize = 3;
 const PRUNE_EVERY_MS: u32 = 24 * 60 * 60 * 1000;
-
-// Window messages without a constant in the enabled `windows` features.
-const WM_POWERBROADCAST: u32 = 0x0218;
-const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
-const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
-const WTS_SESSION_LOCK: usize = 0x7;
-const WTS_SESSION_UNLOCK: usize = 0x8;
-
-/// The registered `TaskbarCreated` broadcast id (0 until the window exists).
-static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 /// Result of the latest provider test with the token it was started under.
 static TEST_SLOT: std::sync::Mutex<Option<(u64, TestResult)>> = std::sync::Mutex::new(None);
@@ -269,22 +254,15 @@ pub(super) fn with_app(f: impl FnOnce(&mut App)) -> bool {
 
 /// Handle a parked message now that the app is free.
 fn replay(d: Deferred) {
-    if dispatch(hwnd_of(d.hwnd), d.msg, d.wparam, d.lparam, d.t0) == Some(false) {
+    if dispatch(d.hwnd, d.msg, d.wparam, d.lparam, d.t0) == Some(false) {
         // Unreachable while only the outermost call drains; never park it again (it would spin).
         log_warn!("deferred window message {:#x} found the app busy; dropped", d.msg);
     }
 }
 
-pub(super) fn hwnd_of(h: isize) -> HWND {
-    HWND(h as *mut c_void)
-}
-
 /// Post `msg` to the daemon window from any thread.
 pub(super) fn post(hwnd: isize, msg: u32, wparam: usize) {
-    // SAFETY: PostMessageW on a window handle; a destroyed window just makes the call fail.
-    unsafe {
-        let _ = PostMessageW(Some(hwnd_of(hwnd)), msg, WPARAM(wparam), LPARAM(0));
-    }
+    shell::post(hwnd, msg, wparam);
 }
 
 fn pill_options(cfg: &Config) -> PillOptions {
@@ -371,22 +349,12 @@ impl App {
         })
     }
 
-    pub(super) fn win(&self) -> HWND {
-        hwnd_of(self.hwnd)
-    }
-
     pub(super) fn set_timer(&self, id: usize, ms: u32) {
-        // SAFETY: timer on our own window; replaces an existing timer with the same id.
-        unsafe {
-            SetTimer(Some(self.win()), id, ms, None);
-        }
+        shell::set_timer(self.hwnd, id, ms);
     }
 
     pub(super) fn kill_timer(&self, id: usize) {
-        // SAFETY: as above; killing an absent timer just fails.
-        unsafe {
-            let _ = KillTimer(Some(self.win()), id);
-        }
+        shell::kill_timer(self.hwnd, id);
     }
 
     /// Resting pill mode.
@@ -723,8 +691,7 @@ impl App {
         if let Some(tray) = self.tray.as_mut() {
             tray.remove();
         }
-        // SAFETY: ends this thread's message loop.
-        unsafe { PostQuitMessage(0) };
+        shell::quit_loop();
     }
 
     // ---- tray ---------------------------------------------------------------------------
@@ -768,22 +735,20 @@ fn event_from_code(code: usize) -> Option<PillEvent> {
         .find(|e| *e as usize == code)
 }
 
-// ---- window procedure --------------------------------------------------------------------
+// ---- messages ----------------------------------------------------------------------------
 
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+/// Handle one message of the daemon window on the main thread. `false`: not ours. A message that
+/// finds the app busy is parked and replayed by the outermost call.
+fn on_message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> bool {
     let t0 = now_ms();
-    if msg == ipc::WM_OT_QUERY_PHASE {
-        return LRESULT(query_phase() as isize);
-    }
-    match dispatch(hwnd, msg, wparam.0, lparam.0, t0) {
-        Some(true) => LRESULT(0),
+    match dispatch(hwnd, msg, wparam, lparam, t0) {
+        Some(true) => true,
         // The app was busy (a nested loop up the stack): the outermost call replays it on return.
         Some(false) => {
-            APP.with(|gate| gate.defer(Deferred { hwnd: hwnd.0 as isize, msg, wparam: wparam.0, lparam: lparam.0, t0 }));
-            LRESULT(0)
+            APP.with(|gate| gate.defer(Deferred { hwnd, msg, wparam, lparam, t0 }));
+            true
         }
-        // SAFETY: default handling of a message we do not own.
-        None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        None => false,
     }
 }
 
@@ -805,7 +770,7 @@ fn query_phase() -> usize {
 
 /// Handle one message. `None`: not ours. `Some(false)`: the app was busy, so nothing ran.
 /// `t0` is when the window procedure first saw the message (kept across a deferral).
-fn dispatch(hwnd: HWND, msg: u32, wparam: usize, lparam: isize, t0: f64) -> Option<bool> {
+fn dispatch(hwnd: isize, msg: u32, wparam: usize, lparam: isize, t0: f64) -> Option<bool> {
     match msg {
         WM_HOTKEY_EVT => {
             // The hook thread stamped when it saw the key, so the time spent queued counts.
@@ -828,18 +793,6 @@ fn dispatch(hwnd: HWND, msg: u32, wparam: usize, lparam: isize, t0: f64) -> Opti
             Ok(t) => a.tray = Some(t),
             Err(e) => log_warn!("tray unavailable: {e}"),
         })),
-        WM_TIMER => Some(with_app(|a| a.on_timer(wparam))),
-        WM_POWERBROADCAST if wparam == PBT_APMRESUMEAUTOMATIC => Some(with_app(|a| a.reinstall_hook("resume"))),
-        // A swallowed hotkey released on the secure desktop never sends its key-up: end the press.
-        WM_WTSSESSION_CHANGE if wparam == WTS_SESSION_LOCK => Some(with_app(|_| hotkey::reset())),
-        WM_WTSSESSION_CHANGE if wparam == WTS_SESSION_UNLOCK => Some(with_app(|a| a.reinstall_hook("unlock"))),
-        // The light/dark theme changed: re-add the tray icon so its glyph follows the taskbar
-        // (the pill window receives the broadcast itself).
-        WM_SETTINGCHANGE if is_color_set_change(LPARAM(lparam)) => Some(with_app(|a| {
-            if let Some(t) = a.tray.as_mut() {
-                t.readd();
-            }
-        })),
         WM_TRAY_EVT => Some(on_tray_message(hwnd, lparam)),
         WM_TRAY_POPUP_CMD => Some(with_app(|a| {
             if let Some(cmd) = command_from_popup(wparam) {
@@ -847,74 +800,14 @@ fn dispatch(hwnd: HWND, msg: u32, wparam: usize, lparam: isize, t0: f64) -> Opti
             }
         })),
         m if (ipc::WM_APP + 1..=ipc::WM_OT_STOP).contains(&m) => Some(with_app(|a| a.on_ipc(m, wparam, t0))),
-        m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => Some(with_app(|a| {
-            if let Some(t) = a.tray.as_mut() {
-                t.readd();
-            }
-        })),
-        WM_ENDSESSION if wparam != 0 => Some(with_app(|a| a.quit())),
-        WM_DESTROY => {
-            // SAFETY: normal teardown of the main window.
-            unsafe { PostQuitMessage(0) };
-            Some(true)
-        }
-        _ => None,
-    }
-}
-
-/// `WM_SETTINGCHANGE` with `lParam` = "ImmersiveColorSet" (light/dark theme switch).
-fn is_color_set_change(lparam: LPARAM) -> bool {
-    if lparam.0 == 0 {
-        return false;
-    }
-    // SAFETY: for WM_SETTINGCHANGE a non-null lParam points to a NUL-terminated UTF-16 string
-    // that stays valid for the duration of the call; `wide_eq` stops at the first mismatch or NUL.
-    unsafe { wide_eq(lparam.0 as *const u16, "ImmersiveColorSet") }
-}
-
-/// Compare a NUL-terminated UTF-16 string with `s`.
-///
-/// # Safety
-/// `p` must point to a readable NUL-terminated UTF-16 string.
-unsafe fn wide_eq(p: *const u16, s: &str) -> bool {
-    let mut i = 0;
-    for w in s.encode_utf16() {
-        // SAFETY: every unit read so far was non-NUL, so `p + i` is still inside the string.
-        if unsafe { *p.add(i) } != w {
-            return false;
-        }
-        i += 1;
-    }
-    // SAFETY: as above.
-    unsafe { *p.add(i) == 0 }
-}
-
-/// Let lower-integrity processes (a non-elevated second instance or Settings window while the
-/// daemon itself runs elevated) post our IPC messages, which UIPI would otherwise drop.
-fn allow_ipc_from_lower_integrity(hwnd: HWND) {
-    let taskbar = TASKBAR_CREATED.load(Ordering::Relaxed);
-    let msgs = (ipc::WM_OT_RELOAD..=ipc::WM_OT_LAST).chain((taskbar != 0).then_some(taskbar));
-    for m in msgs {
-        // SAFETY: changes the message filter of our own window only.
-        if let Err(e) = unsafe { ChangeWindowMessageFilterEx(hwnd, m, MSGFLT_ALLOW, None) } {
-            log_warn!("cannot allow message {m:#x} from lower-integrity senders: {e}");
-        }
-    }
-}
-
-/// Session lock/unlock notifications (to reinstall the hook after an unlock).
-fn register_session_notifications(hwnd: HWND) {
-    use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification};
-    // SAFETY: registers our own window; the registration ends when the window is destroyed.
-    if let Err(e) = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) } {
-        log_warn!("session notifications unavailable: {e}");
+        _ => shell::dispatch_system(msg, wparam, lparam),
     }
 }
 
 /// Tray callback: an activation toggles the popup. The popup is its own window on this thread (no
 /// modal loop), and the row the user picks comes back as [`WM_TRAY_POPUP_CMD`].
 /// `false` when the app was busy: the caller defers the message instead of dropping the click.
-fn on_tray_message(hwnd: HWND, lparam: isize) -> bool {
+fn on_tray_message(hwnd: isize, lparam: isize) -> bool {
     let mut open = None;
     if !with_app(|a| {
         if let Some(act) = a.tray.as_ref().and_then(|t| t.activation(lparam)) {
@@ -926,14 +819,14 @@ fn on_tray_message(hwnd: HWND, lparam: isize) -> bool {
     }
     if let Some((act, state)) = open {
         // The app is released: the popup only reads the state it was handed.
-        crate::daemon::tray::activate(hwnd.0 as isize, act, &state);
+        crate::daemon::tray::activate(hwnd, act, &state);
     }
     true
 }
 
 /// Open the popup at `route`. Like a tray click, it runs with the app released: the popup only
 /// reads the state it is handed. `false` when the app was busy (the caller defers the message).
-fn open_route_released(hwnd: HWND, route: Route) -> bool {
+fn open_route_released(hwnd: isize, route: Route) -> bool {
     let mut state = None;
     if !with_app(|a| {
         crate::daemon::tray::sync_config(&a.cfg);
@@ -942,43 +835,9 @@ fn open_route_released(hwnd: HWND, route: Route) -> bool {
         return false;
     }
     if let Some(state) = state {
-        crate::daemon::tray::open_route(hwnd.0 as isize, route, false, &state);
+        crate::daemon::tray::open_route(hwnd, route, false, &state);
     }
     true
-}
-
-fn register_and_create() -> Result<isize, String> {
-    let class = HSTRING::from(ipc::DAEMON_WINDOW_CLASS);
-    // SAFETY: registering a class and creating a hidden top-level window on this thread. A
-    // top-level (not message-only) window is required to receive the `TaskbarCreated` broadcast.
-    unsafe {
-        let inst = GetModuleHandleW(PCWSTR::null()).map_err(|e| e.to_string())?;
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(wndproc),
-            hInstance: inst.into(),
-            lpszClassName: PCWSTR(class.as_ptr()),
-            ..Default::default()
-        };
-        if RegisterClassW(&wc) == 0 {
-            return Err("RegisterClassW failed".into());
-        }
-        let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            &class,
-            &HSTRING::from("OpenTalk Daemon"),
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(inst.into()),
-            None,
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(hwnd.0 as isize)
-    }
 }
 
 /// Daemon entry point. Returns the process exit code.
@@ -996,24 +855,17 @@ pub fn run(hidden: bool, initial: Option<Route>) -> i32 {
     std::panic::set_hook(Box::new(|info| {
         log_err!("panic: {info}");
     }));
-    // SAFETY: process-wide DPI mode; the manifest normally set it already, in which case this fails harmlessly.
-    unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok();
-    }
+    shell::init_process();
     let cfg = Config::load();
     log_info!("OpenTalk {} starting (hidden={hidden}, hotkey={}, mode={:?}, stt={:?})", env!("CARGO_PKG_VERSION"), cfg.hotkey, cfg.activation_mode, cfg.stt.provider);
 
-    let hwnd = match register_and_create() {
+    let hwnd = match shell::create_window() {
         Ok(h) => h,
         Err(e) => {
             log_err!("cannot create the daemon window: {e}");
             return 1;
         }
     };
-    TASKBAR_CREATED.store(crate::daemon::tray::taskbar_created_message(), Ordering::Relaxed);
-    allow_ipc_from_lower_integrity(hwnd_of(hwnd));
-    register_session_notifications(hwnd_of(hwnd));
 
     // Only an interactive launch opens the popup, so a login launch skips the key lookups.
     let first_run = !hidden && initial.is_none() && needs_setup(&cfg);
@@ -1088,26 +940,13 @@ pub fn run(hidden: bool, initial: Option<Route>) -> i32 {
     if let Err(e) = warm {
         log_warn!("cannot start the warm-up thread ({e}); dictations start cold");
     }
-    // SAFETY: timer on our own window.
-    unsafe {
-        SetTimer(Some(hwnd_of(hwnd)), TIMER_PRUNE, PRUNE_EVERY_MS, None);
-    }
+    shell::set_timer(hwnd, TIMER_PRUNE, PRUNE_EVERY_MS);
     log_info!("ready in {:.0} ms", now_ms());
 
-    let mut msg = MSG::default();
-    // SAFETY: standard message loop; GetMessageW blocks, so an idle daemon uses no CPU.
-    unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
+    shell::run_loop();
     // Teardown: drop the app (pill window, tray) before the window goes away.
     drop(APP.with(|gate| gate.take()));
-    // SAFETY: destroying our own window (it may already be gone).
-    unsafe {
-        let _ = DestroyWindow(hwnd_of(hwnd));
-    }
+    shell::destroy_window(hwnd);
     log_info!("exited");
     0
 }

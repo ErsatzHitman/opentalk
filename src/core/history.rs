@@ -7,9 +7,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
-use windows::core::HSTRING;
 
 use super::{paths, timing};
 
@@ -112,48 +109,24 @@ pub fn stats() -> (usize, u64, u64) {
     stats_of(&load_all())
 }
 
-/// Cross-process name: the daemon appends while the settings process may rewrite the file.
-const CROSS_PROCESS_MUTEX: &str = r"Local\OpenTalk.History";
+#[cfg(windows)]
+#[path = "history/lock_win.rs"]
+mod sys;
+#[cfg(target_os = "macos")]
+#[path = "history/lock_mac.rs"]
+mod sys;
 
-/// In-process lock plus a named mutex shared with the other OpenTalk process, so an append
+/// In-process lock plus an OS-level one shared with the other OpenTalk process, so an append
 /// can't land between a rewrite's read and its rename (which would silently drop the entry).
 /// The wait is bounded; on any failure we proceed unlocked rather than block dictation.
 struct Lock {
+    _held: sys::ProcessLock,
     _local: std::sync::MutexGuard<'static, ()>,
-    held: Option<HANDLE>,
 }
 
 fn lock() -> Lock {
     let local = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: the HSTRING outlives the call; the handle is closed in `Drop`, on this same thread
-    // (mutex ownership is thread-affine, and `Lock` holds a `!Send` guard).
-    let held = unsafe {
-        match CreateMutexW(None, false, &HSTRING::from(CROSS_PROCESS_MUTEX)) {
-            Ok(h) => {
-                let r = WaitForSingleObject(h, 2000);
-                if r == WAIT_OBJECT_0 || r == WAIT_ABANDONED {
-                    Some(h)
-                } else {
-                    let _ = CloseHandle(h);
-                    None
-                }
-            }
-            Err(_) => None,
-        }
-    };
-    Lock { _local: local, held }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        if let Some(h) = self.held.take() {
-            // SAFETY: `h` is the mutex we waited on, owned by this thread, released once.
-            unsafe {
-                let _ = ReleaseMutex(h);
-                let _ = CloseHandle(h);
-            }
-        }
-    }
+    Lock { _held: sys::ProcessLock::acquire(), _local: local }
 }
 
 fn append_to(path: &Path, entry: &Entry) -> io::Result<()> {

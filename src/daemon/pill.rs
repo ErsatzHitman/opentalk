@@ -26,6 +26,7 @@ use std::sync::atomic::AtomicU32;
 #[cfg(test)]
 mod allocs;
 mod anim;
+#[cfg(windows)]
 mod capture;
 mod icons;
 mod diag;
@@ -38,6 +39,8 @@ mod raster;
 mod render;
 mod text;
 mod theme;
+mod place;
+#[cfg_attr(target_os = "macos", path = "pill/window_mac.rs")]
 mod window;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,5 +143,6 @@ pub(crate) mod kit {
     pub(crate) use super::render::draw_logo;
     pub(crate) use super::text::{Font, content_height, draw as draw_text, draw_icon_mask, icon_mask, mask as text_mask, measure as text_measure, prefix_widths as text_prefix_widths};
     pub(crate) use super::theme::{Palette, Rgba, resolve_dark};
+    #[cfg(windows)]
     pub(crate) use super::window::{Dib, scale_from_dpi};
 }
