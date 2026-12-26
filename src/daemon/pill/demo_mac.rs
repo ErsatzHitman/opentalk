@@ -10,7 +10,7 @@ use objc2_foundation::{NSDate, NSDefaultRunLoopMode};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: --pill-demo <state> <seconds> [--dark | --light] [--position left|center|right] [--auto-hide] [--level 0..1]
-                   [--app-icon file] [--backdrop white|black|gradient|busy-text|file.png] [--shot out.png]
+                   [--app-icon file] [--backdrop white|black|gradient|busy-text|file.png] [--shot out.png] [--trace]
 states: idle, tooltip, preparing, recording, thinking, unavailable, cancel, cancel-hot, copied, error, error-noretry";
 
 /// How long the recording runs before a state that follows one.
@@ -67,6 +67,7 @@ fn backdrop(mtm: MainThreadMarker, picture: &str, pill: NSRect) -> Option<Retain
 /// Run the application's event loop until `done` or for `ms`.
 fn pump(mtm: MainThreadMarker, ms: u64, mut done: impl FnMut() -> bool) {
     let app = NSApplication::sharedApplication(mtm);
+    let trace = std::env::args().any(|a| a == "--trace");
     let end = Instant::now() + Duration::from_millis(ms);
     while Instant::now() < end && !done() {
         autoreleasepool(|_| {
@@ -74,6 +75,10 @@ fn pump(mtm: MainThreadMarker, ms: u64, mut done: impl FnMut() -> bool) {
             // SAFETY: a constant exported by Foundation.
             let mode = unsafe { NSDefaultRunLoopMode };
             if let Some(e) = app.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any, Some(&until), mode, true) {
+                if trace {
+                    let p = e.locationInWindow();
+                    println!("trace {:?} window {} at {:.0},{:.0}", e.r#type(), e.windowNumber(), p.x, p.y);
+                }
                 app.sendEvent(&e);
             }
         });
@@ -196,6 +201,9 @@ pub fn run(args: &[String]) -> i32 {
         return 2;
     }
     print_layout(&win);
+    if has("--trace") {
+        println!("trace pill {} backdrop {:?}", win.with(|i| i.view.panel.windowNumber()), behind.iter().flatten().map(|p| p.windowNumber()).collect::<Vec<_>>());
+    }
     println!("ready");
     pump(mtm, (seconds * 1000.0) as u64, || false);
     if let Some(path) = value("--shot")

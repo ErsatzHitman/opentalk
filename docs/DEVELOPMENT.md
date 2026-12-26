@@ -202,7 +202,7 @@ way with a throwaway certificate.
 ## CI and releases
 
 - [`ci.yml`](../.github/workflows/ci.yml), on every push and pull request: unit tests, desktop tests and screenshots on
-  macOS 26 and 15 (Apple silicon) and 15 (Intel); the bundle with its checks, and a dictation with the bundled app; the
+  macOS 26 and 15 (each on Apple silicon and Intel); the bundle with its checks, and a dictation with the bundled app; the
   local model engine; unit tests on Windows. Screenshots and the DMG are attached to the run.
 - [`release.yml`](../.github/workflows/release.yml), on `main` and on `v*` tags: builds `opentalk.exe` and `OpenTalk.dmg`,
   and publishes them together with their SHA-256 when both succeeded.

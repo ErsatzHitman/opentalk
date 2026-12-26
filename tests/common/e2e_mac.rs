@@ -73,16 +73,25 @@ pub fn daemon_ready(home: &Home) -> bool {
 /// that they arrive back to back.
 pub fn post_to_daemon(_home: &Home, _daemon: &Child, msgs: &[Msg]) -> bool {
     let port = CFMessagePort::new_remote(None, Some(&CFString::from_static_str("com.opentalk.OpenTalk.daemon")));
-    port.is_some_and(|port| {
-        msgs.iter().all(|m| {
-            let id = match m {
-                Msg::Toggle => 0x8000 + 4,
-                Msg::Cancel => 0x8000 + 5,
-            };
-            // SAFETY: no reply mode and no reply pointer make this a one-way send.
-            unsafe { port.send_request(id, None, 2.0, 0.0, None, std::ptr::null_mut()) == 0 }
-        })
-    })
+    let Some(port) = port else {
+        eprintln!("the daemon has no message port");
+        return false;
+    };
+    let sent = msgs.iter().all(|m| {
+        let id = match m {
+            Msg::Toggle => 0x8000 + 4,
+            Msg::Cancel => 0x8000 + 5,
+        };
+        // SAFETY: no reply mode and no reply pointer make this a one-way send.
+        let status = unsafe { port.send_request(id, None, 2.0, 0.0, None, std::ptr::null_mut()) };
+        if status != 0 {
+            eprintln!("message {id:#x} was not sent: {status}");
+        }
+        status == 0
+    });
+    // Core Foundation would hand the same, then dead, port to the next test in this process.
+    port.invalidate();
+    sent
 }
 
 /// A daemon that dictates `tts_fillers.wav`; killed on drop if the test did not quit it.

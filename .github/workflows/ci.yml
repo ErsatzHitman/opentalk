@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, macos-15, macos-15-intel]
+        os: [macos-26, macos-26-intel, macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -73,21 +73,25 @@ jobs:
           if-no-files-found: ignore
 
   macos-bundle:
-    name: macos bundle
-    runs-on: macos-26
+    name: macos bundle ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-26-intel] # each runs its own half of the universal app
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
         with:
-          key: macos-bundle
+          key: macos-bundle-${{ matrix.os }}
       - name: Bundle
         run: tools/macos/bundle.sh
       - name: Check the bundle
         run: tools/macos/check.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: opentalk-macos
+          name: opentalk-${{ matrix.os }}
           path: |
             target/macos/OpenTalk.dmg
             target/macos/OpenTalk.dmg.sha256
@@ -122,7 +126,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: screenshots-bundle
+          name: screenshots-bundle-${{ matrix.os }}
           path: target/e2e-shots/
           if-no-files-found: ignore
 

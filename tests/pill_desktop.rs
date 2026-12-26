@@ -191,13 +191,14 @@ fn desktop_pill_error_toast_and_cancel_button_answer_a_click() {
 #[test]
 #[ignore = "desktop: moves and clicks the mouse"]
 fn desktop_pill_lets_clicks_through_where_nothing_is_drawn() {
-    let mut demo = Demo::start(&["idle", "15", "--backdrop", "white"]);
+    let mut demo = Demo::start(&["idle", "15", "--backdrop", "white", "--trace"]);
     let (w, pill) = (demo.rect("window"), center(demo.rect("pill")));
     let empty = (w.0 + 8.0, w.1 + 8.0);
     mouse(CGEventType::MouseMoved, empty);
     wait(200);
     click(empty);
-    assert_eq!(demo.events(300), ["Backdrop"], "a click on a transparent corner is for the window below");
+    let got = demo.events(300);
+    assert_eq!(got, ["Backdrop"], "a click on a transparent corner is for the window below: {:#?}", demo.lines);
     click(pill);
     assert_eq!(demo.events(300), ["Clicked"], "the pill itself takes clicks again");
     click(empty);
