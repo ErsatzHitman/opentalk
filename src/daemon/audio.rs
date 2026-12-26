@@ -809,6 +809,7 @@ mod tests {
         let t = Instant::now();
         let (audio, stats) = rec.stop_with_stats();
         let stop_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let ran_ms = begin.elapsed().as_millis() as usize;
 
         println!("WARM start latency: {start_ms:.1} ms (cold was {cold_ms:.1} ms)");
         println!("stop latency: {stop_ms:.1} ms");
@@ -835,7 +836,9 @@ mod tests {
         rec.cancel();
 
         assert!(!stats.device_lost);
-        assert!((14_000..=19_000).contains(&audio.samples.len()), "unexpected sample count {}", audio.samples.len());
+        // as long as the recording really ran, which on a busy machine is more than the second
+        let samples = audio.samples.len();
+        assert!((ran_ms * 16 - 2_000..=ran_ms * 16 + 3_000).contains(&samples), "unexpected sample count {samples} for {ran_ms} ms");
         assert!(stats.packets > 20, "only {} packets in a second", stats.packets);
         assert_eq!(sink_samples.load(Ordering::Relaxed), audio.samples.len() as u64);
         // On macOS the hardware itself starts here, and the start waits for its first audio.

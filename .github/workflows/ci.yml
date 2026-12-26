@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, macos-26-intel, macos-15, macos-15-intel]
+        os: [macos-26, macos-15, macos-15-intel] # 26 on Intel: see the bundle job
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -32,10 +32,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.os }}
-      # On this image the system's icon service does not answer: even TextEdit then hangs at its first window.
-      - name: Restart the icon service
-        if: matrix.os == 'macos-26-intel'
-        run: sudo killall -9 iconservicesagent iconservicesd || true
       - name: Build
         id: build
         run: cargo build --locked
@@ -93,10 +89,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: macos-bundle-${{ matrix.os }}
-      # On this image the system's icon service does not answer: even TextEdit then hangs at its first window.
-      - name: Restart the icon service
-        if: matrix.os == 'macos-26-intel'
-        run: sudo killall -9 iconservicesagent iconservicesd || true
       - name: Bundle
         run: tools/macos/bundle.sh
       - name: Check the bundle
@@ -115,7 +107,14 @@ jobs:
           OPENTALK_SHOTS: ${{ github.workspace }}/target/e2e-shots
         run: |
           tools/ci/prepare_mac.sh
-          cargo test --locked --test e2e -- --ignored --test-threads=1 desktop_e2e_
+          # On the Intel image the system's icon service never answers, so TextEdit hangs at its first
+          # window. The dictation without a text field, and the pill, do not need it.
+          if [ "${{ matrix.os }}" = macos-26-intel ]; then
+            cargo test --locked --no-fail-fast --test e2e --test pill_desktop -- --ignored --test-threads=1 \
+              --skip desktop_e2e_textedit desktop_e2e_ desktop_pill_
+          else
+            cargo test --locked --test e2e -- --ignored --test-threads=1 desktop_e2e_
+          fi
       # No signing secret is needed for this: it makes a throwaway certificate.
       - name: A self-signed certificate survives an update
         run: |

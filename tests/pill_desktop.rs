@@ -213,7 +213,7 @@ fn desktop_pill_lets_clicks_through_where_nothing_is_drawn() {
 #[test]
 #[ignore = "desktop: drags with the mouse"]
 fn desktop_pill_follows_a_drag_and_does_not_count_it_as_a_click() {
-    let mut demo = Demo::start(&["idle", "15"]);
+    let mut demo = Demo::start(&["idle", "15", "--trace"]);
     let (was, from) = (demo.rect("window"), center(demo.rect("pill")));
     mouse(CGEventType::MouseMoved, from);
     mouse(CGEventType::LeftMouseDown, from);
@@ -223,8 +223,17 @@ fn desktop_pill_follows_a_drag_and_does_not_count_it_as_a_click() {
     let to = (from.0 - 80.0, from.1 - 40.0);
     mouse(CGEventType::LeftMouseUp, to);
     assert_eq!(demo.events(300), [""; 0], "a drag is not a click");
-    let now = demo.windows(PILL_LEVEL)[0];
-    assert!((now.0 - was.0 + 80.0).abs() <= 1.0 && (now.1 - was.1 + 40.0).abs() <= 1.0, "{was:?} -> {now:?}");
+    // a slow machine is still drawing its way there
+    let there = |now: Rect| (now.0 - was.0 + 80.0).abs() <= 1.0 && (now.1 - was.1 + 40.0).abs() <= 1.0;
+    let mut now = demo.windows(PILL_LEVEL)[0];
+    for _ in 0..15 {
+        if there(now) {
+            break;
+        }
+        assert_eq!(demo.events(200), [""; 0], "a drag is not a click");
+        now = demo.windows(PILL_LEVEL)[0];
+    }
+    assert!(there(now), "{was:?} -> {now:?}\n{:#?}", demo.lines);
     // a small slip of the hand is still a click
     mouse(CGEventType::LeftMouseDown, to);
     mouse(CGEventType::LeftMouseDragged, (to.0 + 2.0, to.1 + 2.0));
