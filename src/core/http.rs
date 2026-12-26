@@ -504,4 +504,38 @@ mod tests {
         assert_eq!(transport_error("io: timed out reading response".into()), HttpError::Timeout);
         assert!(matches!(transport_error("Connect error: connection refused (os error 10061)".into()), HttpError::Network(_)));
     }
+
+    /// Secure Transport stops at TLS 1.2, so a provider that insists on 1.3 would work on Windows
+    /// and not here. Any HTTP status counts: only the handshake is in question.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "desktop: talks to every provider's server"]
+    fn desktop_every_provider_accepts_our_tls() {
+        const HOSTS: [&str; 15] = [
+            "api.openai.com",
+            "api.groq.com",
+            "api.deepgram.com",
+            "streaming.assemblyai.com",
+            "generativelanguage.googleapis.com",
+            "api.mistral.ai",
+            "api.x.ai",
+            "openrouter.ai",
+            "api.anthropic.com",
+            "inference.tinfoil.sh",
+            "api.us.corti.app",
+            "aiplatform.googleapis.com",
+            "oauth2.googleapis.com",
+            "huggingface.co",
+            "files.pythonhosted.org",
+        ];
+        let agent = try_agent().expect("TLS");
+        let refused: Vec<String> = HOSTS
+            .iter()
+            .filter_map(|h| match agent.get(&format!("https://{h}/")).timeout(Duration::from_secs(20)).call() {
+                Err(ureq::Error::Transport(t)) => Some(format!("{h}: {t}")),
+                _ => None,
+            })
+            .collect();
+        assert!(refused.is_empty(), "{refused:#?}");
+    }
 }
