@@ -3,6 +3,7 @@ use super::resample::Resampler;
 use super::{Output, SAMPLE_RATE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "macos", allow(dead_code))] // CoreAudio always delivers f32
 pub(crate) enum SampleFmt {
     F32,
     I16,
@@ -38,6 +39,7 @@ pub(crate) fn f32_to_i16(x: f32) -> i16 {
 }
 
 /// Turns raw device packets into 16 kHz mono i16.
+#[cfg_attr(target_os = "macos", allow(dead_code))] // ... and never at 16 kHz mono i16
 pub(crate) enum Converter {
     /// The OS already delivers 16 kHz mono i16.
     Native { scratch: Vec<i16> },
@@ -115,5 +117,83 @@ impl Converter {
             scratch.extend(resampled.iter().map(|&x| f32_to_i16(x)));
             out.push(scratch);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU32;
+
+    fn out() -> Output {
+        Output::new(Arc::new(AtomicU32::new(0)), None, Arc::new(super::super::Shared::default()))
+    }
+
+    fn f32_bytes(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn stereo_float_downmix_averages_channels() {
+        let mut c = Converter::convert(SampleFmt::F32, 2, 16_000);
+        let mut o = out();
+        // L=0.5, R=-0.1 -> 0.2
+        let data = f32_bytes(&[0.5, -0.1, 0.5, -0.1]);
+        c.push(&data, 2, false, &mut o);
+        let s = o.snapshot();
+        assert_eq!(s, vec![f32_to_i16(0.2), f32_to_i16(0.2)]);
+    }
+
+    #[test]
+    fn silent_flag_yields_zeros() {
+        let mut c = Converter::convert(SampleFmt::F32, 2, 16_000);
+        let mut o = out();
+        c.push(&[], 160, true, &mut o);
+        let mut n = Converter::Native { scratch: Vec::new() };
+        n.push(&[], 160, true, &mut o);
+        let s = o.snapshot();
+        assert_eq!(s.len(), 320);
+        assert!(s.iter().all(|&x| x == 0));
+    }
+
+    #[test]
+    fn int_formats_decode_to_full_scale() {
+        let mut o = out();
+        let mut c = Converter::convert(SampleFmt::I16, 1, 16_000);
+        c.push(&i16::MAX.to_le_bytes(), 1, false, &mut o);
+        let mut c = Converter::convert(SampleFmt::I24, 1, 16_000);
+        c.push(&[0xFF, 0xFF, 0x7F], 1, false, &mut o); // 0x7FFFFF
+        let mut c = Converter::convert(SampleFmt::I32, 1, 16_000);
+        c.push(&i32::MIN.to_le_bytes(), 1, false, &mut o);
+        assert_eq!(o.snapshot(), vec![32767, 32767, -32768]);
+    }
+
+    #[test]
+    fn short_buffer_is_treated_as_silence_not_panic() {
+        let mut c = Converter::convert(SampleFmt::F32, 2, 16_000);
+        let mut o = out();
+        c.push(&[1, 2, 3], 10, false, &mut o);
+        assert_eq!(o.snapshot().len(), 10);
+    }
+
+    #[test]
+    fn mix_format_48k_resamples_to_16k() {
+        let mut c = Converter::convert(SampleFmt::F32, 2, 48_000);
+        let mut o = out();
+        let tone: Vec<f32> = (0..48_000).flat_map(|n| {
+            let v = 0.5 * (2.0 * std::f32::consts::PI * 1000.0 * n as f32 / 48_000.0).sin();
+            [v, v]
+        }).collect();
+        // Feed in 10 ms packets like WASAPI does.
+        for chunk in tone.chunks(480 * 2) {
+            c.push(&f32_bytes(chunk), chunk.len() / 2, false, &mut o);
+        }
+        c.finish(&mut o);
+        let s = o.snapshot();
+        assert!((s.len() as i64 - 16_000).abs() < 100, "{}", s.len());
+        let mid = &s[2_000..s.len() - 2_000];
+        let rms = (mid.iter().map(|&x| (x as f64 / 32768.0).powi(2)).sum::<f64>() / mid.len() as f64).sqrt();
+        assert!((rms - 0.5 / 2f64.sqrt()).abs() < 0.01, "{rms}");
     }
 }

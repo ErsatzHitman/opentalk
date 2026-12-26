@@ -11,6 +11,10 @@
 //! start), `30`-`900` keep it warm that many seconds (fast back-to-back dictations, memory back
 //! when the user pauses). Bluetooth headsets are no different: keeping their stream alive switches
 //! them to the hands-free profile, and the same hold bounds that.
+//!
+//! On macOS a prepared stream is opened but never started, so it neither lights the microphone dot
+//! nor costs memory worth mentioning, but it saves less: most of a start there is the hardware's
+//! own. The setting means the same on both systems.
 use crate::daemon::audio;
 
 /// Whether a stream may stay prepared between dictations under this setting.

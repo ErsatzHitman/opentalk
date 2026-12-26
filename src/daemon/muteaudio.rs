@@ -3,7 +3,8 @@
 //!
 //! The decisions live in [`Engine`], a plain state machine over a [`Backend`] (unit-tested with a
 //! fake, no COM). The real backend uses `IAudioEndpointVolume` on the default render endpoint,
-//! through the shared device enumerator in `audio::wasapi`.
+//! through the shared device enumerator in `audio::wasapi`; on macOS the CoreAudio mute switch of
+//! the default output device, or its volume where it has no switch.
 //!
 //! One worker thread, started on the first dictation that uses the feature, owns the engine; the
 //! UI thread never calls COM. Its only timer is the `recv_timeout` that waits for the start cue
@@ -21,8 +22,13 @@ use std::time::{Duration, Instant};
 
 use crate::{log_info, log_warn};
 
-/// Slack after the start cue: PlaySound starts a few ms after the recording-started note.
-const CUE_MARGIN: Duration = Duration::from_millis(60);
+/// Slack after the start cue: PlaySound starts a few ms after the recording-started note. On macOS
+/// a sleeping output device takes longer to wake up.
+const CUE_MARGIN: Duration = Duration::from_millis(if cfg!(target_os = "macos") { 150 } else { 60 });
+/// Whether recovery keeps the marker of a device that is not there. macOS remembers the mute of
+/// headphones while they are off, which is the usual state at login: dropping the marker would
+/// leave them muted for good. Recovery runs again when a device comes back ([`devices_changed`]).
+const KEEP_ABSENT: bool = cfg!(target_os = "macos");
 /// How long the UI thread waits for the worker to confirm an unmute (a normal call takes well
 /// under 5 ms). On a timeout the worker still finishes the job by itself.
 pub const END_WAIT: Duration = Duration::from_millis(100);
@@ -39,9 +45,11 @@ trait Backend {
     /// Mute state of a device; `None` when it cannot be read (gone, service down).
     fn muted(&mut self, id: &str) -> Option<bool>;
     fn set_muted(&mut self, id: &str, muted: bool) -> bool;
+    /// Remember, across a crash, that `id` is about to be muted.
     fn marker_write(&mut self, id: &str);
-    fn marker_read(&mut self) -> Option<String>;
-    fn marker_clear(&mut self);
+    /// The remembered devices (on Windows at most one).
+    fn markers(&mut self) -> Vec<String>;
+    fn marker_clear(&mut self, id: &str);
 }
 
 #[derive(Default)]
@@ -85,7 +93,7 @@ impl Engine {
         if b.set_muted(&id, true) {
             self.held = Some(id);
         } else {
-            b.marker_clear();
+            b.marker_clear(&id);
         }
     }
 
@@ -101,13 +109,13 @@ impl Engine {
         match b.muted(&id) {
             Some(true) => {
                 if b.set_muted(&id, false) {
-                    b.marker_clear();
+                    b.marker_clear(&id);
                 } else {
                     log_warn!("mute: could not unmute {id}; will retry");
                 }
             }
             // The user unmuted it during the recording: nothing to restore.
-            Some(false) => b.marker_clear(),
+            Some(false) => b.marker_clear(&id),
             // Device unreachable (unplugged?): keep the marker, the next start retries.
             None => log_warn!("mute: {id} is unavailable; will unmute it later"),
         }
@@ -115,18 +123,23 @@ impl Engine {
 
     /// Undo a mute left behind by a daemon that died (or a restore that failed).
     fn recover(&mut self, b: &mut impl Backend) {
-        let Some(id) = b.marker_read() else { return };
-        if self.held.as_deref() == Some(id.as_str()) {
-            return;
-        }
-        if b.muted(&id) == Some(true) {
-            if !b.set_muted(&id, false) {
-                log_warn!("mute: could not unmute {id} left muted by an earlier run");
-                return;
+        for id in b.markers() {
+            if self.held.as_deref() == Some(id.as_str()) {
+                continue;
             }
-            log_info!("mute: unmuted {id} left muted by an earlier run");
+            match b.muted(&id) {
+                Some(true) => {
+                    if !b.set_muted(&id, false) {
+                        log_warn!("mute: could not unmute {id} left muted by an earlier run");
+                        continue;
+                    }
+                    log_info!("mute: unmuted {id} left muted by an earlier run");
+                }
+                None if KEEP_ABSENT => continue,
+                _ => {}
+            }
+            b.marker_clear(&id);
         }
-        b.marker_clear();
     }
 }
 
@@ -136,6 +149,9 @@ impl Engine {
 enum Cmd {
     Begin { seq: u64, due: Instant },
     End { seq: u64, ack: Option<Sender<()>> },
+    /// A device came or went: try again to restore what could not be reached before.
+    #[cfg(target_os = "macos")]
+    Recover,
 }
 
 fn run_worker<B: Backend>(rx: mpsc::Receiver<Cmd>, mut b: B) {
@@ -161,6 +177,8 @@ fn run_worker<B: Backend>(rx: mpsc::Receiver<Cmd>, mut b: B) {
                     let _ = ack.send(());
                 }
             }
+            #[cfg(target_os = "macos")]
+            Some(Cmd::Recover) => engine.recover(&mut b),
         }
     }
     engine.end(u64::MAX, &mut b);
@@ -229,9 +247,18 @@ pub fn end_nowait(seq: u64) -> Option<mpsc::Receiver<()>> {
 /// At daemon start: undo a mute that a previous run left behind. Call from a background thread.
 pub fn recover() {
     let mut b = sys::Device;
-    if b.marker_read().is_some() {
+    if !b.markers().is_empty() {
         sys::init_thread();
         Engine::default().recover(&mut b);
+    }
+}
+
+/// A sound device came or went (called on CoreAudio's event queue): if one is still marked as muted
+/// by us, let the worker look whether it is back.
+#[cfg(target_os = "macos")]
+pub fn devices_changed() {
+    if marker_file().exists() {
+        send(Cmd::Recover);
     }
 }
 
@@ -247,18 +274,6 @@ mod sys;
 
 fn marker_file() -> PathBuf {
     crate::core::paths::app_dir().join("muted-device.txt")
-}
-
-fn marker_write(id: &str) {
-    let _ = std::fs::write(marker_file(), id);
-}
-
-fn marker_read() -> Option<String> {
-    std::fs::read_to_string(marker_file()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-}
-
-fn marker_clear() {
-    let _ = std::fs::remove_file(marker_file());
 }
 
 #[cfg(test)]
@@ -315,11 +330,11 @@ mod tests {
         fn marker_write(&mut self, id: &str) {
             self.0.borrow_mut().marker = Some(id.into());
         }
-        fn marker_read(&mut self) -> Option<String> {
-            self.0.borrow().marker.clone()
+        fn markers(&mut self) -> Vec<String> {
+            self.marker().into_iter().collect()
         }
-        fn marker_clear(&mut self) {
-            self.0.borrow_mut().marker = None;
+        fn marker_clear(&mut self, id: &str) {
+            self.0.borrow_mut().marker.take_if(|m| m == id);
         }
     }
 
@@ -486,11 +501,19 @@ mod tests {
         assert_eq!(f.marker(), None);
     }
 
+    /// Windows forgets a device that is not there; macOS waits for it (headphones that are off at
+    /// login come back muted).
     #[test]
     fn recovery_drops_a_marker_for_a_device_that_is_gone_for_good() {
         let mut f = Fake::default();
         f.0.borrow_mut().marker = Some("ghost".into());
         Engine::default().recover(&mut f);
+        if cfg!(target_os = "macos") {
+            assert_eq!(f.marker().as_deref(), Some("ghost"));
+            f.0.borrow_mut().devices.insert("ghost".into(), true); // switched on again
+            Engine::default().recover(&mut f);
+            assert_eq!(f.is_muted("ghost"), Some(false));
+        }
         assert_eq!(f.marker(), None);
     }
 
@@ -539,10 +562,10 @@ mod tests {
                 true
             }
             fn marker_write(&mut self, _: &str) {}
-            fn marker_read(&mut self) -> Option<String> {
-                None
+            fn markers(&mut self) -> Vec<String> {
+                Vec::new()
             }
-            fn marker_clear(&mut self) {}
+            fn marker_clear(&mut self, _: &str) {}
         }
         let state = std::sync::Arc::new(Mutex::new((false, Vec::new())));
         let (tx, rx) = mpsc::channel();
@@ -581,6 +604,12 @@ mod tests {
     #[test]
     #[ignore = "desktop: mutes the default playback device for about a second"]
     fn desktop_mute_roundtrip_restores_the_device() {
+        // A virtual machine's own output has no mute switch; the loopback device does.
+        #[cfg(target_os = "macos")]
+        let _output = {
+            use crate::daemon::audio::hal::testing::{DefaultOutput, blackhole};
+            blackhole().map(DefaultOutput::set)
+        };
         sys::init_thread();
         let mut w = sys::Device;
         let Some(id) = w.default_render() else {
@@ -599,24 +628,24 @@ mod tests {
         e.engage(t0, &mut w);
         println!("engage took {:?}", t.elapsed());
         if before {
-            assert_eq!(w.marker_read(), None, "an already-muted device is left alone");
+            assert_eq!(w.markers(), [""; 0], "an already-muted device is left alone");
         } else {
             assert_eq!(w.muted(&id), Some(true));
-            assert_eq!(w.marker_read().as_deref(), Some(id.as_str()));
+            assert_eq!(w.markers(), [id.as_str()]);
         }
         std::thread::sleep(Duration::from_millis(500));
         let t = Instant::now();
         e.end(1, &mut w);
         println!("release took {:?}", t.elapsed());
         assert_eq!(w.muted(&id), Some(before), "device restored");
-        assert_eq!(w.marker_read(), None);
+        assert_eq!(w.markers(), [""; 0]);
         // Crash recovery: pretend a run died while muted.
         if !before {
             w.marker_write(&id);
             assert!(w.set_muted(&id, true));
             recover();
             assert_eq!(w.muted(&id), Some(false));
-            assert_eq!(w.marker_read(), None);
+            assert_eq!(w.markers(), [""; 0]);
         }
     }
 }

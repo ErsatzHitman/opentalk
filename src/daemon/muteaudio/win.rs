@@ -1,5 +1,5 @@
 //! `IAudioEndpointVolume` on the default render endpoint, through the shared device enumerator.
-use super::Backend;
+use super::{Backend, marker_file};
 use crate::log_warn;
 
 pub struct Device;
@@ -45,12 +45,12 @@ impl Backend for Device {
         r.is_ok()
     }
     fn marker_write(&mut self, id: &str) {
-        super::marker_write(id);
+        let _ = std::fs::write(marker_file(), id);
     }
-    fn marker_read(&mut self) -> Option<String> {
-        super::marker_read()
+    fn markers(&mut self) -> Vec<String> {
+        std::fs::read_to_string(marker_file()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).into_iter().collect()
     }
-    fn marker_clear(&mut self) {
-        super::marker_clear();
+    fn marker_clear(&mut self, _id: &str) {
+        let _ = std::fs::remove_file(marker_file());
     }
 }
