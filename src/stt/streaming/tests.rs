@@ -942,8 +942,8 @@ fn never_ready_provider_times_out_instead_of_hanging() {
 // ------------------------------------------------------------------------------------------
 // Desktop-only checks (ignored by default; run with `cargo test -- --ignored desktop_`)
 
-/// wss:// against a local TLS server (schannel on both ends, self-signed certificate made
-/// with PowerShell and removed from the user's store again). The server pauses between
+/// wss:// against a local TLS server (the system's TLS on both ends, self-signed certificate made
+/// with PowerShell and removed from the user's store again, or with openssl on macOS). The server pauses between
 /// messages for longer than the client's socket poll, so this also exercises resuming TLS
 /// reads after read timeouts.
 #[test]
@@ -953,13 +953,23 @@ fn desktop_tls_loopback_roundtrip() {
     let dir = std::env::temp_dir().join(format!("opentalk-tls-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let pfx = dir.join("test.pfx");
-    let script = format!(
-        "$c = New-SelfSignedCertificate -DnsName 'localhost' -CertStoreLocation Cert:\\CurrentUser\\My -NotAfter (Get-Date).AddDays(1); \
-         try {{ $pw = ConvertTo-SecureString -String 'pw' -Force -AsPlainText; Export-PfxCertificate -Cert $c -FilePath '{}' -Password $pw | Out-Null }} \
-         finally {{ Remove-Item $c.PSPath }}",
-        pfx.display()
-    );
-    let status = std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).status().expect("powershell");
+    #[cfg(windows)]
+    let status = {
+        let script = format!(
+            "$c = New-SelfSignedCertificate -DnsName 'localhost' -CertStoreLocation Cert:\\CurrentUser\\My -NotAfter (Get-Date).AddDays(1); \
+             try {{ $pw = ConvertTo-SecureString -String 'pw' -Force -AsPlainText; Export-PfxCertificate -Cert $c -FilePath '{}' -Password $pw | Out-Null }} \
+             finally {{ Remove-Item $c.PSPath }}",
+            pfx.display()
+        );
+        std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).status().expect("powershell")
+    };
+    #[cfg(unix)]
+    let status = {
+        let script = "openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost -keyout key.pem -out cert.pem 2>/dev/null \
+                      && openssl pkcs12 -export -passout pass:pw -inkey key.pem -in cert.pem -out test.pfx";
+        // The system's own openssl: a newer one encrypts in a way the Keychain cannot read.
+        std::process::Command::new("/bin/sh").args(["-c", script]).env("PATH", "/usr/bin:/bin").current_dir(&dir).status().expect("sh")
+    };
     assert!(status.success() && pfx.exists(), "could not create a test certificate");
     let identity = native_tls::Identity::from_pkcs12(&std::fs::read(&pfx).unwrap(), "pw").expect("pkcs12");
     let _ = std::fs::remove_dir_all(&dir);

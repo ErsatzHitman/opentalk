@@ -1076,6 +1076,21 @@ impl<K: KeyState> Matcher<K> {
         self.spec.win || matches!(self.spec.vk, Some(VK_LWIN | VK_RWIN))
     }
 
+    /// `vk` went down and is not auto-repeating, which macOS can tell. If an earlier press of it is
+    /// still remembered, its key-up was missed (the tap was off): end that press, so that this one
+    /// counts. Call before [`step`](Self::step).
+    #[cfg(any(test, target_os = "macos"))]
+    pub fn new_press(&mut self, vk: u32) -> Outcome {
+        let mut out = Outcome::default();
+        if self.spec.vk == Some(vk) && !self.cap.active {
+            self.main_swallowed = false;
+            if std::mem::take(&mut self.active) {
+                out.push(HotkeyEvent::Up);
+            }
+        }
+        out
+    }
+
     /// Process one key event. O(1), allocation-free.
     pub fn step(&mut self, vk: u32, down: bool, injected: bool) -> Outcome {
         let mut out = Outcome::default();
@@ -1937,6 +1952,18 @@ mod tests {
         assert_eq!(h.release_ev(0x77), vec![U]);
         // Other keys don't.
         assert!(h.press_ev(0x78).is_empty());
+    }
+
+    #[test]
+    fn a_new_press_ends_one_whose_key_up_was_missed() {
+        let mut h = harness("F8");
+        assert_eq!(h.press_ev(0x77), [D]);
+        // The key-up never came. A repeat would be ignored; a real press counts.
+        assert!(h.m.new_press(0x77).events().eq([U]));
+        assert_eq!(h.press_ev(0x77), [D]);
+        assert_eq!(h.release_ev(0x77), [U]);
+        assert!(h.m.new_press(0x77).events().eq([]), "nothing was missed");
+        assert!(h.m.new_press(0x78).events().eq([]), "another key");
     }
 
     #[test]

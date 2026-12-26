@@ -179,14 +179,13 @@ fn app_element(pid: libc::pid_t) -> CFRetained<AXUIElement> {
     unsafe { AXUIElement::new_application(pid) }
 }
 
-/// The app that has the keyboard.
-fn focused_pid() -> Option<libc::pid_t> {
-    // SAFETY: plain constructor.
-    let system = unsafe { AXUIElement::new_system_wide() };
-    let app = element(&system, "AXFocusedApplication")?;
-    let mut pid = 0;
-    // SAFETY: `pid` is a valid out pointer.
-    (unsafe { app.pid(NonNull::from(&mut pid)) } == AXError::Success).then_some(pid)
+/// The app in front. Asked of LaunchServices: the system-wide accessibility element often has no answer.
+fn front_pid() -> Option<libc::pid_t> {
+    let ask = |args: &[&str]| {
+        let out = Command::new("/usr/bin/lsappinfo").args(args).output().expect("lsappinfo");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    ask(&["info", "-only", "pid", &ask(&["front"])]).split('=').nth(1)?.trim().parse().ok()
 }
 
 /// The value of the first text area in `el`.
@@ -224,7 +223,7 @@ impl TextEdit {
         open(&["-F", "-a", "TextEdit", file.to_str().expect("utf-8 path")]);
         assert!(wait_for(secs(30), || pid_of("TextEdit").is_some()), "TextEdit did not start");
         let app = TextEdit(pid_of("TextEdit").expect("just seen"));
-        assert!(wait_for(secs(30), || focused_pid() == Some(app.0) && app.text().as_deref() == Some("")), "TextEdit did not show the empty file (text {:?})", app.text());
+        assert!(wait_for(secs(30), || front_pid() == Some(app.0) && app.text().as_deref() == Some("")), "TextEdit did not show the empty file (text {:?}, in front: {:?})", app.text(), front_pid());
         app
     }
 
@@ -380,7 +379,7 @@ fn desktop_e2e_no_text_field() {
     let finder = pid_of("Finder").expect("Finder runs");
     let had_window = element(&app_element(finder), "AXFocusedWindow").is_some();
     open(&["-a", "Finder"]);
-    assert!(wait_for(secs(10), || focused_pid() == Some(finder)), "Finder did not come to the front");
+    assert!(wait_for(secs(10), || front_pid() == Some(finder)), "Finder did not come to the front");
     let entry = dictate(&home, "finder", "finder", false);
     let copied = wait_for(secs(5), || Clipboard::read().trim_end() == TEXT);
     if !had_window && let Some(close) = element(&app_element(finder), "AXFocusedWindow").and_then(|w| element(&w, "AXCloseButton")) {

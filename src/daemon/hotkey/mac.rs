@@ -286,7 +286,17 @@ fn on_event(ty: CGEventType, ev: NonNull<CGEvent>) -> bool {
         CGEventType::KeyDown | CGEventType::KeyUp if keycode == KC_GLOBE_ACTION => {
             FN_SWALLOWED.get() || MATCHER.try_lock().is_ok_and(|m| m.claims_fn(injected))
         }
-        CGEventType::KeyDown | CGEventType::KeyUp => step(vk_of(keycode), down, injected),
+        CGEventType::KeyDown | CGEventType::KeyUp => {
+            let vk = vk_of(keycode);
+            if down && field(CGEventField::KeyboardEventAutorepeat) == 0 && let Ok(mut m) = MATCHER.try_lock() {
+                let missed = m.new_press(vk);
+                drop(m);
+                for ev in missed.events() {
+                    post(ev);
+                }
+            }
+            step(vk, down, injected)
+        }
         _ => false,
     };
     EVENT_FLAGS.set(None);
@@ -639,7 +649,9 @@ mod tests {
             std::thread::sleep(Duration::from_secs(5));
             SEEN.lock().unwrap().clear();
             chord(&[], &[KC_F13]);
-            assert_eq!(events(2, 2000), [Down, Up], "after a stall");
+            // Before it may come the end of a press whose key-up the stall swallowed.
+            let seen = events(3, 1000);
+            assert!(seen.ends_with(&[Down, Up]), "after a stall: {seen:?}");
             // Switched off through the API, which the system reports to the callback too.
             tap_loop().as_ref().expect("running").run(|| enable_tap(false));
             std::thread::sleep(Duration::from_millis(500));
