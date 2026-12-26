@@ -1,4 +1,4 @@
-//! Minimal file logger: `%APPDATA%\OpenTalk\logs\<mode>.log`, line = `[t_ms] LEVEL msg`.
+//! Minimal file logger: `logs/<mode>.log` in the app's data folder (`paths::app_dir`), line = `[t_ms] LEVEL msg`.
 //! Use the `log_info!` / `log_warn!` / `log_err!` / `log_debug!` macros. Secrets must never be logged.
 use std::io::Write;
 use std::sync::Mutex;

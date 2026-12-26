@@ -1,6 +1,7 @@
-//! Shared HTTP client: keep-alive `ureq::Agent`s over schannel (native-tls), one connection pool
-//! per origin that is thrown away after [`IDLE_REUSE_MAX`] without traffic, a multipart builder,
-//! and connection pre-warming.
+//! Shared HTTP client: keep-alive `ureq::Agent`s over the system's TLS (native-tls: schannel on
+//! Windows, Secure Transport on macOS; "schannel" below stands for either), one connection pool per
+//! origin that is thrown away after [`IDLE_REUSE_MAX`] without traffic, a multipart builder, and
+//! connection pre-warming.
 //!
 //! Non-2xx responses are returned as `Ok(HttpResponse)` with the status set — callers classify.
 //! Only transport failures are `Err(HttpError)`.
@@ -13,6 +14,12 @@ use std::time::{Duration, Instant};
 pub const USER_AGENT: &str = concat!("OpenTalk/", env!("CARGO_PKG_VERSION"), " (Windows)");
 #[cfg(target_os = "macos")]
 pub const USER_AGENT: &str = concat!("OpenTalk/", env!("CARGO_PKG_VERSION"), " (macOS)");
+
+/// The system's TLS library, for messages.
+#[cfg(not(target_os = "macos"))]
+const TLS_BACKEND: &str = "schannel";
+#[cfg(target_os = "macos")]
+const TLS_BACKEND: &str = "Secure Transport";
 
 /// The schannel-backed agent; set once, on the first successful TLS init. Failures are never
 /// cached here (see [`TlsRetry`]).
@@ -57,7 +64,7 @@ struct TlsRetry {
 /// message carries no values).
 pub fn try_agent() -> Result<&'static ureq::Agent, HttpError> {
     try_agent_in(&AGENT, &TLS_RETRY, Instant::now(), &|| native_tls::TlsConnector::new().map_err(|e| e.to_string()), &|m| {
-        crate::log_err!("schannel TLS unavailable: {m}")
+        crate::log_err!("{TLS_BACKEND} TLS unavailable: {m}")
     })
 }
 
@@ -96,7 +103,7 @@ fn try_agent_in<'a>(
     }
 }
 
-fn tls_unavailable() -> HttpError { HttpError::Network("TLS (schannel) unavailable".to_string()) }
+fn tls_unavailable() -> HttpError { HttpError::Network(format!("TLS ({TLS_BACKEND}) unavailable")) }
 
 /// Shared agent for callers that cannot handle a failure. If schannel is unavailable this
 /// returns a TLS-less agent whose HTTPS requests fail with a transport error (never panics).
@@ -380,7 +387,7 @@ mod tests {
         let state = Mutex::new(TlsRetry { last_failure: None, logged: false });
         let fail = || Err::<native_tls::TlsConnector, String>("boom".into());
         let err = try_agent_in(&slot, &state, Instant::now(), &fail, &|_| {}).err();
-        assert_eq!(err, Some(HttpError::Network("TLS (schannel) unavailable".into())));
+        assert_eq!(err, Some(HttpError::Network(format!("TLS ({TLS_BACKEND}) unavailable"))));
         assert!(slot.get().is_none(), "failure must not be cached in the agent slot");
     }
 

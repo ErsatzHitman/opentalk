@@ -1,4 +1,4 @@
-//! API keys encrypted at rest with DPAPI (`CryptProtectData`, current-user scope),
+//! API keys encrypted at rest (DPAPI on Windows, a master key in the login keychain on macOS),
 //! stored base64 in `secrets.json` as `{ "<name>": "<b64 ciphertext>" }`.
 //! Never log values.
 //!
@@ -20,7 +20,9 @@ mod sys;
 #[path = "secrets/mac.rs"]
 mod sys;
 
-pub use sys::{protect, unprotect};
+pub use sys::{protect, request_access, unprotect, waiting};
+#[cfg(target_os = "macos")]
+pub use sys::open_in_background;
 
 pub struct SecretName;
 #[allow(dead_code)] // full secret-name catalog / listing API; not every name has a caller yet
@@ -142,10 +144,23 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
+    write_private(&tmp, bytes)?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    std::fs::write(path, bytes)
+}
+
+/// A file only the user can read (on Windows the profile folder already sees to that).
+#[cfg(unix)]
+fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?.write_all(bytes)
 }
 
 #[cfg(test)]
@@ -169,12 +184,12 @@ mod tests {
     }
 
     #[test]
-    fn dpapi_round_trip() {
+    fn protect_round_trip() {
         let enc = protect(b"sk-test-123").unwrap();
         assert_ne!(enc, b"sk-test-123");
         assert_eq!(unprotect(&enc).unwrap(), b"sk-test-123");
         // Garbage must fail, not panic.
-        assert!(unprotect(b"definitely not a dpapi blob").is_err());
+        assert!(unprotect(b"definitely not a protected blob").is_err());
     }
 
     #[test]
