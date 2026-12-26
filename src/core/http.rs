@@ -9,7 +9,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_os = "macos"))]
 pub const USER_AGENT: &str = concat!("OpenTalk/", env!("CARGO_PKG_VERSION"), " (Windows)");
+#[cfg(target_os = "macos")]
+pub const USER_AGENT: &str = concat!("OpenTalk/", env!("CARGO_PKG_VERSION"), " (macOS)");
 
 /// The schannel-backed agent; set once, on the first successful TLS init. Failures are never
 /// cached here (see [`TlsRetry`]).

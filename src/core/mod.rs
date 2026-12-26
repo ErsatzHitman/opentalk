@@ -6,6 +6,8 @@ pub mod config;
 pub mod dictionary;
 pub mod dictview;
 pub mod history;
+#[cfg(target_os = "macos")]
+pub mod mac;
 pub mod histview;
 pub mod http;
 pub mod ipc;
