@@ -1,7 +1,7 @@
 # Builds opentalk.exe (cross-compiled on Linux with mingw-w64, the same path as docs/DEVELOPMENT.md
 # "Cross-compile and test on Linux") and OpenTalk.dmg (universal, on a macOS 26 runner), and publishes
 # both as GitHub Release assets.
-#   - every push to main updates the rolling "latest" pre-release
+#   - every push to main updates the rolling "latest" pre-release; files added to it by hand stay
 #   - a pushed tag v* (e.g. v1.0.0) creates a normal release for that tag, with the notes in
 #     docs/releases/<tag>.md when that file exists
 #   - "Run workflow" on the Actions tab does the same as a push to main
@@ -118,8 +118,21 @@ jobs:
             if [[ -f "$notes" ]]; then set -- --notes-file "$notes"; else set -- --generate-notes; fi
             gh release create "$GITHUB_REF_NAME" "${files[@]}" --title "OpenTalk $GITHUB_REF_NAME" --latest "$@"
           else
-            gh release delete latest --yes --cleanup-tag || true
+            notes="Built from ${GITHUB_SHA::7} on main. Windows: opentalk.exe. macOS 13 or later: OpenTalk.dmg. Windows and macOS may warn on the first start; the README explains what to click."
+            # Files someone added by hand (OpenTalk.apk) move on to the new release. If they cannot be
+            # fetched, this stops here and the old release stays.
+            if gh release view latest >/dev/null 2>&1; then
+              mkdir kept
+              gh release download latest --dir kept
+              for f in "${files[@]}"; do rm -f "kept/$(basename "$f")"; done
+              shopt -s nullglob
+              kept=(kept/*)
+              if [[ ${#kept[@]} -gt 0 ]]; then
+                files+=("${kept[@]}")
+                notes+=" Not built from this commit, kept from the release before: $(cd kept && echo *)."
+              fi
+              gh release delete latest --yes --cleanup-tag
+            fi
             gh release create latest "${files[@]}" \
-              --prerelease --latest=false --target "$GITHUB_SHA" --title "Latest build (main)" \
-              --notes "Built from ${GITHUB_SHA::7} on main. Windows: opentalk.exe. macOS 13 or later: OpenTalk.dmg. Windows and macOS may warn on the first start; the README explains what to click."
+              --prerelease --latest=false --target "$GITHUB_SHA" --title "Latest build (main)" --notes "$notes"
           fi
