@@ -307,7 +307,7 @@ the program is `target/debug/opentalk` or `OpenTalk.app/Contents/MacOS/OpenTalk`
 | `opentalk --pill-demo <state> <seconds>`, `--popup-demo <route> <seconds>` | macOS: show the real pill or popup for a while (screenshots) |
 | `opentalk.exe --bench ...` | Benchmark helpers: `toggle`, `start`, `stop`, `cancel`, `retry`, `reload`, `quit`, `settings [page]`, `dictate <n> <wav>`, `latency`, `mock-stt`, `info` (see `bench/bench.ps1`) |
 
-Automation hooks: `OPENTALK_HOME` (data directory), `OPENTALK_INJECT_WAV` (play a WAV instead of the microphone),
+Automation hooks: `OPENTALK_HOME` (data directory), `OPENTALK_INJECT_WAV` (play a WAV instead of the microphone), `OPENTALK_INJECT_START_MS` (how long it takes to start),
 `OPENTALK_STT_BASE_URL` (point every STT provider at a local server), `OPENTALK_LLM_BASE_URL` (the same for the cleanup /
 rewrite LLM; `--bench mock-stt` also answers `/chat/completions`, see `--llm-text`, `--llm-status`, `--llm-delay-ms`),
 `OPENTALK_SECRET_<NAME>` (API key without touching the secret store), `OPENTALK_ALLOW_INJECTED=1` (accept a hotkey posted

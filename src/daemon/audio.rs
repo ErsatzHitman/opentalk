@@ -38,6 +38,8 @@ use std::time::{Duration, Instant};
 pub const SAMPLE_RATE: u32 = 16_000;
 /// Environment variable naming a WAV to play instead of opening the microphone.
 pub const INJECT_ENV: &str = "OPENTALK_INJECT_WAV";
+/// How many ms the injected microphone takes to start (tests; a real one takes 50 to 300).
+const INJECT_START_ENV: &str = "OPENTALK_INJECT_START_MS";
 /// How long `stop` waits for the capture thread before returning what it has.
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long `start` waits for the stream to come up (cold initialisation is 0.3-0.7 s).
@@ -461,6 +463,9 @@ fn load_wav_16k(path: &Path) -> Result<Vec<i16>, String> {
 /// hold-to-talk sessions behave like a quiet room after the speaker finishes.
 pub fn inject_wav(path: &Path, level: Arc<AtomicU32>, sink: Option<PcmSink>) -> Result<Recorder, String> {
     let data = load_wav_16k(path)?;
+    if let Some(ms) = std::env::var(INJECT_START_ENV).ok().and_then(|v| v.parse().ok()) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
     log_info!("audio: injecting {} ({} ms) instead of the microphone", path.display(), data.len() as u64 * 1000 / SAMPLE_RATE as u64);
     begin(level, sink, move |stop, out, ready, done, _t0| {
         std::thread::Builder::new()

@@ -461,6 +461,7 @@ fn desktop_cancel_while_the_mic_starts_drops_the_dictation() {
         .arg("--hidden")
         .env("OPENTALK_HOME", &home.0)
         .env("OPENTALK_INJECT_WAV", fixture("tts_fillers.wav"))
+        .env("OPENTALK_INJECT_START_MS", "500")
         .env("OPENTALK_STT_BASE_URL", &mock.url)
         .env("OPENTALK_SECRET_OPENAI", "e2e-dummy-key-123456")
         .spawn()
