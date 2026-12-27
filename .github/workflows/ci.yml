@@ -3,8 +3,10 @@
 name: ci
 
 on:
+  # Not for other branches: with a pull request open, each push would run everything twice, and the two
+  # runs would compete for the few macOS runners until GitHub drops some jobs.
   push:
-    branches: [main, "claude/**"]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
