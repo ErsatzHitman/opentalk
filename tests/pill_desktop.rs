@@ -128,7 +128,9 @@ fn mouse(kind: CGEventType, at: Point) {
     let button = if matches!(kind, CGEventType::RightMouseDown | CGEventType::RightMouseUp) { CGMouseButton::Right } else { CGMouseButton::Left };
     let e = CGEvent::new_mouse_event(None, kind, CGPoint::new(at.0, at.1), button).expect("a mouse event");
     CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&e));
-    wait(60);
+    // A cursor that jumped rests before it presses, as a hand does: a slow machine takes more than
+    // 100 ms to notice which window it is over.
+    wait(if matches!(kind, CGEventType::MouseMoved) { 300 } else { 60 });
 }
 
 fn click(at: Point) {

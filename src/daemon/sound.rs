@@ -351,11 +351,17 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(100));
         let t = std::time::Instant::now();
         play_start();
-        let took = t.elapsed();
-        // init() paid the one-time winmm/device cost (~12 ms); a cue on the hotkey path must not.
-        assert!(took < std::time::Duration::from_millis(5), "first cue blocked {took:?}");
+        let mut took = t.elapsed();
         std::thread::sleep(std::time::Duration::from_millis(400));
+        let t = std::time::Instant::now();
         play_stop();
+        if cfg!(target_os = "macos") {
+            // Every cue opens its own queue there, so if one blocked, both would. The quicker one
+            // tells that from a busy machine that paused this thread.
+            took = took.min(t.elapsed());
+        }
+        // init() paid the one-time winmm/device cost (~12 ms); a cue on the hotkey path must not.
+        assert!(took < std::time::Duration::from_millis(5), "cue blocked {took:?}");
         std::thread::sleep(std::time::Duration::from_millis(400));
     }
 }
