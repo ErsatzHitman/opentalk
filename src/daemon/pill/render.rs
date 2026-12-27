@@ -878,6 +878,10 @@ mod tests {
     use crate::daemon::pill::PillMode;
     use crate::daemon::pill::theme::Palette;
 
+    /// macOS draws the pill's window itself (`layers.rs`): this renderer makes only previews there, so
+    /// how long a frame takes does not matter.
+    const NOT_LIVE: bool = cfg!(target_os = "macos");
+
     fn rec_state(dark: bool) -> RenderState {
         let mut s = RenderState::new(Palette::get(dark), 1.0, PanelPosition::BottomRight);
         s.set_mode(PillMode::Recording, 0.0);
@@ -1460,7 +1464,7 @@ mod tests {
             }
             let (st, rb, fu) = (median(steady), median(rebuild), median(full));
             println!("glass frames {scale}x: steady recording frame {st:.3} ms, base rebuild {rb:.3} ms, full repaint {fu:.3} ms");
-            assert!(st < 50.0 && rb < 250.0, "{scale}x: steady {st:.1} ms, rebuild {rb:.1} ms");
+            assert!(NOT_LIVE || st < 50.0 && rb < 250.0, "{scale}x: steady {st:.1} ms, rebuild {rb:.1} ms");
         }
     }
 
@@ -1726,7 +1730,7 @@ mod tests {
             all.sort_by(|a, b| a.total_cmp(b));
             let p95 = all[all.len() * 95 / 100];
             println!("transition frames {scale}x: expand median {e:.3} ms, hold {h:.3} ms, shrink median {k:.3} ms, p95 {p95:.3} ms, worst {worst:.3} ms");
-            assert!(e < 60.0 && k < 60.0, "{scale}x: expand {e:.1} ms, shrink {k:.1} ms");
+            assert!(NOT_LIVE || e < 60.0 && k < 60.0, "{scale}x: expand {e:.1} ms, shrink {k:.1} ms");
         }
     }
 
@@ -1781,7 +1785,7 @@ mod tests {
             assert!(glass::disp_cache_len() >= held, "{scale}x: the emerge evicted a steady map");
             let worst = frames.iter().cloned().fold(0.0, f64::max);
             println!("cancel emerge frames {scale}x: median {:.3} ms, worst {worst:.3} ms", median(frames.clone()));
-            assert!(median(frames) < 60.0);
+            assert!(NOT_LIVE || median(frames) < 60.0);
         }
     }
 
