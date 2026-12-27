@@ -14,6 +14,7 @@ set -euo pipefail
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 umask 077
+openssl="${OPENSSL:-/usr/bin/openssl}"
 cat > "$tmp/cert.cnf" <<CNF
 [req]
 distinguished_name = name
@@ -26,7 +27,7 @@ basicConstraints = critical, CA:false
 keyUsage = critical, digitalSignature
 extendedKeyUsage = critical, codeSigning
 CNF
-# Apple's own openssl: a .p12 from OpenSSL 3 uses ciphers that `security import` cannot read.
-/usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 7300 -config "$tmp/cert.cnf" -keyout "$tmp/key.pem" -out "$tmp/cert.pem" 2>/dev/null
-PASSWORD="$2" /usr/bin/openssl pkcs12 -export -name "OpenTalk Self-Signed" -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -passout env:PASSWORD -out "$1"
+"$openssl" req -x509 -newkey rsa:2048 -nodes -sha256 -days 7300 -config "$tmp/cert.cnf" -keyout "$tmp/key.pem" -out "$tmp/cert.pem" 2>/dev/null
+# The older ciphers are named because `security import` cannot read what OpenSSL 3 (Linux) would choose.
+PASSWORD="$2" "$openssl" pkcs12 -export -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 -name "OpenTalk Self-Signed" -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -passout env:PASSWORD -out "$1"
 echo "wrote $1"

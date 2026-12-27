@@ -118,6 +118,9 @@ jobs:
       # No signing secret is needed for this: it makes a throwaway certificate.
       - name: A self-signed certificate survives an update
         run: |
+          # Once with Apple's openssl and once with OpenSSL 3, as on Linux.
+          if [ "${{ matrix.os }}" = macos-26-intel ]; then export OPENSSL="$(brew --prefix openssl@3)/bin/openssl"; fi
+          "${OPENSSL:-/usr/bin/openssl}" version
           tools/macos/make_self_signed.sh "$RUNNER_TEMP/id.p12" throwaway
           MACOS_SELF_SIGNED_P12="$(base64 -i "$RUNNER_TEMP/id.p12")" MACOS_SELF_SIGNED_PASSWORD=throwaway \
             GITHUB_ENV="$RUNNER_TEMP/identity" tools/macos/import_cert.sh
