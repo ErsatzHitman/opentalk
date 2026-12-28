@@ -138,6 +138,8 @@ test "a signal does not break an answer off" {
     provide { bench.C, os.Libc, HostEntry, std.sys.Host } {
         let dir = "${bench.home()?}/data"
         let .Mine(h) = instance.acquire(dir) else { assert false; return }
+        let .Some((r, w)) = os.pipe() else { assert false; return }
+        let _ = os.Libc.dup2(w, SIGNAL_FD)
         let _ = os.Libc.signal(10, HostEntry.on_signal().raw())
         let me = os.Libc.pid()
         let child = bench.C.fork()
@@ -148,6 +150,7 @@ test "a signal does not break an answer off" {
         }
         assert instance.send(dir, instance.Command { id: 1, word: 41 }, 5000) == Option.Some(42)
         let _ = os.Libc.waitpid(child, 0, 0)
+        for fd in [r, w, SIGNAL_FD] { os.shut(fd) }
         instance.release(h, dir)
     }
 }
