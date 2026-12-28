@@ -1,6 +1,5 @@
 /// The Win32 calls OpenTalk's system services make. Handles and addresses are `u64`; every string is UTF-16
-/// with a final NUL ([[wide]]). Memory C hands out is read by copying ([[bytes_at]]), so nothing here needs `std.Unsafe`
-/// except the vtable calls in [[winsys.com]].
+/// with a final NUL ([[wide]]). Memory C hands out is read by copying ([[bytes_at]]), so nothing here needs `std.Unsafe`.
 namespace winsys.sys
 
 /// `CRYPT_INTEGER_BLOB`
@@ -13,6 +12,10 @@ namespace winsys.sys
 @derive(Copy) @repr(C) pub struct WndClass { style: u32 = 0, pad: u32 = 0, proc: u64 = 0, cls_extra: i32 = 0, wnd_extra: i32 = 0, instance: u64 = 0, icon: u64 = 0, cursor: u64 = 0, brush: u64 = 0, menu: u64 = 0, name: u64 = 0 }
 /// `BITMAPINFOHEADER`
 @derive(Copy) @repr(C) pub struct BmpHeader { size: u32 = 40, w: i32 = 0, h: i32 = 0, planes: u16 = 1, bits: u16 = 32, compression: u32 = 0, image: u32 = 0, xppm: i32 = 0, yppm: i32 = 0, used: u32 = 0, important: u32 = 0 }
+/// `SHELLEXECUTEINFOW`
+@derive(Copy) @repr(C) pub struct ShellRun { size: u32 = 112, mask: u32 = 0, window: u64 = 0, verb: u64 = 0, file: u64 = 0, args: u64 = 0, dir: u64 = 0, show: i32 = 1, pad: u32 = 0, inst: u64 = 0, ids: u64 = 0, class: u64 = 0, key: u64 = 0, hot: u32 = 0, pad2: u32 = 0, icon: u64 = 0, process: u64 = 0 }
+/// `BITMAP`
+@derive(Copy) @repr(C) pub struct Bitmap { kind: i32 = 0, w: i32 = 0, h: i32 = 0, stride: i32 = 0, planes: u16 = 0, bits: u16 = 0, pad: u32 = 0, data: u64 = 0 }
 
 pub shareable extern service W {
     fn CryptProtectData(input: Blob, @ptr descr: [u16], entropy: Blob, reserved: u64, prompt: u64, flags: u32, mut out: Blob) -> i32 = "CryptProtectData"
@@ -23,15 +26,22 @@ pub shareable extern service W {
     fn copy_out(@ptr mut to: [u8], from: u64, n: u64) = "RtlMoveMemory"
     fn wipe(p: u64, n: u64) = "RtlZeroMemory"
     fn GetLastError() -> u32 = "GetLastError"
+    fn FormatMessageW(flags: u32, source: u64, code: u32, language: u32, @ptr mut out: [u16], n: u32, args: u64) -> u32 = "FormatMessageW"
+    fn GetEnvironmentVariableW(@ptr name: [u16], @ptr mut out: [u16], n: u32) -> u32 = "GetEnvironmentVariableW"
+    fn GetModuleFileNameW(module: u64, @ptr mut out: [u16], n: u32) -> u32 = "GetModuleFileNameW"
+    fn GetTickCount64() -> u64 = "GetTickCount64"
+    fn Sleep(ms: u32) = "Sleep"
 
     fn RegCreateKeyExW(key: u64, @ptr sub: [u16], reserved: u32, class: u64, opts: u32, access: u32, sec: u64, mut out: u64, disp: u64) -> i32 = "RegCreateKeyExW"
     fn RegOpenKeyExW(key: u64, @ptr sub: [u16], opts: u32, access: u32, mut out: u64) -> i32 = "RegOpenKeyExW"
     fn RegQueryValueExW(key: u64, @ptr name: [u16], reserved: u64, mut kind: u32, @ptr mut data: [u8], mut size: u32) -> i32 = "RegQueryValueExW"
+    fn RegGetValueW(key: u64, @ptr sub: [u16], name: u64, flags: u32, kind: u64, @ptr mut data: [u16], mut size: u32) -> i32 = "RegGetValueW"
     fn RegSetValueExW(key: u64, @ptr name: [u16], reserved: u32, kind: u32, @ptr data: [u8], size: u32) -> i32 = "RegSetValueExW"
     fn RegDeleteValueW(key: u64, @ptr name: [u16]) -> i32 = "RegDeleteValueW"
     fn RegCloseKey(key: u64) -> i32 = "RegCloseKey"
 
     fn CreateMutexW(sec: u64, owner: i32, @ptr name: [u16]) -> u64 = "CreateMutexW"
+    fn ReleaseMutex(h: u64) -> i32 = "ReleaseMutex"
     fn CloseHandle(h: u64) -> i32 = "CloseHandle"
     fn CreateEventW(sec: u64, manual: i32, on: i32, name: u64) -> u64 = "CreateEventW"
     fn SetEvent(h: u64) -> i32 = "SetEvent"
@@ -46,7 +56,6 @@ pub shareable extern service W {
     fn PostMessageW(h: u64, id: u32, w: u64, l: u64) -> i32 = "PostMessageW"
     fn PostQuitMessage(code: i32) = "PostQuitMessage"
     fn SendMessageTimeoutW(h: u64, id: u32, w: u64, l: u64, flags: u32, ms: u32, mut reply: u64) -> u64 = "SendMessageTimeoutW"
-    fn SendMessageW(h: u64, id: u32, w: u64, l: u64) -> u64 = "SendMessageW"
     fn FindWindowW(@ptr class: [u16], title: u64) -> u64 = "FindWindowW"
     fn FindWindowExW(parent: u64, after: u64, @ptr class: [u16], title: u64) -> u64 = "FindWindowExW"
     fn SetPropW(h: u64, @ptr name: [u16], v: u64) -> i32 = "SetPropW"
@@ -56,13 +65,35 @@ pub shareable extern service W {
     fn AllowSetForegroundWindow(pid: u32) -> i32 = "AllowSetForegroundWindow"
     fn GetWindowThreadProcessId(h: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId"
     fn lstrcmpW(a: u64, @ptr b: [u16]) -> i32 = "lstrcmpW"
+    fn SetTimer(h: u64, id: u64, ms: u32, proc: u64) -> u64 = "SetTimer"
+    fn KillTimer(h: u64, id: u64) -> i32 = "KillTimer"
+    fn UnregisterClassW(@ptr class: [u16], inst: u64) -> i32 = "UnregisterClassW"
+    fn RegisterShellHookWindow(h: u64) -> i32 = "RegisterShellHookWindow"
+    fn DeregisterShellHookWindow(h: u64) -> i32 = "DeregisterShellHookWindow"
     fn WTSRegisterSessionNotification(h: u64, flags: u32) -> i32 = "WTSRegisterSessionNotification"
     fn WTSUnRegisterSessionNotification(h: u64) -> i32 = "WTSUnRegisterSessionNotification"
-    fn ShellExecuteW(h: u64, @ptr verb: [u16], @ptr file: [u16], args: u64, dir: u64, show: i32) -> u64 = "ShellExecuteW"
+    fn ShellExecuteExW(mut run: ShellRun) -> i32 = "ShellExecuteExW"
     fn CreateFileW(@ptr path: [u16], access: u32, share: u32, sec: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
     fn SetStdHandle(which: u32, h: u64) -> i32 = "SetStdHandle"
+    fn AttachConsole(pid: u32) -> i32 = "AttachConsole"
+    fn FileTimeToSystemTime(mut t: u64, @ptr mut out: [u16]) -> i32 = "FileTimeToSystemTime"
+    fn SystemTimeToFileTime(@ptr t: [u16], mut out: u64) -> i32 = "SystemTimeToFileTime"
+    fn SystemTimeToTzSpecificLocalTime(@ptr zone: [u8], @ptr utc: [u16], @ptr mut local: [u16]) -> i32 = "SystemTimeToTzSpecificLocalTime"
+    fn GetTimeZoneInformationForYear(year: u16, zone: u64, @ptr mut out: [u8]) -> i32 = "GetTimeZoneInformationForYear"
+
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
+    fn QueryFullProcessImageNameW(process: u64, flags: u32, @ptr mut out: [u16], mut n: u32) -> i32 = "QueryFullProcessImageNameW"
+    fn CreateToolhelp32Snapshot(what: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot"
+    fn Process32FirstW(snap: u64, @ptr mut entry: [u8]) -> i32 = "Process32FirstW"
+    fn Process32NextW(snap: u64, @ptr mut entry: [u8]) -> i32 = "Process32NextW"
+    fn GetPackageFullName(process: u64, mut n: u32, @ptr mut out: [u16]) -> i32 = "GetPackageFullName"
+    fn GetPackagePathByFullName(@ptr name: [u16], mut n: u32, @ptr mut out: [u16]) -> i32 = "GetPackagePathByFullName"
+    fn GetApplicationUserModelId(process: u64, mut n: u32, @ptr mut out: [u16]) -> i32 = "GetApplicationUserModelId"
 
     fn CoInitializeEx(reserved: u64, kind: u32) -> i32 = "CoInitializeEx"
+    fn CoUninitialize() = "CoUninitialize"
+    fn CoIncrementMTAUsage(mut cookie: u64) -> i32 = "CoIncrementMTAUsage"
+    fn CoDecrementMTAUsage(cookie: u64) -> i32 = "CoDecrementMTAUsage"
     fn CoCreateInstance(class: Guid, outer: u64, ctx: u32, iid: Guid, mut out: u64) -> i32 = "CoCreateInstance"
     fn CoTaskMemFree(p: u64) = "CoTaskMemFree"
     fn RoGetActivationFactory(name: u64, iid: Guid, mut out: u64) -> i32 = "RoGetActivationFactory"
@@ -72,6 +103,9 @@ pub shareable extern service W {
     fn PrivateExtractIconsW(@ptr path: [u16], index: i32, cx: i32, cy: i32, mut icon: u64, id: u64, n: u32, flags: u32) -> u32 = "PrivateExtractIconsW"
     fn DestroyIcon(i: u64) -> i32 = "DestroyIcon"
     fn SHGetFileInfoW(@ptr path: [u16], attr: u32, @ptr mut info: [u8], size: u32, flags: u32) -> u64 = "SHGetFileInfoW"
+    fn SHCreateItemFromParsingName(@ptr path: [u16], context: u64, iid: Guid, mut out: u64) -> i32 = "SHCreateItemFromParsingName"
+    fn GetObjectW(o: u64, n: i32, mut out: Bitmap) -> i32 = "GetObjectW"
+    fn GetDIBits(dc: u64, bmp: u64, start: u32, lines: u32, @ptr mut out: [u8], mut h: BmpHeader, usage: u32) -> i32 = "GetDIBits"
     fn CreateCompatibleDC(dc: u64) -> u64 = "CreateCompatibleDC"
     fn DeleteDC(dc: u64) -> i32 = "DeleteDC"
     fn CreateDIBSection(dc: u64, h: BmpHeader, usage: u32, mut bits: u64, section: u64, off: u32) -> u64 = "CreateDIBSection"
@@ -91,17 +125,15 @@ pub fn wide_bytes(s: str) -> Vec<u8> {
     for u in wide(s) { out.push((u & 255).to_u8()); out.push((u >> 8).to_u8()) }
     out
 }
-pub fn text_of(b: [u8]) -> str {
-    let u: Vec<u16> = []
-    let i: u64 = 0
-    while i + 1 < b.len() {
-        let x = b[i].to_u16() | (b[i + 1].to_u16() << 8)
-        if x == 0 { break }
-        u.push(x)
-        i += 2
-    }
-    std.utf16.utf16_to_utf8_lossy(u)
+/// The text up to the first NUL, or all of it.
+pub fn text_of(u: [u16]) -> str {
+    let n: u64 = 0
+    while n < u.len() && u[n] != 0 { n += 1 }
+    std.utf16.utf16_to_utf8_lossy(u[..n])
 }
+/// UTF-16LE bytes as units; an odd last byte is dropped.
+pub fn units(b: [u8]) -> Vec<u16> { [b[i * 2].to_u16() | (b[i * 2 + 1].to_u16() << 8) for i in 0..b.len() / 2] }
+
 pub fn bytes_at(p: u64, n: u64) -> Vec<u8> needs { W } {
     let v = Vec.filled<u8>(n, 0)
     if p != 0 && n > 0 { W.copy_out(mut v, p, n) }
@@ -109,18 +141,84 @@ pub fn bytes_at(p: u64, n: u64) -> Vec<u8> needs { W } {
 }
 /// The NUL-terminated UTF-16 text at `p`, read unit by unit: never past the end of the block.
 pub fn wide_at(p: u64) -> str needs { W } {
-    let b: Vec<u8> = []
+    let out: Vec<u16> = []
     let at = p
     while p != 0 {
-        let u = bytes_at(at, 2)
-        if u[0] == 0 && u[1] == 0 { break }
-        b.push(u[0])
-        b.push(u[1])
+        let u = units(bytes_at(at, 2))[0]
+        if u == 0 { break }
+        out.push(u)
         at += 2
     }
-    text_of(b)
+    text_of(out)
 }
 pub fn word_at(p: u64) -> u64 needs { W } { std.bytes.load_u64_le(bytes_at(p, 8), 0) }
+pub fn put_word(p: u64, v: u64) needs { W } {
+    let b: Vec<u8> = []
+    b.push_u64_le(v)
+    W.copy_in(p, b, 8)
+}
+
 /// A failed call: the API's name and its error code (Win32 code or HRESULT).
-@derive(Show) pub struct Failed { what: str, code: u32 }
+@derive(Eq, Show) pub struct Failed { what: str, code: u32 }
 pub fn last(what: str) -> Failed needs { W } { let code = W.GetLastError(); Failed { what: what.clone(), code } }
+/// For the user and the log, as the Rust app has it: "CryptProtectData: Access is denied. (0x80070005)", in the
+/// language of the system.
+pub fn Failed.text(f: Failed) -> str needs { W } {
+    let buf = Vec.filled<u16>(512, 0)
+    let n = W.FormatMessageW(0x1200, 0, f.code, 0, mut buf, 512, 0).to_u64() // FROM_SYSTEM | IGNORE_INSERTS
+    let out = "${f.what}: "
+    let words = kit.trim(text_of(buf[..std.num.min(n, 512)]))
+    // A Win32 code as HRESULT; the others have the top bit already.
+    let code = if f.code == 0 || f.code >= 0x80000000 { f.code } else { 0x80070000 | (f.code & 0xFFFF) }
+    let number = "0x${std.enc.hex_str([(code >> 24).to_u8(), (code >> 16 & 255).to_u8(), (code >> 8 & 255).to_u8(), (code & 255).to_u8()]).upper()}" // ascii
+    if words.len() > 0 { "$out$words ($number)" } else { "$out$number" }
+}
+
+/// An environment variable; empty when unset. A shareable layer cannot use `std.sys.Env`.
+pub fn env(name: str) -> str needs { W } { grown() { mut buf, n => W.GetEnvironmentVariableW(wide(name), mut buf, n) } }
+/// The path of this program.
+pub fn exe_path() -> str needs { W } { grown() { mut buf, n => W.GetModuleFileNameW(0, mut buf, n) } }
+/// Calls `fill` with a larger buffer as long as the text does not fit.
+priv fn grown(fill: |mut Vec<u16>, u32| -> u32) -> str {
+    let n: u64 = 512
+    while n <= 65536 {
+        let buf = Vec.filled<u16>(n, 0)
+        let got = fill(mut buf, n.to_u32()).to_u64()
+        if got < n { return text_of(buf[..got]) }
+        n *= 4
+    }
+    ""
+}
+
+/// Waits for every thread of a layer that is still there.
+pub fn disband(move crew: std.sync.Channel<std.sys.Thread<()>>) { crew.close_drain() { move t => std.sys.Thread.join(move t) } }
+/// Waits for the threads that have been started so far.
+pub fn gather(crew: std.sync.Channel<std.sys.Thread<()>>) { while (move crew.try_recv()) is .Ok(t) { std.sys.Thread.join(move t) } }
+
+/// A thread of its own, or `job` back when the system gives none.
+pub fn spawn<A: ?Discard + std.Portable, T: std.Portable>(name: str, move job: A, work: (move A) -> T) -> Result<std.sys.Thread<T>, A> needs { std.sys.Threads } {
+    match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some(name.clone()), stack_bytes: .Some(1048576) }, work) {
+        .Ok(t) => .Ok(move t)
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, error: _ } = move e; .Err(move arg) }
+    }
+}
+/// Runs `work` on a thread of its own and waits for it: for shell functions, which want an apartment of their own and
+/// bring extensions of other programs along. `None`: the system gave no thread.
+pub fn aside<A: Clone + std.Portable, T: std.Portable>(name: str, job: A, work: (move A) -> T) -> Option<T> needs { std.sys.Threads } {
+    match move spawn(name, job.clone(), work) { .Ok(t) => .Some(std.sys.Thread.join(move t)), .Err(_) => .None }
+}
+
+/// A thread of its own, for calls that block and for what Windows ties to one thread. `crew` holds it until it is
+/// joined. When the system gives none, `job` comes back and did not run.
+pub fn start<A: ?Discard + std.Portable>(name: str, crew: std.sync.Channel<std.sys.Thread<()>>, move job: A, entry: (move A) -> ()) -> Option<A> needs { std.sys.Threads } {
+    match move spawn(name, move job, entry) {
+        .Ok(t) => {
+            // `crew` is open as long as its layer lives; otherwise there is nothing to do but wait here.
+            if (move crew.send(move t)) is .Err(e) {
+                match move e { .Full { item } | .Closed { item } => std.sys.Thread.join(move item) }
+            }
+            .None
+        }
+        .Err(j) => .Some(move j)
+    }
+}

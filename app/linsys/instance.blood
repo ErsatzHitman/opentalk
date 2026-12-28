@@ -26,7 +26,7 @@ pub fn acquire(dir: str) -> First needs { linsys.os.Libc, std.sys.Fs } {
 }
 /// The file to lock, 0600 when new, never through a link. -1: not possible. Also for `history.lock`.
 pub fn open_lock(path: str) -> i32 needs { linsys.os.Libc, std.sys.Fs } {
-    let f = std.sys.Fs.open(path, .ReadWriteCreateNoFollow) ?? return -1
+    let f = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 384) ?? return -1
     let fd = linsys.os.Libc.fcntl(f.borrow().raw_fd(), 1030, 3) // F_DUPFD_CLOEXEC: the same open file, so the same lock
     std.sys.Fs.close_quiet(move f)
     fd
@@ -74,7 +74,8 @@ priv const READ_MS: u64 = 1000
 /// Take the waiting connection. `answer` gives the reply word, `None` closes without one; it must be quick.
 pub fn serve_one(listener: i32, uid: u32, answer: |Command| -> Option<u64>) needs { linsys.os.Libc } {
     let fd = linsys.os.Libc.accept4(listener, 0, 0, linsys.os.CLOEXEC)
-    if fd < 0 { return }
+    // Out of descriptors: the caller still waits in the queue, so do not come back at once.
+    if fd < 0 { let _ = linsys.os.wait([], 50); return }
     defer linsys.os.shut(fd)
     // The socket is 0600 in a 0700 folder; this also covers a folder somebody opened up.
     if peer(fd) != Option.Some(uid) { return }
@@ -98,7 +99,8 @@ priv fn peer(fd: i32) -> Option<u32> needs { linsys.os.Libc } {
 priv fn read_until(fd: i32, mut rx: Vec<u8>, want: u64, until: u64) -> bool needs { linsys.os.Libc } {
     while rx.len() < want {
         let now = linsys.os.now_ms()
-        if now >= until || !linsys.os.wait([fd], (until - now).to_i32())[0] { return false }
+        if now >= until { return false }
+        if !linsys.os.wait([fd], (until - now).to_i32())[0] { continue } // a signal also ends the wait
         let part = Vec.filled<u8>(want - rx.len(), 0)
         let room = std.ffi.CSize.from_u64(part.len())
         let n = linsys.os.Libc.read(fd, mut part, room)
@@ -118,7 +120,8 @@ priv fn send_all(fd: i32, b: [u8]) -> bool needs { linsys.os.Libc } {
 pub fn send(dir: str, c: Command, wait_ms: u64) -> Option<u64> needs { linsys.os.Libc } {
     let until = linsys.os.now_ms() + wait_ms
     while true {
-        let s = linsys.os.Libc.socket(1, 1 | linsys.os.CLOEXEC, 0)
+        // Without waiting: `connect` would stay until an instance that hangs takes callers from its full queue again.
+        let s = linsys.os.Libc.socket(1, 1 | 0x800 | linsys.os.CLOEXEC, 0) // SOCK_NONBLOCK
         if s < 0 { return .None }
         defer linsys.os.shut(s)
         if (with_address(dir) { a => linsys.os.Libc.connect(s, a, a.len().to_u32()) == 0 }) {

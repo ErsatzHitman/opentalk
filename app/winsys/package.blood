@@ -1,4 +1,4 @@
-/// Windows: DPAPI, registry, instance window and commands, mute, media, icons.
+/// Windows: keys, launch at login, one instance and its messages, mute, players, app icons, links, time zone.
 Package {
     name: "winsys"
     deps: [
@@ -9,20 +9,29 @@ Package {
     ]
     ffi: Ffi {
         symbols: [
-            "@indirect", "ot_*", "CryptProtectData", "CryptUnprotectData", "LocalAlloc", "LocalFree",
-            "RtlMoveMemory", "RtlZeroMemory", "GetLastError", "RegCreateKeyExW", "RegOpenKeyExW",
-            "RegQueryValueExW", "RegSetValueExW", "RegDeleteValueW", "RegCloseKey", "CreateMutexW", "CloseHandle",
-            "CreateEventW", "SetEvent", "WaitForSingleObject", "GetModuleHandleW", "GetCurrentThreadId",
-            "RegisterClassW", "CreateWindowExW", "DestroyWindow", "DefWindowProcW", "GetMessageW",
-            "TranslateMessage", "DispatchMessageW", "PostMessageW", "PostQuitMessage", "SendMessageTimeoutW",
-            "SendMessageW", "FindWindowW", "FindWindowExW", "SetPropW", "GetPropW", "RegisterWindowMessageW",
-            "ChangeWindowMessageFilterEx", "AllowSetForegroundWindow", "GetWindowThreadProcessId", "lstrcmpW",
-            "WTSRegisterSessionNotification", "WTSUnRegisterSessionNotification", "ShellExecuteW", "SetStdHandle",
-            "CreateFileW", "SetFilePointerEx", "CoInitializeEx", "CoUninitialize", "CoCreateInstance",
-            "CoTaskMemFree", "RoGetActivationFactory", "WindowsCreateString", "WindowsDeleteString",
-            "PrivateExtractIconsW", "DestroyIcon", "SHGetFileInfoW", "CreateCompatibleDC", "DeleteDC",
-            "CreateDIBSection", "SelectObject", "DeleteObject", "DrawIconEx", "GdiFlush",
-            "GetFileVersionInfoSizeW", "GetFileVersionInfoW", "VerQueryValueW",
+            "@indirect", "ot_*", "AllowSetForegroundWindow", "AttachConsole", "ChangeWindowMessageFilterEx",
+            "CloseHandle", "CoCreateInstance", "CoDecrementMTAUsage", "CoIncrementMTAUsage", "CoInitializeEx",
+            "CoTaskMemFree", "CoUninitialize", "CreateCompatibleDC", "CreateDIBSection", "CreateEventW",
+            "CreateFileW", "CreateMutexW", "CreateToolhelp32Snapshot", "CreateWindowExW", "CryptProtectData",
+            "CryptUnprotectData", "DefWindowProcW", "DeleteDC", "DeleteObject", "DeregisterShellHookWindow",
+            "DestroyIcon", "DestroyWindow", "DispatchMessageW", "DrawIconEx", "FileTimeToSystemTime",
+            "FindWindowExW", "FindWindowW", "FormatMessageW", "GdiFlush", "GetApplicationUserModelId",
+            "GetDIBits", "GetEnvironmentVariableW", "GetFileVersionInfoSizeW", "GetFileVersionInfoW",
+            "GetLastError", "GetMessageW", "GetModuleFileNameW", "GetModuleHandleW", "GetObjectW",
+            "GetPackageFullName", "GetPackagePathByFullName", "GetPropW", "GetTickCount64", "GetTimeZoneInformationForYear",
+            "GetWindowThreadProcessId", "KillTimer", "LocalAlloc", "LocalFree", "OpenProcess", "PostMessageW",
+            "PostQuitMessage", "PrivateExtractIconsW", "Process32FirstW", "Process32NextW",
+            "QueryFullProcessImageNameW", "RegCloseKey", "RegCreateKeyExW", "RegDeleteValueW", "RegGetValueW",
+            "RegOpenKeyExW", "RegQueryValueExW", "RegSetValueExW", "RegisterClassW", "RegisterShellHookWindow",
+            "RegisterWindowMessageW", "ReleaseMutex", "RoGetActivationFactory", "RtlMoveMemory",
+            "RtlZeroMemory", "SHCreateItemFromParsingName", "SHGetFileInfoW", "SelectObject",
+            "SendMessageTimeoutW", "SetEvent", "SetPropW", "SetStdHandle", "SetTimer", "ShellExecuteExW",
+            "Sleep", "SystemTimeToFileTime", "SystemTimeToTzSpecificLocalTime", "UnregisterClassW",
+            "VerQueryValueW", "WTSRegisterSessionNotification", "WTSUnRegisterSessionNotification",
+            "WaitForSingleObject", "WindowsCreateString", "WindowsDeleteString", "lstrcmpW",
+            // The tests: an environment of their own, messages of Windows, a scratch key of the registry.
+            "SetEnvironmentVariableW", "SendMessageW", "RegDeleteTreeW", "GetCommandLineW", "CreateThread",
+            "GetExitCodeThread", "GetCurrentProcess", "GetProcessHandleCount", "GetGuiResources",
         ]
         windows: Link { libs: ["user32", "gdi32", "crypt32", "ole32", "advapi32", "shell32", "version", "wtsapi32", "runtimeobject"] }
     }

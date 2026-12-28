@@ -18,7 +18,7 @@ Package {
             "getenv", "getuid", "getpid", "dup2", "dup3", "close", "fcntl", "open", "flock", "chmod", "waitpid", "write", "read",
             "signal", "pipe2", "poll", "socket", "bind", "listen", "accept4", "connect", "getsockopt", "send",
             // The tests: an environment of their own and a second process.
-            "setenv", "fork", "_exit", "kill", "setuid",
+            "setenv", "fork", "_exit", "kill", "setuid", "setrlimit",
         ]
         linux: Link { libs: ["pulse"] }
     }
