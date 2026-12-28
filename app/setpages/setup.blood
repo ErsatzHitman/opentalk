@@ -13,7 +13,7 @@ priv const PANE_BY_HAND: str = "System & App Protection Override"
 
 /// Dictations can become text with these settings.
 priv fn speech_ready(c: conf.Config, d: page.Data) -> bool {
-    if c.stt.engine is .Local { return d.installed.any() { m => m == c.stt.local_model } }
+    if c.stt.engine is .Local { return d.installed.any() { m => m == kit.trim(c.stt.local_model) } }
     if c.stt.provider is .Custom { return !kit.trim(c.stt.custom_base_url).is_empty() }
     // The keychain has not answered yet: do not send the user after a key that may be there
     if d.key_state is .Asking { .. } { return true }

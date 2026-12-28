@@ -286,7 +286,7 @@ test "the licences open on the About page and close again" {
 }
 
 test "a notice becomes headings and paragraphs with whole lines" {
-    let v = setpages.about.licence_items("# One\n\nfirst half\nsecond [half](x)\n\n## Two\n```\nMIT```\n\n- a\n- b\n")
+    let v = setpages.about.licence_items("# One\n\nfirst half\nsecond [half](x)\n\n## Two\n```text\nMIT```\n\n- a\n- b\n")
     assert v == [.Group { text: "One" }, .Text { text: "first half second half (x)" }, .Group { text: "Two" }, .Text { text: "MIT" }, .Text { text: "- a\n- b" }]
 }
 
@@ -353,6 +353,9 @@ test "without speech-to-text the permissions page leads there" {
     x.c.stt.local_model = "moonshine-tiny"
     assert !x.has("is ready")
     x.d.installed = ["moonshine-tiny"]
+    assert x.has("is ready")
+    // Written by hand, with a blank
+    x.c.stt.local_model = " moonshine-tiny "
     assert x.has("is ready")
 }
 

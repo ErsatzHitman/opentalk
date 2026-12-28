@@ -137,6 +137,37 @@ test "a test that runs when the page opens is shown as running, an old answer is
     assert y.has("result[ok] New")
 }
 
+test "the same words are an answer also when the page never saw the test run" {
+    let x = cloud(.Openai, ["openai"])
+    x.d.result = answer(false, "Error")
+    x.d.answers = 1
+    let _ = x.fresh()
+    let _ = x.press(setpages.cloud.TEST)
+    // The settings that were saved first come back before the test starts
+    let _ = x.fresh()
+    assert x.has("Testing…") && !x.has("result[")
+    x.d.answers = 2
+    let _ = x.fresh()
+    assert x.has("result[error] Error") && x.enabled(setpages.cloud.TEST)
+}
+
+test "a change that stops the test does not leave it running on the page" {
+    let x = cloud(.Openai, ["openai"])
+    let _ = x.press(setpages.cloud.TEST)
+    let _ = x.turn(setpages.cloud.STREAMING, true)
+    assert x.enabled(setpages.cloud.TEST)
+    // An answer that is there stays true
+    let _ = x.press(setpages.cloud.TEST)
+    x.d.result = answer(true, "Fine")
+    let _ = x.fresh()
+    let _ = x.turn(setpages.cloud.STREAMING, false)
+    assert x.has("result[ok] Fine")
+    // Not when a setting changed on another page
+    x.c.stt.models.insert("openai", "whisper-1")
+    let _ = x.fresh()
+    assert !x.has("result[")
+}
+
 test "the answer of an AI test is not shown with the speech provider" {
     let x = cloud(.Openai, ["openai"])
     let _ = x.press(setpages.cloud.TEST)
@@ -292,21 +323,38 @@ test "a model is deleted after the question, with the space it frees" {
     assert x.on(id, .Deleted) == [] && x.agree(.RemoveModel { index: at }) == []
 }
 
-test "deleting the model in use goes back to the cloud first" {
+test "the cloud takes over when the model in use is gone, not when it could not be deleted" {
     let x = local()
     x.d.installed = ["moonshine-tiny"]
     let at = place("moonshine-tiny")
     let _ = x.press(setpages.local.FIRST + at)
-    assert x.agree(.RemoveModel { index: at }) == [.Saved, .RemoveModel { model: "moonshine-tiny" }] && x.c.stt.engine is .Cloud
+    let remove = page.Effect.RemoveModel { model: "moonshine-tiny" }
+    assert x.agree(.RemoveModel { index: at }) == [remove.clone()] && x.c.stt.engine is .Local
     x.d.progress = [catalog.Progress { why: "a file is in use", ..state("moonshine-tiny", .Failed) }]
     assert x.fresh() == [.Toast { text: "Could not delete Moonshine Tiny: a file is in use" }] && x.fresh() == []
-    let _ = x.agree(.RemoveModel { index: at })
+    // A failure must not send the next dictation to the cloud
+    assert x.c.stt.engine is .Local && x.has("[In use:ok]") && !x.has("Download failed")
+    // Tried again: the old failure is no answer
+    assert x.agree(.RemoveModel { index: at }) == [remove] && x.fresh() == []
     x.d.progress = []
     x.d.installed = []
-    assert x.fresh() == [.Toast { text: "Deleted Moonshine Tiny" }]
+    assert x.fresh() == [.Saved, .Toast { text: "Deleted Moonshine Tiny; using the cloud provider" }] && x.c.stt.engine is .Cloud
+    assert x.fresh() == []
+}
+
+test "a second failure to delete is told like the first" {
+    let x = local()
     x.d.installed = ["moonshine-tiny"]
-    let _ = x.press(setpages.local.FIRST + at)
+    let at = place("moonshine-tiny")
+    x.d.progress = [catalog.Progress { why: "busy", ..state("moonshine-tiny", .Failed) }]
     let _ = x.agree(.RemoveModel { index: at })
-    x.d.installed = []
-    assert x.fresh() == [.Toast { text: "Deleted Moonshine Tiny; using the cloud provider" }]
+    x.d.progress = []
+    assert x.fresh() == []
+    x.d.progress = [catalog.Progress { why: "busy", ..state("moonshine-tiny", .Failed) }]
+    assert x.fresh() == [.Toast { text: "Could not delete Moonshine Tiny: busy" }]
+}
+
+test "sizes that a server made up are harmless" {
+    let p = catalog.Progress { done: std.u64.MAX, total: .Some(std.u64.MAX), ..state("moonshine-tiny", .Downloading) }
+    assert setpages.local.progress_label(p).starts_with("Downloading 1 % · 4294967.5 GB")
 }

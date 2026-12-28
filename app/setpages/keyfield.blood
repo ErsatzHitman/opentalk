@@ -41,7 +41,11 @@ pub fn KeyField.fresh(mut k: KeyField, d: page.Data) {
     k.asked = .None
     k.saved = there
     if !there { k.editing = false }
+    if !k.open() { k.clear() }
 }
+
+/// The field stands on the page.
+priv fn KeyField.open(k: KeyField) -> bool { !k.env && (!k.saved || k.editing) }
 
 pub fn KeyField.has_key(k: KeyField) -> bool { k.saved || k.env }
 pub fn KeyField.owns(k: KeyField, id: u32) -> bool { id >= k.base && id < k.base + SPAN }
@@ -85,7 +89,8 @@ pub fn KeyField.on(mut k: KeyField, id: u32, e: page.Event, os: hotkey.Os) -> (V
     if !k.owns(id) || k.env { return ([], false) }
     match e {
         .Edited { text } | .Committed { text } => {
-            if id == k.base + FIELD { k.typed = text.clone() }
+            // The text of a field that has just gone can still arrive: it must not wait here unseen
+            if id == k.base + FIELD && k.open() { k.typed = text.clone() }
             ([], false)
         }
         .Pressed => k.press(id - k.base, os)

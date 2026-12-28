@@ -75,6 +75,7 @@ pub fn State.fresh(mut s: State, c: conf.Config, d: page.Data) {
         for i in 0..s.keys.len() { s.keys[i].fresh(d) }
         s.probe.fresh(d)
     }
+    if c.ai_cleanup != s.seen.ai_cleanup { s.probe.forget() }
     if c != s.seen || d.cleanup_prompt != s.prompt {
         s.seen = c.clone()
         s.prompt = d.cleanup_prompt.clone()
@@ -242,6 +243,7 @@ pub fn State.on(mut s: State, mut c: conf.Config, d: page.Data, id: u32, e: page
         .Pressed => s.pressed(mut c, id)
         _ => []
     }
+    if c.ai_cleanup != s.seen.ai_cleanup { s.probe.dropped() }
     s.seen = c.clone()
     effects
 }

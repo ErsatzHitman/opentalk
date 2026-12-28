@@ -97,7 +97,7 @@ pub fn Page.on(mut p: Page, mut c: conf.Config, d: page.Data, id: u32, e: page.E
 pub fn Page.confirmed(mut p: Page, mut c: conf.Config, d: page.Data, what: page.Confirm) -> Vec<page.Effect> {
     match move std.mem.replace(mut p, .Index) {
         .Cloud { s } => { let t = s; let out = t.confirmed(what); p = .Cloud { s: t }; out }
-        .Local { s } => { let t = s; let out = t.confirmed(mut c, d, what); p = .Local { s: t }; out }
+        .Local { s } => { let t = s; let out = t.confirmed(d, what); p = .Local { s: t }; out }
         .Cleanup { s } => { let t = s; let out = t.confirmed(what); p = .Cleanup { s: t }; out }
         .Privacy => { p = .Privacy; setpages.privacy.confirmed(what) }
         .About { s } => { p = .About { s }; setpages.about.confirmed(mut c, what) }

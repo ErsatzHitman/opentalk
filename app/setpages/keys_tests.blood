@@ -69,6 +69,24 @@ test "replacing a key can be cancelled, and the half-typed one is gone" {
     assert !enabled(x)
 }
 
+test "text of a field that is gone does not wait unseen behind the next one" {
+    let x = cloud([])
+    let _ = x.edit(at(setpages.keyfield.FIELD), KEY)
+    let _ = x.press(at(setpages.keyfield.SAVE))
+    // The field reports what it held when it lost the focus
+    let _ = x.commit(at(setpages.keyfield.FIELD), KEY)
+    x.d.secrets_failed = ["openai"]
+    let _ = x.fresh()
+    assert x.has("[secret]") && !enabled(x)
+    // Saved from another place while something stands in the field
+    let _ = x.edit(at(setpages.keyfield.FIELD), "half typed")
+    x.d.secrets = ["openai"]
+    let _ = x.fresh()
+    x.d.secrets = []
+    let _ = x.fresh()
+    assert x.has("[secret]") && !enabled(x)
+}
+
 test "a key is removed only after the question" {
     let x = cloud(["openai"])
     assert x.press(at(setpages.keyfield.REMOVE)) == [.Ask {

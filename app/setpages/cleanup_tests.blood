@@ -169,6 +169,27 @@ test "the sample runs on saved settings and shows its answer until the key goes"
     assert !x.has("result[")
 }
 
+test "an answer does not outlive the model it came from, wherever that was changed" {
+    let x = with(conf.Config {}, ["openrouter"])
+    let _ = x.press(setpages.cleanup.TEST)
+    // The rewrite's switch changes what is tested: the app drops the test
+    let _ = x.turn(setpages.cleanup.ENABLE, true)
+    assert can_test(x)
+    let _ = x.press(setpages.cleanup.TEST)
+    let _ = x.commit(setpages.cleanup.PROMPT, "Be terse.")
+    assert can_test(x)
+    let _ = x.press(setpages.cleanup.TEST)
+    x.d.result = .Some(core.TestResult { kind: .Ai, ok: true, badge: "420 ms", text: "Fine." })
+    let _ = x.fresh()
+    let _ = x.turn(setpages.cleanup.FUZZY, false)
+    let _ = x.fresh()
+    assert x.has("result[ok] 420 ms")
+    // The list of models is a page of its own
+    catalog.set_llm_model(mut x.c, .Cleanup, "other/model")
+    let _ = x.fresh()
+    assert !x.has("result[")
+}
+
 test "settings changed elsewhere are set in the fields, those typed here are not" {
     let x = with(provider(.Bedrock), [])
     assert x.commit(setpages.cleanup.REWRITE, "nothing") == []

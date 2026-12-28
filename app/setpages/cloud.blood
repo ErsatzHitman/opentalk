@@ -51,7 +51,7 @@ pub fn State.fresh(mut s: State, c: conf.Config, d: page.Data) {
         for i in 0..s.keys.len() { s.keys[i].fresh(d) }
         s.probe.fresh(d)
     }
-    if c.stt != s.seen { s.seen = c.stt.clone(); s.rev += 1 }
+    if c.stt != s.seen { s.seen = c.stt.clone(); s.rev += 1; s.probe.forget() }
 }
 
 /// Every key that is needed is there; a server of one's own needs an address instead.
@@ -123,7 +123,7 @@ pub fn State.on(mut s: State, mut c: conf.Config, d: page.Data, id: u32, e: page
     match e {
         .Pressed => s.pressed(mut c, id)
         .Toggled { on } => {
-            if id == STREAMING { c.stt.prefer_streaming = on; s.seen = c.stt.clone(); return [.Saved] }
+            if id == STREAMING { c.stt.prefer_streaming = on; s.probe.dropped(); s.seen = c.stt.clone(); return [.Saved] }
             if on && s.choose(mut c, id) { s.changed(c) } else { [] }
         }
         .Picked { index } => {

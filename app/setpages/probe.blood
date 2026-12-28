@@ -9,13 +9,14 @@ pub struct Probe {
     priv runs: bool = false
     /// The answer `page.Data` had last: only another one is news. The one from before the page opened is not shown.
     priv known: Option<core.TestResult> = .None
+    priv answers: u32 = 0
     pub result: Option<core.TestResult> = .None
 }
 
 pub fn Probe.new(kind: core.TestKind, d: page.Data) -> Probe {
     // A test goes on when the popup closes, and opens again with it
     let runs = d.testing == .Some(kind)
-    Probe { kind, busy: runs, runs, known: d.result.clone() }
+    Probe { kind, busy: runs, runs, known: d.result.clone(), answers: d.answers }
 }
 
 /// Saved first: the test runs with the settings the app holds, which must be these.
@@ -33,17 +34,20 @@ pub fn Probe.forget(mut p: Probe) {
     p.result = .None
 }
 
+/// Another setting of the same provider changed: the app drops a running test, but an answer stays true.
+pub fn Probe.dropped(mut p: Probe) { if p.busy { p.forget() } }
+
 pub fn Probe.fresh(mut p: Probe, d: page.Data) {
     let runs = d.testing == .Some(p.kind)
     let ended = p.runs && !runs
-    // The same words again are an answer too, once we saw the test run
-    if p.busy && !runs && (ended || d.result != p.known) && d.result is .Some(r) && r.kind == p.kind {
+    if p.busy && !runs && (ended || d.answers != p.answers || d.result != p.known) && d.result is .Some(r) && r.kind == p.kind {
         p.result = .Some(r.clone())
         p.busy = false
     }
     // It ended without an answer: the settings changed meanwhile
     if ended { p.busy = false }
     p.known = d.result.clone()
+    p.answers = d.answers
     p.runs = runs
 }
 
