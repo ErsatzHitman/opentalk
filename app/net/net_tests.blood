@@ -45,6 +45,91 @@ test "heads and urls" {
     assert !is_loopback("https://localhost.example.com/")
 }
 
+test "hosts" {
+    assert host_of("https://User:pw@API.Example.com:8443/x") == "api.example.com"
+    assert host_of("http://[2001:DB8::1]:80/") == "2001:db8::1"
+    assert host_of("nonsense") == ""
+    assert is_loopback("http://127.8.8.8:1/") && !is_loopback("http://127.0.0.1.evil.test/")
+}
+
+test "who needs no proxy" {
+    let list = "localhost, 127.0.0.0/8; *.corp.test;.intra;example.com:443;<local>;10.0.0.0/8 169.254/16;http://web.test"
+    for h in ["localhost", "127.0.0.1", "a.b.corp.test", "x.intra", "intra", "example.com", "www.example.com", "printer", "10.1.2.3", "169.254.7.7", "web.test"] {
+        assert bypasses(list, h)
+    }
+    for h in ["corp.test", "notexample.com", "11.1.2.3", "example.com.evil.test", "api.openai.com", "::1", "169.25.4.1"] {
+        assert !bypasses(list, h)
+    }
+    assert !bypasses("", "x") && bypasses("*", "anything.test") && !bypasses("/8", "10.0.0.1") && !bypasses("10.0.0.0/99", "10.0.0.1")
+    assert ipv4("1.2.3.4", 4) == .Some(0x01020304) && ipv4("1.2.3", 4) is .None && ipv4("01.2.3.4", 4) is .None && ipv4("1.2.3.400", 4) is .None && ipv4("1..2.3", 1) is .None
+}
+
+test "proxy settings of windows" {
+    assert windows_text("proxy.corp:8080", "<local>;*.corp", "") == Proxies { http: "proxy.corp:8080", https: "proxy.corp:8080", bypass: "<local>;*.corp" }
+    assert windows_text("http=a:80;https=b:81;ftp=c:82", "", "") == Proxies { http: "a:80", https: "b:81" }
+    assert windows_text("http=a:80;socks=s:1080", "", "") == Proxies { http: "a:80", https: "socks4a://s:1080" }
+    assert windows_text("", "", "http://wpad/p.pac") == Proxies { script: "http://wpad/p.pac" }
+}
+
+test "proxy settings of gnome" {
+    let g = "org.gnome.system.proxy autoconfig-url ''\norg.gnome.system.proxy ignore-hosts ['localhost', '127.0.0.0/8', '::1']\norg.gnome.system.proxy mode 'MODE'\norg.gnome.system.proxy.http host 'web.corp'\norg.gnome.system.proxy.http port 3128\norg.gnome.system.proxy.https host ''\norg.gnome.system.proxy.https port 0\norg.gnome.system.proxy.socks host 'socks.corp'\norg.gnome.system.proxy.socks port 1080\n"
+    assert gnome_text(g.replace("MODE", "none")) == Proxies {}
+    assert gnome_text(g.replace("MODE", "manual")) == Proxies { http: "web.corp:3128", https: "socks5h://socks.corp:1080", bypass: "localhost;127.0.0.0/8;::1" }
+    assert gnome_text("") == Proxies {}
+}
+
+test "proxy settings of kde" {
+    let k = "[Other]\nhttpProxy=http://no:1\n[Proxy Settings][$$i]\nNoProxyFor=localhost,.corp\nProxyType=1\nhttpProxy=http://web.corp 3128\nhttpsProxy=http://web.corp:3129/\nsocksProxy=\n"
+    assert kde_text(k) == Proxies { http: "http://web.corp:3128", https: "http://web.corp:3129", bypass: "localhost,.corp" }
+    assert kde_text(k.replace("ProxyType=1", "ProxyType=0")) == Proxies {}
+    assert kde_text("[Proxy Settings]\nProxyType=1\nsocksProxy=socks://s 1080") == Proxies { http: "socks5h://s:1080", https: "socks5h://s:1080" }
+}
+
+test "which way a request goes" {
+    let corp = Proxies { http: "p:1", https: "p:2", bypass: "*.intra" }
+    assert pick(corp, "https://api.example.com/v1") == .Via { proxy: "p:2" }
+    assert pick(corp, "http://api.example.com/v1") == .Via { proxy: "p:1" }
+    assert pick(corp, "https://git.intra/") == .Direct
+    assert pick(Proxies {}, "https://api.example.com/") == .Direct
+    provide { Curl } {
+        assert route(Config { proxy: .Some("x:1") }, "http://127.0.0.1:5/") == .Direct
+        assert route(Config { proxy: .Some("x:1") }, "https://api.example.com/") == .Via { proxy: "x:1" }
+        assert route(Config { proxy: .Some("") }, "https://api.example.com/") == .Direct
+    }
+}
+
+test "why a certificate was refused" {
+    // The words of OpenSSL, LibreSSL, GnuTLS and Schannel through libcurl.
+    let expired = "the certificate has expired"
+    let other = "the certificate belongs to another server"
+    let unknown = "the certificate is not from an authority that this computer trusts"
+    assert certificate_words("SSL certificate problem: certificate has expired") == expired
+    assert certificate_words("schannel: SNI or certificate check failed: SEC_E_CERT_EXPIRED (0x80090328) - The received certificate has expired.") == expired
+    assert certificate_words("schannel: CertGetCertificateChain trust error CERT_TRUST_IS_NOT_TIME_VALID") == expired
+    assert certificate_words("SSL certificate problem: certificate is not yet valid") == "the certificate is not valid yet"
+    assert certificate_words("SSL: no alternative certificate subject name matches target host name 'h'") == other
+    assert certificate_words("schannel: SNI or certificate check failed: SEC_E_WRONG_PRINCIPAL (0x80090322) - The target principal name is incorrect.") == other
+    assert certificate_words("schannel: CertGetNameString() failed to match connection hostname (h) against server certificate names") == other
+    assert certificate_words("SSL certificate problem: self-signed certificate") == unknown
+    assert certificate_words("SSL certificate problem: unable to get local issuer certificate") == unknown
+    assert certificate_words("schannel: SEC_E_UNTRUSTED_ROOT (0x80090325)") == unknown
+    assert certificate_words("schannel: CertGetCertificateChain trust error CERT_TRUST_IS_UNTRUSTED_ROOT") == unknown
+    assert certificate_words("schannel: next InitializeSecurityContext failed: CRYPT_E_REVOKED (0x80092010) - The certificate is revoked.") == "the certificate was revoked"
+    assert certificate_words("") == "the certificate could not be verified"
+}
+
+test "a computer that slept" {
+    let s = 1_000_000_000u64
+    assert !slept(10 * s, 70 * s, 1000, 1060) && !slept(10 * s, 70 * s, 1000, 900)
+    assert slept(10 * s, 12 * s, 1000, 1600)
+    let d = Desk { multi: 0, cfg: Config {}, mono: 100 * s, wall: 0 }
+    assert idle_limit(d) == 30
+    d.woke = 96 * s
+    assert idle_limit(d) == 4
+    d.woke = 100 * s
+    assert idle_limit(d) == 0
+}
+
 test "frames" {
     assert frame_at(b"") == .Short
     assert frame_at([0x81, 2, 'h']) == .Short

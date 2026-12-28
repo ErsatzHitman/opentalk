@@ -4,12 +4,16 @@ Package {
     deps: [
         Dep { name: "crypt", allow_ffi: true }
     ]
+    test_deps: [
+        Dep { name: "golden", caps: [.Env, .Fs] }
+    ]
     ffi: Ffi {
         symbols: [
-            "curl_*", "memcpy", "ot_net_on_body", "ot_net_on_header",
+            "curl_*", "memcpy", "strlen", "calloc", "free", "time", "_time64", "ot_net_on_body", "ot_net_on_header", "ot_net_on_proxy",
+            "WinHttp*", "GlobalFree", "lstrlenW", "CF*", "kCF*",
         ]
         linux: Link { libs: ["curl"] }
-        macos: Link { libs: ["curl"] }
-        windows: Link { libs: ["libcurl"], lib_dirs: ["vendor/win-x64"] }
+        macos: Link { libs: ["curl"], frameworks: ["CoreFoundation", "CFNetwork"] }
+        windows: Link { libs: ["libcurl", "winhttp"], lib_dirs: ["vendor/win-x64"] }
     }
 }

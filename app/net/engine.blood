@@ -1,0 +1,313 @@
+/// The loop of the engine and the transfers it runs.
+namespace net
+
+/// What the C callbacks fill. It lives in a `std.hot` box, whose handle is curl's `userdata`.
+priv struct Inbox {
+    body: Vec<u8> = [],
+    /// Raw header lines of the current response.
+    head: Vec<u8> = [],
+    /// The blank line after the headers arrived.
+    head_done: bool = false,
+    paused: bool = false,
+}
+
+@c_fn("ot_net_on_body")
+pub fn on_body(data: std.ffi.Ptr<u8>, size: std.ffi.CSize, n: std.ffi.CSize, user: u64) -> std.ffi.CSize needs { Curl } {
+    let len = size.to_u64() * n.to_u64()
+    let took = std.hot.try_with_box_mut<Inbox, u64>(user) { mut b =>
+        if b.body.len() + len > HIGH_WATER && b.body.len() > 0 {
+            b.paused = true
+            WRITE_PAUSE
+        } else {
+            append(mut b.body, data, len)
+            len
+        }
+    }
+    std.ffi.CSize.from_u64(took ?? 0)
+}
+
+@c_fn("ot_net_on_header")
+pub fn on_header(data: std.ffi.Ptr<u8>, size: std.ffi.CSize, n: std.ffi.CSize, user: u64) -> std.ffi.CSize needs { Curl } {
+    let len = size.to_u64() * n.to_u64()
+    let took = std.hot.try_with_box_mut<Inbox, u64>(user) { mut b =>
+        if b.head_done { b.head.clear(); b.head_done = false }
+        if b.head.len() + len > 262_144 { return 0u64 }
+        append(mut b.head, data, len)
+        if len <= 2 { b.head_done = true }
+        len
+    }
+    std.ffi.CSize.from_u64(took ?? 0)
+}
+
+priv fn append(mut to: Vec<u8>, data: std.ffi.Ptr<u8>, len: u64) needs { Curl } {
+    if len == 0 { return }
+    let at = to.len()
+    to.resize_u8(at + len, 0)
+    let room = to.items.slice_mut(at, at + len)
+    let _ = Curl.memcpy(mut room, data, std.ffi.CSize.from_u64(len))
+}
+
+/// One running request or socket, inside the engine.
+priv linear struct Transfer {
+    id: u64,
+    h: u64 = 0,
+    list: u64 = 0,
+    inbox: u64 = 0,
+    /// Where curl writes its own text about an error.
+    note: u64 = 0,
+    /// When it is given up, 0 for never. Covers redirects and the wait for a proxy script.
+    deadline: u64 = 0,
+    /// Waits for this proxy script before curl gets it.
+    script: str = "",
+    /// To be asked again elsewhere if a redirect comes; its `redirects` are what is left.
+    again: Option<Request> = .None,
+    url: str = "",
+    /// The answer that is coming in is a redirect that will be followed.
+    moving: bool = false,
+    head_sent: bool = false,
+    uploading: bool = false,
+    /// libcurl finished it with this code.
+    result: Option<i32> = .None,
+    ws: Option<Ws> = .None,
+    out: std.sync.Sink<Event>,
+    queued: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+/// What the engine knows besides its transfers. `mono`, `woke`: nanoseconds; `wall`: seconds.
+priv struct Desk { multi: u64, cfg: Config, mono: u64, wall: i64, woke: u64 = 0 }
+
+priv fn engine(multi: u64, cmds: std.sync.Channel<Cmd>, cfg: Config) needs { Curl, std.sys.Random } {
+    let live = Vec.new_linear<Transfer>()
+    let asked = Vec.new_linear<Question>()
+    let desk = Desk { multi, cfg: cfg.clone(), mono: std.perf.now_ns(), wall: wall_seconds() }
+    let going = true
+    while going {
+        look_at_clock(mut desk)
+        while going {
+            match cmds.try_recv() {
+                .Ok(c) => { going = apply(mut desk, mut asked, mut live, move c) }
+                .Err(_) => break
+            }
+        }
+        let running: i32 = 0
+        let _ = Curl.multi_perform(multi, mut running)
+        reap(multi, mut live)
+        let wait = IDLE_POLL_MS
+        let fds: Vec<u64> = []
+        look_at_questions(mut asked, mut wait)
+        load_scripts(mut desk, mut asked, mut live)
+        let i = 0u64
+        while i < live.len_linear() {
+            if pump(mut desk, mut asked, mut live[i], mut fds, mut wait) { i += 1 } else { drop_at(multi, mut live, i) }
+        }
+        if !going { break }
+        let ready: i32 = 0
+        let words = if std.os.target_os() == 2 { 2u64 } else { 1u64 }
+        let n = (fds.len() / words).to_u32()
+        let _ = Curl.multi_poll(multi, mut fds.view_of_mut(), n, wait.to_i32(), mut ready)
+    }
+    // Whoever comes later is told at once.
+    cmds.close()
+    loop { match cmds.try_recv() { .Ok(c) => drop_cmd(move c), .Err(_) => break } }
+    live.drain_with { move t => { emit(t, .Failed { why: .Cancelled }); drop_transfer(multi, move t) } }
+    asked.drain_with { move q => drop_question(move q) }
+}
+
+/// A computer that slept has lost its connections, but the clock that measures their age may have
+/// stood still (Linux, macOS). The wall clock tells; being set forward by hand costs one handshake.
+priv fn look_at_clock(mut d: Desk) needs { Curl } {
+    let mono = std.perf.now_ns()
+    let wall = wall_seconds()
+    if slept(d.mono, mono, d.wall, wall) { d.woke = mono }
+    d.mono = mono
+    d.wall = wall
+}
+
+priv fn slept(mono0: u64, mono: u64, wall0: i64, wall: i64) -> bool { wall - wall0 > ((mono - mono0) / 1_000_000_000).to_i64() + 5 }
+
+/// How old a kept connection may be: none from before the last sleep.
+priv fn idle_limit(d: Desk) -> u64 {
+    if d.woke == 0 { d.cfg.idle_s } else { std.num.min(d.cfg.idle_s, (d.mono - d.woke) / 1_000_000_000) }
+}
+
+/// False = stop.
+priv fn apply(mut desk: Desk, mut asked: Vec<Question>, mut live: Vec<Transfer>, move c: Cmd) -> bool needs { Curl, std.sys.Random } {
+    match move c {
+        .Start { id, req, ws, out, queued } => {
+            let t = Transfer { id, url: req.url.clone(), out, queued }
+            if req.timeout_ms > 0 { t.deadline = desk.mono + req.timeout_ms * 1_000_000 }
+            if ws { t.ws = .Some(ws_new(req, desk.cfg.user_agent)) }
+            if begin(mut desk, mut asked, mut t, move req) { live.push_linear(move t) } else { drop_transfer(desk.multi, move t) }
+        }
+        .Say { id, m } => if find(live, id) is .Some(i) { on_socket(mut live[i]) { mut w => ws_say(mut w, m) } }
+        .Bye { id, code, reason } => if find(live, id) is .Some(i) { on_socket(mut live[i]) { mut w => ws_bye(mut w, code, reason) } }
+        .Cancel { id } => if find(live, id) is .Some(i) { drop_at(desk.multi, mut live, i) }
+        .Stop => return false
+    }
+    true
+}
+
+priv fn on_socket(mut t: Transfer, f: |mut Ws| -> () from { f }) {
+    let w = std.mem.replace(mut t.ws, .None) ?? return
+    f(mut w)
+    t.ws = .Some(move w)
+}
+
+priv fn find(live: Vec<Transfer>, id: u64) -> Option<u64> {
+    for i in 0..live.len_linear() { if live[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn drop_at(multi: u64, mut live: Vec<Transfer>, i: u64) needs { Curl } {
+    try { drop_transfer(multi, live.remove(i)?) } catch { std.NotFound { .. } => {} }
+}
+
+priv fn drop_transfer(multi: u64, move t: Transfer) needs { Curl } {
+    let_go(multi, mut t)
+    let Transfer { out, queued, .. } = move t
+    std.sync.Sink.release(move out)
+    std.sync.Shared.release_atomic(move queued)
+}
+
+/// Gives back everything of curl's.
+priv fn let_go(multi: u64, mut t: Transfer) needs { Curl } {
+    if t.h != 0 {
+        let _ = Curl.multi_remove(multi, t.h)
+        Curl.easy_cleanup(t.h)
+    }
+    Curl.slist_free(t.list)
+    let _ = std.hot.try_box_drop<Inbox>(t.inbox)
+    Curl.free(t.note)
+    t.h = 0
+    t.list = 0
+    t.inbox = 0
+    t.note = 0
+}
+
+priv fn emit(t: Transfer, move e: Event) {
+    let n = weight(e)
+    if n > 0 { t.queued.with { q => { let _ = q.fetch_add(n, .AcqRel) } } }
+    let _ = t.out.try_send(move e)
+}
+
+/// Hands `req` to curl. False: it cannot be asked, and the caller knows.
+priv fn begin(mut desk: Desk, mut asked: Vec<Question>, mut t: Transfer, move req: Request) -> bool needs { Curl, std.sys.Random } {
+    t.h = Curl.easy_init()
+    t.inbox = std.hot.box_new_shared<Inbox>(Inbox {})
+    t.note = Curl.calloc(std.ffi.CSize.from_u64(1), std.ffi.CSize.from_u64(ERROR_SIZE))
+    if t.note != 0 { let _ = Curl.set_ptr(t.h, OPT_ERRORBUFFER, t.note) }
+    match configure(t.h, t.inbox, desk.cfg, idle_limit(desk), req, t.ws is .Some) {
+        .Ok(list) => t.list = list
+        .Err(why) => { emit(t, .Failed { why }); return false }
+    }
+    t.uploading = req.body.len() > 65_536
+    let where_to = if t.ws is .Some { http_url(req.url) } else { req.url.clone() }
+    if req.redirects > 0 && (req.method == "GET" || req.method == "HEAD") && req.body.is_empty() { t.again = .Some(move req) }
+    match if t.id == SCRIPT_ID { Route.Direct } else { route(desk.cfg, where_to) } {
+        .Environment => go(desk, mut t)
+        .Direct => { put(t.h, OPT_PROXY, ""); go(desk, mut t) }
+        .Via { proxy } => { put(t.h, OPT_PROXY, proxy); go(desk, mut t) }
+        .Ask { script } => { t.script = script; ask(desk.multi, mut asked, t.script, origin(where_to)) }
+    }
+    true
+}
+
+priv fn go(desk: Desk, mut t: Transfer) needs { Curl } {
+    t.script = ""
+    if t.deadline != 0 {
+        let now = std.perf.now_ns()
+        // 0 would mean no limit.
+        let left = if t.deadline > now { (t.deadline - now) / 1_000_000 + 1 } else { 1u64 }
+        let _ = Curl.set_long(t.h, OPT_TIMEOUT_MS, left.to_i64())
+    }
+    let _ = Curl.multi_add(desk.multi, t.h)
+}
+
+/// Goes where a redirect points. The new address gets the headers only if it is the same origin.
+priv fn follow(mut desk: Desk, mut asked: Vec<Question>, mut t: Transfer) -> bool needs { Curl, std.sys.Random } {
+    let p = 0u64
+    let _ = Curl.info_ptr(t.h, INFO_REDIRECT_URL, mut p)
+    let to = c_text(p)
+    let req = std.mem.replace(mut t.again, .None) ?? return false
+    let stop = if req.redirects == 0 { "too many redirects" }
+        else if !has_prefix(to, "http://") && !has_prefix(to, "https://") { "a redirect to nowhere" }
+        else if has_prefix(t.url, "https://") && !has_prefix(to, "https://") { "a redirect left the secure connection" }
+        else { "" }
+    if stop != "" { emit(t, .Failed { why: .Network { msg: stop.clone() } }); return false }
+    if origin(to) != origin(t.url) { req.headers = carried(req.headers) }
+    req.url = to
+    req.redirects -= 1
+    t.url = req.url.clone()
+    t.moving = false
+    t.result = .None
+    let_go(desk.multi, mut t)
+    begin(mut desk, mut asked, mut t, move req)
+}
+
+/// A key can be in any header, so only these go to another host.
+priv fn carried(hs: Vec<Header>) -> Vec<Header> {
+    [h.clone() for h in hs if eq_ignore_case(h.name, "Accept") || eq_ignore_case(h.name, "Range") || eq_ignore_case(h.name, "If-Range")]
+}
+
+/// Reads libcurl's "this transfer ended" messages.
+priv fn reap(multi: u64, mut live: Vec<Transfer>) needs { Curl } {
+    loop {
+        let left: i32 = 0
+        let .Some(p) = Curl.multi_info(multi, mut left) else { return }
+        // struct CURLMsg { int msg; CURL *easy; union { void *; CURLcode result } data; }, and the
+        // only message there is means "done".
+        let raw: [u8; 24] = [0; 24]
+        let _ = Curl.memcpy(mut raw, p, std.ffi.CSize.from_u64(24))
+        let r = std.bytes.Reader.new(raw)
+        let _ = r.skip(8)
+        let h = r.u64_le() ?? 0
+        let code = (r.u32_le() ?? 0).to_i32()
+        for i in 0..live.len_linear() { if live[i].h == h { live[i].result = .Some(code) } }
+    }
+}
+
+/// Moves what arrived to the caller. False = over, remove it.
+priv fn pump(mut desk: Desk, mut asked: Vec<Question>, mut t: Transfer, mut fds: Vec<u64>, mut wait: u64) -> bool needs { Curl, std.sys.Random } {
+    if t.script != "" { return wait_for_script(mut desk, asked, mut t, mut wait) }
+    if t.ws is .Some { return pump_ws(mut t, mut fds, mut wait) }
+    let room = has_room(t)
+    let got = std.hot.try_with_box_mut<Inbox, (Vec<u8>, Option<Vec<u8>>, bool)>(t.inbox) { mut b =>
+        let head = if b.head_done && b.head.len() > 0 { Option.Some(std.mem.take(mut b.head)) } else { Option<Vec<u8>>.None }
+        if room || t.result is .Some {
+            let was = b.paused
+            b.paused = false
+            (std.mem.take(mut b.body), move head, was)
+        } else { ([], move head, false) }
+    }
+    let .Some(parts) = move got else { return false }
+    let (body, head, unpause) = move parts
+    if head is .Some(raw) {
+        let (status, headers) = parse_head(raw)
+        t.moving = t.again is .Some && (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && find_header(headers, "Location") is .Some
+        if status >= 200 && !t.moving { emit(t, .Head { status, headers }); t.head_sent = true }
+    }
+    if body.len() > 0 && !t.moving { emit(t, .Data { bytes: move body }) }
+    if t.result is .Some(code) {
+        if code == E_OK && t.moving { return follow(mut desk, mut asked, mut t) }
+        emit(t, if code == E_OK { .Done } else { .Failed { why: explain(t.h, code, c_text(t.note)) } })
+        return false
+    }
+    // Winsock reports "you may write again" only once per full buffer, and libcurl can miss it (seen
+    // under Wine: a 3 MB upload stood still until the timeout). Look again now and then.
+    if t.uploading && !t.head_sent && std.os.target_os() == 2 { wait = std.num.min(wait, 20) }
+    if unpause { let _ = Curl.easy_pause(t.h, 0); wait = 0 }
+    true
+}
+
+/// The caller has not left too much unread.
+priv fn has_room(t: Transfer) -> bool { t.queued.with { q => q.load(.Acquire) } < HIGH_WATER }
+
+priv fn wait_for_script(mut desk: Desk, asked: Vec<Question>, mut t: Transfer, mut wait: u64) -> bool needs { Curl } {
+    let now = std.perf.now_ns()
+    if t.deadline != 0 && now >= t.deadline { emit(t, .Failed { why: .Timeout }); return false }
+    match script_says(asked, t.script, origin(if t.ws is .Some { http_url(t.url) } else { t.url.clone() }), now) {
+        .Some(proxy) => { put(t.h, OPT_PROXY, proxy); go(desk, mut t); wait = 0 }
+        .None => wait = std.num.min(wait, 100)
+    }
+    true
+}

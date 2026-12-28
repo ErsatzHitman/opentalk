@@ -1,0 +1,56 @@
+/// The Rust app's own results for requests to Bedrock and Vertex.
+namespace crypt
+
+@derive(std.Json) priv struct Creds { access_key: str, secret_key: str }
+@derive(std.Json) priv struct SignIn {
+    amz_date: str, body: str, creds: Creds, headers: Vec<Vec<str>>, method: str, path: str, query: str, r#region: str, service: str,
+}
+@derive(std.Json) priv struct SignOut { authorization: str, canonical_request: str, signature: str, signed_headers: str, string_to_sign: str }
+@derive(std.Json) priv struct DateIn { unix_secs: u64 }
+@derive(std.Json) priv struct Account { client_email: str, private_key: str }
+@derive(std.Json) priv struct Token { ok: Option<str> = .None, err: Option<str> = .None }
+@derive(std.Json) priv struct JwtIn { aud: str, iat: u64, sa: Account }
+
+test "bedrock signatures" {
+    provide { std.sys.Host, Crypt.Os, Crypt.Live } {
+        let all = golden.cases("llm/llm.enterprise.bedrock.sign.json")?
+        assert all.len() > 15
+        for c in all {
+            let i = std.json.decode<SignIn>(c.given)?
+            let o = std.json.decode<SignOut>(c.want)?
+            let headers: Vec<(str, str)> = [(h[0].clone(), h[1].clone()) for h in i.headers]
+            let s = sigv4(i.method, i.path, i.query, headers, i.body, i.r#region, i.service, i.amz_date, i.creds.access_key, i.creds.secret_key)
+            assert s.canonical == o.canonical_request
+            assert s.to_sign == o.string_to_sign
+            assert s.signature == o.signature
+            assert s.signed_headers == o.signed_headers
+            assert s.authorization == o.authorization
+        }
+    }
+}
+
+test "queries of signed requests" {
+    assert canonical_query("") == ""
+    assert canonical_query("b=c%20d&a=%2f") == "a=%2F&b=c%20d"
+    assert canonical_query("Param2=value2&Param1=value1&Param1=a&x") == "Param1=a&Param1=value1&Param2=value2&x="
+}
+
+test "dates for aws" {
+    provide { std.sys.Host } {
+        for c in golden.cases("llm/llm.enterprise.bedrock.amz_date.json")? {
+            assert amz_date(std.json.decode<DateIn>(c.given)?.unix_secs) == std.json.decode<str>(c.want)?
+        }
+    }
+}
+
+test "tokens for google" {
+    provide { std.sys.Host, Crypt.Os, Crypt.Live } {
+        let all = golden.cases("llm/llm.enterprise.vertex.build_jwt.json")?
+        assert all.len() > 15
+        for c in all {
+            let i = std.json.decode<JwtIn>(c.given)?
+            let claims = "{\"aud\":${std.json.encode(i.aud)},\"exp\":${i.iat + 3600},\"iat\":${i.iat},\"iss\":${std.json.encode(i.sa.client_email)},\"scope\":\"https://www.googleapis.com/auth/cloud-platform\"}"
+            assert jwt_rs256(i.sa.private_key, claims) == std.json.decode<Token>(c.want)?.ok
+        }
+    }
+}

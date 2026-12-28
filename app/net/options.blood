@@ -1,0 +1,153 @@
+/// Turns a request into options of a curl handle, and curl's answers into ours.
+namespace net
+
+priv fn bad(msg: str) -> Result<u64, NetError> { .Err(.BadRequest { msg: msg.clone() }) }
+
+priv fn printable(s: str) -> bool {
+    for i in 0..s.len() { let b = s.byte(i); if b == 10 || b == 13 || b == 0 { return false } }
+    true
+}
+
+/// A blank would end the address in the first line of a WebSocket request.
+priv fn no_blanks(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) <= ' ' || s.byte(i) == 127 { return false } }
+    true
+}
+
+/// `setopt` with a string; curl copies it.
+priv fn put(h: u64, opt: i32, s: str) needs { Curl } {
+    provide { std.mem.Arena } {
+        try { let _ = Curl.set_str(h, opt, std.ffi.CStr.from_str(s)?) } catch { std.Malformed { .. } => {} }
+    }
+}
+
+priv fn add_header(list: u64, line: str) -> u64 needs { Curl } {
+    provide { std.mem.Arena } {
+        try { Curl.slist_append(list, std.ffi.CStr.from_str(line)?) } catch { std.Malformed { .. } => list }
+    }
+}
+
+/// Sets every option but the proxy. Returns the header list, which must outlive the transfer.
+/// `idle_s`: the age at which a kept connection is not used again; 0: a new one in any case.
+priv fn configure(h: u64, inbox: u64, cfg: Config, idle_s: u64, req: Request, ws: bool) -> Result<u64, NetError> needs { Curl } {
+    if !no_blanks(req.url) || !no_blanks(req.method) { return bad("blank or line break in the URL") }
+    for x in req.headers { if !printable(x.name) || !printable(x.value) || x.name.contains(":") { return bad("line break in a header") } }
+    let url = if ws { http_url(req.url) } else { req.url.clone() }
+    let https = has_prefix(url, "https://")
+    if !https && !has_prefix(url, "http://") { return bad("the URL needs http:// or https://") }
+
+    put(h, OPT_URL, url)
+    let _ = Curl.set_long(h, OPT_NOSIGNAL, 1)
+    let _ = Curl.set_long(h, OPT_PATH_AS_IS, 1)
+    let _ = Curl.set_long(h, OPT_HTTP_VERSION, HTTP_1_1)
+    let _ = Curl.set_long(h, OPT_PROTOCOLS, PROTO_HTTP | PROTO_HTTPS)
+    let _ = Curl.set_long(h, OPT_CONNECTTIMEOUT_MS, req.connect_ms.to_i64())
+    let _ = Curl.set_long(h, OPT_TIMEOUT_MS, req.timeout_ms.to_i64())
+    if req.stall_ms > 0 {
+        let _ = Curl.set_long(h, OPT_LOW_SPEED_LIMIT, 1)
+        let _ = Curl.set_long(h, OPT_LOW_SPEED_TIME, ((req.stall_ms + 999) / 1000).to_i64())
+    }
+    if idle_s == 0 { let _ = Curl.set_long(h, OPT_FRESH_CONNECT, 1) } else { let _ = Curl.set_long(h, OPT_MAXAGE_CONN, idle_s.to_i64()) }
+
+    // The first two are curl's defaults, said here so that nobody turns them off by accident.
+    // A libcurl that refuses one of these is not used at all.
+    let no = Curl.set_long(h, OPT_SSL_VERIFYPEER, 1) | Curl.set_long(h, OPT_SSL_VERIFYHOST, 2) | Curl.set_long(h, OPT_SSLVERSION, TLS_1_2)
+    if std.os.target_os() == 2 {
+        // With a test CA libcurl checks the chain itself; Wine knows only the older form of that call.
+        let no_partial = if cfg.ca_file is .Some { 4 } else { 0 }
+        no = no | Curl.set_long(h, OPT_SSL_OPTIONS, SSLOPT_REVOKE_BEST_EFFORT + no_partial)
+    }
+    if no != 0 { return bad("this libcurl cannot check certificates") }
+    if cfg.ca_file is .Some(f) { put(h, OPT_CAINFO, f) }
+
+    if ws {
+        // Connect and do TLS, then leave the byte stream to us (through a proxy: with CONNECT).
+        let _ = Curl.set_long(h, OPT_CONNECT_ONLY, 1)
+        let _ = Curl.set_long(h, OPT_HTTPPROXYTUNNEL, 1)
+        return .Ok(0)
+    }
+
+    put(h, OPT_USERAGENT, cfg.user_agent)
+    if req.method == "HEAD" { let _ = Curl.set_long(h, OPT_NOBODY, 1) }
+    else if req.method == "GET" { let _ = Curl.set_long(h, OPT_HTTPGET, 1) }
+    else {
+        if req.method == "POST" || req.body.len() > 0 {
+            let _ = Curl.set_long(h, OPT_POST, 1)
+            let _ = Curl.set_long(h, OPT_POSTFIELDSIZE_LARGE, req.body.len().to_i64())
+            let _ = Curl.set_body(h, OPT_COPYPOSTFIELDS, req.body)
+        }
+        if req.method != "POST" { put(h, OPT_CUSTOMREQUEST, req.method) }
+    }
+    if req.resume_from > 0 { let _ = Curl.set_long(h, OPT_RESUME_FROM_LARGE, req.resume_from.to_i64()) }
+
+    // Without this curl waits up to a second for "100 Continue" before a body over 1 MB.
+    let list = add_header(0, "Expect:")
+    if find_header(req.headers, "Content-Type") is .None { list = add_header(list, "Content-Type:") }
+    for x in req.headers {
+        // "Name;" is curl's spelling of a header with an empty value; "Name:" would drop it.
+        list = add_header(list, if x.value.is_empty() { "${x.name};" } else { "${x.name}: ${x.value}" })
+    }
+    let _ = Curl.set_ptr(h, OPT_HTTPHEADER, list)
+
+    let _ = Curl.set_long(h, OPT_SUPPRESS_CONNECT_HEADERS, 1)
+    let _ = Curl.set_cb(h, OPT_WRITEFUNCTION, Curl.on_body_fn())
+    let _ = Curl.set_ptr(h, OPT_WRITEDATA, inbox)
+    let _ = Curl.set_cb(h, OPT_HEADERFUNCTION, Curl.on_header_fn())
+    let _ = Curl.set_ptr(h, OPT_HEADERDATA, inbox)
+    .Ok(list)
+}
+
+/// Why curl gave up. `detail`: its own longer text, which can name the host and is only looked at.
+priv fn explain(h: u64, code: i32, detail: str) -> NetError needs { Curl } {
+    let text = Curl.easy_strerror(code).to_str() ?? "unknown error"
+    let os: i64 = 0
+    let _ = Curl.info_i64(h, INFO_OS_ERRNO, mut os)
+    // Nobody answered: Linux, macOS and Winsock count this as a failed connection.
+    if code == E_CONNECT && (os == 110 || os == 60 || os == 10060) { return .Timeout }
+    let msg = if os != 0 { "$text (os error $os)" } else { text }
+    match code {
+        28 => .Timeout
+        1 | 3 => .BadRequest { msg }
+        51 | 60 => .Certificate { msg: certificate_words(detail) }
+        35 | 53 | 54 | 58 | 59 | 64 | 66 | 77 | 80 | 82 | 83 | 90 | 91 | 98 => .Tls { msg }
+        _ => .Network { msg }
+    }
+}
+
+/// OpenSSL, LibreSSL, GnuTLS and Schannel each have their own words for the same few causes.
+priv fn certificate_words(detail: str) -> str {
+    let d = lower_ascii(detail)
+    if says(d, ["has expired", "cert_expired", "not_time_valid", "certificate expired", "expired certificate"]) { return "the certificate has expired" }
+    if says(d, ["not yet valid", "not yet activated"]) { return "the certificate is not valid yet" }
+    if says(d, ["revoked"]) { return "the certificate was revoked" }
+    if says(d, ["subject name", "wrong_principal", "does not match", "failed to match", "name mismatch"]) { return "the certificate belongs to another server" }
+    if says(d, ["self-signed", "self signed", "untrusted", "local issuer", "unknown ca", "unknown issuer", "partial_chain", "not trusted", "signer not found"]) { return "the certificate is not from an authority that this computer trusts" }
+    "the certificate could not be verified"
+}
+
+priv fn says(text: str, words: [str]) -> bool {
+    for w in words { if text.contains(w) { return true } }
+    false
+}
+
+/// `HTTP/1.1 200 OK` and the header lines after it.
+priv fn parse_head(raw: [u8]) -> (u32, Vec<Header>) {
+    let headers: Vec<Header> = []
+    let status = 0u32
+    let at: u64 = 0
+    let first = true
+    while at < raw.len {
+        let start = at
+        let end = std.bytes.next_line(raw, mut at)
+        let line = std.text.from_utf8_lossy(raw[start..end])
+        if first {
+            first = false
+            let sp = line.find(" ") ?? line.len()
+            if sp + 4 <= line.len() { status = (std.num.parse_u64(line[sp + 1..sp + 4]) ?? 0).to_u32() }
+            continue
+        }
+        let colon = line.find(":") ?? continue
+        headers.push(Header { name: line[..colon].trim(), value: line[colon + 1..].trim() })
+    }
+    (status, headers)
+}

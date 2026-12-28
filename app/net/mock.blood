@@ -1,0 +1,281 @@
+/// A small HTTP and WebSocket server on 127.0.0.1, for tests that need real sockets. For tests of
+/// what is asked and answered [[Http.Scripted]] is simpler and faster.
+///
+///     provide { Mock.Live(0), Http.Live(Config {}) } {
+///         scope {
+///             let engine = fork { Http.run() }
+///             let server = fork { serve(answer) }          // fn answer(a: Asked) -> Vec<Act>
+///             ... Mock.url() ... Mock.asked() ...
+///             Http.stop()
+///             Mock.stop()
+///             std.tasks.Task.join_ok(move engine)
+///             std.tasks.Task.join_ok(move server)
+///         }
+///     }
+namespace net
+
+@derive(Eq, Show)
+pub enum What {
+    Request,
+    /// Messages and frames of a client's WebSocket. Pings and pongs are not answered by themselves.
+    Text, Binary, Ping, Pong,
+    /// The client's half of the closing handshake; the other half is sent by itself.
+    Bye,
+    /// The client hung up.
+    Left,
+}
+
+/// Something a client did.
+@derive(Eq, Show)
+pub struct Asked {
+    /// Counts connections from 1.
+    conn: u64,
+    what: What,
+    method: str = "",
+    /// Path and query.
+    target: str = "",
+    headers: Vec<Header> = [],
+    /// Of a request, a message or a frame.
+    body: Vec<u8> = [],
+}
+
+pub fn Asked.header(a: Asked, name: str) -> str { find_header(a.headers, name) ?? "" }
+pub fn Asked.text(a: Asked) -> str { std.text.from_utf8_lossy(a.body) }
+
+/// What the server does then, in order, on that connection.
+@derive(Eq, Show)
+pub enum Act {
+    Reply { status: u32, headers: Vec<Header>, body: Vec<u8> },
+    /// Bytes as they are, for answers that are chunked, cut short or wrong.
+    Raw { bytes: Vec<u8> },
+    /// Accepts the WebSocket that was asked for.
+    Accept { headers: Vec<Header> },
+    Say { text: str },
+    /// A frame of any kind: 0 continuation, 1 text, 2 binary, 8 close, 9 ping, 10 pong.
+    Frame { op: u8, last: bool, body: Vec<u8> },
+    Bye { code: u16, reason: str },
+    /// Hangs up.
+    Cut,
+    /// The next act comes this much later.
+    Wait { ms: u64 },
+}
+
+pub fn reply(status: u32, body: str) -> Act { .Reply { status, headers: [], body: std.bytes.of_str(body) } }
+
+pub shareable service Mock {
+    /// `http://127.0.0.1:PORT`
+    fn url() -> str
+    /// Everything clients did so far.
+    fn asked() -> Vec<Asked>
+    /// Ends [[serve]].
+    fn stop()
+    fn note(move a: Asked)
+    fn stopped() -> bool
+    fn accept() -> Option<std.os.Fd>
+}
+
+/// Listens at once, at any free port for 0.
+pub layer Mock.Live(port: u16): Mock needs { std.sys.Net } {
+    let listener: std.os.Fd = listen(port)
+    defer std.sys.Net.close_quiet(move listener)
+    let bound: u16 = bound_port(listener)
+    let log: std.sync.Shared<std.sync.Mutex<Vec<Asked>>> = std.sync.Shared.new_mutex<Vec<Asked>>([])
+    let over: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn url() -> str { "http://127.0.0.1:$bound" }
+    fn asked() -> Vec<Asked> { std.sync.Shared.with_mutex(log) { mut l => l.clone() } }
+    fn stop() { over.store(true, .Release) }
+    fn note(move a: Asked) { std.sync.Shared.with_mutex(log) { mut l => l.push(a.clone()) } }
+    fn stopped() -> bool { over.load(.Acquire) }
+    fn accept() -> Option<std.os.Fd> { try_accept(listener) }
+}
+
+priv fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {}) ?? { assert false; listen(port) }
+    // So that `accept_nonblocking` does not wait.
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    fd
+}
+
+priv fn bound_port(fd: std.os.Fd) -> u16 needs { std.sys.Net } { std.sys.Net.local_port(fd) ?? 0 }
+
+priv fn try_accept(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let fd = std.sys.Net.accept_nonblocking(listener) ?? return .None
+    .Some(move fd)
+}
+
+/// One client.
+priv linear struct Guest {
+    conn: u64,
+    fd: std.os.Fd,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    sent: u64 = 0,
+    /// Still to do, and when the first of them is due.
+    acts: Vec<Act> = [],
+    due: u64 = 0,
+    /// `Sec-WebSocket-Key` of the last request, and whether frames come now.
+    key: str = "",
+    socket: bool = false,
+    head_only: bool = false,
+    closing: bool = false,
+    cut: bool = false,
+    left: bool = false,
+}
+
+/// Runs the server until `Mock.stop`. `answer` must not wait: every client shares this one loop.
+pub fn serve(answer: |Asked| -> Vec<Act> from { answer }) needs { Mock, std.sys.Net, std.tasks.Tasks } {
+    let guests = Vec.new_linear<Guest>()
+    let count = 0u64
+    while !Mock.stopped() {
+        let busy = false
+        if Mock.accept() is .Some(fd) {
+            count += 1
+            guests.push_linear(Guest { conn: count, fd: move fd })
+            busy = true
+        }
+        let i = 0u64
+        while i < guests.len_linear() {
+            if hear(mut guests[i], answer) { busy = true }
+            if act(mut guests[i]) { busy = true }
+            if guests[i].left || guests[i].cut {
+                try { hang_up(guests.remove(i)?) } catch { std.NotFound { .. } => {} }
+            } else { i += 1 }
+        }
+        if !busy { std.tasks.sleep(std.time.millis(1)) ?? break }
+    }
+    guests.drain_with { move g => hang_up(move g) }
+}
+
+priv fn hang_up(move g: Guest) needs { std.sys.Net } {
+    let Guest { fd, .. } = move g
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Reads what came and passes on what is complete. True: something came.
+priv fn hear(mut g: Guest, answer: |Asked| -> Vec<Act> from { answer }) -> bool needs { Mock, std.sys.Net } {
+    let n = try { Option<u64>.Some(std.sys.Net.recv_upto(g.fd, mut g.rx, 262_144)?) } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { .None } else { .Some(0) }
+    }
+    let .Some(got) = n else { return false }
+    if got == 0 { g.left = true }
+    loop {
+        let a = if g.left { Option<Asked>.Some(Asked { conn: g.conn, what: .Left }) } else if g.socket { next_frame(mut g) } else { next_request(mut g) }
+        let .Some(asked) = a else { return true }
+        Mock.note(asked.clone())
+        let had = g.acts.len()
+        if asked.what == .Bye {
+            if !g.closing { g.acts.push(.Frame { op: 8, last: true, body: asked.body.clone() }) }
+            g.acts.push(.Cut)
+        }
+        for x in answer(asked) { g.acts.push(x.clone()) }
+        if had == 0 { g.due = 0 }
+        if g.left { return true }
+        // An upgrade changes what the next bytes mean.
+        if !g.socket && g.key != "" { return true }
+    }
+}
+
+priv fn next_request(mut g: Guest) -> Option<Asked> {
+    let n = g.rx.len()
+    let end = std.bytes.find(g.rx, 0, n, "\r\n\r\n")
+    if end == n { return .None }
+    let first = std.bytes.find(g.rx, 0, n, "\r\n")
+    let words = split_at(std.text.from_utf8_lossy(g.rx.view_of()[..first]), " ")
+    let (_, headers) = parse_head(g.rx.view_of()[..end])
+    let len = number(find_header(headers, "Content-Length") ?? "0") ?? 0
+    if n - end - 4 < len || words.len() < 2 { return .None }
+    let body = g.rx.view_of()[end + 4..end + 4 + len].to_vec()
+    g.rx.consume(end + 4 + len)
+    g.key = find_header(headers, "Sec-WebSocket-Key") ?? ""
+    g.head_only = words[0] == "HEAD"
+    .Some(Asked { conn: g.conn, what: .Request, method: words[0].clone(), target: words[1].clone(), headers, body })
+}
+
+/// A client masks all it sends.
+priv fn next_frame(mut g: Guest) -> Option<Asked> {
+    let d = g.rx.view_of()
+    if d.len < 6 { return .None }
+    let op = d[0] & 0x0f
+    let len = (d[1] & 0x7f).to_u64()
+    let head = 2u64
+    if len == 126 { len = d[2].to_u64() << 8 | d[3].to_u64(); head = 4 }
+    else if len == 127 {
+        if d.len < 14 { return .None }
+        len = 0
+        for i in 2..10u64 { len = len << 8 | d[i].to_u64() }
+        head = 10
+    }
+    if d.len < head + 4 + len { return .None }
+    let mask = d[head..head + 4].to_vec()
+    let body = d[head + 4..head + 4 + len].to_vec()
+    for i in 0..len { body[i] = body[i] ^ mask[i & 3] }
+    g.rx.consume(head + 4 + len)
+    let what: What = match op { 1 => .Text, 8 => .Bye, 9 => .Ping, 10 => .Pong, _ => .Binary }
+    .Some(Asked { conn: g.conn, what, body })
+}
+
+/// Does what is due and sends. True: something moved.
+priv fn act(mut g: Guest) -> bool needs { std.sys.Net } {
+    let moved = false
+    while !g.acts.is_empty() && !g.cut {
+        if g.acts[0] is .Wait { ms } {
+            let now = std.perf.now_ns()
+            if g.due == 0 { g.due = now + ms * 1_000_000 }
+            if now < g.due { break }
+            g.due = 0
+        } else if g.acts[0] is .Cut {
+            if g.sent < g.tx.len() { break }
+            g.cut = true
+        }
+        let a = g.acts.remove(0) ?? break
+        write_act(mut g, a)
+        moved = true
+    }
+    while g.sent < g.tx.len() {
+        let n = std.sys.Net.send_from(g.fd, g.tx, g.sent) ?? break
+        g.sent += n
+        moved = true
+    }
+    if g.sent == g.tx.len() { g.tx.clear(); g.sent = 0 }
+    moved
+}
+
+priv fn write_act(mut g: Guest, a: Act) {
+    match a {
+        .Reply { status, headers, body } => {
+            g.tx.push_str("HTTP/1.1 $status Test\r\n${head_lines(headers)}Content-Length: ${body.len()}\r\n\r\n")
+            if !g.head_only { g.tx.push_bytes(body) }
+        }
+        .Raw { bytes } => g.tx.push_bytes(bytes)
+        .Accept { headers } => {
+            g.tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n${head_lines(headers)}Sec-WebSocket-Accept: ${ws_accept(g.key)}\r\n\r\n")
+            g.socket = true
+        }
+        .Say { text } => put_plain(mut g.tx, 1, true, text)
+        .Frame { op, last, body } => { put_plain(mut g.tx, op, last, body); if op == 8 { g.closing = true } }
+        .Bye { code, reason } => {
+            let p = std.bytes.Bytes.new()
+            p.push_u16_be(code)
+            p.push_str(reason)
+            put_plain(mut g.tx, 8, true, p)
+            g.closing = true
+        }
+        .Cut | .Wait { .. } => {}
+    }
+}
+
+priv fn head_lines(hs: Vec<Header>) -> str {
+    let out = ""
+    for h in hs { out.push("${h.name}: ${h.value}\r\n") }
+    out
+}
+
+/// A frame without a mask, as servers send it.
+priv fn put_plain(mut out: std.bytes.Bytes, op: u8, last: bool, payload: [u8]) {
+    let n = payload.len
+    out.push_byte(op | if last { 0x80 } else { 0u8 })
+    if n < 126 { out.push_byte(n.to_u8()) }
+    else if n < 65_536 { out.push_byte(126); out.push_u16_be(n.to_u16()) }
+    else { out.push_byte(127); out.push_u64_be(n) }
+    out.push_bytes(payload)
+}

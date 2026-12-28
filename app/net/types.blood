@@ -12,13 +12,28 @@ pub enum NetError {
     Timeout,
     /// DNS, connect or I/O failure.
     Network { msg: str },
-    /// The secure connection failed: bad certificate, wrong host name, no common TLS version.
+    /// No secure connection: no common TLS version, or a handshake that broke off.
     Tls { msg: str },
+    /// The server's certificate was refused. `msg` says why, in words for the user.
+    Certificate { msg: str },
     /// The request itself is unusable (malformed URL, a line break in a header).
     BadRequest { msg: str },
     /// The answer is larger than the request allowed.
     TooLarge,
     Cancelled,
+}
+
+/// For the log, and for [[Fault]]s in `api`.
+pub fn NetError.text(e: NetError) -> str {
+    match e {
+        .Timeout => "request timed out"
+        .Network { msg } => "network error: $msg"
+        .Tls { msg } => "no secure connection: $msg"
+        .Certificate { msg } => "certificate refused: $msg"
+        .BadRequest { msg } => "unusable request: $msg"
+        .TooLarge => "the answer is too large"
+        .Cancelled => "cancelled"
+    }
 }
 
 pub struct Request {
@@ -31,8 +46,9 @@ pub struct Request {
     connect_ms: u64 = 10_000,
     /// Fail when nothing arrives for this long. 0 = off. For downloads. Rounded up to seconds.
     stall_ms: u64 = 0,
-    /// Redirects to follow. Leave 0 whenever `headers` holds a secret: libcurl drops only
-    /// `Authorization` and `Cookie` when the host changes, not `x-api-key` and friends.
+    /// Redirects to follow, for GET and HEAD; the redirect itself is the answer to anything else.
+    /// `headers` go only to the origin of `url`: at another one all but `Accept`, `Range` and
+    /// `If-Range` are left out. Never from https to http.
     redirects: u32 = 0,
     /// `send` fails with `TooLarge` past this.
     max_body: u64 = 33_554_432,
@@ -89,9 +105,15 @@ pub linear struct Call { priv id: u64, priv rx: std.sync.Channel<Event>, priv qu
 @derive(Eq, Show)
 pub struct Config {
     user_agent: str = "OpenTalk",
-    /// `None`: libcurl reads `https_proxy`, `http_proxy`, `all_proxy` and `no_proxy`.
+    /// `None`: `https_proxy`, `http_proxy`, `all_proxy` and `no_proxy` if one is set, otherwise the
+    /// settings of the system (Windows and macOS: read for each request) or `desktop`.
     /// `Some("")`: no proxy at all. `Some("http://host:port")`: that one.
     proxy: Option<str> = .None,
+    /// Linux: [[desktop_proxies]], read once at the start.
+    desktop: Proxies = Proxies {},
+    /// Seconds after which a kept connection is not used again: a router or a sleep may have dropped
+    /// it silently, and a POST written to it would wait out its whole timeout.
+    idle_s: u64 = 30,
     /// A PEM file to trust INSTEAD of the system's roots. Tests only.
     ca_file: Option<str> = .None,
 }
