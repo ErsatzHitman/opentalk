@@ -48,9 +48,9 @@ pub fn bus(dir: str) -> u64 needs { C, std.sys.Fs, std.sys.Process, std.sys.Cloc
 }
 /// A PulseAudio server with two outputs that go nowhere, `one` (the default) and `two`.
 pub fn sound(dir: str) -> u64 needs { C, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
-    let pid = background("pulseaudio -n --daemonize=no --exit-idle-time=-1 --disable-shm=yes --use-pid-file=no --system=no -L \"module-native-protocol-unix socket=$$1/run/pulse auth-anonymous=1\" -L \"module-null-sink sink_name=one\" -L \"module-null-sink sink_name=two\"", dir)?
-    appears("$dir/run/pulse")
-    set("PULSE_SERVER", "unix:$dir/run/pulse")
+    let pid = background("pulseaudio -n --daemonize=no --exit-idle-time=-1 --disable-shm=yes --use-pid-file=no --system=no -L \"module-native-protocol-unix socket=$$1/sound auth-anonymous=1\" -L \"module-null-sink sink_name=one\" -L \"module-null-sink sink_name=two\"", dir)?
+    appears("$dir/sound")
+    set("PULSE_SERVER", "unix:$dir/sound")
     for _ in 0..200u64 { if pactl("get-default-sink") == "one" { break }; nap(20) }
     pid
 }

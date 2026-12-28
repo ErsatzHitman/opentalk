@@ -14,7 +14,7 @@ pub shareable extern service Sys {
     priv fn poll(l: Loop) -> i32 = "pa_mainloop_poll"
     priv fn dispatch(l: Loop) -> i32 = "pa_mainloop_dispatch"
     priv fn wakeup(l: Loop) = "pa_mainloop_wakeup"
-    priv fn on_change(c: Ctx, cb: std.ffi.CFn<u64>, data: u64) = "pa_context_set_subscribe_callback"
+    priv fn on_change(c: Ctx, cb: Option<std.ffi.CFn<u64>>, data: u64) = "pa_context_set_subscribe_callback"
     priv fn subscribe(c: Ctx, mask: u32, cb: u64, data: u64) -> Option<Op> = "pa_context_subscribe"
     priv fn ctx_new(api: u64, name: std.ffi.CStr) -> Option<Ctx> = "pa_context_new"
     priv fn ctx_connect(c: Ctx, server: Option<std.ffi.CStr>, flags: u32, spawn: u64) -> i32 = "pa_context_connect"
@@ -97,10 +97,10 @@ pub fn close(move me: Client) needs { Sys } {
 }
 /// Hear about devices; [[take_change]] reads `cell`, which must live until [[Client.unsubscribe]].
 pub fn Client.subscribe(me: Client, cell: u64) -> bool needs { Sys, Entry, linsys.os.Libc } {
-    Sys.on_change(me.c, Entry.on_change(), cell)
+    Sys.on_change(me.c, .Some(Entry.on_change()), cell)
     me.finish(Sys.subscribe(me.c, 0x83, 0, 0)) // sinks, sources, server
 }
-pub fn Client.unsubscribe(me: Client) needs { Sys } { Sys.on_change(me.c, std.ffi.CFn.null(), 0) }
+pub fn Client.unsubscribe(me: Client) needs { Sys } { Sys.on_change(me.c, .None, 0) }
 
 priv fn Client.finish(me: Client, op: Option<Op>) -> bool needs { Sys, linsys.os.Libc } {
     let .Some(o) = op else { return false }
