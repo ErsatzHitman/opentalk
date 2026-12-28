@@ -56,6 +56,30 @@ pub layer EngineLive(dir: str): Engine needs { Os, net.Http, crypt.Crypt, api.Ca
     fn shutdown() { close_shop(d) }
 }
 
+/// [[EngineLive]] with a shop of its own: for tests, and for a program that installs more than the catalog has.
+pub layer EngineOf(shop: Shop): Engine needs { Os, net.Http, crypt.Crypt, api.Cancels, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let news: std.sync.Channel<u8> = open_bell()
+    defer close_bell(move news)
+    let orders: std.sync.Channel<u8> = open_bell()
+    defer close_bell(move orders)
+    let d: Shared<Mutex<State>> = open_desk(news, orders)
+    defer close_desk(move d)
+    fn installed() -> Vec<str> { installed_in(shop.root, shop.models) }
+    fn installed_mb() -> Vec<u32> { [mb(size_of(model_dir(shop.root, id))) for id in installed_in(shop.root, shop.models)] }
+    fn engine_mb() -> u32 { if runtime_ready(shop.runtime, shop.programs()) { 0 } else { shop.runtime.download_mb() } }
+    fn progress() -> Vec<catalog.Progress> { d.with_mutex() { mut s => s.notes.clone() } }
+    fn install(model: str) { if shop.model(model) is .Some(_) { ask_install(d, model) } }
+    fn cancel_install(model: str) { cancel_model(d, shop, model) }
+    fn remove(model: str) { remove_model(d, shop, model) }
+    fn changed(wait_ms: u64) -> bool { await_news(d, news, wait_ms) }
+    fn warm(model: str) { wish(d, model, "") }
+    fn warm_for(model: str, language: str) { wish(d, model, language) }
+    fn transcribe(seq: u64, audio: mic.Audio, o: stt.Options) -> stt.Transcript fails { api.Fault } { hear_all(d, shop, seq, audio, o)? }
+    fn stream(seq: u64, o: stt.Options, next: || -> Vec<i16>) -> stt.Transcript fails { api.Fault } { hear_live(d, shop, seq, o, next)? }
+    fn run() { run_lane(d, orders, shop) }
+    fn shutdown() { close_shop(d) }
+}
+
 priv fn real_shop(dir: str) -> Shop needs { Os, std.sys.Process } {
     let arm = if std.os.target() is .MacOs { apple_silicon() } else { std.os.host_cpu() is .Aarch64 }
     let runtime = runtime_for(std.os.target(), arm)

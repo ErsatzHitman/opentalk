@@ -1,10 +1,10 @@
 /// The calls and messages of tear's property core (`crates/tear-pbt-ffi`, ABI version 2).
 ///
 /// Every call reads its input from tear's scratch area and leaves its answer in tear's output
-/// area; both belong to the calling thread. Numbers are little-endian.
+/// area; both belong to the calling thread, so any thread may call. Numbers are little-endian.
 namespace tearkit.abi
 
-pub extern service Tear {
+pub shareable extern service Tear {
     fn abi_version() -> u32 = "tear_pbt_abi_version"
     fn scratch(bytes: u32) -> Option<std.ffi.MutPtr<u8>> = "tear_pbt_scratch"
     fn out_ptr() -> std.ffi.Ptr<u8> = "tear_pbt_out_ptr"

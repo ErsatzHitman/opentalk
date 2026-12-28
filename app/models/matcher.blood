@@ -1,0 +1,318 @@
+/// The hotkey matcher on a keyboard: keys go down, repeat and come up in any order, some releases happen where nobody
+/// sees them, other programs press keys too, and the recorder for a new hotkey is opened in between.
+namespace models
+
+/// Whether the apps saw the press of a key that is down now.
+@derive(Copy, Eq, Show)
+priv enum Saw {
+    Passed
+    Swallowed
+    /// Swallowed by the recorder.
+    Recorded
+    Unknown
+}
+@derive(Copy)
+priv struct Finger {
+    vk: u32
+    saw: Saw = .Unknown
+    /// Its press is on the way.
+    fresh: bool = true
+}
+
+priv struct Board {
+    m: hotkey.Matcher
+    bug: str
+    now: f64 = 1.0
+    /// Keys the user holds, oldest first.
+    down: Vec<Finger> = []
+    /// The key pressed last: only that one repeats.
+    newest: u32 = 0
+    /// Keys the system reports as down.
+    known: Vec<u32> = []
+    /// Down was the last word to the app.
+    pressed: bool = false
+    pressed_at: f64 = 0.0
+    interrupted: bool = false
+    escape: bool = false
+    /// Since Win or Alt went down a key was kept from the apps, or the hotkey was pressed with Win.
+    win_used: bool = false
+    alt_used: bool = false
+    /// A key was kept from the apps since the last cut.
+    kept_since: bool = false
+    /// Keys ([[merged]]) that were kept and came up unseen. As in the Rust app, their next release is kept as well.
+    owed: Vec<u32> = []
+    /// Keys that went to the apps and came up unseen. On Windows their next press looks like a repeat, so the apps may
+    /// get its release even when it was kept from them, which does no harm.
+    stuck: Vec<u32> = []
+    /// The recorder ran out of time while modifiers were down, which the matcher learns with their next event.
+    unread: bool = false
+    recording: bool = false
+    record_since: f64 = 0.0
+}
+
+priv const BOARD: [(u32, str); 11] = [
+    (hotkey.VK_LCONTROL, "Left Ctrl"), (hotkey.VK_RCONTROL, "Right Ctrl"), (hotkey.VK_LWIN, "Win"), (hotkey.VK_LMENU, "Alt"), (hotkey.VK_RMENU, "Right Alt"),
+    (hotkey.VK_LSHIFT, "Shift"), (hotkey.VK_SPACE, "Space"), (hotkey.VK_F1, "F1"), (0x51, "Q"), (hotkey.VK_ESCAPE, "Esc"), (hotkey.VK_FN, "Fn"),
+]
+priv const COMBINATIONS: [str; 7] = ["Control+Super", "Control+Space", "F1", "Alt+F1", "RightAlt", "Control+Shift+Space", "Fn"]
+
+priv fn matcher_info() -> tearkit.host.Info {
+    tearkit.host.Info {
+        id: "matcher", description: "The hotkey matcher on a keyboard with lost and foreign keys", max_steps: 50, bug: "lost-release"
+        cover: [
+            cover("pressed", 40), cover("interrupted", 2), cover("release never seen", 20), cover("Esc is ours", 5), cover("mask", 2)
+            cover("recorded", 5), cover("recorder timed out", 1), cover("repeat swallowed", 3)
+        ]
+    }
+}
+
+priv fn combination(i: u64, os: hotkey.Os) -> hotkey.Spec { hotkey.parse(COMBINATIONS[i % COMBINATIONS.len()], os) ?? hotkey.Spec { ctrl: true, vk: hotkey.VK_SPACE } }
+
+priv fn matcher(o: tearkit.host.Open) needs { tearkit.host.Stage } {
+    let os: hotkey.Os = if o.seed % 3 == 0 { .Windows } else if o.seed % 3 == 1 { .Mac } else { .Linux }
+    let b = Board { m: hotkey.Matcher.new(os, combination(o.seed / 3, os)), bug: o.bug.clone() }
+    b.m.mask_enabled = os is .Windows
+    let t = tearkit.host.Turn {}
+    loop {
+        b.rules(mut t.check)
+        b.offer(mut t.choices)
+        t.seen = "{\"os\":\"${b.m.os}\",\"hotkey\":\"${b.m.spec}\",\"down\":\"${b.names()}\",\"pressed\":${b.pressed},\"recording\":${b.recording}}"
+        let a = tearkit.host.Stage.turn(move t) ?? return
+        t = tearkit.host.Turn {}
+        b.happens(a, mut t)
+    }
+}
+
+priv fn name_of(vk: u32) -> str {
+    for (k, name) in BOARD { if k == vk { return name.clone() } }
+    "?"
+}
+priv fn Board.kept_by_recorder(b: Board, vk: u32) -> bool { b.down.any({ f => f.vk == vk && f.saw is .Recorded | .Unknown }) }
+priv fn Board.names(b: Board) -> str {
+    let v: Vec<str> = []
+    for f in b.down { v.push(name_of(f.vk)) }
+    std.text.join(v, " ")
+}
+priv fn Board.is_down(b: Board, vk: u32) -> bool { b.down.any({ f => f.vk == vk }) }
+priv fn Board.held(b: Board) -> hotkey.Held {
+    let mods: u32 = 0
+    for vk in b.known { mods = mods | hotkey.mod_bit(vk) }
+    hotkey.Held { mods, main: b.known.contains(b.m.main_key()) }
+}
+
+priv fn Board.offer(b: Board, mut out: tearkit.host.Choices) {
+    // Another key soon after a hotkey of modifiers alone interrupts it: often enough to be seen
+    let tapped = b.pressed && !b.interrupted && b.m.spec.vk == 0
+    for (vk, _) in BOARD {
+        if vk == hotkey.VK_FN && !(b.m.os is .Mac) { continue }
+        let wanted = vk == b.m.spec.vk || hotkey.mod_bit(vk) & hotkey.CTRL_MASK != 0 && b.m.spec.ctrl || vk == hotkey.VK_LWIN && b.m.spec.win
+            || vk == hotkey.VK_LMENU && b.m.spec.alt || vk == hotkey.VK_LSHIFT && b.m.spec.shift
+        if b.is_down(vk) {
+            out.with(5, "Release", "vk", vk.to_u64())
+            out.with(1, "Release unseen", "vk", vk.to_u64())
+        } else { out.with(if wanted || tapped { 6 } else { 2 }, "Press", "vk", vk.to_u64()) }
+        out.with(1, "Foreign press", "vk", vk.to_u64())
+        out.with(1, "Foreign release", "vk", vk.to_u64())
+    }
+    if b.is_down(b.newest) { out.op(6, "Repeat") }
+    out.op(2, "A second later")
+    out.op(4, if b.escape { "Esc for the apps" } else { "Esc for us" })
+    out.op(1, "Lock screen")
+    if b.recording { out.op(2, "Recorder off"); out.op(1, "Record again"); out.op(1, "Minutes later") } else { out.op(3, "Recorder on") }
+    out.upto(2, "Hotkey", "n", COMBINATIONS.len() - 1)
+}
+
+priv fn Board.happens(mut b: Board, a: tearkit.host.Action, mut t: tearkit.host.Turn) {
+    let vk = a.num("vk").to_u32()
+    b.now += 20.0
+    match a.op() {
+        "Press" => b.press(vk, mut t)
+        "Repeat" => { b.event(b.newest, true, false, mut t) }
+        "Release" => b.event(vk, false, false, mut t)
+        "Release unseen" => { t.check.label("release never seen"); if vk == hotkey.VK_ESCAPE || b.kept_by_recorder(vk) { b.owed.push(merged(vk)) }; if b.m.os is .Windows { b.stuck.push(vk) }; b.down.retain() { f => f.vk != vk }; b.known.retain() { k => k != vk } }
+        "Foreign press" => b.event(vk, true, true, mut t)
+        "Foreign release" => b.event(vk, false, true, mut t)
+        "A second later" => b.now += 1100.0
+        "Minutes later" => b.now += hotkey.CAPTURE_LIMIT_MS
+        "Esc for us" => { b.escape = true; b.m.esc_capture = true }
+        "Esc for the apps" => { b.escape = false; b.m.esc_capture = false }
+        "Lock screen" => { let e = b.m.reset(b.held()); b.cut(e, mut t.check) }
+        "Recorder on" => { let e = b.m.begin_capture(b.held(), b.now); b.recording = true; b.record_since = b.now; b.cut(e, mut t.check) }
+        "Recorder off" => {
+            let kept: Vec<Finger> = b.down.clone()
+            let e = b.m.end_capture(b.held())
+            b.recording = false
+            b.cut(e, mut t.check)
+            // What the recorder swallowed stays ours until it is up
+            for i in 0..b.down.len() { if kept[i].saw is .Recorded { b.down[i].saw = .Recorded } }
+        }
+        "Record again" => b.m.capture_rearm()
+        "Hotkey" => if !b.recording { let e = b.m.set_spec(combination(a.num("n"), b.m.os), b.held()); b.cut(e, mut t.check) }
+        _ => t.check.that(false, "model", "no action ${a.op()}")
+    }
+}
+
+/// After a reset the press is over, and what became of the keys that are down is nobody's promise.
+priv fn Board.cut(mut b: Board, e: Option<hotkey.Event>, mut c: tearkit.host.Check) {
+    c.that(e.is_some() == b.pressed, "cut-press-is-ended", "pressed: ${b.pressed}, told: $e")
+    b.pressed = false
+    b.win_used = false
+    b.alt_used = false
+    for i in 0..b.down.len() { b.down[i].saw = .Unknown }
+}
+
+priv fn Board.press(mut b: Board, vk: u32, mut t: tearkit.host.Turn) {
+    // macOS and X11 tell a new press from a repeat
+    if !(b.m.os is .Windows) && b.bug != "lost-release" {
+        if b.m.new_press(vk) is .Some(e) { t.check.that(b.pressed && e is .Up, "up-after-down", "$e"); b.pressed = false }
+    }
+    b.down.push(Finger { vk })
+    b.newest = vk
+    b.event(vk, true, false, mut t)
+}
+
+/// One event of the keyboard, or of another program, and what the matcher may make of it.
+priv fn Board.event(mut b: Board, vk: u32, down: bool, foreign: bool, mut t: tearkit.host.Turn) {
+    let c = t.check
+    let at = b.down.find_index({ f => f.vk == vk }) ?? 0
+    let first = down && !foreign && b.down[at].fresh
+    let held = b.held()
+    let bit = hotkey.mod_bit(vk)
+    let was = b.pressed
+    let o = b.m.step(vk, down, foreign, held, b.now)
+    if b.bug == "swallow-forgotten" && !down { o.swallow = false }
+    if b.bug == "mask-forgotten" { o.mask = false }
+    t.reply = std.json.encode("${o.events()}${if o.swallow { " swallowed" } else { "" }}${if o.mask { " mask" } else { "" }}")
+    // The release another program sent counts for the key the recorder kept
+    if foreign && !down && o.swallow { for i in 0..b.down.len() { if merged(b.down[i].vk) == merged(vk) { b.down[i].saw = .Unknown } } }
+    if foreign { c.that(o.events().is_empty() && !(down && o.swallow), "foreign-keys-do-nothing", "$o") }
+    else if !b.recording {
+        let known = (held.mods & ~bit) | (if down { bit } else { 0u32 })
+        b.answers(vk, down, known, o, was, mut c)
+        // Where the system tells a new press from a repeat, an earlier one whose release nobody saw is over
+        if first && vk == b.m.spec.vk && !(b.m.os is .Windows) && b.pressed { c.that(o.events().any({ e => e is .Down }), "each-press-counts", "the press of ${name_of(vk)} was taken for a repeat") }
+        b.masks(vk, down, known, o, mut c)
+    } else { b.records(vk, down, o, mut c) }
+    if !foreign { b.pairs(at, vk, down, first, o, mut c) }
+    t.check = c
+}
+
+/// A kept key makes a held Win or Alt look like a lone tap, which opens a menu: then the mask is due, and only then.
+priv fn Board.masks(mut b: Board, vk: u32, down: bool, mods: u32, o: hotkey.Outcome, mut c: tearkit.host.Check) {
+    let bit = hotkey.mod_bit(vk)
+    // Esc taken for a cancel does not count, as in the Rust app
+    let kept = o.swallow && vk != hotkey.VK_ESCAPE && (down || b.down.any({ f => f.vk == vk && f.saw is .Swallowed }))
+    if kept { b.kept_since = true }
+    // What the recorder kept is over with the recorder, also while it repeats
+    if down && b.down.any({ f => f.vk == vk && !f.fresh && f.saw is .Recorded | .Unknown }) { kept = false }
+    if !down {
+        let due = bit & hotkey.WIN_MASK != 0 && b.win_used && b.m.mask_enabled || bit & hotkey.ALT_MASK != 0 && b.alt_used
+        c.that(o.mask || !due || o.swallow || b.unread, "menus-stay-shut", "${name_of(vk)} goes up like a lone tap")
+        // Once too often does no harm: the kept key may be down still, or have come up unseen
+        let reason = due || b.kept_since || bit & hotkey.WIN_MASK != 0
+        c.that(!o.mask || reason, "mask-only-when-due", "at ${name_of(vk)}")
+    } else { c.that(!o.mask, "mask-only-at-release", "$vk") }
+    if mods == 0 { b.unread = false }
+    if mods & hotkey.WIN_MASK == 0 { b.win_used = false } else if kept || b.pressed && (b.m.spec.win || b.m.spec.vk == hotkey.VK_LWIN) { b.win_used = true }
+    if mods & hotkey.ALT_MASK == 0 { b.alt_used = false } else if kept { b.alt_used = true }
+}
+
+/// Outside the recorder: the hotkey begins, ends and is interrupted when it should be.
+priv fn Board.answers(mut b: Board, vk: u32, down: bool, mods: u32, o: hotkey.Outcome, was: bool, mut c: tearkit.host.Check) {
+    let s = b.m.spec
+    for e in o.events() {
+        match e {
+            .Down => { c.that(!b.pressed, "down-and-up-alternate", "Down twice"); b.pressed = true; b.pressed_at = b.now; b.interrupted = false; c.label("pressed") }
+            .Up => { c.that(b.pressed, "down-and-up-alternate", "Up without Down"); b.pressed = false }
+            .Escape => c.that(b.escape && vk == hotkey.VK_ESCAPE && down, "escape-only-while-ours", "$vk")
+            .Interrupted => {
+                c.that(b.pressed && !b.interrupted && b.now < b.pressed_at + hotkey.INTERRUPT_MS && !(b.m.os is .Windows), "interrupted-once-and-soon", "")
+                b.interrupted = true
+                c.label("interrupted")
+            }
+            _ => c.that(false, "no-recording", "$e")
+        }
+    }
+    if vk == hotkey.VK_ESCAPE && b.escape && down { c.that(o.swallow, "escape-is-swallowed", ""); c.label("Esc is ours"); return }
+    // Its release is kept without a look at the hotkey; the next key ends a press whose release nobody saw
+    if vk == hotkey.VK_ESCAPE && o.swallow { return }
+    let own = hotkey.mod_bit(vk) != 0
+    let ready = (!s.ctrl || mods & hotkey.CTRL_MASK != 0) && (!s.alt || mods & hotkey.ALT_MASK != 0) && (!s.shift || mods & hotkey.SHIFT_MASK != 0) && (!s.win || mods & hotkey.WIN_MASK != 0)
+    let starts = down && ready && (if s.vk == 0 { own || b.m.os is .Windows } else { vk == s.vk })
+    // What the recorder kept may go on being kept while it repeats, and then it starts nothing. On Windows a new press
+    // looks like that too when nobody saw the release.
+    let still_kept = down && (b.down.any({ f => f.vk == vk && !f.fresh && f.saw is .Recorded | .Unknown }) || b.m.os is .Windows && b.owed.contains(merged(vk)))
+    if starts && !still_kept { c.that(b.pressed, "hotkey-answers", "all of it is down") }
+    if !starts && !was { c.that(!b.pressed, "hotkey-needs-all-keys", "began with $vk") }
+    if !ready || (!down && vk == s.vk) { c.that(!b.pressed, "hotkey-ends", "still pressed after $vk") }
+    c.that(b.m.is_active() == b.pressed, "matcher-agrees", "")
+    if !own && down && !still_kept && s.vk != vk && vk != hotkey.VK_ESCAPE { c.that(!o.swallow, "other-keys-pass", "$vk") }
+    if own { c.that(!o.swallow || still_kept || (!down && b.down.any({ f => f.vk == vk && !(f.saw is .Passed) })), "modifiers-pass", "$vk") }
+}
+
+priv fn Board.records(mut b: Board, vk: u32, down: bool, o: hotkey.Outcome, mut c: tearkit.host.Check) {
+    let late = b.now > b.record_since + hotkey.CAPTURE_LIMIT_MS
+    for e in o.events() {
+        match e {
+            .CaptureDone => { c.that(!down && b.m.capture_result().is_some(), "recorded-has-a-name", ""); c.label("recorded") }
+            .CaptureCancel => { c.that(late || (vk == hotkey.VK_ESCAPE && down), "recorder-ends-by-Esc-or-time", "") }
+            .CaptureUpdate => c.that(down, "recorder-follows-presses", "")
+            _ => c.that(false, "recorder-takes-all-keys", "$e")
+        }
+    }
+    if late {
+        c.that(!b.m.capture_active(), "recorder-ends", "still on after the limit")
+        c.label("recorder timed out")
+        b.recording = false
+        b.unread = true
+        for i in 0..b.down.len() { b.down[i].saw = .Unknown }
+        return
+    }
+    if down { c.that(o.swallow, "recorder-keeps-keys", "$vk went to the apps") }
+}
+
+/// One name for the two sides of a modifier. The recorder does not tell them apart, as in the Rust app: the first
+/// release counts for both.
+priv fn merged(vk: u32) -> u32 {
+    let bit = hotkey.mod_bit(vk)
+    for mask in [hotkey.CTRL_MASK, hotkey.ALT_MASK, hotkey.SHIFT_MASK, hotkey.WIN_MASK] { if bit & mask != 0 { return 1000 + mask } }
+    vk
+}
+/// The recorder has mistaken a key for the other one of its modifier, or may do so.
+priv fn Board.mixed_up(b: Board, vk: u32) -> bool {
+    b.owed.contains(merged(vk)) || b.down.any({ f => f.vk != vk && merged(f.vk) == merged(vk) && (b.recording || !(f.saw is .Passed)) })
+}
+
+priv fn Board.forget_modifiers(mut b: Board) {
+    for i in 0..b.down.len() { if hotkey.mod_bit(b.down[i].vk) != 0 { b.down[i].saw = .Unknown } }
+}
+
+/// The apps see both the press and the release of a key, or neither; and what a swallowed key does to Win and Alt.
+priv fn Board.pairs(mut b: Board, at: u64, vk: u32, down: bool, first: bool, o: hotkey.Outcome, mut c: tearkit.host.Check) {
+    let bit = hotkey.mod_bit(vk)
+    if down {
+        b.down[at].fresh = false
+        if first && !b.recording || first && o.swallow { b.down[at].saw = if b.recording { .Recorded } else if o.swallow { .Swallowed } else { .Passed } }
+        else if o.swallow { c.label("repeat swallowed") }
+        // The apps have seen it now, so they must see the release too
+        else if b.down[at].saw is .Swallowed | .Recorded { b.down[at].saw = .Passed }
+        if b.mixed_up(vk) {
+            b.owed.retain() { k => k != merged(vk) }
+            b.down[at].saw = .Unknown
+            b.forget_modifiers()
+        }
+        if !o.swallow || b.m.os is .Linux { if !b.known.contains(vk) { b.known.push(vk) } }
+    } else {
+        let saw = b.down[at].saw
+        c.that(!(saw is .Swallowed | .Recorded) || o.swallow || b.stuck.contains(vk), "release-follows-press", "the apps see ${name_of(vk)} come up that never went down")
+        c.that(!(saw is .Passed) || !o.swallow, "no-key-stays-down", "the apps never see ${name_of(vk)} come up")
+        b.stuck.retain() { k => k != vk }
+        b.down.retain() { f => f.vk != vk }
+        b.known.retain() { k => k != vk }
+    }
+    if o.mask { c.that(!down && bit & (hotkey.WIN_MASK | hotkey.ALT_MASK) != 0, "mask-only-for-win-and-alt", "$vk"); c.label("mask") }
+}
+
+priv fn Board.rules(b: Board, mut c: tearkit.host.Check) {
+    c.that(b.recording == b.m.capture_active(), "recorder-on-as-told", "")
+}

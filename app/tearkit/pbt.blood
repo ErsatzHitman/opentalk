@@ -36,16 +36,22 @@ pub struct Cover { pub label: str, pub min_percent: u64 }
 // The argument that turns the test program into its own worker.
 const WORKER: str = "--tear-worker"
 
+/// This process is the copy that runs the trials.
+pub fn is_worker() -> bool needs { std.sys.Env } { std.sys.Env.arg(0) is .Some(a) && a == WORKER }
+
 /// Runs the properties named on the command line, or all of them. Returns the exit code: 0 all
 /// passed, 1 a property failed, 3 the run could not start.
 ///
 /// `PBT_REPLAY=<token>` runs one failing case again (name the property), `PBT_SEED`,
 /// `PBT_MAX_RUNS` and `PBT_PROFILE` (`pr`, `nightly`) change the run, and `PBT_FAILURE_DIR`
 /// moves `.tear-failures`.
-pub fn run() -> u8 needs {
+///
+/// The names begin at argument `first`. A program that does other things too calls this for the
+/// argument it chose and, whatever `first` is, when [[is_worker]].
+pub fn run(first: u64 = 0) -> u8 needs {
     Suite, tearkit.abi.Tear, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock,
 } {
-    if std.sys.Env.arg(0) is .Some(a) && a == WORKER {
+    if is_worker() {
         work()
         return 0
     }
@@ -54,7 +60,7 @@ pub fn run() -> u8 needs {
         return 3
     }
     let wanted: Vec<str> = []
-    while std.sys.Env.arg(wanted.len()) is .Some(a) { wanted.push(a) }
+    while std.sys.Env.arg(first + wanted.len()) is .Some(a) { wanted.push(a) }
     let props = Suite.props()
     for w in wanted {
         if !props.any({ p => p.name == w }) {
