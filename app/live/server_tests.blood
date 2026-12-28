@@ -220,6 +220,8 @@ priv fn assembly_server(name: str, a: net.Asked, first: bool, stop: bool) -> Vec
         "aa-ends" => if first { [say_text(turn("half of it", true, true, 0)), say_text(r#"{"type":"Termination"}"#), .Bye { code: 1000, reason: "" }] } else { [] }
         // What it says about the turn before the pause crosses the question for the rest.
         "aa-cross" => if stop { [say_text(turn("First.", true, true, 0)), .Wait { ms: 200 }, say_text(turn("last words", true, false, 1)), say_text(turn("Last words.", true, true, 1))] } else { [] }
+        // The turn was over before the question, its second copy comes after it, and then nothing more.
+        "aa-bye" => if first { [say_text(turn("hello world", true, false, 0))] } else if stop { [say_text(turn("Hello, world.", true, true, 0)), .Bye { code: 1000, reason: "" }] } else { [] }
         _ => if first { [say_text(turn("hello wor", false, false, 0))] }
             else if stop { [say_text(turn("hello world", true, false, 0)), say_text(turn("Hello, world.", true, true, 0))] }
             else { [] }
@@ -743,6 +745,7 @@ test "words after a pause are waited for when the answer may be about those befo
             let one = meet(3, "ge-one", opts(""), Limits {}, cues)
             assert one.text() == "All of it." && one.ms >= DOUBT_MS
             assert meet(4, "ge-one-bye", opts(""), Limits {}, cues).text() == "All of it."
+            assert meet(6, "aa-bye", opts(""), Limits {}, [.Pcm { pcm: tone(4800, 8000) }, .Pause { ms: 200 }]).text() == "Hello, world."
             // Without a pause there is no doubt, and no wait.
             let quick = meet(5, "ge-one", opts(""), Limits {}, pieces(tone(1600, 8000), 800))
             assert quick.text() == "All of it."

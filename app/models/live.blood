@@ -50,7 +50,8 @@ pub struct Line {
     lost: str = ""
     /// The server finished an earlier part when words it had not read were on their way, or the question for the last.
     crossed: bool = false
-    /// The server hung up in good order after it had read the end of the sound.
+    /// The server hung up in good order after the session had asked for the last words. Whether it had read the question
+    /// the session cannot see.
     polite: bool = false
     /// Something was slow, so that giving up is right.
     excused: bool = false
