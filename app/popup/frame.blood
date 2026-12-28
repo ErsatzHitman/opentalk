@@ -26,6 +26,8 @@ pub struct Shown {
     icon: Option<(i32, i32, i32, i32)> = .None
     /// The highest a card may be.
     room: f32 = look.PAGE_MOST
+    /// No overlay can be shown here, for want of a graphics driver: an ordinary window has to do.
+    plain: bool = false
     // --- for `send`
     made: bool = false
     /// It has not been shown yet: that comes after its first tree.
@@ -72,23 +74,30 @@ pub fn Popup.window_event(mut p: Popup, mut t: Todo, e: tree.Event) -> bool {
             let moved = p.win.scale > 0.0 && p.win.scale != scale
             let grown = p.win.h > 0.0 && p.win.h != h
             p.win.h = h; p.win.scale = scale
-            if !p.d.tray { return true }
+            if p.framed() { return true }
             if moved { p.close(mut t) } else if grown { t.out.push(.Place) }
         }
+        .OverlayFailed { .. } => if !p.win.plain {
+            p.win.plain = true
+            t.out.push(.Hide)
+            p.show(mut t)
+        }
         // The answer to a question has its number; 0 means that they changed.
-        .Displays { req, .. } => if req == 0 && p.d.tray { p.close(mut t) } else { t.draw = true }
+        .Displays { req, .. } => if req == 0 && !p.framed() { p.close(mut t) } else { t.draw = true }
         _ => { return false }
     }
     true
 }
+/// An ordinary window, with the frame of the desktop.
+priv fn Popup.framed(p: Popup) -> bool { !p.d.tray || p.win.plain }
 /// An ordinary window stays where the user left it. The permissions of macOS are given in System
 /// Settings, which takes the keys, so their page waits beside it.
-priv fn Popup.stays_open(p: Popup) -> bool { !p.d.tray || (p.route() is .Setup && p.needs_setup()) }
+priv fn Popup.stays_open(p: Popup) -> bool { p.framed() || (p.route() is .Setup && p.needs_setup()) }
 
 /// The palette of the window: an ordinary one has no shadow and no corners of its own.
 priv fn Popup.palette(p: Popup) -> look.Palette {
     let c = look.palette(p.dark, p.d.os)
-    if !p.d.tray { c.glass = true }
+    if p.framed() { c.glass = true }
     c
 }
 /// Width and height of the window. The height is a guess on a page, for the first frame: with
@@ -127,7 +136,7 @@ priv fn guess(i: page.Item) -> f32 {
 /// desktop does not say where the icon is, the bridge takes the corner on the panel's side. On a
 /// desktop without a tray it is an ordinary window.
 pub fn Popup.window(p: Popup, win: u32, w: f32, h: f32) -> tree.Open {
-    if !p.d.tray { return tree.Open { win, title: "OpenTalk", w, h, flags: tree.HIDDEN | tree.FIT_HEIGHT, place: .Center } }
+    if p.framed() { return tree.Open { win, title: "OpenTalk", w, h, flags: tree.HIDDEN | tree.FIT_HEIGHT, place: .Center } }
     tree.Open { win, overlay: true, title: "OpenTalk", w, h, flags: tree.HIDDEN | tree.KEYS | tree.FIT_HEIGHT | tree.OUTSIDE, place: p.place() }
 }
 /// The window holds the card and its shadow, so its edge comes nearer to the icon than the card.
@@ -176,7 +185,7 @@ priv fn Popup.send_tree(mut p: Popup, mut u: tree.Ui, win: u32) {
 
 pub fn Popup.draw(p: Popup, mut u: tree.Ui) {
     let c = p.palette()
-    if p.d.tray { p.draw_card(mut u, c) } else { u.box { mut u => u.bg(c.card); p.draw_card(mut u, c) } }
+    if p.framed() { u.box { mut u => u.bg(c.card); p.draw_card(mut u, c) } } else { p.draw_card(mut u, c) }
 }
 priv fn Popup.draw_card(p: Popup, mut u: tree.Ui, c: look.Palette) { if p.stack.is_empty() { p.draw_home(mut u, c) } else { p.draw_page(mut u, c) } }
 
@@ -189,7 +198,7 @@ pub fn Popup.rows(p: Popup, mut u: tree.Ui, from: u32, to: u32) {
 }
 
 /// What the page in sight does not know about its items.
-priv fn Popup.known(p: Popup) -> look.Now {
+pub fn Popup.known(p: Popup) -> look.Now {
     let top = p.stack.len() - 1
     if p.ask is .Some(q) { return look.Now { frame: .Some(if q.sure { look.CONFIRM } else { look.CANCEL }), ring: true, pictures: p.pictures() } }
     look.Now {
@@ -224,8 +233,8 @@ priv fn Popup.draw_page(p: Popup, mut u: tree.Ui, c: look.Palette) {
         if p.ask is .Some(q) { look.dialog(mut u, c, now, q.title, q.body, q.action, q.destructive) }
     }
 }
-priv fn place_of(serial: u32) -> str { "page$serial" }
-priv fn end(mut u: tree.Ui, key: str) { u.box { mut u => u.key(key); u.h(0.0); u.fill_w() } }
+pub fn place_of(serial: u32) -> str { "page$serial" }
+pub fn end(mut u: tree.Ui, key: str) { u.box { mut u => u.key(key); u.h(0.0); u.fill_w() } }
 /// Rune forgets how far a node was scrolled when it leaves the tree. A covered page leaves only this
 /// behind: the same node, a point high, over a content that is higher than any page.
 priv fn covered(mut u: tree.Ui, serial: u32) {
@@ -259,7 +268,7 @@ priv fn Popup.apps(p: Popup) -> Vec<(u32, plat.Target)> {
     }
     v
 }
-priv fn Popup.pictures(p: Popup) -> Vec<(u32, u32)> {
+pub fn Popup.pictures(p: Popup) -> Vec<(u32, u32)> {
     let v: Vec<(u32, u32)> = []
     for (id, app) in p.apps() { for (known, picture) in p.icons { if picture > 0 && known == app { v.push((id, picture)) } } }
     v

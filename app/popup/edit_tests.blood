@@ -1,0 +1,170 @@
+/// One field at a time, and nothing that was typed is lost.
+namespace popup
+
+const CLEANUP: nav.Route = nav.Route.Settings { section: .Cleanup }
+const TRIGGER: u32 = 2
+const PROMPT: u32 = 40
+const SEARCH: u32 = 1
+const WORD: u32 = 10
+
+priv fn trigger_of(o: Option<conf.Config>) -> str { if o is .Some(c) { c.rewrite_trigger.clone() } else { "not saved" } }
+
+/// The trigger field with `text` typed into it.
+pub fn typing(text: str) -> Desk { let x = Desk.at(CLEANUP); assert effects(x.typed(TRIGGER, text)) == []; x }
+
+test "every way out of a field saves its text" {
+    let a = typing("shorten this")
+    assert trigger_of(saved(a.enter(TRIGGER, "shorten this"))) == "shorten this" && a.p.editing()
+    let b = typing("shorten this")
+    assert trigger_of(saved(b.key("Tab"))) == "shorten this" && b.p.spot() != (Spot.Item { id: TRIGGER })
+    let c = typing("shorten this")
+    assert trigger_of(saved(c.back())) == "shorten this" && c.p.route() == .Home
+    let d = typing("shorten this")
+    let closed = d.order(.Close)
+    assert trigger_of(saved(closed)) == "shorten this" && closed[closed.len() - 1] is .Hide
+    let e = typing("shorten this")
+    assert trigger_of(saved(e.order(.Open { route: .Dictionary }))) == "shorten this" && e.p.route() == .Dictionary
+    let f = typing("shorten this")
+    assert trigger_of(saved(f.ui(.Window { win: 1, state: 4 }))) == "shorten this" && !f.p.is_open()
+    let g = typing("shorten this")
+    assert trigger_of(saved(g.order(.Toggle))) == "shorten this"
+    // A button that leaves the keys in the field, and one that leads to another page
+    let h = typing("shorten this")
+    let out = h.ui(.Press { win: 1, token: look.token(11, .Main), clicks: 1 })
+    assert saved(out) is .Some(now) && now.rewrite_trigger == "shorten this" && now.fuzzy_dictionary != (conf.Config {}).fuzzy_dictionary
+    let i = typing("shorten this")
+    assert trigger_of(saved(i.press(21))) == "shorten this" && i.p.route() == (nav.Route.Pick { picker: .LlmProvider })
+    // Nothing changed: nothing is saved
+    let j = Desk.at(CLEANUP)
+    let _ = j.focus(TRIGGER)
+    assert effects(j.key("Tab")) == [] && effects(j.order(.Close)) == []
+}
+
+test "a key saved from the page closes over the newest text of another field" {
+    let x = typing("shorten this")
+    let _ = x.enter(TRIGGER, "shorten this")
+    // Saved once: leaving now has nothing to add
+    assert effects(x.key("Tab")) == []
+}
+
+test "escape brings the old text back, then leaves the field, then the page" {
+    let x = typing("shorten this")
+    let rev = x.field(TRIGGER).1
+    assert effects(x.key("Escape")) == []
+    let (text, now) = x.field(TRIGGER)
+    assert text == "rewrite this concisely" && now > rev && x.p.editing()
+    let out = x.key("Escape")
+    assert !x.p.editing() && x.p.parked() && focus_of(out) == "f7" && x.p.route() == CLEANUP
+    // Enter goes into it again, and Down goes on from there
+    let _ = x.key("Enter")
+    assert x.p.editing()
+    let _ = x.key("Escape")
+    let _ = x.key("Down")
+    // The next one is a field too
+    assert x.p.spot() is .Item { id } && id != TRIGGER && x.p.editing()
+    let _ = x.key("Escape")
+    let _ = x.key("Escape")
+    assert x.p.route() == .Home && x.p.c.rewrite_trigger == "rewrite this concisely"
+}
+
+test "new settings from outside wait for the field, and lose nothing either" {
+    let x = typing("shorten this")
+    let rev = x.field(TRIGGER).1
+    let c = conf.Config { rewrite_trigger: "from the file", audio_cues: false }
+    assert effects(x.fresh(c)) == []
+    assert x.field(TRIGGER) == ("shorten this", rev) && x.p.editing()
+    let now = saved(x.key("Tab"))
+    assert now is .Some(n) && n.rewrite_trigger == "shorten this" && !n.audio_cues
+    // Without a change of the text the settings from outside win
+    let y = Desk.at(CLEANUP)
+    let _ = y.focus(TRIGGER)
+    let _ = y.fresh(c)
+    assert y.field(TRIGGER).0 == "rewrite this concisely"
+    assert effects(y.key("Tab")) == [] && y.field(TRIGGER).0 == "from the file" && y.p.c == c
+    // Closed while they wait
+    let z = Desk.at(CLEANUP)
+    let _ = z.focus(TRIGGER)
+    let _ = z.fresh(c)
+    let _ = z.order(.Close)
+    assert z.p.c == c
+}
+
+test "the answer to what was saved does not disturb the next edit" {
+    let x = typing("shorten this")
+    let out = x.enter(TRIGGER, "shorten this")
+    let _ = x.typed(TRIGGER, "shorten this now")
+    let _ = x.fresh(saved(out) ?? conf.Config {})
+    assert x.field(TRIGGER).0 == "shorten this now" && trigger_of(saved(x.order(.Close))) == "shorten this now"
+}
+
+test "text of several lines is saved on leaving" {
+    let c = conf.Config {}
+    c.ai_cleanup.enabled = true
+    let x = Desk.with(CLEANUP, c, data())
+    let _ = x.typed(PROMPT, "One\nTwo")
+    assert saved(x.back()) is .Some(n) && n.ai_cleanup.custom_prompt == "One\nTwo"
+}
+
+test "a page may empty its field while it is edited" {
+    let x = Desk.at(.Dictionary)
+    let _ = x.typed(WORD, "Kubernetes")
+    let rev = x.field(WORD).1
+    assert saved(x.enter(WORD, "Kubernetes")) is .Some(c) && c.dictionary == ["Kubernetes"]
+    assert x.field(WORD).0 == "" && x.field(WORD).1 > rev && x.p.editing()
+    // The next word right after, and the last one by closing
+    let _ = x.typed(WORD, "Rune")
+    assert saved(x.order(.Close)) is .Some(c) && c.dictionary == ["Kubernetes", "Rune"]
+}
+
+test "a word from the list goes into the field, which gets the keys" {
+    let x = Desk.with(.Dictionary, conf.Config { dictionary: ["one", "two"] }, data())
+    let out = x.press(101)
+    assert focus_of(out) == "i10" && x.p.editing() && x.field(WORD).0 == "two"
+    let _ = x.typed(WORD, "three")
+    assert saved(x.key("Tab")) is .Some(c) && c.dictionary == ["one", "three"]
+}
+
+test "fields of different pages never have the same rev" {
+    let x = Desk.at(CLEANUP)
+    let first = x.field(TRIGGER).1
+    let _ = x.press(21)
+    let _ = x.key("Escape")
+    assert x.field(TRIGGER).1 > first
+}
+
+test "a snippet is kept while its page is open, and saved with its button" {
+    let x = Desk.at(.Snippets)
+    let _ = x.press(1)
+    let _ = x.typed(1, "my email")
+    let _ = x.typed(2, "me@example.com")
+    assert x.field(1).0 == "my email"
+    let out = x.press(3)
+    assert saved(out) is .Some(c) && c.snippets.len() == 1 && c.snippets[0].replacement == "me@example.com"
+    assert x.p.route() == .Snippets && x.p.toast is .Some((text, _)) && text == "Snippet saved"
+}
+
+test "a search leaves the recent dictations as they were" {
+    let x = Desk.with(.History, conf.Config {}, with_history(3))
+    x.d.history.more = true
+    let _ = x.fresh(conf.Config {})
+    let _ = x.typed(SEARCH, "zzz")
+    let out = x.enter(SEARCH, "zzz")
+    assert effects(out).any({ e => e is .Fetch { need: .History { query, .. } } && query == "zzz" })
+    let _ = x.typed(SEARCH, "zzzz")
+    let _ = x.key("Escape")
+    let _ = x.key("Escape")
+    assert effects(x.key("Escape")) == [NEWEST] && x.p.route() == .Home
+    // Asked for once
+    assert effects(x.order(.Close)) == []
+}
+
+test "a field that disappears while it is edited lets go" {
+    let x = typing("shorten this")
+    let c = conf.Config {}
+    c.ai_cleanup.rewrite_enabled = false
+    let _ = x.fresh(c)
+    // Those settings come with the end of the edit
+    let out = x.key("Tab")
+    assert x.p.c.ai_cleanup.rewrite_enabled == false && !x.p.editing()
+    assert saved(out) is .Some(n) && n.rewrite_trigger == "shorten this" && !n.ai_cleanup.rewrite_enabled
+}

@@ -3,9 +3,9 @@
 namespace popup
 
 pub const SHIFT: u8 = 1
-priv const CTRL: u8 = 2
-priv const ALT: u8 = 4
-priv const CMD: u8 = 8
+pub const CTRL: u8 = 2
+pub const ALT: u8 = 4
+pub const CMD: u8 = 8
 
 pub fn Popup.event(mut p: Popup, mut t: Todo, e: tree.Event) {
     if e is .Displays { json, .. } { p.win.displays(json) }
@@ -123,7 +123,7 @@ priv fn Popup.page_key(mut p: Popup, mut t: Todo, name: str, mods: u8) {
     }
 }
 /// Rune does not know where Tab should go on: nothing is chosen, or a field that was left with Escape.
-priv fn Popup.astray(p: Popup) -> bool { p.spot() is .None || p.parked() }
+pub fn Popup.astray(p: Popup) -> bool { p.spot() is .None || p.parked() }
 pub fn Popup.one_line(p: Popup) -> bool { if p.spot() is .Item { id } && p.text_field(id) is .Some(k) { !(k is .Multiline { .. }) } else { true } }
 priv fn Popup.step(mut p: Popup, mut t: Todo, name: str) {
     let s = p.stops()
@@ -142,7 +142,7 @@ priv fn Popup.choose_spot(mut p: Popup, mut t: Todo) {
 
 // --- text
 
-priv fn Popup.typed(mut p: Popup, mut t: Todo, id: u32, text: str) {
+pub fn Popup.typed(mut p: Popup, mut t: Todo, id: u32, text: str) {
     if p.text_field(id) is .None { return }
     let top = p.stack.len() - 1
     if p.spot() != (Spot.Item { id }) { let fx = p.end_edit(); p.stack[top].at = .Item { id }; p.run(mut t, fx) }

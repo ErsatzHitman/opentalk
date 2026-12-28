@@ -1,6 +1,9 @@
 /// The pages over Home: which are open, what they asked for, and the one field that is being edited.
 namespace popup
 
+/// The dictations that `recent` is made of.
+pub const NEWEST: page.Effect = page.Effect.Fetch { need: page.Need.History { limit: 200, query: "" } }
+
 /// The control that has the keys. There is always exactly one: `.None` is the page itself.
 @derive(Copy, Eq, Show)
 pub enum Spot { None, Back, Item { id: u32 } }
@@ -53,7 +56,7 @@ pub fn Popup.parked(p: Popup) -> bool { p.spot() is .Item { id } && !p.editing()
 // --- the stack
 
 /// What is worth keeping from a page that is being left: what it does, not where it leads.
-priv fn stays(e: page.Effect) -> bool { !(e is .Go { .. } | .Back | .Ask { .. } | .Focus { .. } | .BeginCapture { .. }) }
+pub fn stays(e: page.Effect) -> bool { !(e is .Go { .. } | .Back | .Ask { .. } | .Focus { .. } | .BeginCapture { .. }) }
 
 /// Covers the page in sight, or Home.
 pub fn Popup.push(mut p: Popup, mut t: Todo, r: nav.Route) -> Vec<page.Effect> {
@@ -80,8 +83,11 @@ priv fn Popup.leave(mut p: Popup, mut t: Todo) -> Vec<page.Effect> {
 }
 priv fn Popup.drop(mut p: Popup, mut t: Todo) -> Vec<page.Effect> {
     let fx = p.leave(mut t)
-    // Home shows the newest dictations, not those that were searched for.
-    if p.route() is .History && !p.d.query.is_empty() { fx.push(.Fetch { need: .History { limit: 200, query: "" } }) }
+    if p.route() is .History {
+        // Nobody waits for the last search any more, and Home shows the newest dictations.
+        fx.retain() { e => !(e is .Fetch { .. }) }
+        if p.searched { fx.push(NEWEST.clone()) }
+    }
     let _ = try p.stack.pop()
     fx
 }
@@ -92,7 +98,7 @@ pub fn Popup.leave_all(mut p: Popup, mut t: Todo) -> Vec<page.Effect> {
     fx
 }
 /// One page back; the first one leads Home.
-priv fn Popup.back(mut p: Popup, mut t: Todo) -> Vec<page.Effect> {
+pub fn Popup.back(mut p: Popup, mut t: Todo) -> Vec<page.Effect> {
     if p.stack.is_empty() { return [] }
     let fx = p.drop(mut t)
     if p.stack.is_empty() { p.toast = .None; p.menu = Menu {} } else {
@@ -142,6 +148,10 @@ priv fn Popup.carry_out(mut p: Popup, mut t: Todo, e: page.Effect) -> Vec<page.E
             // Several in a row are one: the newest settings hold all of them.
             if !t.out.is_empty() && t.out[t.out.len() - 1] is .Effect { effect: .Saved, .. } { let _ = try t.out.pop() }
             t.out.push(.Effect { effect: .Saved, cfg: .Some(p.c.clone()) })
+        }
+        .Fetch { need } => {
+            if need is .History { query, .. } { p.searched = !query.is_empty() }
+            t.effect(e)
         }
         _ => t.effect(e)
     }
@@ -260,7 +270,7 @@ pub fn Popup.stops(p: Popup) -> Stops {
     Stops { head: controls(b.head, false), rows: b.rows, first, tail: controls(b.tail, false) }
 }
 /// `all`: also those that cannot be used right now.
-priv fn controls(items: Vec<page.Item>, all: bool) -> Vec<u32> {
+pub fn controls(items: Vec<page.Item>, all: bool) -> Vec<u32> {
     let v: Vec<u32> = []
     for i in items {
         match i {

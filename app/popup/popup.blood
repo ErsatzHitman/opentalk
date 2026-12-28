@@ -60,6 +60,8 @@ pub struct Popup {
     dark: bool = false
     /// The last dictations, whole. `d.history` may be the answer to a search.
     recent: Vec<str> = []
+    /// The last question for the history was a search, so `d.history` is or will be its answer.
+    searched: bool = false
     now: u64 = 0
     opened: Option<u64> = .None
     closed: Option<u64> = .None
@@ -166,6 +168,7 @@ pub fn Popup.toggle(mut p: Popup, mut t: Todo, by_keys: bool) {
     p.begin()
     p.show(mut t)
     if by_keys { p.menu_key(mut t, "Home", 0) }
+    if p.c.history_enabled && p.d.history_limit == 0 { p.run(mut t, [NEWEST]) }
 }
 priv fn Popup.begin(mut p: Popup) {
     p.opened = .Some(p.now)
@@ -210,6 +213,7 @@ priv fn Popup.go_only(mut p: Popup, mut t: Todo, route: nav.Route) {
 
 priv fn Popup.told(mut p: Popup, mut t: Todo, cfg: conf.Config, move data: page.Data, phase: core.Phase, dark: bool) {
     let rows = p.home().len()
+    let first = p.d.history_limit == 0
     p.d = move data
     p.phase = phase
     p.dark = dark
@@ -223,8 +227,8 @@ priv fn Popup.told(mut p: Popup, mut t: Todo, cfg: conf.Config, move data: page.
         let fx = p.stack[top].sheet.fresh(mut p.c, p.d)
         p.run(mut t, fx)
     } else if p.home().len() != rows {
-        // The menu would jump away under the pointer. What comes at once was only late.
-        if p.now >= std.u64.saturating_add(since, OPEN_GUARD_MS) { p.close(mut t) } else { p.resized(mut t) }
+        // The menu would jump away under the pointer. What comes at once, or for the first time, was only late.
+        if !first && p.now >= std.u64.saturating_add(since, OPEN_GUARD_MS) { p.close(mut t) } else { p.resized(mut t) }
     }
 }
 /// The dictations that Home offers for copying.

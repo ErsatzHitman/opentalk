@@ -26,8 +26,8 @@ pub struct Menu {
 
 /// Which node a row is, for `tree.focus` and for tests. The numbers follow those of the frame in `look`.
 pub fn home_key(t: Target) -> str { look.key(number(t), .Frame) }
-priv const FIRST_ROW: u32 = 20
-priv fn number(t: Target) -> u32 {
+pub const FIRST_ROW: u32 = 20
+pub fn number(t: Target) -> u32 {
     FIRST_ROW + match t { .Dictation => 0, .Setup => 1, .History => 2, .Dictionary => 3, .Settings => 4, .Recent { index } => 5 + std.num.min(index, 1), .Pill => 7, .Retry => 8, .Quit => 9 }
 }
 pub fn target(token: u64) -> Option<Target> {
@@ -75,7 +75,7 @@ priv fn Row.height(r: Row) -> f32 { match r { .Header { .. } => 50.0, .Main { ..
 pub fn Popup.home_height(p: Popup) -> f32 { let h: f32 = 6.0; for r in p.home() { h += r.height() }; h }
 
 /// The rows that can be chosen, from top to bottom.
-priv fn Popup.choices(p: Popup) -> Vec<Target> {
+pub fn Popup.choices(p: Popup) -> Vec<Target> {
     let v: Vec<Target> = []
     for r in p.home() { if r.target() is .Some(t) { v.push(t) } }
     v
@@ -127,7 +127,7 @@ pub fn Popup.menu_key(mut p: Popup, mut t: Todo, name: str, mods: u8) {
 }
 
 /// Pages open in place; everything else closes first, so that a dictation goes to the app behind.
-priv fn Popup.choose(mut p: Popup, mut t: Todo, to: Target) {
+pub fn Popup.choose(mut p: Popup, mut t: Todo, to: Target) {
     if !p.choices().contains(to) { return }
     let route: Option<nav.Route> = match to { .Setup => .Some(.Setup), .History => .Some(.History), .Dictionary => .Some(.Dictionary), .Settings => .Some(.SettingsIndex), _ => .None }
     if route is .Some(r) { p.run(mut t, [.Go { route: r }]); return }
@@ -163,7 +163,7 @@ pub fn Popup.draw_home(p: Popup, mut u: tree.Ui, c: look.Palette) {
                     look.picture(mut u, icon, look.fade(c.text, 0.85))
                     look.words(mut u, label, ROW, c.text)
                 }
-                .Rule => u.box { mut u => u.fill_w(); u.h(9.0); u.pad(6.0, 4.0); look.rule(mut u, c.divider) }
+                .Rule => u.box { mut u => u.fill_w(); u.h(9.0); u.pad(7.0, 4.0); look.rule(mut u, c.divider) }
                 .Section { text } => u.box { mut u =>
                     u.fill_w(); u.h(26.0); u.pad4(16.0, 6.5, 16.0, 0.0)
                     u.text(text) { mut u => u.heading(); u.font_with(tree.Font { size: 11.5, weight: 600.0, line: 17.0 }); u.fg(c.muted) }

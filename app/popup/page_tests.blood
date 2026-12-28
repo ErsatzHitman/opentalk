@@ -1,0 +1,284 @@
+/// The keys and the pointer on pages (08, section 4.8), the way back, questions, toasts and hotkeys.
+namespace popup
+
+const PREFERENCES: nav.Route = nav.Route.Settings { section: .Preferences }
+const HOTKEYS: nav.Route = nav.Route.Settings { section: .Hotkeys }
+const ABOUT: nav.Route = nav.Route.Settings { section: .About }
+const DISCARDED: u32 = 2
+const FIRST_ROW_ID: u32 = 100
+
+pub fn Desk.spot(x: Desk) -> Spot { x.p.spot() }
+priv fn item(id: u32) -> Spot { .Item { id } }
+priv fn words(n: u64) -> conf.Config { conf.Config { dictionary: ["word$i" for i in 0..n] } }
+
+test "arrows, home and end walk through all controls and the rows of a list" {
+    let x = Desk.with(.History, conf.Config {}, with_history(100))
+    assert x.spot() is .None
+    let ids: Vec<u32> = [1, DISCARDED, 100, 101, 102]
+    for id in ids {
+        // The search field takes no arrows from the bridge
+        let out = if x.p.editing() { x.ui(.Focus { win: 1, token: look.token(1, .Main), on: false }).clone() } else { [] }
+        if !out.is_empty() || (id == DISCARDED) { let _ = x.focus(id) } else { let _ = x.key("Down") }
+        assert x.spot() == item(id)
+    }
+    // One further than what is drawn: the row goes to the bridge first, then it scrolls, then come the keys
+    let _ = x.key("End")
+    let clear = x.spot()
+    assert clear == item(4)
+    let out = x.key("Up")
+    assert x.spot() == item(199) && scroll_of(out) == "i199" && focus_of(out) == "i199"
+    let order: Vec<u32> = [if o is .Rows { from: 99, to: 100 } { 1 } else if o is .Scroll { .. } { 2 } else if o is .Focus { .. } { 3 } else { 0 } for o in out]
+    order.retain() { n => n > 0 }
+    assert order == [1, 2, 3]
+    // Round at both ends
+    let _ = x.key("End")
+    let _ = x.key("Down")
+    assert x.spot() == item(1) && x.p.editing()
+    let _ = x.key("Escape")
+    let _ = x.key("Up")
+    assert x.spot() == item(4)
+    let _ = x.key("Home")
+    assert x.spot() == item(1)
+}
+
+test "tab: rune moves the keys, and the popup only where nothing has them" {
+    let x = Desk.at(PREFERENCES)
+    assert focus_of(x.key("Tab")) == "i1" && x.spot() == item(1)
+    assert focus_of(x.key("Tab")) == "" && x.spot() == item(2)
+    let _ = x.key("Tab", SHIFT)
+    let _ = x.key("Tab", SHIFT)
+    assert x.spot() is .Back
+    // Enter goes back from there
+    let _ = x.key("Enter")
+    assert x.p.route() == .Home && x.p.is_open()
+    let y = Desk.at(PREFERENCES)
+    assert focus_of(y.key("Tab", SHIFT)) == "i14" && y.spot() == item(14)
+}
+
+test "enter and space press, once" {
+    let x = Desk.at(PREFERENCES)
+    let _ = x.focus(2)
+    let on = x.p.c.audio_cues
+    let out = x.key("Enter")
+    assert saved(out).map() { move c => c.audio_cues } == .Some(!on) && effects(out) == [.Saved]
+    assert effects(x.key(" ")) == [.Saved] && x.p.c.audio_cues == on
+    // A choice opens its page, and the way back leads to where it was
+    let _ = x.focus(11)
+    let _ = x.key("Enter")
+    assert x.p.route() == (nav.Route.Pick { picker: .Language })
+    let _ = x.key("Escape")
+    assert x.p.route() == PREFERENCES && x.spot() == item(11)
+}
+
+test "left and right change a segmented control, once" {
+    let x = Desk.at(PREFERENCES)
+    let _ = x.focus(1)
+    assert x.p.c.theme is .Auto
+    assert effects(x.key("Left")) == [.Saved] && x.p.c.theme is .Dark
+    assert effects(x.key("Left")) == [.Saved] && effects(x.key("Left")) == [] && x.p.c.theme is .Light
+    assert effects(x.key("Right")) == [.Saved] && x.p.c.theme is .Dark
+    // One option pressed
+    assert effects(x.ui(.Press { win: 1, token: look.token(1, .Option { index: 2 }), clicks: 1 })) == [.Saved] && x.p.c.theme is .Auto
+}
+
+test "delete removes the word that has the keys, and nothing else" {
+    let x = Desk.with(.Dictionary, words(3), data())
+    let _ = x.focus(FIRST_ROW_ID + 1)
+    let out = x.key("Delete")
+    assert effects(out) == [.Saved] && x.p.c.dictionary == ["word0", "word2"]
+    assert x.spot() == item(FIRST_ROW_ID + 1)
+    // The last one goes: the keys return to the page, and Down begins at the top
+    let last = x.key("Delete")
+    assert x.p.c.dictionary == ["word0"] && x.spot() is .None && focus_of(last) == "f7"
+    let _ = x.focus(6)
+    assert effects(x.key("Delete")) == [] && x.p.c.dictionary == ["word0"]
+}
+
+test "escape, backspace and alt+left go back page by page, and escape closes home" {
+    for (k, mods) in [("Escape", 0u8), ("Backspace", 0), ("Left", ALT)] {
+        let x = Desk.at(.SettingsIndex)
+        let _ = x.press(1)
+        assert x.p.route() == PREFERENCES && x.p.stack.len() == 2
+        let _ = x.key(k, mods)
+        assert x.p.route() == .SettingsIndex && x.spot() == item(1)
+        let out = x.key(k, mods)
+        assert x.p.route() == .Home && x.p.is_open() && width_of(out) == 320.0
+        if k == "Escape" { assert hides(x.key(k)) }
+    }
+    let x = Desk.at(.SettingsIndex)
+    let _ = x.press(1)
+    let _ = x.back()
+    assert x.p.route() == .SettingsIndex
+}
+
+test "ctrl with home and end scrolls, on macos cmd with the arrows" {
+    let x = Desk.at(PREFERENCES)
+    assert scroll_of(x.key("End", CTRL)) == "end" && scroll_of(x.key("Home", CTRL)) == "top"
+    assert scroll_of(x.key("Down", CMD)) == "" && x.key("w", CMD).is_empty()
+    let m = Desk.with(PREFERENCES, conf.Config {}, data_on(.Mac))
+    assert scroll_of(m.key("Down", CMD)) == "end" && scroll_of(m.key("Up", CMD)) == "top"
+    let _ = m.key("[", CMD)
+    assert m.p.route() == .Home
+    let _ = m.key(",", CMD)
+    assert m.p.route() == .SettingsIndex
+    let _ = m.key("Left", CMD)
+    assert m.p.route() == .Home && hides(m.key("w", CMD))
+    let n = Desk.with(PREFERENCES, conf.Config {}, data_on(.Mac))
+    assert hides(n.key(".", CMD))
+}
+
+test "every page keeps its place in the tree while others cover it" {
+    let x = Desk.at(.SettingsIndex)
+    let _ = x.press(1)
+    let _ = x.press(11)
+    let serials = [l.serial for l in x.p.stack]
+    assert serials.len() == 3 && serials[0] != serials[1] && serials[1] != serials[2]
+    let u = tree.Ui.new()
+    x.p.draw(mut u)
+    let keys = tree.Ui.new()
+    for s in serials { keys.clear(); keys.key(place_of(s)); assert has(u.bytes(), keys.bytes()) }
+    let _ = x.key("Escape")
+    let v = tree.Ui.new()
+    x.p.draw(mut v)
+    assert !has(v.bytes(), keys.bytes())
+}
+pub fn has(all: Vec<u8>, part: Vec<u8>) -> bool {
+    for i in 0..all.len() { if i + part.len() <= all.len() && all.view_of()[i..i + part.len()] == part.view_of() { return true } }
+    false
+}
+
+/// Of the last `Resize`; 0 without one.
+priv fn width_of(outs: Vec<Out>) -> f32 { let v: f32 = 0.0; for o in outs { if o is .Resize { w, .. } { v = w } }; v }
+
+test "an order for a page replaces what is open, unless it is that page" {
+    let x = Desk.at(.SettingsIndex)
+    let _ = x.press(1)
+    let _ = x.order(.Open { route: PREFERENCES })
+    assert x.p.stack.len() == 2
+    let _ = x.order(.Open { route: .Dictionary })
+    assert x.p.stack.len() == 1 && x.p.route() == .Dictionary
+    let _ = x.order(.Open { route: .Home })
+    assert x.p.route() == .Home && x.p.is_open()
+    // The permissions of macOS are no page elsewhere
+    let _ = x.order(.Open { route: .Setup })
+    assert x.p.route() == .Home
+    let y = Desk.new(conf.Config {}, data())
+    let out = y.order(.Open { route: .Dictionary })
+    assert out[0] is .Show { .. } && [1u8 for o in out if o is .Show { .. }].len() == 1 && width_of(out) == 0.0
+}
+
+// --- questions
+
+test "a question starts on the safe button and keeps everything else still" {
+    let x = Desk.at(ABOUT)
+    let _ = x.focus(4)
+    let out = x.key("Enter")
+    assert x.p.ask is .Some(q) && q.title == "Reset all app data?" && !q.sure && focus_of(out) == "f2"
+    assert draws(x.p, ["Reset all app data?", "Cancel", "Reset everything"])
+    // Enter on Cancel changes nothing, and the keys are back where they were
+    let no = x.key("Enter")
+    assert x.p.ask is .None && effects(no) == [] && focus_of(no) == "i4"
+    for k in ["Left", "Right", "Up", "Down"] {
+        let _ = x.key("Enter")
+        let _ = x.key(k)
+        assert x.p.ask is .Some(q) && q.sure
+        let _ = x.key(k)
+        assert x.p.ask is .Some(q) && !q.sure
+        assert effects(x.ui(.Dismiss { win: 1, token: look.token(look.DISMISS, .Frame) })) == [] && x.p.ask is .None
+    }
+    let _ = x.key("Enter")
+    // Behind it nothing answers
+    assert x.ui(.Press { win: 1, token: look.token(2, .Main), clicks: 1 }).is_empty()
+    assert x.ui(.Press { win: 1, token: look.token(look.BACK, .Frame), clicks: 1 }).is_empty() && x.p.route() == ABOUT
+    let _ = x.key("Right")
+    let yes = x.key("Enter")
+    assert effects(yes) == [.Reset] && x.p.toast is .Some((text, _)) && text == "App data reset"
+}
+
+test "a question from a snippet that is deleted leads back to the list" {
+    let c = conf.Config { snippets: [conf.Snippet { trigger: "a", replacement: "b" }, conf.Snippet { trigger: "c", replacement: "d" }] }
+    let x = Desk.with(.Snippets, c, data())
+    let _ = x.press(FIRST_ROW_ID + 1)
+    assert x.p.route() == (nav.Route.SnippetEdit { index: .Some(1) })
+    let _ = x.press(4)
+    let out = x.ui(.Press { win: 1, token: look.token(look.CONFIRM, .Frame), clicks: 1 })
+    assert effects(out) == [.Saved] && x.p.route() == .Snippets && x.p.c.snippets.len() == 1
+    assert x.p.toast is .Some((text, _)) && text == "Snippet deleted"
+}
+
+// --- toasts
+
+test "a toast stays 2.6 seconds, and a new one starts anew" {
+    let c = words(2)
+    let x = Desk.with(.Dictionary, c, data())
+    let out = x.press(7)
+    assert effects(out).len() == 1 && draws(x.p, ["Copied 2 words as JSON"])
+    assert out.any({ o => o is .Wake { ms: 2600 } })
+    let _ = x.wait(2000)
+    assert x.p.toast is .Some(_)
+    assert x.press(7).any({ o => o is .Wake { ms: 2600 } })
+    let _ = x.wait(2599)
+    assert x.p.toast is .Some(_)
+    let gone = x.wait(1)
+    assert x.p.toast is .None && gone.any({ o => o is .Draw }) && !draws(x.p, ["Copied 2 words as JSON"])
+    // An early tick sets the timer again
+    let _ = x.press(7)
+    assert x.wait(100).any({ o => o is .Wake { ms: 2500 } })
+    // Home has none
+    let _ = x.key("Escape")
+    let _ = x.key("Escape")
+    assert x.p.route() == .Home && x.p.toast is .None
+}
+
+// --- hotkeys
+
+test "keys go to the field that records, and nowhere else" {
+    let x = Desk.at(HOTKEYS)
+    let _ = x.focus(1)
+    assert effects(x.key("Enter")) == [.BeginCapture { id: 1 }]
+    assert x.key("Escape").is_empty() && x.key("Down").is_empty() && x.p.route() == HOTKEYS
+    let _ = x.on(.Captured { accel: "Control+Alt", done: false })
+    assert x.p.known().hotkey is .Some((1, keys)) && keys == "Control+Alt"
+    let out = x.on(.Captured { accel: "Control+Alt+F9", done: true })
+    assert effects(out).contains(.EndCapture) && effects(out).contains(.Saved)
+    assert x.p.c.hotkey == "Control+Alt+F9" && x.p.capture is .None
+    // Late news from the hook
+    assert x.on(.Captured { accel: "A", done: true }).is_empty()
+}
+test "a combination that does not work is refused, and the field goes on recording" {
+    let x = Desk.at(HOTKEYS)
+    let _ = x.press(1)
+    let out = x.on(.Captured { accel: "A", done: true })
+    assert effects(out) == [.BeginCapture { id: 1 }] && x.p.capture is .Some(_)
+    assert x.p.body().head.any({ i => i is .Field { error: .Some(_), .. } })
+}
+test "escape, a press elsewhere, leaving and closing end the recording" {
+    let x = Desk.at(HOTKEYS)
+    let _ = x.press(1)
+    assert effects(x.on(.Captured { accel: "", done: true })) == [.EndCapture] && x.p.c.hotkey == "Control+Super" && x.p.route() == HOTKEYS
+    let _ = x.press(1)
+    let hold = x.press(4)
+    assert effects(hold) == [.EndCapture, .Saved] && x.p.capture is .None && x.p.c.activation_mode is .Hold
+    let _ = x.press(1)
+    assert effects(x.back()) == [.EndCapture] && x.p.route() == .Home
+    let y = Desk.at(HOTKEYS)
+    let _ = y.press(1)
+    let out = y.order(.Close)
+    assert effects(out) == [.EndCapture] && hides(out)
+}
+
+// --- pictures of apps
+
+test "the picture of an app is asked for once, when its row is in sight" {
+    let d = with_history(50)
+    for i in 0..50 { d.history.entries[i].app_exe = .Some(if i < 40 { "a.exe" } else { "b.exe" }) }
+    let x = Desk.new(conf.Config {}, d)
+    let out = x.order(.Open { route: .History })
+    let asked = [o.clone() for o in out if o is .Icon { .. }]
+    assert asked.len() == 1 && asked[0] is .Icon { target } && target.exe == "a.exe"
+    let there = x.ui(.Visible { win: 1, token: look.token(look.ROWS, .Frame), from: 36, to: 45 })
+    assert there.any({ o => o is .Rows { from: 36, to: 45 } }) && [1u8 for o in there if o is .Icon { .. }].len() == 1
+    assert x.p.pictures() == []
+    let _ = x.on(.Icon { target: plat.Target { id: 0, exe: "b.exe" }, picture: 9 })
+    assert x.p.pictures().len() == 5 && x.p.pictures()[0] == (140, 9)
+}
