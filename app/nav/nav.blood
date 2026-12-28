@@ -6,6 +6,11 @@ pub enum Section { Preferences, Hotkeys, SpeechToText, Cleanup, Privacy, About }
 @derive(Copy, Eq, Show)
 pub enum Picker { Language, InputDevice, MicWarm, Retention, SttProvider, LlmProvider, LlmModel, LlmRewriteModel }
 
+/// In the order of the settings index.
+pub const SECTIONS: [Section; 6] = [.Preferences, .Hotkeys, .SpeechToText, .Cleanup, .Privacy, .About]
+/// In the order of their numbers in a message; new ones go to the end.
+pub const PICKERS: [Picker; 8] = [.Language, .InputDevice, .MicWarm, .Retention, .SttProvider, .LlmProvider, .LlmModel, .LlmRewriteModel]
+
 /// `Home` is the menu; every other route is a page.
 @derive(Copy, Eq, Show)
 pub enum Route {
@@ -26,12 +31,128 @@ pub enum Route {
     Setup
 }
 
-/// `--settings [page]`; anything unknown is Home, `settings:<unknown>` the index.
-pub fn Route.parse(page: Option<str>) -> Route { .Home } // STUB nav
+/// `--settings [page]`; anything unknown is Home, `settings:<unknown>` the index. Case, leading dashes and
+/// `page=` do not matter.
+pub fn Route.parse(page: Option<str>) -> Route { parse_on(page ?? "", std.os.target() is .MacOs) }
+
+/// `mac`: whether the permissions page exists.
+priv fn parse_on(page: str, mac: bool) -> Route {
+    let dashed = kit.trim(page)
+    let from: u64 = 0
+    while from < dashed.len() && dashed.byte(from) == '-' { from += 1 }
+    let lowered = kit.lower(dashed[from..])
+    let name = lowered.strip_prefix("page=") ?? lowered.clone()
+    match name {
+        "" | "home" | "menu" => .Home
+        "history" => .History
+        "dictionary" | "dict" | "words" => .Dictionary
+        "snippets" => .Snippets
+        "settings" => .SettingsIndex
+        "stt:cloud" | "stt-cloud" | "byok" | "settings:stt:cloud" => .SttCloud
+        "stt:local" | "stt-local" | "local" | "local-models" | "settings:stt:local" => .SttLocal
+        _ => {
+            if mac && (name == "setup" || name == "permissions") { return .Setup }
+            let index = name.starts_with("settings:") || name.starts_with("settings/")
+            match Section.parse(name[if index { "settings:".len() } else { 0 }..]) {
+                .Some(section) => .Settings { section }
+                .None => if index { .SettingsIndex } else { .Home }
+            }
+        }
+    }
+}
+
+/// Marks a word as a page, so that a stray 0 is none.
+priv const VALID: u64 = 0x100
+priv const PAYLOAD_SHIFT: u32 = 16
+/// An id in ms since 1970 has about 41 bits.
+priv const PAYLOAD_MAX: u64 = (1 << 47) - 1
+
 /// The word of the "open page" message: `0x100 | tag | payload << 16`, same as the Rust app.
-pub fn Route.encode(r: Route) -> u64 { 0x100 } // STUB nav
-pub fn Route.decode(word: u64) -> Option<Route> { .None } // STUB nav
-pub fn Section.label(s: Section) -> str { "" } // STUB nav
+pub fn Route.encode(r: Route) -> u64 {
+    let (tag, payload): (u64, u64) = match r {
+        .Home => (0, 0)
+        .History => (1, 0)
+        // No entry has such an id: the list opens instead
+        .HistoryEntry { id } => if id < 0 || id.to_u64() > PAYLOAD_MAX { (1, 0) } else { (2, id.to_u64()) }
+        .Dictionary => (3, 0)
+        .Snippets => (4, 0)
+        .SnippetEdit { index } => (5, if index is .Some(i) { if i < PAYLOAD_MAX { i + 1 } else { PAYLOAD_MAX } } else { 0 })
+        .SettingsIndex => (6, 0)
+        .Settings { section } => (7, SECTIONS.find_index() { s => s == section } ?? 0)
+        .Pick { picker } => (8, PICKERS.find_index() { p => p == picker } ?? 0)
+        .SttCloud => (9, 0)
+        .SttLocal => (10, 0)
+        .Setup => (11, 0)
+    }
+    VALID | tag | (payload << PAYLOAD_SHIFT)
+}
+
+/// `.None` for everything that `encode` does not make on this system.
+pub fn Route.decode(word: u64) -> Option<Route> { decode_on(word, std.os.target() is .MacOs) }
+
+priv fn decode_on(word: u64, mac: bool) -> Option<Route> {
+    if word & 0xFF00 != VALID { return .None }
+    let tag = word & 0xFF
+    let payload = word >> PAYLOAD_SHIFT
+    if payload > PAYLOAD_MAX { return .None }
+    match tag {
+        2 => .Some(.HistoryEntry { id: payload.to_i64() })
+        5 => .Some(.SnippetEdit { index: if payload == 0 { .None } else { .Some(payload - 1) } })
+        7 => if payload < SECTIONS.len() { .Some(.Settings { section: SECTIONS[payload] }) } else { .None }
+        8 => if payload < PICKERS.len() { .Some(.Pick { picker: PICKERS[payload] }) } else { .None }
+        _ => if payload != 0 { .None } else { plain(tag, mac) }
+    }
+}
+
+/// The pages without a payload.
+priv fn plain(tag: u64, mac: bool) -> Option<Route> {
+    match tag {
+        0 => .Some(.Home)
+        1 => .Some(.History)
+        3 => .Some(.Dictionary)
+        4 => .Some(.Snippets)
+        6 => .Some(.SettingsIndex)
+        9 => .Some(.SttCloud)
+        10 => .Some(.SttLocal)
+        11 => if mac { .Some(.Setup) } else { .None }
+        _ => .None
+    }
+}
+
+pub fn Section.label(s: Section) -> str {
+    match s {
+        .Preferences => "Preferences"
+        .Hotkeys => "Hotkeys"
+        .SpeechToText => "Speech-to-Text"
+        .Cleanup => "Cleanup & AI"
+        .Privacy => "Privacy & Data"
+        .About => "About"
+    }
+}
+
+/// The name of a section on the command line, old names included; `.None` if there is none of that name.
+pub fn Section.parse(name: str) -> Option<Section> {
+    match kit.lower(kit.trim(name)) {
+        "preferences" | "prefs" | "general" => .Some(.Preferences)
+        "hotkeys" | "hotkey" | "shortcuts" => .Some(.Hotkeys)
+        "speech-to-text" | "stt" | "speechtotext" | "transcription" => .Some(.SpeechToText)
+        "cleanup" | "cleanup-ai" | "cleanup&ai" | "intelligence" | "llm" | "ai" | "rewrite" => .Some(.Cleanup)
+        "privacy" | "privacy-data" | "privacydata" => .Some(.Privacy)
+        "about" | "system" => .Some(.About)
+        _ => .None
+    }
+}
+
+/// The settings index: headings with their sections.
+@derive(Eq, Show)
+pub struct Group { pub label: str, pub sections: Vec<Section> }
+pub fn groups() -> Vec<Group> {
+    [
+        Group { label: "App", sections: [.Preferences, .Hotkeys] }
+        Group { label: "AI Models", sections: [.SpeechToText, .Cleanup] }
+        Group { label: "System", sections: [.Privacy, .About] }
+    ]
+}
 
 /// Messages from another process; the same numbers on every system.
 @derive(Copy, Eq, Show)

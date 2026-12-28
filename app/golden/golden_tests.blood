@@ -7,3 +7,15 @@ test "a vector file can be read and compared" {
         for c in all { assert c.given.starts_with("{\"n\":") && c.want.starts_with("\"") }
     }
 }
+
+test "a wrong answer is named, and the order of members is no mistake" {
+    provide { std.sys.Host } {
+        let file = "core/core.timefmt.civil.json"
+        let report = mismatches(file, { x => if int(x, "ts_ms")? == 0 && int(x, "offset_secs")? == 0 { "{\"year\":1970,\"month\":1,\"day\":1,\"hour\":0,\"minute\":0}" } else { "null" } })?
+        assert !report.contains("{\"offset_secs\":0,\"ts_ms\":0}") && report.contains("{\"offset_secs\":0,\"ts_ms\":-1}\n    gives null")
+        let n = cases(file)?.len()
+        assert report.starts_with("$file: ${n - 1} of $n cases differ")
+    }
+    assert same("{\"a\":[1,{\"b\":2,\"c\":3}]}", "{\"a\": [1, {\"c\":3, \"b\":2}]}")?
+    for b in ["{\"a\":[1,{\"b\":2}]}", "{\"a\":[{\"b\":2,\"c\":3},1]}", "{\"a\":[1,{\"b\":2,\"d\":3}]}", "null"] { assert !same("{\"a\":[1,{\"b\":2,\"c\":3}]}", b)? }
+}

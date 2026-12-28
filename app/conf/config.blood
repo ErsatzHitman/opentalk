@@ -21,6 +21,25 @@ pub enum SttProvider { Openai, Groq, Xai, Mistral, Gemini, Deepgram, Assemblyai,
 @derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "kebab-case")
 pub enum LlmProvider { Openai, Anthropic, Gemini, Groq, Openrouter, Custom, AzureOpenai, Bedrock, Vertex }
 
+/// In the order of the lists on screen, and of the models in `config.json`.
+pub const STT_PROVIDERS: [SttProvider; 11] = [.Openai, .Groq, .Xai, .Mistral, .Gemini, .Deepgram, .Assemblyai, .Corti, .Tinfoil, .Openrouter, .Custom]
+pub const LLM_PROVIDERS: [LlmProvider; 9] = [.Openai, .Anthropic, .Gemini, .Groq, .Openrouter, .Custom, .AzureOpenai, .Bedrock, .Vertex]
+
+/// The name in `config.json`, also the key in the maps of models.
+pub fn SttProvider.id(p: SttProvider) -> str {
+    match p {
+        .Openai => "openai", .Groq => "groq", .Xai => "xai", .Mistral => "mistral", .Gemini => "gemini", .Deepgram => "deepgram"
+        .Assemblyai => "assemblyai", .Corti => "corti", .Tinfoil => "tinfoil", .Openrouter => "openrouter", .Custom => "custom"
+    }
+}
+/// The name in `config.json`, also the key in the maps of models.
+pub fn LlmProvider.id(p: LlmProvider) -> str {
+    match p {
+        .Openai => "openai", .Anthropic => "anthropic", .Gemini => "gemini", .Groq => "groq", .Openrouter => "openrouter"
+        .Custom => "custom", .AzureOpenai => "azure-openai", .Bedrock => "bedrock", .Vertex => "vertex"
+    }
+}
+
 /// What the AI provider is asked for: each has its own model.
 @derive(Copy, Eq, Show)
 pub enum LlmTask { Cleanup, Rewrite }
@@ -105,15 +124,18 @@ pub struct Config {
 /// The paste puts the user's clipboard back afterwards.
 pub fn Config.restores_clipboard(c: Config) -> bool { c.auto_paste && !c.keep_in_clipboard }
 
-/// A document that is not JSON at all: the caller moves the file to `config.json.bad`.
-@derive(Eq, Show)
-pub struct Broken { why: str }
+/// The phrase that ends a dictation to ask for a rewrite; `.None` when that is off or the phrase is blank.
+pub fn Config.rewrite_trigger_effective(c: Config) -> Option<str> {
+    let phrase = kit.trim(c.rewrite_trigger)
+    if c.ai_cleanup.rewrite_enabled && !phrase.is_empty() { .Some(phrase.clone()) } else { .None }
+}
 
-/// Reads and migrates. A field with a wrong type costs that field, not the file; `notes` says which.
-pub fn read(text: str) -> (Config, Vec<str>) fails { Broken } {
-    let c = try { std.json.decode<Config>(text)? } catch { std.json.Bad { .. } => fail Broken { why: "not readable" } }
-    (move c, [])
-} // STUB conf
+/// Limit of the cleanup call; 0 in the file is the default, 4 s.
+pub fn Config.cleanup_timeout_ms(c: Config) -> u64 { if c.ai_cleanup.timeout_ms == 0 { 4000 } else { c.ai_cleanup.timeout_ms } }
 
-/// The new file content. `old` is what is on disk now: keys this version does not know stay in it.
-pub fn write(c: Config, old: str) -> str { std.json.encode_pretty(c) } // STUB conf
+/// Limit of the rewrite call: 250 ms to 60 s, so that a slip in the file neither hangs a dictation nor ends every
+/// rewrite at once.
+pub fn Config.rewrite_timeout_ms(c: Config) -> u64 {
+    let ms = c.ai_cleanup.rewrite_timeout_ms
+    if ms == 0 { DEFAULT_REWRITE_TIMEOUT_MS } else { std.num.clamp(ms, 250u64, 60_000u64) }
+}

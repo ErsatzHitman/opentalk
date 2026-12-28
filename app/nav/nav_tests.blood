@@ -1,0 +1,55 @@
+namespace nav
+
+test "every page comes back from its number, and no two share one" {
+    let seen: Vec<u64> = []
+    for r in every_route() {
+        if r == (Route.HistoryEntry { id: -5 }) { continue }
+        assert decode_on(r.encode(), true) == .Some(r) && !seen.contains(r.encode())
+        seen.push(r.encode())
+    }
+    for id in [-5i64, 0x7FFF_FFFF_FFFF_FFFFi64] { assert Route.decode((Route.HistoryEntry { id }).encode()) == .Some(.History) }
+    // The largest payload is still one, and a larger one is cut down to it
+    let last = Route.HistoryEntry { id: PAYLOAD_MAX.to_i64() }
+    assert Route.decode(last.encode()) == .Some(last) && Route.HistoryEntry { id: PAYLOAD_MAX.to_i64() + 1 }.encode() == Route.History.encode()
+    for index in [PAYLOAD_MAX - 1, PAYLOAD_MAX, 0xFFFF_FFFF_FFFF_FFFFu64] { assert Route.SnippetEdit { index: .Some(index) }.encode() >> 16 == PAYLOAD_MAX }
+}
+
+test "a word that is no page is refused, any other is the number of its page" {
+    for word in [0u64, 1, 0x100 | 12, 0x100 | 9 | 1 << 16, 0x1FF, 0x300, 0x100 | 7 | 6 << 16, 0x100 | 8 | 8 << 16, 0x100 | 1 | 5 << 16, 0xFFFF_FFFF_FFFF_FFFF] {
+        assert decode_on(word, true) is .None
+    }
+    let word: u64 = 1
+    let pages: u64 = 0
+    for i in 0u64..200_000 {
+        word = std.u64.wrapping_add(std.u64.wrapping_mul(word, 6364136223846793005), 1442695040888963407)
+        // Whole words, words with a valid mark, and small payloads
+        let w = if i % 3 == 0 { word } else if i % 3 == 1 { (word & 0xFFFF_FFFF_FFFF_0000) | 0x100 | (word >> 60) } else { (word >> 58 << 16) | 0x100 | (word >> 40 & 0xF) }
+        if decode_on(w, true) is .Some(r) { assert r.encode() == w; pages += 1 }
+    }
+    assert pages > 10_000
+}
+
+test "the permissions page exists on macOS only" {
+    for name in ["setup", "--permissions", " Page=Setup"] { assert parse_on(name, false) == .Home }
+    for name in ["setup", "--permissions", "--page=Setup"] { assert parse_on(name, true) == .Setup }
+    assert decode_on(Route.Setup.encode(), false) is .None && decode_on(Route.Setup.encode(), true) == .Some(.Setup)
+    let mac = std.os.target() is .MacOs
+    assert Route.parse(.Some("setup")) == (if mac { Route.Setup } else { Route.Home }) && Route.decode(Route.Setup.encode()).is_some() == mac
+    assert Route.parse(.None) == .Home
+}
+
+test "each section stands in one group, and its name on screen is not needed to find it" {
+    let seen: Vec<Section> = []
+    for g in groups() { for s in g.sections { seen.push(s) } }
+    assert seen.len() == 6
+    for s in SECTIONS { assert seen.contains(s) && !s.label().is_empty() }
+    assert Section.parse("system") == .Some(.About) && Section.parse(" Privacy-Data ") == .Some(.Privacy) && Section.parse("nope") is .None
+}
+
+test "messages come back from their numbers" {
+    for o in [Order.Reload, .OpenHome, .Toggle, .Cancel, .Retry, .Quit, .Start, .Stop, .QueryPhase, .OpenPage { route: .Settings { section: .About } }, .Press, .Release] {
+        let (id, word) = o.encode()
+        assert Order.decode(id, word) == .Some(o)
+    }
+    for (id, word) in [(0x8002u32, 0u64), (0, 0), (0x800B, 0), (0x800B, 0x1FF), (0x800E, 0), (0xFFFF_FFFF, 0)] { assert Order.decode(id, word) is .None }
+}
