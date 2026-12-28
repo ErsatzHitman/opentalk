@@ -16,7 +16,9 @@ priv fn sse_split(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fa
         if name != "" { wire.push("event:${if d.bool()? { " " } else { "" }}$name$end") }
         for l in lines { wire.push("data: $l$end") }
         if d.index(4)? == 3 { wire.push("id: 5${end}retry$end") }
-        wire.push(end)
+        // The empty line may end in another way than the rest; only "\r" and then "\n" would be one end and not two
+        let last = pick(mut d, LINE_ENDS)?
+        wire.push(if end == "\r" && last == "\n" { "\r\n" } else { last })
         sent.push(net.SseEvent { name, data: std.text.join(lines, "\n") })
     }
     d.note("stream", std.json.encode(wire))
