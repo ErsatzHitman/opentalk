@@ -3,9 +3,16 @@
 namespace winput.main
 
 /// Standard input is read by Windows itself, because `std` has no call that gives one line at once.
+/// The others look into Notepad, and tell of a window that came to the front, which Wine 9 does not.
 shareable extern service Input {
     @target(os: "windows") fn std_handle(which: u32) -> u64 = "GetStdHandle"
     @target(os: "windows") fn read_file(h: u64, @ptr mut buf: [u8], n: u32, mut got: u32, overlapped: u64) -> i32 = "ReadFile"
+    @target(os: "windows") fn find_window(@ptr class: [u16], title: u64) -> u64 = "FindWindowW"
+    @target(os: "windows") fn find_child(parent: u64, after: u64, @ptr class: [u16], title: u64) -> u64 = "FindWindowExW"
+    @target(os: "windows") fn get_text(h: u64, msg: u32, n: u64, @ptr mut buf: [u16], flags: u32, ms: u32, mut got: u64) -> i64 = "SendMessageTimeoutW"
+    @target(os: "windows") fn set_text(h: u64, msg: u32, w: u64, @ptr text: [u16], flags: u32, ms: u32, mut got: u64) -> i64 = "SendMessageTimeoutW"
+    @target(os: "windows") fn announce(event: u32, h: u64, object: i32, child: i32) = "NotifyWinEvent"
+    @target(os: "windows") @c_symbol("otk_watch_proc") fn watch_proc() -> std.ffi.CFn<fn(i32, u64, winput.KbdHook) -> i64>
 }
 
 pub fn main() needs { std.sys.Stdio, std.sys.Threads } {
@@ -48,7 +55,8 @@ priv fn drive() needs { std.tasks.Tasks, std.sys.Stdio, Input, winput.Win, plat.
             }
         }
         let rest = ""
-        while read_line(mut rest) is .Some(line) { if !obey(line, pastes) { break } }
+        let aim: Option<plat.Target> = .None
+        while read_line(mut rest) is .Some(line) { if !obey(line, pastes, mut aim) { break } }
         std.sync.Channel.close(pastes)
         std.tasks.Task.join_ok(move lane)
         over.with() { a => a.store(true, .Release) }
@@ -72,13 +80,67 @@ priv fn event(e: plat.KeyEvent) -> str {
 }
 priv fn target_line(t: plat.Target) -> str { "class=${t.class_name} exe=${t.exe}" }
 
+/// The edit field of Notepad.
+priv fn field() -> u64 needs { Input } { Input.find_child(Input.find_window(winput.wide("Notepad"), 0), 0, winput.wide("Edit"), 0) }
+priv fn typed() -> str needs { Input } {
+    let buf = Vec.filled<u16>(65536, 0)
+    let n: u64 = 0
+    let _ = Input.get_text(field(), 0x0D, 65536, mut buf, 2, 2000, mut n) // WM_GETTEXT
+    winput.from_wide(buf, n).replace("\r\n", "|")
+}
+
+/// Another program with a keyboard hook, newer than the one of the driver under test. It prints the keys
+/// it sees and, with `eat`, keeps them all.
+priv fn watch(eat: bool, ms: u64) needs { std.sys.Stdio, winput.Win, Input } {
+    winput.Win.cell_set(if eat { 1 } else { 0 })
+    let hook = winput.Win.set_hook(13, Input.watch_proc(), 0, 0)
+    say("watching ${hook != 0}")
+    let end = std.perf.now_ns() + ms * 1000000
+    let m = winput.Msg {}
+    while std.perf.now_ns() < end {
+        while winput.Win.peek_message(mut m, 0, 0, 0, 1) != 0 { if m.message == 0x8001 { say("saw ${m.wparam} ${if m.lparam == 0 { "down" } else { "up" }}") } }
+        let _ = winput.Win.msg_wait(0, [0u64], 20, 0x04FF, 4)
+    }
+    let _ = winput.Win.unhook(hook)
+    say("watched")
+}
+@target(os: "windows") @c_fn("otk_watch_proc")
+pub fn watch_proc(code: i32, w: u64, ev: winput.KbdHook) -> i64 needs { winput.Win } {
+    if code == 0 { let _ = winput.Win.post_thread(winput.Win.thread_id(), 0x8001, ev.vk.to_u64(), if w == 0x100 || w == 0x104 { 0 } else { 1 }) }
+    if code == 0 && winput.Win.cell_get() == 1 { 1 } else { winput.Win.next_hook(0, code, w, ev) }
+}
+
+/// Bytes that are no text and differ from place to place.
+priv fn noise(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let x: u64 = 1
+    for _ in 0..n { x = (x * 48271) % 2147483647; out.push((x & 255).to_u8()) }
+    out
+}
+/// Copies `n` bytes under a format of their own, or says whether they are there.
+priv fn binary(n: u64, put: bool) needs { std.sys.Stdio, winput.Win } {
+    let format = winput.Win.register_format(winput.wide("OpenTalkTestFormat"))
+    let c = winput.Clip.open()
+    if put {
+        let ok = c.enter(.Long, std.u64.MAX) && winput.Win.empty_clipboard() != 0 && winput.put(format, .Block { bytes: noise(n) })
+        let _ = winput.Win.close_clipboard()
+        say("binary copied $ok")
+    } else {
+        let same = false
+        if move c.read(flow.CAP, { => true }) is .Data { reps } { for r in reps { if r.format == format { same = r.body == winput.Body.Block { bytes: noise(n) } } } }
+        say("binary there $same")
+    }
+    c.close()
+}
+
 /// False: the end.
-priv fn obey(line: str, pastes: std.sync.Channel<plat.PasteJob>) -> bool needs { std.sys.Stdio, winput.Win, plat.Keys, plat.Board } {
+priv fn obey(line: str, pastes: std.sync.Channel<plat.PasteJob>, mut aim: Option<plat.Target>) -> bool needs { std.sys.Stdio, Input, winput.Win, plat.Keys, plat.Board } {
     let words = line.split(" ")
     let first = if words.len() > 1 { words[1].clone() } else { "" }
     let rest = if first.is_empty() { "" } else { line[words[0].len() + 1..].clone() }
     match words[0] {
-        "start" => plat.Keys.start(spec(first), true)
+        // start <hotkey> <real|any>: with `real` keys of other programs do not count
+        "start" => plat.Keys.start(spec(first), words[words.len() - 1] == "any")
         "hotkey" => plat.Keys.tell(.SetHotkey { spec: spec(first) })
         "esc" => plat.Keys.tell(.EscCapture { on: first == "on" })
         "capture" => plat.Keys.tell(.BeginCapture)
@@ -91,10 +153,20 @@ priv fn obey(line: str, pastes: std.sync.Channel<plat.PasteJob>) -> bool needs {
         "key" => { let _ = winput.send([winput.key_input(number(words, 1).to_u32(), 0, number(words, 2).to_u32(), 0)]) }
         "prepare" => plat.Board.prepare()
         "discard" => plat.Board.discard()
-        // paste <seq> <restore|keep> <text>, into the window in front
-        "paste" => {
+        "typed" => say("typed ${typed()}")
+        "clear" => { let n: u64 = 0; let _ = Input.set_text(field(), 0x0C, 0, winput.wide(""), 2, 2000, mut n); say("cleared") }
+        "announce" => { Input.announce(3, winput.Win.foreground(), 0, 0); say("announced") }
+        "watch" => watch(first == "eat", number(words, 2))
+        "binary" => binary(number(words, 2), first == "copy")
+        // paste <seq> <restore|keep> <text>, into the window that was in front at `aim`, or is now;
+        // `terminal`: as if that were one
+        "aim" => { aim = plat.Keys.front(); say("aimed") }
+        "paste" | "terminal" => {
             let at = words[0].len() + first.len() + words[2].len() + 3
-            let job = plat.PasteJob { seq: number(words, 1), text: line[at..].clone().replace("|", "\n"), spacing: false, restore: words[2] == "restore", target: plat.Keys.front() }
+            let target: Option<plat.Target> = match aim { .Some(t) => .Some(t.clone()), .None => plat.Keys.front() }
+            aim = .None
+            if words[0] == "terminal" { if target is .Some(t) { target = .Some(plat.Target { class_name: "mintty", ..t.clone() }) } }
+            let job = plat.PasteJob { seq: number(words, 1), text: line[at..].clone().replace("|", "\n"), spacing: false, restore: words[2] == "restore", target }
             let _ = pastes.send(move job)
         }
         "cancel" => plat.Board.cancel(number(words, 1))

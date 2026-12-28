@@ -1,0 +1,140 @@
+/// On Windows or Wine. All that touches the clipboard is one test, because there is one clipboard.
+namespace winput
+
+fn block(s: Vec<u8>) -> Body { .Block { bytes: s.clone() } }
+fn have(reps: Vec<Rep>, format: u32) -> Option<Body> { for r in reps { if r.format == format { return .Some(r.body.clone()) } }; .None }
+
+/// Puts these on the clipboard, as another program with the window `c` does.
+fn copies(c: Clip, reps: Vec<Rep>) needs { Win } {
+    assert c.enter(.Long, std.u64.MAX) && Win.empty_clipboard() != 0
+    for r in reps { assert put(r.format, r.body) }
+    assert Win.close_clipboard() != 0
+}
+fn backup(c: Clip) -> Vec<Rep> needs { Win } { match move c.read(flow.CAP, { => true }) { .Data { reps } => reps, _ => { assert false; [] } } }
+
+fn word(n: u32) -> [u8; 4] { [(n & 255).to_u8(), ((n >> 8) & 255).to_u8(), ((n >> 16) & 255).to_u8(), (n >> 24).to_u8()] }
+fn words(list: [u32]) -> Vec<u8> { let out: Vec<u8> = []; for n in list { for b in word(n) { out.push(b) } }; out }
+
+/// An enhanced metafile with one rectangle: header, record, end.
+fn emf() -> Vec<u8> {
+    words([
+        1, 88, 1, 2, 3, 4, 26, 52, 79, 105, 0x464D4520, 0x10000, 132, 3, 1, 0, 0, 0, 1024, 768, 270, 203,
+        43, 24, 1, 2, 3, 4,
+        14, 20, 0, 16, 20,
+    ])
+}
+/// The same in the old format: header of 9 words, a rectangle of 7, an end of 3.
+fn wmf() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for n in [1u32, 9, 0x300, 19, 0, 0, 7, 0, 0, 7, 0, 0x41B, 4, 3, 2, 1, 3, 0, 0] { out.push((n & 255).to_u8()); out.push((n >> 8).to_u8()) }
+    out
+}
+
+@target(os: "windows")
+test "the clipboard: every kind of format, limits, and who may write over it" {
+    provide { std.Unsafe } { provide { std.sys.Threads.Live, Win, Com } {
+        let me = Clip.open()
+        let user = Clip.open()
+        let custom = Win.register_format(wide("OpenTalkTestFormat"))
+        let ole = Win.register_format(wide("Ole Private Data"))
+
+        // Text in 16 bits and 3 MB that are no text come back byte for byte.
+        let big: Vec<u8> = []
+        let x: u64 = 1
+        for _ in 0u32..3000000 { x = (x * 48271) % 2147483647; big.push((x & 255).to_u8()) }
+        copies(user, [Rep { format: CF_UNICODE, body: block(clip_text("user 😀")) }, Rep { format: custom, body: block(big) }, Rep { format: ole, body: block([1]) }])
+        let was = backup(me)
+        // Windows adds the language of the text (CF_LOCALE).
+        for r in was { assert r.format == CF_UNICODE || r.format == custom || r.format == 16 }
+        assert me.put_text("dictated\n", std.u64.MAX)
+        assert me.read_text() == .Some("dictated\r\n")
+        let seq = Win.sequence()
+        // The history and the cloud leave it alone.
+        for n in PRIVATE_NAMES { assert have(backup(user), Win.register_format(wide(n))) is .Some(_) }
+        assert me.restore(was, seq, std.u64.MAX)
+        assert me.read_text() == .Some("user 😀")
+        let again = backup(me)
+        assert have(again, custom) == .Some(block(big))
+        assert have(again, CF_UNICODE) == .Some(block(clip_text("user 😀")))
+        assert have(again, ole) is .None
+
+        // Over a cap; and nothing is asked further when the caller has had enough.
+        assert me.read(1000, { => true }) is .TooBig
+        assert me.read(flow.CAP, { => false }) is .Failed
+
+        // Drawing objects.
+        let pixels: Vec<u8> = [255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 255, 255, 255, 0]
+        copies(user, [
+            Rep { format: CF_BITMAP, body: .Bitmap { w: 2, h: 2, bits: pixels.clone() } }, Rep { format: CF_EMF, body: .Emf { bits: emf() } },
+            Rep { format: CF_METAFILE, body: .Wmf { mode: 8, w: 100, h: 200, bits: wmf() } }, Rep { format: CF_PALETTE, body: .Palette { colours: [0xFF, 0xFF00] } },
+        ])
+        let drawn = backup(me)
+        assert me.put_text("dictated", std.u64.MAX)
+        assert me.restore(drawn, Win.sequence(), std.u64.MAX)
+        let after = backup(me)
+        for f in [CF_BITMAP, CF_EMF, CF_METAFILE, CF_PALETTE] { assert have(drawn, f) is .Some(_); assert have(drawn, f) == have(after, f) }
+        assert have(after, CF_PALETTE) == .Some(.Palette { colours: [0xFF, 0xFF00] })
+        assert have(after, CF_METAFILE) == .Some(.Wmf { mode: 8, w: 100, h: 200, bits: wmf() })
+        if have(after, CF_BITMAP) is .Some(.Bitmap { w, h, bits }) { assert w == 2 && h == 2 && bits[0..3] == pixels[0..3] && bits[9..11] == pixels[9..11] } else { assert false }
+
+        // A format that only its owner can free: hands off.
+        copies(user, [Rep { format: CF_UNICODE, body: block(clip_text("a")) }, Rep { format: 0x301, body: block([1, 2]) }])
+        assert me.read(flow.CAP, { => true }) is .Failed
+
+        // An empty clipboard comes back empty.
+        copies(user, [])
+        let nothing = backup(me)
+        assert nothing.is_empty() && me.put_text("x", std.u64.MAX) && me.restore(nothing, Win.sequence(), std.u64.MAX) && backup(me).is_empty()
+
+        // The user copies while the restore waits for the clipboard: theirs stays. The same when only
+        // the number is right, because they copied right after we wrote.
+        assert me.put_text("dictated", std.u64.MAX)
+        let old = Win.sequence()
+        copies(user, [Rep { format: CF_UNICODE, body: block(clip_text("newer")) }])
+        assert me.restore([Rep { format: CF_UNICODE, body: block(clip_text("stale")) }], old, std.u64.MAX) && me.read_text() == .Some("newer")
+        assert me.restore([Rep { format: CF_UNICODE, body: block(clip_text("stale")) }], Win.sequence(), std.u64.MAX) && me.read_text() == .Some("newer")
+
+        // Somebody else has it: every wait ends.
+        assert Win.open_clipboard(user.win) != 0
+        let from = std.perf.now_ns()
+        assert me.read(flow.CAP, { => true }) is .Failed
+        let mid = std.perf.now_ns()
+        assert !me.put_text("x", std.u64.MAX)
+        let end = std.perf.now_ns()
+        assert !me.restore([], 0, std.perf.now_ns())
+        let _ = Win.close_clipboard()
+        assert mid - from < 900000000 && end - mid > 800000000 && end - mid < 3000000000 && std.perf.now_ns() - end < 100000000
+        me.close()
+        user.close()
+    } }
+}
+
+@target(os: "windows")
+test "what our own window is" {
+    provide { std.Unsafe } { provide { std.sys.Threads.Live, Win, Com } {
+        let c = Clip.open()
+        assert describe(c.win) is .Some(_) && describe(0) is .None
+        if describe(c.win) is .Some(t) {
+            assert t.pid == Win.process_id() && t.class_name == "Static" && !t.exe.is_empty() && file_name(std.text.ascii_lower_str(t.path)) == t.exe
+            assert !is_above_us(t.pid) && is_ignored(t, t.pid) && !is_terminal(t.class_name, t.exe)
+        }
+        c.close()
+        assert describe(c.win) is .None && !bring_to_front(c.win)
+        match level_of(Win.this_process()) { .Known { n } => assert n >= 0x1000, _ => assert false }
+    } }
+}
+
+@target(os: "windows")
+test "asking for the focused element ends in time and the thread goes away" {
+    provide { std.Unsafe } { provide { std.sys.Threads.Live, Win, Com } {
+        let bell = Bell.new()
+        let e = Eyes.open(bell)
+        for _ in 0..3 {
+            let from = std.perf.now_ns()
+            let _ = e.takes_text()
+            assert std.perf.now_ns() - from < 3000000000
+        }
+        e.close()
+        bell.close()
+    } }
+}

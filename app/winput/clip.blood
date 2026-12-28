@@ -45,7 +45,7 @@ pub fn Clip.open() -> Clip needs { Win } {
 pub fn Clip.close(c: Clip) needs { Win } { if c.win != 0 { let _ = Win.destroy_window(c.win) } }
 
 /// Takes the clipboard; gives up at `until_ns` at the latest.
-priv fn Clip.enter(c: Clip, p: Patience, until_ns: u64) -> bool needs { Win } {
+pub fn Clip.enter(c: Clip, p: Patience, until_ns: u64) -> bool needs { Win } {
     if c.win == 0 { return false }
     let n: u32 = 0
     loop {

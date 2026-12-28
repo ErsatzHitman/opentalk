@@ -40,11 +40,13 @@ pub layer WinBoard(): plat.Board needs { std.sys.Threads, Win, Com } {
     fn cancel(seq: u64) { take_back(taken_back, seq) }
     fn copy(text: str) -> bool { match move ask(letters, bell, .Copy { text: text.clone() }, COPY_NS) { .Copied { ok } => ok, _ => false } }
     fn read() -> Option<str> { match move ask(letters, bell, .Read, COPY_NS) { .Text { t } => t, _ => .None } }
-    fn finish() { let _ = ask(letters, bell, .Finish, FINISH_NS) }
+    fn finish() { take_back(taken_back, ALL); let _ = ask(letters, bell, .Finish, FINISH_NS) }
 }
 
 priv fn no_seqs() -> Shared<Mutex<Vec<u64>>> { let none: Vec<u64> = []; Shared.new_mutex(move none) }
 priv fn drop_seqs(move s: Shared<Mutex<Vec<u64>>>) { Shared.release_mutex(move s) }
+/// The app quits: a paste that still waits for a key to be released gives up.
+pub const ALL: u64 = std.u64.MAX
 /// Remembered also for a paste that is not under way yet; the last ones will do.
 priv fn take_back(s: Shared<Mutex<Vec<u64>>>, seq: u64) {
     s.with_mutex() { mut list => list.push(seq); if list.len() > 32 { let _ = try list.remove(0) } }
@@ -136,10 +138,9 @@ priv fn obey(mut p: flow.Paster, h: u64, move what: BoardOrder) -> Answer needs 
             if denied && o == (flow.Outcome.CopiedOnly { reason: flow.BLOCKED }) { o = .CopiedOnly { reason: ELEVATED } }
             .Outcome { o }
         }
-        .Copy { text } => { let a = std.hot.box_take<Hands>(h); let ok = a.clip.put_text(text, std.u64.MAX); std.hot.box_put(h, move a); .Copied { ok } }
+        .Copy { text } => { let a = std.hot.box_take<Hands>(h); let ok = a.put_text(text); std.hot.box_put(h, move a); .Copied { ok } }
         .Read => { let a = std.hot.box_take<Hands>(h); let t = a.clip.read_text(); std.hot.box_put(h, move a); .Text { t } }
-        .Finish => { finish(mut p, h); .Done }
-        .Quit => .Done
+        .Finish | .Quit => { finish(mut p, h); .Done }
     }
 }
 

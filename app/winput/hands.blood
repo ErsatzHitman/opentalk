@@ -3,8 +3,8 @@ namespace winput
 
 pub const ELEVATED: str = "Text copied — the target app is running as administrator"
 
-/// Nobody tells when an app has read the text; after this long the user's clipboard comes back.
-priv const RESTORE_NS: u64 = 500000000
+/// Nobody tells when an app has read the text. It has this long; then the user's clipboard comes back.
+priv const READ_NS: u64 = 500000000
 /// A program that takes longer to make its formats keeps its clipboard, and the text is not pasted.
 priv const BACKUP_NS: u64 = 10000000000
 
@@ -20,6 +20,8 @@ pub linear struct Hands {
     saved: Vec<Rep> = []
     /// The number of the clipboard that has our text.
     ours: u32 = 0
+    /// When the last Ctrl+V went out.
+    sent_ns: u64 = 0
     /// Windows refused our keys for lack of rights.
     pub denied: bool = false
     /// Quitting: no try for the clipboard begins after this.
@@ -43,7 +45,7 @@ pub fn Hands.aim(mut h: Hands, job: plat.PasteJob) needs { Win } {
     h.target = match job.target { .Some(t) => .Some(t.clone()), .None => front_now() }
 }
 
-pub fn Hands.is_cancelled(h: Hands) -> bool { let seq = h.seq; h.taken_back.with_mutex() { mut list => list.contains(seq) } }
+pub fn Hands.is_cancelled(h: Hands) -> bool { let seq = h.seq; h.taken_back.with_mutex() { mut list => list.contains(seq) || list.contains(ALL) } }
 
 pub fn Hands.save(mut h: Hands, cap: u64) -> flow.Saved needs { Win } {
     h.saved = []
@@ -56,6 +58,9 @@ pub fn Hands.save(mut h: Hands, cap: u64) -> flow.Saved needs { Win } {
 }
 
 pub fn Hands.put_text(mut h: Hands, text: str) -> bool needs { Win } {
+    // An app that has not read the text before would get this one twice.
+    let now = std.perf.now_ns()
+    if h.sent_ns != 0 && now < h.sent_ns + READ_NS { pump(((h.sent_ns + READ_NS - now) / 1000000 + 1).to_u32()) }
     if !h.clip.put_text(text, h.until_ns) { return false }
     h.ours = Win.sequence()
     true
@@ -65,6 +70,7 @@ pub fn Hands.send_paste(mut h: Hands) -> bool needs { Win } {
     let terminal = match h.target { .Some(t) => is_terminal(t.class_name, t.exe), .None => false }
     let sent = send_paste(terminal)
     h.denied = sent is .Denied
+    h.sent_ns = std.perf.now_ns()
     sent is .All
 }
 
@@ -90,5 +96,5 @@ priv layer Fingers(h: u64): flow.Desk needs { Win } {
     fn takes_text() -> Option<bool> { let a = std.hot.box_take<Hands>(h); let r = a.eyes.takes_text(); std.hot.box_put(h, move a); r }
     fn send_paste() -> bool { let a = std.hot.box_take<Hands>(h); let r = a.send_paste(); std.hot.box_put(h, move a); r }
     fn type_text(text: str) -> bool { type_text(text) is .All }
-    fn delivered() -> flow.Delivery { .At { ns: std.perf.now_ns() + RESTORE_NS } }
+    fn delivered() -> flow.Delivery { .At { ns: std.perf.now_ns() + READ_NS } }
 }

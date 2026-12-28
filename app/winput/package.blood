@@ -26,6 +26,7 @@ Package {
             "EnumChildWindows", "GetGUIThreadInfo", "OpenProcess", "CloseHandle",
             "QueryFullProcessImageNameW", "OpenProcessToken", "GetTokenInformation", "GetLastError",
             "CoInitializeEx", "CoUninitialize", "CoCreateInstance", "GetStdHandle", "ReadFile",
+            "FindWindowW", "FindWindowExW", "SendMessageTimeoutW", "NotifyWinEvent",
         ]
         windows: Link { c_sources: ["cell.c"], libs: ["user32", "kernel32", "gdi32", "advapi32", "ole32"] }
     }

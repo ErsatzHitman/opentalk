@@ -189,11 +189,11 @@ priv fn Watch.wait_ms(w: Watch) -> u32 {
 /// Where an administrator's window or the lock screen has the keyboard, no hook of ours hears anything.
 priv fn Watch.ask(mut w: Watch, cell: u64) needs { Win } {
     w.asked_ns = 0
-    if is_above_us(pid_of(Win.foreground())) { return }
+    if is_above_us(pid_of(Win.foreground())) { w.again = false; return }
     std.hot.with_box_mut<Ear, ()>(cell, { mut e => e.answered = false })
     // Set before: Windows may call the hook from within SendInput.
     w.asked_ns = std.perf.now_ns()
-    if send([key_input(NO_KEY, 0, 2, PROBE_MARK)]) == 0 { w.asked_ns = 0 }
+    if send([key_input(NO_KEY, 0, 2, PROBE_MARK)]) == 0 { w.asked_ns = 0; w.again = false }
 }
 
 /// Sets the hook anew. `mods` and presses begin from what is held now.
@@ -258,8 +258,10 @@ priv fn KeysJob.listen(j: KeysJob, spec: hotkey.Spec, allow_injected: bool) need
     let desktop = Win.set_event_hook(EVENT_DESKTOP, EVENT_DESKTOP, 0, Win.event_proc(), 0, 0, 2)
     j.see_front(front_now())
     if w.hook != 0 { w.ask(cell) }
-    while j.obey(mut w, cell) {
+    loop {
+        // Keys first: an order can end a press, and its `Up` must not pass the `Down` that still waits here.
         j.take_messages(mut w, cell)
+        if !j.obey(mut w, cell) { break }
         j.look_after(mut w, cell)
         j.bell.sleep(w.wait_ms())
     }
