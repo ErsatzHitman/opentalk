@@ -1,20 +1,189 @@
-/// Unicode helpers with Rust's results. `std.text.lower`, `.trim()`, `split_whitespace` and
-/// `.upper()` differ from Rust outside ASCII; ported code calls these instead (07, section 2).
+/// Text and characters as Rust treats them. `std.text.lower`, `.trim()`, `split_whitespace` and `.upper()`
+/// differ outside ASCII, so code that handles user text calls these.
 namespace kit
 
-/// `str::to_lowercase`, with final sigma and dotted İ.
-pub fn lower(s: str) -> str { s.lower() } // STUB kit
+/// `char::is_alphabetic`.
+pub fn is_alphabetic(c: std.text.Char) -> bool { std.text.is_alphabetic(c) }
+/// `char::is_alphanumeric`.
+pub fn is_alphanumeric(c: std.text.Char) -> bool { std.text.is_alphanumeric(c) }
+/// `char::is_whitespace`: no-break and wide blanks too, but neither U+200B nor U+FEFF.
+pub fn is_whitespace(c: std.text.Char) -> bool { std.text.is_whitespace(c) }
+/// `char::is_control`.
+pub fn is_control(c: std.text.Char) -> bool { c < 0x20 || (c >= 0x7F && c <= 0x9F) }
+/// `char::is_numeric`: digits of every script, fractions, Roman numerals.
+pub fn is_numeric(c: std.text.Char) -> bool { if c < 0x80 { c >= '0' && c <= '9' } else { within(NUMERIC, c) } }
+/// `char::is_uppercase`.
+pub fn is_uppercase(c: std.text.Char) -> bool { if c < 0x80 { c >= 'A' && c <= 'Z' } else { within(UPPERCASE, c) } }
+/// `char::is_lowercase`.
+pub fn is_lowercase(c: std.text.Char) -> bool { if c < 0x80 { c >= 'a' && c <= 'z' } else { within(LOWERCASE, c) } }
+
+/// Whether `c` lies in one of the ascending ranges `first, last, first, last, ..`.
+priv fn within(ranges: [u32], c: std.text.Char) -> bool {
+    let low: u64 = 0
+    let high = ranges.len() / 2
+    while low < high {
+        let mid = low + (high - low) / 2
+        if c < ranges[mid * 2] { high = mid } else if c > ranges[mid * 2 + 1] { low = mid + 1 } else { return true }
+    }
+    false
+}
+
+/// `str::to_lowercase`, with final sigma and dotted İ. The result can be longer than `s`: never use its
+/// offsets in `s`.
+pub fn lower(s: str) -> str {
+    if !s.contains("Σ") && !s.contains("İ") { return std.text.lower(s) }
+    let out = ""
+    for (at, c) in s.char_indices() {
+        if c == 0x130 { out.push("i\u{307}") }
+        else if c == 0x3A3 { out.push(if is_final_sigma(s, at) { "ς" } else { "σ" }) }
+        else { out.push_char(std.text.lower_char(c)) }
+    }
+    out
+}
+
+/// The Final_Sigma rule of Unicode: a letter with case before it and none after it, ignored characters aside.
+priv fn is_final_sigma(s: str, at: u64) -> bool { cased_before(s, at) && !cased_after(s, at + "Σ".len()) }
+
+priv fn cased_before(s: str, end: u64) -> bool {
+    let at = end
+    while at > 0 {
+        at = s.char_start_before(at)
+        let c = s.decode_char(at).c
+        if !within(CASE_IGNORABLE, c) { return within(CASED, c) }
+    }
+    false
+}
+
+priv fn cased_after(s: str, start: u64) -> bool {
+    let at = start
+    while at < s.len() {
+        let d = s.decode_char(at)
+        if !within(CASE_IGNORABLE, d.c) { return within(CASED, d.c) }
+        at += d.len
+    }
+    false
+}
+
 /// `str::to_uppercase`, one-to-many mappings included (ß -> SS).
-pub fn upper(s: str) -> str { s.upper() } // STUB kit
+pub fn upper(s: str) -> str {
+    let out = ""
+    for c in s.chars() { push_upper(mut out, c) }
+    out
+}
+
+/// The first character in upper case, the rest as it is.
+pub fn upper_first(s: str) -> str {
+    if s.is_empty() { return "" }
+    let first = s.decode_char(0)
+    let out = ""
+    push_upper(mut out, first.c)
+    out.push(s[first.len..])
+    out
+}
+
+priv fn push_upper(mut out: str, c: std.text.Char) {
+    if c < 0x80 { out.push_char(std.text.upper_char(c)); return }
+    let low: u64 = 0
+    let high = SEVERAL_UPPER.len() / 4
+    while low < high {
+        let mid = low + (high - low) / 2
+        let key = SEVERAL_UPPER[mid * 4]
+        if key == c {
+            for i in 1..4 { if SEVERAL_UPPER[mid * 4 + i] != 0 { out.push_scalar(SEVERAL_UPPER[mid * 4 + i]) } }
+            return
+        }
+        if key < c { low = mid + 1 } else { high = mid }
+    }
+    out.push_char(std.text.upper_char(c))
+}
+
 /// `str::trim`: every Unicode white space.
-pub fn trim(s: str) -> str { s.trim() } // STUB kit
+pub fn trim(s: str) -> str { trim_end(s[skip_blank(s, 0)..]) }
+/// `str::trim_start`.
+pub fn trim_start(s: str) -> str { s[skip_blank(s, 0)..] }
+/// `str::trim_end`.
+pub fn trim_end(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let at = s.char_start_before(end)
+        if !is_whitespace(s.decode_char(at).c) { break }
+        end = at
+    }
+    s[..end]
+}
+
+/// Where the first character that is no white space begins, from `from` on; the end if there is none.
+priv fn skip_blank(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() {
+        let d = s.decode_char(at)
+        if !is_whitespace(d.c) { return at }
+        at += d.len
+    }
+    at
+}
+
 /// `str::split_whitespace`.
-pub fn words(s: str) -> Vec<str> { std.text.split_whitespace(s) } // STUB kit
-/// Composition with the app's own small table (not full NFC), as `core/dictionary/nfc.rs`.
-pub fn nfc(s: str) -> str { s.clone() } // STUB kit
-/// The first `max` characters; "…" replaces what is cut.
-pub fn truncate(s: str, max: u64) -> str { s.clone() } // STUB kit
+pub fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = skip_blank(s, 0)
+    while start < s.len() {
+        let end = start
+        while end < s.len() && !is_whitespace(s.decode_char(end).c) { end += s.decode_char(end).len }
+        out.push(s[start..end].clone())
+        start = skip_blank(s, end)
+    }
+    out
+}
+
 /// One line: runs of white space become one blank.
 pub fn one_line(s: str) -> str { std.text.join(words(s), " ") }
-/// `format!("{x:.N}")`: exact decimal value, ties to even.
-pub fn fixed(x: f64, places: u32) -> str { let out = ""; out.push_f64(x, places.to_u8()); out } // STUB kit
+
+/// At most `max` characters; "..." replaces what is cut, as in the Rust app's lists.
+pub fn truncate(s: str, max: u64) -> str {
+    let n: u64 = 0
+    // Where the cut goes if there is more than `max`: "..." counts as one character there
+    let cut: u64 = 0
+    for (at, _) in s.char_indices() {
+        n += 1
+        if n == max { cut = at }
+        if n > max { return "${s[..cut]}..." }
+    }
+    s.clone()
+}
+
+/// `format!("{x:.N}")`: exact decimal value, ties to even; at most 18 places.
+pub fn fixed(x: f64, places: u32) -> str {
+    let out = ""
+    out.push_f64_ties_even(x, if places > 18 { 18u8 } else { places.to_u8() })
+    out
+}
+
+/// `format!("{x}")`: the fewest digits that give `x` again, never with an exponent.
+pub fn shortest(x: f64) -> str {
+    let short = ""
+    short.push_f64_shortest(x)
+    let e = short.find("e") ?? { return short.strip_suffix(".0") ?? short }
+    let power = short[e + 1..].parse_i64() ?? 0
+    let digits = ""
+    // Where the point stands in `digits`
+    let point: i64 = -1
+    for c in short[..e].chars() {
+        if c == '.' { point = digits.len().to_i64() } else if c != '-' { digits.push_char(c) }
+    }
+    point = (if point < 0 { digits.len().to_i64() } else { point }) + power
+    let out = if short.starts_with("-") { "-" } else { "" }
+    if point <= 0 {
+        out.push("0.")
+        out.push("0".repeat((-point).to_u64()))
+        out.push(digits)
+    } else if point.to_u64() >= digits.len() {
+        out.push(digits)
+        out.push("0".repeat(point.to_u64() - digits.len()))
+    } else {
+        out.push(digits[..point.to_u64()])
+        out.push(".")
+        out.push(digits[point.to_u64()..])
+    }
+    out
+}

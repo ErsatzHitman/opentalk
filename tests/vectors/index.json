@@ -75,6 +75,10 @@
   "file": "core/core.config.load.json",
   "cases": 19
  },
+ "core.config.save": {
+  "file": "core/core.config.save.json",
+  "cases": 30
+ },
  "core.dictionary.analyze_prompt_fragment": {
   "file": "core/core.dictionary.analyze_prompt_fragment.json",
   "cases": 20
@@ -907,9 +911,17 @@
   "file": "unicode/unicode.classes.json",
   "cases": 9
  },
+ "unicode.final_sigma": {
+  "file": "unicode/unicode.final_sigma.json",
+  "cases": 800
+ },
  "unicode.format_float": {
   "file": "unicode/unicode.format_float.json",
   "cases": 16
+ },
+ "unicode.sigma_classes": {
+  "file": "unicode/unicode.sigma_classes.json",
+  "cases": 2
  },
  "unicode.split_whitespace": {
   "file": "unicode/unicode.split_whitespace.json",
