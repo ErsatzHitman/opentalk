@@ -1,0 +1,217 @@
+/// The real capture and the real cue player against a real PulseAudio: one of our own, with
+/// microphones that hum a tone each, so the sound itself says which one was recorded. Without a
+/// `pulseaudio` on the machine these tests have nothing to run against and say so.
+namespace mic
+
+priv extern service TestEnv { fn setenv(k: std.ffi.CStr, v: std.ffi.CStr, over: i32) -> i32 = "setenv" }
+
+priv bundle Shell = { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+
+/// What `script` prints; a failure is part of it.
+priv fn sh(script: str) -> str needs { Shell } {
+    let cmd = std.sys.shell_command(script)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => { return "could not run" }
+        std.sys.Nonzero { .. } => { return "failed" }
+    }
+    out.stdout
+}
+
+/// Starts the server in `dir` and points this process at it. False: there is none on this machine.
+priv fn sound_server(dir: str) -> bool needs { Shell, TestEnv } fails { std.sys.IoError } {
+    if sh("command -v pulseaudio && command -v pactl && command -v parec && command -v timeout") == "failed" {
+        std.sys.Stdio.eprintln("no pulseaudio here: nothing was tested")
+        return false
+    }
+    std.sys.Fs.write("$dir/default.pa", std.bytes.of_str("load-module module-native-protocol-unix auth-anonymous=1 socket=$dir/native
+load-module module-null-sink sink_name=speaker
+load-module module-null-sink sink_name=a
+load-module module-null-sink sink_name=b
+load-module module-sine sink=a frequency=400
+load-module module-sine sink=b frequency=1000
+load-module module-remap-source master=a.monitor source_name=low
+load-module module-remap-source master=b.monitor source_name=high
+load-module module-null-source source_name=dead
+set-default-sink speaker
+set-default-source low
+"))?
+    provide { std.mem.Arena } {
+        let _ = TestEnv.setenv(c"PULSE_SERVER", try { std.ffi.CStr.from_str("unix:$dir/native")? } catch { std.Malformed { .. } => c"" }, 1)
+    }
+    // Ends by itself when a test dies.
+    let said = sh("export HOME=$dir XDG_RUNTIME_DIR=$dir XDG_CONFIG_HOME=$dir PULSE_SERVER=unix:$dir/native
+timeout 60 pulseaudio -n -F $dir/default.pa --exit-idle-time=-1 --daemonize=no --use-pid-file=no --system=no --log-target=file:$dir/log >/dev/null 2>&1 &
+for i in $(seq 100); do pactl info >/dev/null 2>&1 && break; sleep 0.05; done
+# A null sink works 2 s ahead unless somebody is in a hurry; sound cards are not like that.
+for s in a b speaker; do timeout 60 parec --latency-msec=5 -d $$s.monitor >/dev/null 2>&1 & done
+sleep 2.2   # What it has made in advance is played first.
+pactl info >/dev/null 2>&1 && echo up || cat $dir/log")
+    assert said == "up\n"
+    true
+}
+
+priv fn pactl(dir: str, what: str) -> str needs { Shell } { sh("HOME=$dir XDG_RUNTIME_DIR=$dir XDG_CONFIG_HOME=$dir PULSE_SERVER=unix:$dir/native pactl $what") }
+
+/// Whether the server knows a record stream of ours: that is what lights an indicator.
+priv fn recording(dir: str) -> bool needs { Shell } { pactl(dir, "list source-outputs").contains("Dictation") }
+
+/// Which of the two tones `pcm` is, from its zero crossings: Hz, rounded to 50.
+priv fn hum(pcm: [i16]) -> u64 {
+    let crossings: u64 = 0
+    for i in 1..pcm.len() { if (pcm[i - 1] < 0) != (pcm[i] < 0) { crossings += 1 } }
+    (crossings * 16_000 / (2 * std.num.max(pcm.len(), 1)) + 25) / 50 * 50
+}
+
+/// Starts recording `seq` and waits until it is live.
+priv fn begin(seq: u64, move device: Option<str>) needs { Mic } {
+    let t0 = std.perf.now_ns()
+    Mic.start(Start { seq, device: move device, stream: true })
+    let e = Mic.event(6000)
+    assert e is .Some(.Live { .. })
+    assert since(t0) < 1.0
+}
+priv fn end(seq: u64) -> (Audio, Stats) needs { Mic } {
+    Mic.stop(seq)
+    let e = Mic.event(2000)
+    assert e is .Some(.Done { .. })
+    match e { .Some(.Done { audio, stats, .. }) => (audio.clone(), stats.clone()), _ => (Audio.empty(), Stats {}) }
+}
+/// The tone of the next `ms` of the stream; what came before is thrown away.
+priv fn heard(ms: u64) -> u64 needs { Mic } {
+    while Mic.packet(0) is .Some(_) {}
+    let pcm: Vec<i16> = []
+    while pcm.len() < ms * 16 {
+        let next = Mic.packet(1000)
+        assert next is .Some(_)
+        if next is .Some((_, p)) { pcm.append_copy(p) }
+    }
+    hum(pcm.view_of())
+}
+
+test "PulseAudio: records, streams, parks and follows its devices" { if std.os.target() is .Linux { provide { std.sys.Host, TestEnv, PulseSys, Capture.Pulse, Mic.Live(), std.tasks.PoolTasks } { hears_and_follows()? } } }
+priv fn hears_and_follows() needs { Shell, TestEnv, std.sys.Random, Capture, Mic, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+    if !sound_server(dir)? { return }
+    let ids: Vec<str> = []
+    for d in Capture.devices() {
+        ids.push(d.id.clone())
+        assert d.is_default == (d.id == "low")
+    }
+    ids.sort()
+    assert ids == ["dead", "high", "low"]
+    scope {
+        let t = fork { run_recorder() }
+        // Parked: connected, but no record stream.
+        Mic.prepare(.None, 60)
+        nap(300)
+        assert pactl(dir, "list clients").contains("OpenTalk")
+        assert !recording(dir)
+
+        begin(1, .None)
+        assert recording(dir)
+        nap(500)
+        assert Mic.level() > 0.1 && Mic.take_peak() > 0.1
+        let (audio, stats) = end(1)
+        assert audio.duration_ms() >= 450 && audio.duration_ms() < 900
+        assert hum(audio.samples.view_of()) == 400
+        assert !stats.device_lost && stats.gaps == 0 && stats.silence == ""
+        assert packets_of(1, 50) == (audio.samples.len(), 1)
+        assert !recording(dir)
+
+        // Another default while parked, then in the middle of a recording.
+        assert pactl(dir, "set-default-source high") == ""
+        begin(2, .None)
+        assert heard(200) == 1000
+        assert pactl(dir, "set-default-source low") == ""
+        nap(300)
+        assert heard(200) == 400
+        assert !end(2).1.device_lost
+        let _ = packets_of(2, 50)
+
+        // The chosen microphone goes and is back within a second: the recording goes on.
+        begin(3, .Some("high"))
+        assert heard(200) == 1000
+        let _ = pactl(dir, "unload-module module-remap-source")
+        let _ = pactl(dir, "load-module module-remap-source master=b.monitor source_name=high")
+        nap(300)
+        assert heard(200) == 1000
+        let (_a, stats) = end(3)
+        assert stats.gaps >= 1 && !stats.device_lost
+        let _ = packets_of(3, 50)
+        // While it is gone, the default stands in.
+        let _ = pactl(dir, "unload-module module-remap-source")
+        let _ = pactl(dir, "load-module module-remap-source master=a.monitor source_name=low")
+        let _ = pactl(dir, "set-default-source low")
+        let _ = pactl(dir, "unload-module module-null-source")
+        begin(4, .Some("high"))
+        assert heard(200) == 400
+        // The last microphone goes: what the speakers play is not recorded in its place.
+        let _ = pactl(dir, "unload-module module-remap-source")
+        nap(1500)
+        let (audio, stats) = end(4)
+        assert stats.device_lost && audio.duration_ms() >= 200 && audio.duration_ms() < 1200
+        let _ = packets_of(4, 50)
+        Mic.start(Start { seq: 40, device: .None, stream: true })
+        assert Mic.event(5000) == .Some(.Failed { seq: 40, error: .NoDevice })
+        assert packets_of(40, 0) == (0, 1)
+        let _ = pactl(dir, "load-module module-remap-source master=a.monitor source_name=low")
+        let _ = pactl(dir, "load-module module-null-source source_name=dead")
+
+        // Muted, or a broken cable.
+        begin(5, .Some("dead"))
+        nap(1200)
+        assert end(5).1.silence == Capture.silence_reason("dead")
+        let _ = packets_of(5, 50)
+
+        // The server goes away in a recording: what was said is kept, and the next start answers.
+        begin(6, .None)
+        nap(300)
+        let _ = pactl(dir, "exit")
+        nap(300)
+        let (audio, stats) = end(6)
+        assert audio.duration_ms() >= 250 && stats.device_lost
+        assert packets_of(6, 50) == (audio.samples.len(), 1)
+        let t0 = std.perf.now_ns()
+        Mic.start(Start { seq: 7, device: .None, stream: true })
+        assert Mic.event(6000) is .Some(.Failed { seq: 7, .. })
+        assert since(t0) < 5.0 && packets_of(7, 0) == (0, 1)
+        Mic.quit()
+        std.tasks.Task.join_ok(move t)
+    }
+}
+
+test "PulseAudio: every cue is heard in full" { if std.os.target() is .Linux { provide { std.sys.Host, TestEnv, PulseSys, Speaker.Pulse, Cues.Live(), Capture.Pulse, Mic.Live(), std.tasks.PoolTasks } { plays_cues()? } } }
+priv fn plays_cues() needs { Shell, TestEnv, std.sys.Random, Capture, Mic, Cues, Speaker, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+    if !sound_server(dir)? { return }
+    scope {
+        let rec = fork { run_recorder() }
+        let play = fork { run_cues() }
+        // The monitor of the null sink: exactly what would sound.
+        Mic.start(Start { seq: 1, device: .Some("speaker.monitor") })
+        assert Mic.event(5000) is .Some(.Live { .. })
+        Cues.play(.Start)
+        nap(700)
+        Cues.play(.Stop)
+        nap(700)
+        let sound = end(1).0
+        let info = analyze(sound)
+        assert info.first_speech_ms is .Some(_)
+        let loud: u64 = 0
+        for x in sound.samples { if x.to_i32().abs() > 300 { loud += 1 } }
+        let want: u64 = 0
+        for c in [Cue.Start, Cue.Stop] { for x in c.samples() { if x.to_i32().abs() > 300 { want += 1 } } }
+        // The cues are rendered at another rate.
+        let share = loud.to_f64() / 16_000.0 / (want.to_f64() / CUE_RATE.to_f64())
+        assert share > 0.9 && share < 1.1
+        Cues.quit()
+        Mic.quit()
+        std.tasks.Task.join_ok(move play)
+        std.tasks.Task.join_ok(move rec)
+        let _ = pactl(dir, "exit")
+    }
+}
