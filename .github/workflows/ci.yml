@@ -73,10 +73,15 @@ jobs:
         shell: pwsh
         run: tools\ci\blood_test.ps1
 
+  # GitHub gives few Macs with Apple silicon at a time, and drops a job that has waited 15 minutes for one. So these
+  # jobs come one after another: build, smoke, signed update, tests, local models.
   macos:
     name: ${{ matrix.runner }}
+    needs: macos-signing
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix: { runner: [macos-26, macos-15] } # Apple silicon; Blood has no toolchain for Intel Macs
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
@@ -136,7 +141,7 @@ jobs:
 
   macos-signing:
     name: signed update ${{ matrix.runner }}
-    needs: build
+    needs: smoke
     if: ${{ !cancelled() && github.event_name != 'push' }}
     strategy:
       fail-fast: false
@@ -157,6 +162,8 @@ jobs:
 
   macos-local-models:
     name: local models ${{ matrix.runner }}
+    needs: macos
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix: { runner: [macos-26, macos-15-intel] }
