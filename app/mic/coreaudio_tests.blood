@@ -1,0 +1,87 @@
+/// The real CoreAudio. A run with OPENTALK_REQUIRE_BLACKHOLE=1 (CI) must have the loopback device BlackHole, whose
+/// microphone hears what is played to its speaker; elsewhere only the list of devices is looked at.
+namespace mic
+
+priv fn required() -> bool needs { std.sys.Env } { std.sys.Env.var("OPENTALK_REQUIRE_BLACKHOLE") == .Some("1") }
+priv fn expect(ok: bool, what: str) needs { std.test.Asserts } { std.r#test.assert_msg(ok, what) }
+
+priv fn default_output() -> u32 needs { Hal } { hal_u32(HAL_SYSTEM, at("dOut", "glob")) ?? 0 }
+/// True once CoreAudio says so too; 3 s at most.
+priv fn set_default_output(dev: u32) -> bool needs { Hal } {
+    let b: Vec<u8> = []
+    put_u32le(mut b, dev)
+    if Hal.set(HAL_SYSTEM, at("dOut", "glob"), 0, 0, 4, b) != 0 { return false }
+    for _i in 0..300 { if default_output() == dev { return true }; nap(10) }
+    false
+}
+
+@target(os: "macos") @timeout(ms: 60000)
+test "CoreAudio: every microphone is found again by its id" {
+    provide { std.sys.SystemEnv, MacSys } { provide { Capture.CoreAudio } {
+        let all = Capture.devices()
+        let (ids, defaults): (Vec<str>, u64) = ([], 0)
+        for d in all {
+            let n = hal_by_uid(d.id)
+            expect(n != 0 && hal_alive(n) && hal_uid(n) == d.id, "${d.id} is device $n, whose id is \"${hal_uid(n)}\"")
+            expect(d.name != "" && !ids.contains(d.id), "\"${d.name}\" (${d.id}) among $ids")
+            match try hal_format(n) {
+                .Ok(f) => expect(f.0 >= 8000 && f.1 >= 1, "${d.name}: ${f.0} Hz, ${f.1} channels")
+                .Err(e) => expect(false, "${d.name}: $e")
+            }
+            if d.is_default { defaults += 1 }
+            ids.push(d.id.clone())
+        }
+        expect(defaults <= 1 && (defaults == 1 || all.is_empty()), "$defaults default microphones of ${all.len()}")
+        expect(hal_by_uid("no such microphone") == 0, "an unknown id gives device ${hal_by_uid("no such microphone")}")
+        expect(!required() || all.any({ d => d.name.contains("BlackHole") }), "there is no BlackHole among $all")
+        // No answer to compare it with, but a wrong call would end the process.
+        let _ = lid_closed()
+    } }
+}
+
+@target(os: "macos") @timeout(ms: 60000)
+test "CoreAudio: a cue that is played is recorded" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, MacSys } { provide { Capture.CoreAudio, Speaker.AudioQueue } {
+        if !required() { std.sys.Stdio.eprintln("OPENTALK_REQUIRE_BLACKHOLE is not 1: nothing was played or recorded"); return }
+        match try mic_allowed() { .Ok(_) => (), .Err(e) => expect(false, "this run may not use the microphone: $e") }
+        let id = ""
+        for d in Capture.devices() { if d.name.contains("BlackHole") { id = d.id.clone() } }
+        expect(Capture.resolve(.Some(id.clone()))? == id && id != "", "\"$id\" is not found again")
+        let s = Capture.open(id)?
+        expect(!Capture.is_stale(s), "stale at once: ${s.desc}")
+        Capture.start(mut s)?
+
+        // From here to the end of the sound nothing may fail, so that the speaker is put back.
+        let before = default_output()
+        let set = set_default_output(hal_by_uid(id))
+        let wav = wav_bytes(Cue.Start.samples(), CUE_RATE)
+        let playing = Speaker.begin(wav)
+        let played = playing is .Some(_)
+        let pcm: Vec<i16> = []
+        let (packets, last): (u64, Health) = (0, .Ok)
+        let until = std.perf.now_ns() + 1_500_000_000
+        while std.perf.now_ns() < until { let got = Capture.read(mut s, 10, mut pcm); packets += got.packets; last = got.health }
+        if move playing is .Some(p) { Speaker.end(move p) }
+        let back = before == 0 || set_default_output(before)
+        let parked = Capture.park(mut s)
+        let desc = s.desc.clone()
+        Capture.close(move s)
+
+        expect(back, "the default speaker is ${default_output()} now, and was $before")
+        expect(set && played, "BlackHole became the speaker: $set, the cue was played: $played")
+        expect(packets > 10 && last is .Ok && parked, "$packets packets, $last, parked: $parked ($desc)")
+        // 1.5 s at 16 kHz; the first packets take a moment.
+        expect(pcm.len() > 16_000 && pcm.len() < 32_000, "${pcm.len()} samples ($desc)")
+        let (first, loudest): (Option<u64>, i32) = (.None, 0)
+        for i in 0..pcm.len() {
+            let v = pcm[i].to_i32().abs()
+            if v > 500 && first is .None { first = .Some(i) }
+            loudest = std.num.max(loudest, v)
+        }
+        let at = first ?? 0
+        expect(first is .Some(_) && at + 3_000 < pcm.len(), "the loudest of ${pcm.len()} samples is $loudest, the cue begins at $at")
+        // 50 ms out of each of its two notes, 523 and 659 Hz, 115 ms apart.
+        let notes = (hum(pcm.view_of()[at + 160..at + 960]), hum(pcm.view_of()[at + 2_000..at + 2_800]))
+        expect(notes.0 >= 500 && notes.0 <= 550 && notes.1 >= 600 && notes.1 <= 700, "the notes are ${notes.0} and ${notes.1} Hz, the loudest sample is $loudest")
+    } }
+}

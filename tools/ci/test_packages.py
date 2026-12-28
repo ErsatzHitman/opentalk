@@ -17,6 +17,12 @@ app = pathlib.Path(__file__).resolve().parents[2] / "app"
 packages = {p.parent.name for p in app.glob("*/package.blood")}
 foreign = set(FOREIGN[sys.argv[1]].split())
 if foreign - packages: sys.exit(f"no such package in app/: {' '.join(sorted(foreign - packages))}")
-# Naming a package without tests makes Blood take the tests of everything that uses it
-has_test = lambda p: any(re.search(r'^\s*test "', f.read_text(encoding="utf-8"), re.M) for f in (app / p).rglob("*.blood"))
-print(*sorted(p for p in packages - foreign if has_test(p)))
+# `blood test NAME` takes the tests of NAME. Without a *_tests.blood file there it also takes those of every package
+# that uses NAME, and with them the tests of other systems.
+tests, inline = set(), set()
+for p in packages - foreign:
+    with_test = [f.name for f in (app / p).rglob("*.blood") if re.search(r'^\s*test "', f.read_text(encoding="utf-8"), re.M)]
+    if with_test: tests.add(p)
+    if with_test and not any(name.endswith("_tests.blood") for name in with_test): inline.add(p)
+if inline: sys.exit(f"these need a file *_tests.blood for their tests: {' '.join(sorted(inline))}")
+print(*sorted(tests))

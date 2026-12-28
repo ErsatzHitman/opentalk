@@ -33,9 +33,13 @@ test "enable, move and disable" {
 }
 test "a normal folder is no place to pass through" {
     provide { std.sys.Host, autostart.X } {
-        assert !autostart.passing_through(autostart.own_exe()?) && !autostart.passing_through("/no/such/file")
-        // A read-only file system that every Linux container has.
-        if (std.sys.Fs.read_text("/proc/self/mounts") ?? "").contains(" /sys sysfs ro") { assert autostart.passing_through("/sys/kernel") }
+        let exe = autostart.own_exe()?
+        std.r#test.assert_msg(!autostart.passing_through(exe), "$exe is on a volume that can be written")
+        assert !autostart.passing_through("/no/such/file")
+        // A read-only volume: the one macOS itself is on, and one that every Linux container has.
+        let mounts = if std.os.target() is .Linux { std.sys.Fs.read_text("/proc/self/mounts")? } else { "" }
+        let fixed = if std.os.target() is .MacOs { "/System/Library/CoreServices" } else if mounts.contains(" /sys sysfs ro") { "/sys/kernel" } else { "" }
+        std.r#test.assert_msg(fixed == "" || autostart.passing_through(fixed), "$fixed is on a read-only volume")
     }
 }
 

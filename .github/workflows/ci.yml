@@ -1,7 +1,7 @@
 # Tests on every system, for each push to main and each pull request.
 #   scripts         shell scripts, workflows, PowerShell, the publishing rules
 #   linux           types, our rules, all Blood tests, machine code for all systems, generated files unchanged
-#   windows, macos  the Blood tests there
+#   windows, macos  the Blood tests there; on the Macs also two programs that are driven against the real system
 #   bridge          the Rust crate around Rune
 #   build           the packages, signed ad hoc
 #   smoke           the packages started on clean systems
@@ -87,6 +87,9 @@ jobs:
       - name: The library that confines the speech server
         run: tools/loopback/test.sh build/native/loopback
         env: { NEED_IPV6: "1" }
+      - name: A loopback sound device
+        if: ${{ !cancelled() }}
+        run: tools/ci/prepare_mac.sh --loopback
       - name: Blood tests
         if: ${{ !cancelled() }}
         run: |
@@ -98,6 +101,11 @@ jobs:
           # Tests run with an emptied environment, so the folder of the bridge goes into each test program
           BLOOD_CC: ${{ github.workspace }}/tools/dev/cc/clang
           OPENTALK_TEST_LIBS: ${{ github.workspace }}/app/ui/vendor/mac
+          OPENTALK_REQUIRE_BLACKHOLE: "1" # a test that plays and records must not pass without the device
+      # What needs a running program: permissions, orders from a second start, the keychain, muting, a paste
+      - name: Our programs against macOS itself
+        if: ${{ !cancelled() }}
+        run: python3 tools/ci/real_mac.py --all
 
   bridge:
     runs-on: ubuntu-24.04
