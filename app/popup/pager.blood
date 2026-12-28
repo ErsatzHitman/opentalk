@@ -255,7 +255,10 @@ priv fn Popup.text_settles(mut p: Popup, mut t: Todo, id: u32, value: str, seen:
     p.revs += 1
     let new = Text { id, text: value.clone(), rev: p.revs, seen }
     if at is .Some(i) { p.stack[top].texts[i] = new } else { p.stack[top].texts.push(new) }
-    if edited { p.stack[top].edit = .Some(Edit { id, base: value.clone(), text: value.clone() }) }
+    if edited {
+        p.stack[top].edit = .Some(Edit { id, base: value.clone(), text: value.clone() })
+        p.renew(mut t, id)
+    }
     t.draw = true
 }
 

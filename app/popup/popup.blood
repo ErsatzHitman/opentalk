@@ -49,6 +49,7 @@ priv const REOPEN_GUARD_MS: u64 = 300
 pub const TOAST_MS: u64 = 2600
 /// Rune tells that a control lost the keys before it tells which one got them. Longer than that: none did.
 pub const LOST_MS: u64 = 40
+priv const RENEW_MS: u64 = 500
 
 pub struct Popup {
     /// The working copy: pages change it, `Saved` hands it out.
@@ -78,6 +79,9 @@ pub struct Popup {
     capture: Option<(u32, str)> = .None
     /// The control the popup gave the keys to and whose `Focus` has not come yet.
     wanted: Option<str> = .None
+    /// The field that is being edited gets another text until then: Rune makes it anew, takes the keys
+    /// from it, and has to give them back.
+    renewed: Option<(u32, u64)> = .None
     /// The last key was Tab.
     tabbed: bool = false
     /// Nothing has the keys since then, as far as told.
@@ -189,12 +193,19 @@ pub fn Popup.resized(mut p: Popup, mut t: Todo) {
     t.draw = true
 }
 
+/// The bridge takes over another text for field `id`, which is being edited.
+pub fn Popup.renew(mut p: Popup, mut t: Todo, id: u32) {
+    p.renewed = .Some((id, std.u64.saturating_add(p.now, RENEW_MS)))
+    if p.ask is .None { t.focus = .Some(look.key(id, .Main)) }
+    t.draw = true
+}
+
 /// Commits what is being edited, on every page that is open, and forgets them.
 pub fn Popup.close(mut p: Popup, mut t: Todo) {
     let fx = p.leave_all(mut t)
     p.run(mut t, fx)
     if p.later.take() is .Some(c) { p.c = c.clone() }
-    p.ask = .None; p.toast = .None; p.lost = .None; p.wanted = .None; p.tabbed = false
+    p.ask = .None; p.toast = .None; p.lost = .None; p.wanted = .None; p.renewed = .None; p.tabbed = false
     p.opened = .None
     p.closed = .Some(p.now)
     p.win.w = 0.0

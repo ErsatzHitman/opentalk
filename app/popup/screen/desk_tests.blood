@@ -38,6 +38,8 @@ pub fn Desk.tell(mut x: Desk, move i: popup.In) {
     for o in x.p.send(mut x.u, WIN, outs) {
         if o is .Wake { ms } { x.wake = .Some(x.now + ms.to_u64()) }
         x.outs.push(o.clone())
+        // The runner applies what it saved and tells everybody
+        if o is .Effect { effect: .Saved, cfg: .Some(c) } { x.fresh(c) }
     }
 }
 pub fn Desk.fresh(mut x: Desk, c: conf.Config) { let d = x.d.clone(); x.tell(.Data { cfg: c.clone(), data: move d, phase: .Idle, dark: false }) }
@@ -73,4 +75,36 @@ pub fn Desk.typed(mut x: Desk, t: str) needs { ui.Raw, std.sys.Stdio } { let n =
 pub fn Desk.press(mut x: Desk, key: str) needs { ui.Raw, std.sys.Stdio } { let n = x.n(); x.u.t_press(n, WIN, key); let _ = x.wait(); x.step(0.3) }
 pub fn Desk.wheel(mut x: Desk, key: str, dy: f32) needs { ui.Raw, std.sys.Stdio } { let n = x.n(); x.u.t_wheel(n, WIN, key, dy); let _ = x.wait(); x.step(0.6) }
 pub fn Desk.dump(mut x: Desk) -> str needs { ui.Raw, std.sys.Stdio } { let n = x.n(); x.u.t_dump(n, WIN); x.wait() }
-pub fn Desk.picture(mut x: Desk, path: str) needs { ui.Raw, std.sys.Stdio } { let n = x.n(); x.u.t_png(n, WIN, path); let _ = x.wait() }
+
+// --- what a dump says
+
+/// The keys of all nodes that have the focus.
+pub fn focused(dump: str) -> str {
+    let v: Vec<str> = []
+    let parts = dump.split("\"focused\"")
+    for i in 0..parts.len() - 1 {
+        let keys = parts[i].split("\"key\":\"")
+        v.push(if keys.len() < 2 { "no key" } else { until_quote(keys[keys.len() - 1]) })
+    }
+    std.text.join(v, " ")
+}
+/// The piece of the dump about the node with `key`, from its key on.
+pub fn after(dump: str, key: str) -> str { let parts = dump.split("\"key\":\"$key\""); if parts.len() < 2 { "" } else { parts[1].clone() } }
+pub fn there(dump: str, key: str) -> bool { !after(dump, key).is_empty() }
+priv fn until_quote(s: str) -> str { s.split("\"")[0].clone() }
+/// What is in the text field `key`.
+pub fn value(dump: str, key: str) -> str { let parts = after(dump, key).split("\"value\":\""); if parts.len() < 2 { "no value" } else { until_quote(parts[1]) } }
+/// Where the node with `key` is; its bounds come before its key.
+pub fn bounds(dump: str, key: str) -> str {
+    let before = dump.split("\"key\":\"$key\"")
+    if before.len() < 2 { return "not there" }
+    let all = before[0].split("\"bounds\":[")
+    all[all.len() - 1].split("]")[0].clone()
+}
+/// The texts in their order.
+pub fn names(dump: str) -> str {
+    let v: Vec<str> = []
+    let parts = dump.split("\"name\":\"")
+    for i in 1..parts.len() { v.push(until_quote(parts[i])) }
+    std.text.join(v, "|")
+}

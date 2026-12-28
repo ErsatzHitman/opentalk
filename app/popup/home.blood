@@ -153,7 +153,7 @@ pub fn Popup.menu_settles(mut p: Popup, mut t: Todo) {
 priv const ROW: tree.Font = tree.Font { size: 13.0, line: 17.0 }
 
 pub fn Popup.draw_home(p: Popup, mut u: tree.Ui, c: look.Palette) {
-    look.card(mut u, c, "OpenTalk", look.HOME_W, 0.0, std.num.max(p.win.room, p.home_height())) { mut u =>
+    p.card(mut u, c, "OpenTalk", p.home_w(), 0.0, std.num.max(p.win.room, p.home_height())) { mut u =>
         for r in p.home() {
             match r {
                 .Header { status } => p.head_row(mut u, c, status)
@@ -200,7 +200,7 @@ pub fn Popup.row(p: Popup, mut u: tree.Ui, c: look.Palette, to: Target, name: st
     u.row { mut u =>
         u.key(home_key(to)); u.role("button"); u.label(name); u.focusable(); u.focus_ring(0.0, 0.0, 0); u.pointer(.Hand)
         u.on_press(t); u.on_hover(t); u.on_focus(t); u.on_key(t, true)
-        u.w(look.HOME_W - 12.0); u.margin(6.0, 0.0, 6.0, 0.0); u.h(h); u.radius(6.0); u.items(.Center); u.press_bg(c.press)
+        u.w(p.home_w() - 12.0); u.margin(6.0, 0.0, 6.0, 0.0); u.h(h); u.radius(6.0); u.items(.Center); u.press_bg(c.press)
         if marked { u.bg(c.hover) }
         f(mut u)
         if marked && p.menu.by_keys { look.ring(mut u, c, 5.0) }
@@ -215,7 +215,7 @@ priv fn Popup.main_row(p: Popup, mut u: tree.Ui, c: look.Palette, label: str, en
     let caps = if enabled { look.caps_of(p.c.hotkey, p.d.os) } else { [] }
     u.row { mut u =>
         u.key(home_key(.Dictation)); u.role("button"); u.label(if caps.is_empty() { label.clone() } else { "$label: ${std.text.join(caps, " + ")}" })
-        u.w(look.HOME_W - 12.0); u.h(40.0); u.margin(6.0, 0.0, 6.0, 4.0); u.radius(8.0); u.items(.Center); u.pad4(11.0, 0.0, 10.0, 0.0)
+        u.w(p.home_w() - 12.0); u.h(40.0); u.margin(6.0, 0.0, 6.0, 4.0); u.radius(8.0); u.items(.Center); u.pad4(11.0, 0.0, 10.0, 0.0)
         if enabled {
             u.focusable(); u.focus_ring(0.0, 0.0, 0); u.pointer(.Hand); u.on_press(t); u.on_hover(t); u.on_focus(t); u.on_key(t, true)
             u.bg(if marked { look.over(face, 0x0000001A) } else { face }); u.press_bg(look.over(face, 0x00000033))

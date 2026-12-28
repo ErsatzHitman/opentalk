@@ -89,11 +89,11 @@ test "beside the icon it is an overlay, without a tray an ordinary window" {
     let d = data()
     d.tray = false
     let y = Desk.with(.Home, conf.Config {}, d)
-    let w = y.p.window(3, 288.0, 279.0)
-    assert !w.overlay && w.title == "OpenTalk" && w.place is .Center && y.p.size() == (288.0, 279.0)
+    let w = y.p.window(3, 380.0, 279.0)
+    assert !w.overlay && w.title == "OpenTalk" && w.place is .Center && y.p.size() == (380.0, 279.0)
     // No overlay after all
     let out = x.ui(.OverlayFailed { win: 1, why: "no GPU" })
-    assert out[0] is .Hide && shows(out[1], (288.0, 279.0)) && x.p.is_open() && !x.p.window(3, 1.0, 1.0).overlay
+    assert out[0] is .Hide && shows(out[1], (380.0, 279.0)) && x.p.is_open() && !x.p.window(3, 1.0, 1.0).overlay
 }
 
 test "another height puts it beside the icon again" {

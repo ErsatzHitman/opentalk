@@ -54,6 +54,10 @@ priv fn Popup.focus_moved(mut p: Popup, mut t: Todo, token: u64, on: bool) {
     let (id, part) = look.from_token(token)
     let spot: Spot = if !(part is .Frame) { .Item { id } } else if id == look.BACK { .Back } else { return }
     let top = p.stack.len() - 1
+    if p.renewed is .Some((field, until)) && p.now < until && spot == (Spot.Item { id: field }) {
+        if on { p.renewed = .None } else { p.lost = .None }
+        if !on || p.editing() { return }
+    }
     if !on {
         // One that left with Escape gave the keys away by itself and stays marked.
         if p.spot() != spot || p.parked() { return }
@@ -174,6 +178,7 @@ priv fn Popup.escaped(mut p: Popup, mut t: Todo) {
     p.revs += 1
     if (p.stack[top].texts.find_index({ x => x.id == e.id })) is .Some(i) { p.stack[top].texts[i].text = e.base.clone(); p.stack[top].texts[i].rev = p.revs }
     p.stack[top].edit = .Some(Edit { id: e.id, base: e.base.clone(), text: e.base.clone() })
+    p.renew(mut t, e.id)
     let fx = p.tell(e.id, .Edited { text: e.base.clone() })
     p.run(mut t, fx)
 }

@@ -94,17 +94,26 @@ priv fn Popup.framed(p: Popup) -> bool { !p.d.tray || p.win.plain }
 /// Settings, which takes the keys, so their page waits beside it.
 priv fn Popup.stays_open(p: Popup) -> bool { p.framed() || (p.route() is .Setup && p.needs_setup()) }
 
-/// The palette of the window: an ordinary one has no shadow and no corners of its own.
-priv fn Popup.palette(p: Popup) -> look.Palette {
-    let c = look.palette(p.dark, p.d.os)
-    if p.framed() { c.glass = true }
-    c
+priv fn Popup.palette(p: Popup) -> look.Palette { look.palette(p.dark, p.d.os) }
+pub fn Popup.home_w(p: Popup) -> f32 { if p.framed() { look.PAGE_W } else { look.HOME_W } }
+/// The room for the shadow. An ordinary window has none of its own.
+pub fn Popup.margin(p: Popup) -> f32 { if p.framed() { 0.0 } else { look.margin(p.palette()) } }
+/// The content of the window, whichever kind it is.
+pub fn Popup.card(p: Popup, mut u: tree.Ui, c: look.Palette, name: str, w: f32, least: f32, most: f32, f: |mut tree.Ui| -> ()) {
+    if !p.framed() { look.card(mut u, c, name, w, least, most, f); return }
+    let t = look.token(look.PAGE, .Frame)
+    u.col { mut u =>
+        u.key(look.key(look.PAGE, .Frame)); u.role("group"); u.label(name); u.focusable(); u.no_tab(); u.focus_ring(0.0, 0.0, 0)
+        u.on_key(t, false); u.on_escape(t)
+        u.fill_w(); u.bg(c.card); u.items(.Center)
+        u.col { mut u => u.w(w); u.min_h(least); u.max_h(most); f(mut u) }
+    }
 }
 /// Width and height of the window. The height is a guess on a page, for the first frame: with
 /// `FIT_HEIGHT` the bridge measures the content.
 pub fn Popup.size(p: Popup) -> (f32, f32) {
-    let around = 2.0 * look.margin(p.palette())
-    if p.stack.is_empty() { return (look.HOME_W + around, p.home_height() + around) }
+    let around = 2.0 * p.margin()
+    if p.stack.is_empty() { return (p.home_w() + around, p.home_height() + around) }
     let b = p.body()
     let h: f32 = 49.0 + 23.0 + b.rows.to_f32() * b.row_h
     for part in [b.head, b.tail] { for i in part { h += guess(i) } }
@@ -136,11 +145,16 @@ priv fn guess(i: page.Item) -> f32 {
 /// desktop does not say where the icon is, the bridge takes the corner on the panel's side. On a
 /// desktop without a tray it is an ordinary window.
 pub fn Popup.window(p: Popup, win: u32, w: f32, h: f32) -> tree.Open {
-    if p.framed() { return tree.Open { win, title: "OpenTalk", w, h, flags: tree.HIDDEN | tree.FIT_HEIGHT, place: .Center } }
+    if p.framed() {
+        // Rune fits a window to its content only if the user may resize it, and forgets a new width
+        // over that: Home and the pages are equally wide here.
+        let flags = tree.HIDDEN | tree.FIT_HEIGHT | tree.RESIZABLE
+        return tree.Open { win, title: "OpenTalk", w, h, min_w: look.PAGE_W, min_h: look.PAGE_LEAST, flags, place: .Center }
+    }
     tree.Open { win, overlay: true, title: "OpenTalk", w, h, flags: tree.HIDDEN | tree.KEYS | tree.FIT_HEIGHT | tree.OUTSIDE, place: p.place() }
 }
 /// The window holds the card and its shadow, so its edge comes nearer to the icon than the card.
-pub fn Popup.place(p: Popup) -> tree.Place { .Tray { gap: (if p.d.os is .Mac { GAP_MAC } else { GAP }) - look.margin(p.palette()) } }
+pub fn Popup.place(p: Popup) -> tree.Place { .Tray { gap: (if p.d.os is .Mac { GAP_MAC } else { GAP }) - p.margin() } }
 
 /// Writes the window orders among `outs` for window `win`, and returns what is left for the runner.
 pub fn Popup.send(mut p: Popup, mut u: tree.Ui, win: u32, outs: Vec<Out>) -> Vec<Out> {
@@ -185,9 +199,8 @@ priv fn Popup.send_tree(mut p: Popup, mut u: tree.Ui, win: u32) {
 
 pub fn Popup.draw(p: Popup, mut u: tree.Ui) {
     let c = p.palette()
-    if p.framed() { u.box { mut u => u.bg(c.card); p.draw_card(mut u, c) } } else { p.draw_card(mut u, c) }
+    if p.stack.is_empty() { p.draw_home(mut u, c) } else { p.draw_page(mut u, c) }
 }
-priv fn Popup.draw_card(p: Popup, mut u: tree.Ui, c: look.Palette) { if p.stack.is_empty() { p.draw_home(mut u, c) } else { p.draw_page(mut u, c) } }
 
 /// The rows the bridge asked for with `Visible`.
 pub fn Popup.rows(p: Popup, mut u: tree.Ui, from: u32, to: u32) {
@@ -214,7 +227,7 @@ priv fn Popup.draw_page(p: Popup, mut u: tree.Ui, c: look.Palette) {
     let now = p.known()
     let b = p.body()
     let least = if p.ask is .Some(q) { std.num.min(look.dialog_room(q.body), p.win.room) } else { std.num.min(look.PAGE_LEAST, p.win.room) }
-    look.card(mut u, c, title, look.PAGE_W, least, p.win.room) { mut u =>
+    p.card(mut u, c, title, look.PAGE_W, least, p.win.room) { mut u =>
         look.header(mut u, c, now, title)
         u.col { mut u =>
             u.key(place_of(p.stack[top].serial)); u.scroll(); u.shrink(); u.min_h(0.0); u.fill_w(); u.pad4(14.0 - look.INSET, 12.0, 14.0 - look.INSET, 11.0)
