@@ -1,0 +1,212 @@
+/// Requests, answers and helpers against those of the Rust app.
+namespace stt
+
+priv const KEY: str = "test-key-123456"
+
+@derive(std.Json) priv struct GivenOptions { hints: Vec<str>, language: Option<str> = .None, model: str, timeout_ms: u64 }
+@derive(std.Json) priv struct GivenAsk { options: GivenOptions, provider: str, reply_text: str = "" }
+@derive(std.Json) priv struct GivenError { body: str, model: str, provider: str, status: u32 }
+
+priv fn as_options(g: GivenOptions) -> Options { Options { model: g.model.clone(), language: g.language.clone(), hints: g.hints.clone(), timeout_ms: g.timeout_ms } }
+
+/// As many samples as the Rust app's own test recording.
+priv fn sound() -> mic.Audio { mic.Audio { samples: Vec.filled<i16>(160, 1000), sample_rate: 16_000 } }
+
+priv fn provider_of(name: str) -> conf.SttProvider fails { std.json.Bad } { std.json.decode<conf.SttProvider>(std.json.encode(name))? }
+
+priv fn login_at(p: conf.SttProvider, base: str) -> Login {
+    let l = Login { key: KEY, base_url: base.clone() }
+    if p is .Corti { l.extra = [("client_secret", "secret&1234567"), ("environment", "us"), ("tenant", "base")] }
+    l
+}
+
+/// What a provider that heard `text` answers; Corti in the order of its calls.
+priv fn answers(p: conf.SttProvider, text: str) -> Vec<net.Reply> {
+    let t = std.json.encode(text)
+    match p {
+        .Deepgram => [net.answer(200, "{\"results\":{\"channels\":[{\"detected_language\":\"en\",\"alternatives\":[{\"transcript\":$t}]}]}}")]
+        .Gemini => [net.answer(200, "{\"status\":\"completed\",\"output_text\":$t}")]
+        .Openrouter => [net.answer(200, "{\"choices\":[{\"message\":{\"content\":$t}}]}")]
+        .Corti => [
+            net.answer(200, "{\"access_token\":\"tok-1234567890\",\"expires_in\":300}").at("/token")
+            net.answer(200, "{\"recordingId\":\"rec-1\"}").at("/recordings/")
+            net.answer(200, "{\"transcripts\":[{\"text\":$t}]}").at("/transcripts/")
+            net.answer(201, "{\"interactionId\":\"int-1\"}").at("/interactions/")
+            net.answer(204, "").at("/interactions/int-1")
+        ]
+        _ => [net.answer(200, "{\"text\":$t,\"language\":\"en\"}")]
+    }
+}
+
+priv fn transcript_json(t: Transcript) -> str {
+    let language = if t.language is .Some(l) { std.json.encode(l) } else { "null" }
+    "{\"detected_language\":$language,\"text\":${std.json.encode(t.text)}}"
+}
+priv fn fault_json(f: api.Fault) -> str {
+    let code = "${f.code}"
+    let status = if f.status is .Some(s) { "$s" } else { "null" }
+    "{\"code\":\"${code["Code.".len()..]}\",\"detail\":${std.json.encode(f.detail)},\"message\":${std.json.encode(f.message)},\"status\":$status}"
+}
+priv fn result_json(move r: Result<Transcript, api.Fault>) -> str {
+    match move r { .Ok(t) => "{\"ok\":${transcript_json(t)}}", .Err(f) => "{\"err\":${fault_json(f)}}" }
+}
+
+/// A request in the form of the vectors.
+priv fn request_json(r: net.Request, base: str) -> str {
+    let headers: Vec<str> = []
+    let kind = ""
+    for h in r.headers {
+        let value = h.value.clone()
+        if net.eq_ignore_case(h.name, "Content-Type") {
+            kind = value.clone()
+            value = value[..value.find("boundary=") ?? value.len()].clone()
+            if value.len() != kind.len() { value.push("boundary=<boundary>") }
+        }
+        headers.push("[${std.json.encode(kit.lower(h.name))},${std.json.encode(value)}]")
+    }
+    let path = r.url.strip_prefix(base) ?? "elsewhere: ${r.url}"
+    "{\"body\":${body_json(r.body, kind)},\"headers\":[${std.text.join(headers, ",")}],\"method\":\"${r.method}\",\"path\":${std.json.encode(path)}}"
+}
+
+priv fn body_json(body: Vec<u8>, kind: str) -> str {
+    if body == sound().to_wav() { return "{\"wav_bytes\":${body.len()}}" }
+    if kind.starts_with("multipart/") { return "{\"multipart\":[${parts_json(body, kind[(kind.find("boundary=") ?? 0) + 9..])}]}" }
+    let text = std.text.from_utf8_lossy(body)
+    if kind != "application/json" { return "{\"text\":${std.json.encode(text)}}" }
+    let sound = std.enc.base64_str(sound().to_wav(), .Standard)
+    text = text.replace(sound, "<base64 of the WAV, ${sound.len()} chars>")
+    if text.contains("\"opentalk-") {
+        let at = (text.find("\"opentalk-") ?? 0) + "\"opentalk-".len()
+        let id = text[at..at + 36].clone()
+        if id.split("-").len() == 5 { text = text.replace(id, "<random id>") }
+    }
+    "{\"json\":$text}"
+}
+
+priv fn parts_json(body: Vec<u8>, boundary: str) -> str {
+    let wav = sound().to_wav()
+    let raw = std.text.from_utf8_lossy(body)
+    let out: Vec<str> = []
+    for part in raw.split("--$boundary") {
+        // Before the first and after the last boundary.
+        if part == "" || part == "--\r\n" { continue }
+        let head_end = part.find("\r\n\r\n") ?? 0
+        let head = part[..head_end]
+        let data = part[head_end + 4..part.len() - 2]
+        let is_sound = std.text.from_utf8_lossy(wav) == data
+        let shown = if is_sound { "{\"wav_bytes\":${wav.len()}}" } else { std.json.encode(data) }
+        out.push("{\"content_type\":${between(head, "Content-Type: ", "\r\n")},\"data\":$shown,\"filename\":${between(head, "filename=\"", "\"")},\"name\":${between(head, "; name=\"", "\"")}}")
+    }
+    std.text.join(out, ",")
+}
+
+/// As JSON: the text after `start` up to `end`, or null.
+priv fn between(s: str, start: str, end: str) -> str {
+    let at = s.find(start) ?? return "null"
+    let rest = s[at + start.len()..]
+    std.json.encode(rest[..rest.find(end) ?? rest.len()])
+}
+
+priv fn with_provider(p: conf.SttProvider) -> conf.Config { let c = conf.Config {}; c.stt.provider = p; c }
+
+priv const BASE: str = "http://127.0.0.1:1"
+
+test "requests of every provider as in rust" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("stt/stt.requests.json", { x =>
+            let g = std.json.decode<GivenAsk>(std.json.encode(x))?
+            let p = provider_of(g.provider)?
+            // The Rust app's own mock wrapped the text in blanks for all but these two.
+            let text = if p is .Corti | .Gemini { "Hello there." } else { " Hello there. " }
+            provide { net.Http.Scripted(answers(p, text)), api.Cancels.Live(), api.Tokens.Live() } {
+                let r = try heard(1, sound(), p, as_options(g.options), login_at(p, BASE))
+                let sent = [request_json(s.request, BASE) for s in net.Script.sent() if s.what == .Request]
+                "{\"requests\":[${std.text.join(sent, ",")}],\"result\":${result_json(move r)}}"
+            }
+        })? == ""
+    }
+}
+
+test "error answers of every provider as in rust" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("stt/stt.error_answers.json", { x =>
+            let g = std.json.decode<GivenError>(std.json.encode(x))?
+            let p = provider_of(g.provider)?
+            provide { net.Http.Scripted([net.answer(g.status, g.body)]), api.Cancels.Live(), api.Tokens.Live() } {
+                result_json(try heard(1, sound(), p, Options { model: g.model }, login_at(p, BASE)))
+            }
+        })? == ""
+    }
+}
+
+test "what counts as speech as in rust" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("stt/stt.transcribe_with.json", { x =>
+            let g = std.json.decode<GivenAsk>(std.json.encode(x))?
+            let p = provider_of(g.provider)?
+            let c = with_provider(p)
+            provide { net.Http.Scripted([net.answer(200, "{\"text\":${std.json.encode(g.reply_text)}}")]), api.Cancels.Live(), api.Tokens.Live() } {
+                result_json(try transcribe(1, sound(), c, as_options(g.options), login_at(p, BASE)))
+            }
+        })? == ""
+    }
+}
+
+priv fn hints_of(x: std.json.Value) -> Vec<str> { [h.as_str() ?? "" for h in items_at(x, "hints")] }
+priv fn options_of(x: std.json.Value) -> Options fails { std.NotFound, std.json.Bad } { as_options(std.json.decode<GivenOptions>(std.json.encode(x.get("opts")?))?) }
+
+test "custom addresses as in rust" {
+    provide { std.sys.Host } {
+        let dir = "stt/stt.providers.custom"
+        assert golden.mismatches("$dir.azure_transcription_url.json", { x => std.json.encode(azure_url(golden.text(x, "raw")?, golden.text(x, "deployment")?)) })? == ""
+        assert golden.mismatches("$dir.build_api_url.json", { x => std.json.encode(with_path(golden.text(x, "base")?, golden.text(x, "path")?)) })? == ""
+        assert golden.mismatches("$dir.is_azure_endpoint.json", { x => "${is_azure(golden.text(x, "url")?)}" })? == ""
+        assert golden.mismatches("$dir.normalize_base_url.json", { x => std.json.encode(short_base(golden.text(x, "value")?)) })? == ""
+        assert golden.mismatches("$dir.split_decorators.json", { x => let (a, b, c) = url_parts(golden.text(x, "url")?); let all: Vec<str> = [a, b, c]; std.json.encode(all) })? == ""
+        assert golden.mismatches("$dir.resolve_endpoint.json", { x =>
+            match try endpoint(golden.text(x, "configured")?, golden.text(x, "model")?) {
+                .Ok(e) => "{\"ok\":[${std.json.encode(e.0)},${e.1}]}"
+                .Err(f) => "{\"err\":${fault_json(f)}}"
+            }
+        })? == ""
+    }
+}
+
+test "languages and hints as in rust" {
+    provide { std.sys.Host } {
+        let dir = "stt/stt.providers"
+        assert golden.mismatches("$dir.base_lang.json", { x => std.json.encode(base_language(golden.text(x, "lang")?)) })? == ""
+        assert golden.mismatches("$dir.split_terms.json", { x => std.json.encode(split_terms(hints_of(x))) })? == ""
+        assert golden.mismatches("$dir.xai.keyterms.json", { x => std.json.encode(key_terms(hints_of(x))) })? == ""
+        assert golden.mismatches("$dir.mistral.context_bias.json", { x => std.json.encode(bias_words(hints_of(x))) })? == ""
+        assert golden.mismatches("$dir.join_prompt.json", { x => std.json.encode(clean.hint_prompt(hints_of(x), golden.uint(x, "max_chars")?)) })? == ""
+        assert golden.mismatches("$dir.trim_prompt.json", { x => std.json.encode(clean.trim_prompt(golden.text(x, "prompt")?, golden.uint(x, "max_chars")?)) })? == ""
+        assert golden.mismatches("$dir.prompt_limit.json", { x => "${clean.prompt_limit(x.get("groq")? == .Bool { value: true }, golden.text(x, "model")?)}" })? == ""
+        assert golden.mismatches("$dir.percent_encode.json", { x => std.json.encode(net.percent_encode_query(golden.text(x, "s")?)) })? == ""
+        assert golden.mismatches("$dir.deepgram.query.json", { x => std.json.encode(deepgram_query(golden.text(x, "model")?, options_of(x)?)) })? == ""
+        assert golden.mismatches("$dir.openrouter.system_prompt.json", { x => std.json.encode(chat_task(options_of(x)?)) })? == ""
+        assert golden.mismatches("$dir.openai.should_stream.json", { x => "${should_stream(golden.text(x, "model")?)}" })? == ""
+    }
+}
+
+test "answers as in rust" {
+    provide { std.sys.Host } {
+        let dir = "stt/stt.providers"
+        assert golden.mismatches("$dir.openai.parse_sse.json", { x => std.json.encode(event_text(golden.text(x, "body")?)) })? == ""
+        assert golden.mismatches("$dir.gemini.parse_response.json", { x => result_json(try gemini_text(x.get("data")?, [s.as_str() ?? "" for s in items_at(x, "secrets")])) })? == ""
+        assert golden.mismatches("$dir.openrouter.parse_response.json", { x =>
+            match try chat_text(x.get("v")?, golden.text(x, "raw")?, []) { .Ok(t) => "{\"ok\":${std.json.encode(t)}}", .Err(f) => "{\"err\":${fault_json(f)}}" }
+        })? == ""
+        assert golden.mismatches("$dir.openrouter.clean_transcript.json", { x => std.json.encode(bare_transcript(golden.text(x, "raw")?)) })? == ""
+        assert golden.mismatches("$dir.openrouter.is_placeholder.json", { x => "${is_placeholder(golden.text(x, "t")?)}" })? == ""
+        assert golden.mismatches("$dir.openrouter.is_refusal.json", { x => "${is_refusal(golden.text(x, "t")?)}" })? == ""
+        assert golden.mismatches("$dir.text_json_with.json", { x =>
+            let peer = api.Peer { name: golden.text(x, "provider")?, self_hosted: x.get("self_hosted")? == .Bool { value: true } }
+            // The Rust app also hid every key it had seen before; one case relies on that.
+            let keys: Vec<str> = ["cu4Rg7Ty1Vn5Xb9Lm3Qd8Hs2"]
+            for s in items_at(x, "secrets") { keys.push(s.as_str() ?? "") }
+            let c = Caller { seq: 1, peer, base: "", keys, timeout_ms: 1 }
+            result_json(try plain(c, golden.text(x.get("resp")?, "body")?))
+        })? == ""
+    }
+}

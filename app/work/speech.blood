@@ -6,7 +6,7 @@ priv const ANSWER_MS: u64 = 9000
 
 priv fn local_streams(c: conf.Config) -> bool { false } // STUB work
 
-pub layer SpeechLive(): stt.Speech needs { Net, local.Engine, Sessions } {
+pub layer SpeechLive(): stt.Speech needs { Net, local.Engine, Sessions, std.tasks.Tasks } {
     fn begin(seq: u64, c: conf.Config) -> bool {
         if !(live.wanted(c) || local_streams(c)) { return false }
         let before = Sessions.open(seq, c)

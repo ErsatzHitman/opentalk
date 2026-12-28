@@ -1,0 +1,46 @@
+/// Gemini: `POST {base}/interactions`, the only call that takes its transcription models.
+namespace stt
+
+@derive(std.Json) priv struct GeminiSound { data: str, mime_type: str = "audio/wav", @std.Json(rename: "type") kind: str = "audio" }
+@derive(std.Json) priv struct GeminiHints { @std.Json(omit_empty) custom_vocabulary: Vec<str>, @std.Json(omit_empty) language_codes: Vec<str> }
+@derive(std.Json) priv struct GeminiSettings { transcription_config: GeminiHints }
+@derive(std.Json) priv struct GeminiAsk { @std.Json(omit_empty) generation_config: Option<GeminiSettings>, input: Vec<GeminiSound>, model: str }
+
+priv fn gemini(seq: u64, audio: mic.Audio, o: Options, l: Login) -> Transcript needs { net.Http, api.Cancels } fails { api.Fault } {
+    let model = model_or(o, "gemini-3.5-transcribe")
+    let c = new_caller(seq, .Gemini, model, o, l)?
+    let hints = GeminiHints {
+        custom_vocabulary: [kit.trim(h).clone() for h in o.hints if kit.trim(h) != ""]
+        language_codes: if short_language(o) is .Some(x) { [x.clone()] } else { [] }
+    }
+    let plain = hints.custom_vocabulary.is_empty() && hints.language_codes.is_empty()
+    let sound = GeminiSound { data: std.enc.base64_str(wav(c, audio, INLINE_LIMIT)?, .Standard) }
+    let question = GeminiAsk { model, input: [move sound], generation_config: if plain { .None } else { .Some(GeminiSettings { transcription_config: hints }) } }
+    let r = net.Request.post("${c.base}/interactions", "application/json", std.bytes.of_str(std.json.encode(question)))
+    let body = ask(c, r.with("x-goog-api-key", own_key(l)))?.text()
+    gemini_text(json(c, body)?, c.keys)?
+}
+
+/// Anything but a completed interaction is a failure: its text may be cut short.
+priv fn gemini_text(v: std.json.Value, keys: Vec<str>) -> Transcript fails { api.Fault } {
+    let status = text_at(v, "status") ?? ""
+    if status != "" && status != "completed" {
+        let why = if v.get_view("error") is .Some(e) { text_at(e, "message") } else { Option<str>.None }
+        let message = if why is .Some(w) { "Gemini transcription failed: $w" } else { "Gemini transcription did not complete (status: $status)" }
+        fail api.Fault { code: .Other, message: api.redact(message, keys), detail: api.redact("status $status", keys) }
+    }
+    let text = text_at(v, "output_text") ?? ""
+    if kit.trim(text) != "" { return Transcript { text } }
+    let parts: Vec<str> = []
+    for step in items_at(v, "steps") {
+        for part in items_at(step, "content") { if text_at(part, "type") == .Some("text") && text_at(part, "text") is .Some(t) { parts.push(t) } }
+    }
+    Transcript { text: std.text.join(parts, " ") }
+}
+
+/// The list at `key`, empty if there is none.
+priv fn items_at(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.get_view(key) is .Some(.List { items }) { for i in 0..items.len() { out.push(items.get(i).clone()) } }
+    out
+}

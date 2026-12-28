@@ -192,7 +192,10 @@ test "launch at login: the entry is made, read, repaired and taken away" {
             bench.set("APPIMAGE", "/opt/my $$apps/Open\"Talk.AppImage")
             plat.Login.set(true)?
             assert plat.Login.state() == plat.LoginState.On
-            let _ = std.sys.Process.run(command("desktop-file-validate", [file.clone()]))?
+            let _ = std.sys.Process.run(command("desktop-file-validate", [file.clone()])) catch {
+                std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("desktop-file-validate (package desktop-file-utils) does not start: $kind"); assert false; return }
+                std.sys.Nonzero { output } => { std.sys.Stdio.eprintln("the entry is not valid: ${output.stdout}${output.stderr}"); assert false; return }
+            }
             assert desktop.program(desktop.value(desktop.entry(std.sys.Fs.read_text(file)?), "Exec")) == "/opt/my $$apps/Open\"Talk.AppImage"
             // The program moved.
             bench.set("APPIMAGE", "/opt/new")
