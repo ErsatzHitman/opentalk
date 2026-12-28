@@ -1,0 +1,281 @@
+/// Reading bzip2, the packing of the models. The app brings its own reader because not every Linux has a `tar` that
+/// can do it, and because a hostile archive must not reach anything that could write outside its folder.
+namespace local.bz2
+
+/// Not bzip2, damaged, or cut short.
+@derive(Eq, Show)
+pub struct Damaged { pub why: str }
+
+/// Most bytes that one block can take: 900 000 codes of 20 bits, the choice of tables, and the tables.
+pub const BLOCK_ROOM: u64 = 2_400_000
+priv const BLOCK_START: u64 = 0x314159265359
+priv const STREAM_END: u64 = 0x177245385090
+/// Codes up to this length are looked up at once.
+priv const QUICK: u64 = 10
+priv const LONGEST: u64 = 20
+priv const GROUP: u64 = 50
+priv const SELECTORS_MAX: u64 = 18_002
+
+/// What a decoder keeps from block to block.
+pub struct Decoder {
+    /// Bytes in a full block; 0 before the first header.
+    priv room: u64 = 0
+    priv whole: u32 = 0
+    priv tt: Vec<u32> = []
+    priv crc: Vec<u32> = crc_table()
+    /// Bits of the first byte that are used already.
+    priv bit: u64 = 0
+    /// A stream has ended, so the input may end here.
+    pub complete: bool = false
+}
+
+pub fn Decoder.new() -> Decoder { Decoder {} }
+
+priv struct Bits { at: u64, acc: u64 = 0, n: u64 = 0 }
+
+priv fn fill(mut b: Bits, d: [u8]) {
+    while b.n <= 56 {
+        b.acc = b.acc | (if b.at < d.len { d[b.at].to_u64() } else { 0u64 }) << (56 - b.n)
+        b.at += 1
+        b.n += 8
+    }
+}
+/// The next `k` bits, 1 to 32.
+priv fn take(mut b: Bits, d: [u8], k: u64) -> u64 {
+    if b.n < k { fill(mut b, d) }
+    let v = b.acc >> (64 - k)
+    b.acc = b.acc << k
+    b.n -= k
+    v
+}
+priv fn flag(mut b: Bits, d: [u8]) -> bool { take(mut b, d, 1) == 1 }
+/// Where the reader stands, in bits.
+priv fn position(b: Bits) -> u64 { b.at * 8 - b.n }
+
+priv fn damaged(why: str) -> Damaged { Damaged { why: "the archive is damaged ($why)" } }
+
+/// Reads one block, or a header or an end, from the start of `d`; `out` gets its bytes. Returns how many whole bytes
+/// of `d` are done with. Give it [[BLOCK_ROOM]] bytes, or all there are.
+pub fn Decoder.step(mut z: Decoder, d: [u8], mut out: Vec<u8>) -> u64 fails { Damaged } {
+    let b = Bits { at: 0 }
+    if z.bit > 0 { let _ = take(mut b, d, z.bit) }
+    if z.room == 0 {
+        let head = take(mut b, d, 32)
+        if head < 0x425A6831 || head > 0x425A6839 { fail damaged("no bzip2 header") }
+        z.room = (head & 15) * 100_000
+        z.whole = 0
+        z.complete = false
+    }
+    let magic = take(mut b, d, 24) << 24 | take(mut b, d, 24)
+    let sum = take(mut b, d, 32).to_u32()
+    if magic == BLOCK_START { block(mut z, mut b, d, sum, mut out)? }
+    else if magic == STREAM_END {
+        if sum != z.whole { fail damaged("wrong checksum of the stream") }
+        z.room = 0
+        z.complete = true
+        // The next stream begins at a whole byte
+        let over = position(b) & 7
+        if over > 0 { let _ = take(mut b, d, 8 - over) }
+    } else { fail damaged("neither a block nor an end") }
+    let at = position(b)
+    if at > d.len * 8 { fail damaged("cut short") }
+    z.bit = at & 7
+    at / 8
+}
+
+priv fn block(mut z: Decoder, mut b: Bits, d: [u8], sum: u32, mut out: Vec<u8>) fails { Damaged } {
+    if flag(mut b, d) { fail damaged("a kind of block that no program writes any more") }
+    let origin = take(mut b, d, 24)
+    let used = symbols(mut b, d)
+    if used.is_empty() { fail damaged("no symbols") }
+    let tables = take(mut b, d, 3)
+    if tables < 2 || tables > 6 { fail damaged("number of tables") }
+    let order = selectors(mut b, d, tables)?
+    let codes: Vec<Code> = []
+    for _ in 0..tables { codes.push(code_table(mut b, d, used.len() + 2)?) }
+    let counts = Vec.filled<u32>(256, 0)
+    let n = letters(mut z, mut b, d, used, order, codes, mut counts)?
+    if origin >= n { fail damaged("start of the text") }
+    link(mut z.tt, counts, n)
+    let got = spell(z.tt, origin, n, z.crc, mut out)
+    if got != sum { fail damaged("wrong checksum of a block") }
+    z.whole = (z.whole << 1 | z.whole >> 31) ^ got
+}
+
+/// The bytes that occur in the block.
+priv fn symbols(mut b: Bits, d: [u8]) -> Vec<u8> {
+    let rows = take(mut b, d, 16)
+    let out: Vec<u8> = []
+    for r in 0..16u64 {
+        if rows >> (15 - r) & 1 == 0 { continue }
+        let row = take(mut b, d, 16)
+        for c in 0..16u64 { if row >> (15 - c) & 1 == 1 { out.push((r * 16 + c).to_u8()) } }
+    }
+    out
+}
+
+/// Which table each group of 50 codes uses.
+priv fn selectors(mut b: Bits, d: [u8], tables: u64) -> Vec<u8> fails { Damaged } {
+    let n = take(mut b, d, 15)
+    if n == 0 { fail damaged("no groups") }
+    let recent: [u8; 6] = [0, 1, 2, 3, 4, 5]
+    let out: Vec<u8> = []
+    for _ in 0..n {
+        let k: u64 = 0
+        while flag(mut b, d) { k += 1; if k >= tables { fail damaged("choice of a table") } }
+        let t = recent[k]
+        while k > 0 { recent[k] = recent[k - 1]; k -= 1 }
+        recent[0] = t
+        // Some programs write more than a block can use
+        if out.len() < SELECTORS_MAX { out.push(t) }
+    }
+    out
+}
+
+/// A canonical Huffman code. `quick` holds `symbol << 5 | length` for every beginning of [[QUICK]] bits.
+priv struct Code {
+    quick: Vec<u16>
+    /// By length: the first code past those of this length, aligned to 20 bits, and what to add to a code of it.
+    limit: Vec<u64>
+    first: Vec<u64>
+    start: Vec<u64>
+    perm: Vec<u16>
+}
+
+priv fn code_table(mut b: Bits, d: [u8], n: u64) -> Code fails { Damaged } {
+    let len = take(mut b, d, 5)
+    let lens: Vec<u64> = []
+    for _ in 0..n {
+        loop {
+            if len < 1 || len > LONGEST { fail damaged("length of a code") }
+            if !flag(mut b, d) { break }
+            if flag(mut b, d) { len -= 1 } else { len += 1 }
+        }
+        lens.push(len)
+    }
+    let c = Code { quick: Vec.filled<u16>(1 << QUICK, 0), limit: Vec.filled<u64>(22, 0), first: Vec.filled<u64>(22, 0), start: Vec.filled<u64>(22, 0), perm: [] }
+    let code: u64 = 0
+    for l in 1..LONGEST + 1 {
+        c.first[l] = code
+        c.start[l] = c.perm.len()
+        for s in 0..n {
+            if lens[s] != l { continue }
+            if code >= 1 << l { fail damaged("too many codes") }
+            c.perm.push(s.to_u16())
+            if l <= QUICK { for i in code << (QUICK - l)..code + 1 << (QUICK - l) { c.quick[i] = (s << 5 | l).to_u16() } }
+            code += 1
+        }
+        c.limit[l] = code << (LONGEST - l)
+        code = code << 1
+    }
+    c
+}
+
+/// Undoes the Huffman codes, the runs and the "move to front"; the letters go to the low bytes of `tt`.
+priv fn letters(mut z: Decoder, mut b: Bits, d: [u8], used: Vec<u8>, order: Vec<u8>, codes: Vec<Code>, mut counts: Vec<u32>) -> u64 fails { Damaged } {
+    if z.tt.len() < z.room { z.tt = Vec.filled<u32>(z.room, 0) }
+    let recent = used.clone()
+    let end = used.len() + 1
+    let (n, run, unit) = (0u64, 0u64, 1u64)
+    for g in 0..order.len() {
+        for _ in 0..GROUP {
+            let s = symbol(mut b, d, codes[order[g].to_u64()])
+            if s <= 1 {
+                // A run, written with the digits 1 and 2
+                run += unit << s
+                unit = unit << 1
+                if run > z.room { fail damaged("a run that is too long") }
+                continue
+            }
+            if run > 0 {
+                if run > z.room - n { fail damaged("a block that is too long") }
+                let c = recent[0]
+                counts[c.to_u64()] += run.to_u32()
+                for i in n..n + run { z.tt[i] = c.to_u32() }
+                n += run
+                run = 0
+                unit = 1
+            }
+            if s >= end { if s == end { return n }; fail damaged("a code that means nothing") }
+            if n >= z.room { fail damaged("a block that is too long") }
+            let c = to_front(mut recent, s - 1)
+            counts[c.to_u64()] += 1
+            z.tt[n] = c.to_u32()
+            n += 1
+        }
+    }
+    fail damaged("a block without an end")
+}
+
+priv fn to_front(mut recent: Vec<u8>, at: u64) -> u8 {
+    let c = recent[at]
+    let i = at
+    while i > 0 { recent[i] = recent[i - 1]; i -= 1 }
+    recent[0] = c
+    c
+}
+
+/// The next symbol; 0xFFFF for bits that are no code.
+priv fn symbol(mut b: Bits, d: [u8], c: Code) -> u64 {
+    if b.n < LONGEST { fill(mut b, d) }
+    let q = c.quick[b.acc >> (64 - QUICK)].to_u64()
+    if q != 0 {
+        let l = q & 31
+        b.acc = b.acc << l
+        b.n -= l
+        return q >> 5
+    }
+    let v = b.acc >> (64 - LONGEST)
+    for l in QUICK + 1..LONGEST + 1 {
+        if v >= c.limit[l] { continue }
+        b.acc = b.acc << l
+        b.n -= l
+        return c.perm[c.start[l] + (v >> (LONGEST - l)) - c.first[l]].to_u64()
+    }
+    0xFFFF
+}
+
+/// Writes into the high bits of `tt` where the letter after each one stands.
+priv fn link(mut tt: Vec<u32>, counts: Vec<u32>, n: u64) {
+    let next = Vec.filled<u32>(256, 0)
+    let sum: u32 = 0
+    for i in 0..256u64 { next[i] = sum; sum += counts[i] }
+    for i in 0..n {
+        let c = (tt[i] & 0xFF).to_u64()
+        let to = next[c]
+        next[c] = to + 1
+        tt[to.to_u64()] = tt[to.to_u64()] | i.to_u32() << 8
+    }
+}
+
+/// Follows the links and undoes the outer runs (four equal bytes, then how many more). Returns the checksum.
+priv fn spell(tt: Vec<u32>, origin: u64, n: u64, table: Vec<u32>, mut out: Vec<u8>) -> u32 {
+    let at = tt[origin] >> 8
+    let sum: u32 = 0xFFFF_FFFF
+    let same: u64 = 0
+    let last: u8 = 0
+    for _ in 0..n {
+        let e = tt[at.to_u64()]
+        at = e >> 8
+        let c = (e & 0xFF).to_u8()
+        if same == 4 {
+            for _ in 0..c.to_u64() { out.push(last); sum = sum << 8 ^ table[(sum >> 24 ^ last.to_u32()).to_u64()] }
+            same = 0
+            continue
+        }
+        if c == last && same > 0 { same += 1 } else { same = 1; last = c }
+        out.push(c)
+        sum = sum << 8 ^ table[(sum >> 24 ^ c.to_u32()).to_u64()]
+    }
+    ~sum
+}
+
+priv fn crc_table() -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..256u32 {
+        let c = i << 24
+        for _ in 0..8u64 { c = if c & 0x8000_0000 != 0 { c << 1 ^ 0x04C1_1DB7 } else { c << 1 } }
+        out.push(c)
+    }
+    out
+}

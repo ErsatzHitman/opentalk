@@ -336,6 +336,16 @@ test "no answer of a provider stops the program" {
     }
 }
 
+test "an endless answer does not hold up the dictation" {
+    for status in [200u32, 500] {
+        provide { std.sys.Host, fake.Secrets(), net.Http.Scripted([net.answer(status, chat("word key sk-abc ".repeat(1_000_000)))]), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live } {
+            let start = std.perf.now_ns()
+            assert told(try cleanup(1, SPOKEN, own("localhost:1"), "en")).starts_with("Code.Unreachable|AI provider unreachable|")
+            assert ms_since(start) < 1_000
+        }
+    }
+}
+
 test "a megabyte of thoughts takes no time" {
     let text = "${"<think>".repeat(100_000)}${"</think>".repeat(100_000)}$CLEAN"
     let start = std.perf.now_ns()

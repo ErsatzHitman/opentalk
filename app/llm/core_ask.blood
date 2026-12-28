@@ -31,11 +31,15 @@ priv fn answer(seq: u64, a: Ask, c: conf.Config, task: conf.LlmTask, server: str
     }
 }
 
+/// No model writes this much in one answer; the checks of a longer one would outlast the time limit.
+priv const LONGEST_ANSWER: u64 = 4_194_304
+
 /// One request; lasts `a.timeout_ms` at most, and a cancel of `seq` ends it.
 priv fn complete(seq: u64, l: Login, a: Ask) -> str needs { net.Http, api.Cancels } fails { api.Fault } {
     let keys: Vec<str> = if l.key == "" { [] } else { [l.key.clone()] }
     let r = request(l, a)
     r.timeout_ms = a.timeout_ms
+    r.max_body = LONGEST_ANSWER
     let got = match move try api.call(seq, catalog.llm(l.provider).name, move r) { .Ok(x) => x, .Err(f) => fail unanswered(f, keys) }
     let body = got.text()
     if !got.ok() { fail api.ai_refused(got.status, api.ai_detail(body, keys)) }

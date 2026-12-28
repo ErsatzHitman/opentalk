@@ -1,0 +1,129 @@
+/// The files of a model: which one plays which part, what is kept, and the note that says it is complete.
+namespace local
+
+/// `manifest.json`, written last. The paths are relative to the folder of the model.
+@derive(Eq, Show, std.Json)
+pub struct Manifest {
+    pub id: str
+    pub files: Map<str, str>
+}
+
+pub fn Manifest.file(m: Manifest, role: str) -> Option<str> { m.files.get_cloned(role) }
+
+priv const MANIFEST: str = "manifest.json"
+/// Deeper folders are not looked into; no model has them.
+priv const DEPTH_MAX: u32 = 4
+
+/// The parts of a kind, in the order of the alphabet, each with the names a file of it may have, the best first.
+/// A name that begins with `-` is only the end of one: files of Whisper begin with the model's name.
+priv fn roles(k: catalog.LocalKind) -> Vec<(str, Vec<str>)> {
+    match k {
+        .Whisper => [
+            ("decoder", ["-decoder.int8.onnx", "-decoder.onnx"])
+            ("encoder", ["-encoder.int8.onnx", "-encoder.onnx"])
+            ("tokens", ["-tokens.txt"])
+        ]
+        .Moonshine => [
+            ("cached_decoder", ["cached_decode.int8.onnx", "cached_decode.onnx"])
+            ("encoder", ["encode.int8.onnx", "encode.onnx"])
+            ("preprocessor", ["preprocess.onnx"])
+            ("tokens", ["tokens.txt"])
+            ("uncached_decoder", ["uncached_decode.int8.onnx", "uncached_decode.onnx"])
+        ]
+        .NemoTransducer | .StreamingTransducer => [
+            ("decoder", ["decoder.int8.onnx", "decoder.onnx"])
+            ("encoder", ["encoder.int8.onnx", "encoder.onnx"])
+            ("joiner", ["joiner.int8.onnx", "joiner.onnx"])
+            ("tokens", ["tokens.txt"])
+        ]
+        .Qwen3Asr => [
+            ("conv_frontend", ["conv_frontend.int8.onnx", "conv_frontend.onnx"])
+            ("decoder", ["decoder.int8.onnx", "decoder.onnx"])
+            ("encoder", ["encoder.int8.onnx", "encoder.onnx"])
+            // The tokenizer is a folder: the one with this file
+            ("tokenizer", ["vocab.json"])
+        ]
+    }
+}
+
+/// Every file under `dir` as a relative path with `/`, sorted. Links are not followed and count as files.
+priv fn list_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    walk(dir, "", 0, mut out)
+    out.sort()
+    out
+}
+priv fn walk(base: str, below: str, depth: u32, mut out: Vec<str>) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(if below == "" { base.clone() } else { std.path.join(base, below) }) ?? [] {
+        let rel = if below == "" { e.name.clone() } else { "$below/${e.name}" }
+        if !(e.kind is .Dir) { out.push(rel) } else if depth < DEPTH_MAX { walk(base, rel, depth + 1, mut out) }
+    }
+}
+
+/// The folder of a file.
+priv fn above(path: str) -> str { std.path.parent(path) ?? "." }
+priv fn leaf(rel: str) -> str { let at = rel.rfind("/") ?? { return rel.clone() }; rel[at + 1..].clone() }
+priv fn plays(rel: str, name: str) -> bool { if name.starts_with("-") { leaf(rel).ends_with(name) } else { leaf(rel) == name } }
+
+/// A file for each part, or the words for the part that has none.
+priv fn resolve(k: catalog.LocalKind, files: Vec<str>) -> Result<Map<str, str>, str> {
+    let out: Map<str, str> = Map.new()
+    for part in roles(k) {
+        let (role, names) = part.clone()
+        let hit = pick(names, files) ?? { return .Err("the model is missing its $role file") }
+        if role == "tokenizer" { hit = match hit.rfind("/") ?? 0 { 0 => ".", at => hit[..at].clone() } }
+        out.insert(role, hit)
+    }
+    .Ok(out)
+}
+priv fn pick(names: Vec<str>, files: Vec<str>) -> Option<str> {
+    for name in names { for rel in files { if plays(rel, name) { return .Some(rel.clone()) } } }
+    .None
+}
+
+/// What the model does not use: networks in another precision and samples. Weights that lie beside their network
+/// (`decoder.int8.onnx.data`, `encoder.int8.weights`) stay with it.
+priv fn is_surplus(rel: str, kept: Vec<str>) -> bool {
+    let n = kit.lower(rel)
+    if n.contains("test_wavs/") || n.ends_with(".wav") { return true }
+    let network = n.ends_with(".onnx") || n.ends_with(".onnx.data") || n.ends_with(".weights") || n.ends_with(".ort")
+    if !network { return false }
+    for k in kept {
+        if rel == k || rel.starts_with("$k/") { return false }
+        if k.ends_with(".onnx") && rel.starts_with(k[..k.len() - 4]) && !n.ends_with(".onnx") { return false }
+    }
+    true
+}
+
+priv fn prune(dir: str, files: Vec<str>, kept: Vec<str>) needs { std.sys.Fs } {
+    for rel in files { if is_surplus(rel, kept) { std.sys.Fs.remove(std.path.join(dir, rel)) ?? () } }
+    std.sys.Fs.remove_tree(std.path.join(dir, "test_wavs")) ?? ()
+}
+
+priv fn model_dir(root: str, id: str) -> str { std.path.join(std.path.join(root, "models"), id) }
+
+/// The files of an installed model; `.None` when it is not here, or not complete.
+priv fn manifest(root: str, id: str) -> Option<Manifest> needs { std.sys.Fs } {
+    let dir = model_dir(root, id)
+    let text = std.sys.Fs.read_text(std.path.join(dir, MANIFEST)) ?? { return .None }
+    let m = std.json.decode<Manifest>(text) ?? { return .None }
+    if m.id != id { return .None }
+    for role in m.files.keys() {
+        let rel = m.file(role) ?? ""
+        if rel != "." && !(safe_path(rel) is .Some) { return .None }
+        if !(std.sys.Fs.exists(std.path.join(dir, rel)) ?? false) { return .None }
+    }
+    .Some(m)
+}
+
+/// Models of the catalog that are complete, in its order.
+priv fn installed_in(root: str, all: Vec<catalog.LocalModel>) -> Vec<str> needs { std.sys.Fs } {
+    [m.id.clone() for m in all if manifest(root, m.id) is .Some(_)]
+}
+
+/// Bytes of all files in a folder.
+priv fn size_of(dir: str) -> u64 needs { std.sys.Fs } {
+    let sum: u64 = 0
+    for rel in list_files(dir) { sum += try { std.sys.Fs.stat(std.path.join(dir, rel))?.len } catch { std.sys.IoError { .. } => 0 } }
+    sum
+}

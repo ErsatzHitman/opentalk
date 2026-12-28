@@ -109,7 +109,7 @@ test "records on the wire" {
 }
 test "a pipe full of records" {
     provide { macsys.os.Libc } {
-        let (r, w) = macsys.os.pipe() ?? return
+        let .Some((r, w)) = macsys.os.pipe() else { std.r#test.fail_msg("there is no pipe"); return }
         assert macsys.os.Libc.dup2(w, FD) == FD
         for i in 0..100u64 { post(DEVICES, i) }
         let rest: Vec<u8> = []

@@ -107,7 +107,7 @@ pub fn start<A: ?Discard + std.Portable>(name: str, crew: std.sync.Channel<std.s
 test "environment, pipe and waiting" {
     provide { Libc } {
         assert env("OPENTALK_NO_SUCH_VARIABLE") == "" && env("bad\0name") == ""
-        let (r, w) = pipe() ?? return
+        let .Some((r, w)) = pipe() else { std.r#test.fail_msg("there is no pipe"); return }
         assert wait([r, -1], 0) == [false, false]
         assert Libc.write(w, b"x", std.ffi.CSize.from_u64(1)) == 1
         assert wait([-1, r], 1000) == [false, true]
