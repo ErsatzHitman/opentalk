@@ -12,7 +12,7 @@ test "Rune takes every icon and draws it like the reference" {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let file = "${dir.path()}/sheet.png"
-        assert with_rune("") { try { draw_sheet(file)?; "" } catch { Failed { why } => why.clone() } } == ""
+        assert with_rune("") { try { draw_sheet(file)?; "" } catch { Failed { why, .. } => why.clone() } } == ""
         let drawn = read_picture(file)?
         let want = read_picture("../tests/ref/sheet-icons.png")?
         assert want.w == COLUMNS * CELL && drawn.w % want.w == 0

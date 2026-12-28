@@ -28,9 +28,12 @@ priv struct Desk {
     zero: u64 = 100000
 }
 
-/// Draws one picture into `path`; what is wrong with the arguments, or with Rune.
-pub fn draw_pill(state: str, ms: u64, path: str, a: Args) needs { ui.Raw, std.sys.Fs } fails { Failed } {
-    if !states().contains(state) { fail Failed { why: "unknown state '$state' (expected one of: ${std.text.join(states(), ", ")})" } }
+/// Draws one picture into `path`, and says how large it is; what is wrong with the arguments, or with Rune.
+pub fn draw_pill(state: str, ms: u64, path: str, a: Args) -> (u64, u64) needs { ui.Raw, std.sys.Fs } fails { Failed } {
+    if !states().contains(state) { fail Failed { why: "unknown state '$state' (expected one of: ${std.text.join(states(), ", ")})", wrong: true } }
+    // The files come first: once the pill has its window, whoever draws the next picture must find it closed.
+    let icon: Option<Picture> = if a.value("--app-icon") is .Some(file) { .Some(icon_of(file, a)?) } else { .None }
+    let wall: Option<Picture> = if a.value("--backdrop") is .Some(name) { .Some(wall_of(name)?) } else { .None }
     let dark = a.has("--dark")
     let at: conf.PanelPosition = match a.value("--position") ?? "" { "bottom-left" => .BottomLeft, "center" | "bottom-center" => .BottomCenter, _ => .BottomRight }
     let cfg = conf.Config { panel_position: at }
@@ -38,8 +41,7 @@ pub fn draw_pill(state: str, ms: u64, path: str, a: Args) needs { ui.Raw, std.sy
     d.s.set_env(dark, a.scale())?
     d.tell(.Settings { cfg: cfg.clone(), dark, still: false })
     d.tell(.Mode { mode: .Idle })
-    if a.value("--app-icon") is .Some(file) {
-        let i = read_picture(file) catch { _ => fail Failed { why: "could not load icon '$file'" } }
+    if a.value("--app-icon") is .Some(file) && icon is .Some(i) {
         d.s.u.picture(APP, i.w.to_u32(), i.h.to_u32(), i.rgba)
         d.tell(.App { name: stem(file), icon: APP })
     }
@@ -49,7 +51,21 @@ pub fn draw_pill(state: str, ms: u64, path: str, a: Args) needs { ui.Raw, std.sy
     let p = d.picture(path)?
     for w in [pill.WINDOW, BLACK, WHITE] { d.s.u.close(w) }
     d.s.step(0.0)?
-    save(path, finished(move p, at, a)?)?
+    let done = finished(move p, at, wall, a)
+    save(path, done)?
+    (done.w, done.h)
+}
+/// The icon must be square, as those of the system are.
+priv fn icon_of(file: str, a: Args) -> Picture needs { std.sys.Fs } fails { Failed } {
+    let i = read_picture(file) catch { _ => fail Failed { why: "could not load icon '$file'" } }
+    if i.w != i.h { fail Failed { why: "could not load icon '$file'" } }
+    if a.value("--dump-icon") is .Some(to) { save(to, i)? }
+    i
+}
+/// A name is one of the pictures of the tests.
+priv fn wall_of(name: str) -> Picture needs { std.sys.Fs } fails { Failed } {
+    let file = if name.contains("/") || name.contains("\\") || name.contains(".") { name.clone() } else { "tests/fixtures/pill_backdrops/$name.png" }
+    read_picture(file) catch { Failed { why, .. } => fail Failed { why: "cannot read backdrop $file: $why", wrong: true } }
 }
 /// "Explorer" of "icons/Explorer.png".
 priv fn stem(path: str) -> str {
@@ -59,19 +75,20 @@ priv fn stem(path: str) -> str {
     if dot > 0 { name[..dot].clone() } else { name }
 }
 /// What the other arguments make of the window's picture.
-priv fn finished(move p: Picture, at: conf.PanelPosition, a: Args) -> Picture needs { std.sys.Fs } fails { Failed } {
+priv fn finished(move p: Picture, at: conf.PanelPosition, wall: Option<Picture>, a: Args) -> Picture {
     let s = a.scale()
-    if a.has("--composite") && a.value("--backdrop") is .Some(name) {
-        let wall = read_picture(if name.contains("/") || name.contains("\\") || name.contains(".") { name } else { "tests/fixtures/pill_backdrops/$name.png" })?
+    if a.has("--composite") && wall is .Some(wall) {
         let (x, y) = wall_at(p, wall, at, s)
         p.on_wall(wall, x, y, s)
     }
     if a.value("--crop") is .Some(text) {
-        let v = [(std.num.max(number(kit.trim(n)) ?? 0.0, 0.0) * s).to_u64() for n in text.split(",")]
-        if v.len() == 4 && v[2] > 0 && v[3] > 0 { p = p.part(v[0], v[1], v[2], v[3]) }
+        let v: Vec<u64> = []
+        for n in text.split(",") { if number(kit.trim(n)) is .Some(x) { v.push((std.num.clamp(x, 0.0, 1000000.0) * s).to_u64()) } }
+        // A part that is outside counts as none.
+        if v.len() == 4 && v[2] > 0 && v[3] > 0 && v[0] < p.w && v[1] < p.h { p = p.part(v[0], v[1], v[2], v[3]) }
     }
     if a.value("--bg") is .Some(hex) && rgb(hex) is .Some(c) { p.on_color(c) }
-    let n = std.num.clamp(a.number("--upscale") ?? 1.0, 1.0, 16.0).to_u64()
+    let n = std.num.clamp(a.id("--upscale") ?? 1, 1, 16).to_u64()
     if n > 1 { p.larger(n) } else { p }
 }
 priv fn rgb(hex: str) -> Option<u32> {
@@ -139,7 +156,8 @@ priv fn Desk.draw(mut d: Desk) {
 }
 priv fn before(mut u: tree.Ui, wall: u32, s: pill.Scene) { u.box { mut u => u.fill_w(); u.fill_h(); u.bg(wall); s.draw(mut u) } }
 priv fn Desk.picture(mut d: Desk, path: str) -> Picture needs { ui.Raw, std.sys.Fs } fails { Failed } {
-    between(d.s.picture(BLACK, path)?, d.s.picture(WHITE, path)?)?
+    let black = d.s.picture(BLACK, path)?
+    between(black, black, d.s.picture(WHITE, path)?)?
 }
 priv fn Desk.hear(mut d: Desk) needs { ui.Raw } {
     let (values, _, _, _) = d.bars.step(d.level ?? speech(d.now.to_i64() - d.zero.to_i64()), d.recording, d.now)

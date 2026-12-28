@@ -23,7 +23,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
             for line in list.split("\n") {
                 if line == "" { continue }
                 let from = std.sys.Clock.now()
-                let said = try { draw(line.split("\t"), home)?; "ok ${(std.sys.Clock.now() - from) / 1000000}" } catch { visual.Failed { why } => { bad += 1; "failed $why" } }
+                let said = try { draw(line.split("\t"), home)?; "ok ${(std.sys.Clock.now() - from) / 1000000}" } catch { visual.Failed { why, .. } => { bad += 1; "failed $why" } }
                 let _ = try std.sys.Stdio.write_out("$said\n")
             }
             if bad == 0 { "" } else { "$bad failed" }

@@ -24,11 +24,13 @@ test "files that are broken are refused" {
     }
 }
 test "how clear a point is comes from a black and a white wall" {
-    assert between(dot(0, 0, 0, 255), dot(255, 255, 255, 255))?.rgba == [0, 0, 0, 0]
-    assert between(dot(7, 8, 9, 255), dot(7, 8, 9, 255))?.rgba == [7, 8, 9, 255]
+    assert between(dot(0, 0, 0, 255), dot(0, 0, 0, 255), dot(255, 255, 255, 255))?.rgba == [0, 0, 0, 0]
+    assert between(dot(7, 8, 9, 255), dot(7, 8, 9, 255), dot(7, 8, 9, 255))?.rgba == [7, 8, 9, 255]
+    // On solid ground the colour of the first counts, whatever the others have there.
+    assert between(dot(9, 9, 9, 255), dot(0, 0, 0, 255), dot(0, 0, 0, 255))?.rgba == [9, 9, 9, 255]
     // Half clear red
-    assert between(dot(128, 0, 0, 255), dot(255, 127, 127, 255))?.rgba == [255, 0, 0, 128]
-    assert (between(dot(0, 0, 0, 255), Picture { w: 0, h: 0, rgba: [] }) catch { Failed { why } => { assert why.contains("size"); dot(1, 1, 1, 1) } }).w == 1
+    assert between(dot(128, 0, 0, 255), dot(128, 0, 0, 255), dot(255, 127, 127, 255))?.rgba == [255, 0, 0, 128]
+    assert (between(dot(0, 0, 0, 255), dot(0, 0, 0, 255), Picture { w: 0, h: 0, rgba: [] }) catch { Failed { why, .. } => { assert why.contains("size"); dot(1, 1, 1, 1) } }).w == 1
 }
 test "a wall and a colour show where the picture is clear" {
     let p = Picture { w: 3, h: 1, rgba: [255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 128] }

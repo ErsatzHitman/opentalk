@@ -9,6 +9,11 @@ pub fn Args.value(a: Args, name: str) -> Option<str> {
 }
 pub fn Args.number(a: Args, name: str) -> Option<f32> { if a.value(name) is .Some(v) { number(v) } else { .None } }
 pub fn Args.id(a: Args, name: str) -> Option<u32> { if a.value(name) is .Some(v) && natural(v) is .Some(n) { .Some(n.to_u32()) } else { .None } }
+/// The first one that is no name of an argument: the file of the popup's picture.
+pub fn Args.file(a: Args) -> Option<str> {
+    for x in a.list { if !x.starts_with("--") { return .Some(x.clone()) } }
+    .None
+}
 /// A whole number that fits 32 bits.
 pub fn natural(text: str) -> Option<u64> { if whole(text) is .Some(n) && n >= 0 && n <= 4294967295 { .Some(n.to_u64()) } else { .None } }
 pub fn whole(text: str) -> Option<i64> {

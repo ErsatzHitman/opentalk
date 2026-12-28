@@ -34,14 +34,22 @@ pub fn draw_popup(path: str, a: Args, home: Home, version: str) needs { ui.Raw, 
         let now_ms = whole(a.value("--now") ?? "") ?? std.sys.Clock.wall().ns / 1000000
         // Home shows what the arguments say, whoever draws it.
         let x = Screen.new(if page == "" { Home {} } else { home.clone() }, os, dark, now_ms, version)
+        x.zones = [(e.ts, offset_at(e.ts)) for e in home.file]
+        x.d.utc_offset = offset_at(now_ms)
         x.s.set_env(dark, a.scale())?
         // Whatever happens, the next one finds no window.
-        let p = try { x.shoot(path, page, a)? } catch { Failed { why } => { x.leave()?; fail Failed { why: why.clone() } } }
+        let p = try { x.shoot(path, page, a)? } catch { e => { x.leave()?; fail e.clone() } }
         x.leave()?
         p
     }
     if !a.has("--transparent") { shot.on_color(if dark { DESK_DARK } else { DESK }) }
     save(path, shot)?
+}
+/// How far the clocks here are from UTC at a time, as the app shows it.
+priv fn offset_at(ms: i64) -> i64 needs { std.sys.Clock } {
+    // The year 2255: nanoseconds fit into 64 bits.
+    let most: i64 = 9_000_000_000_000
+    std.sys.Clock.zone_offset(std.time.Timestamp { ns: std.num.clamp(ms, -most, most) * 1_000_000 }) ?? 0
 }
 pub fn save(path: str, p: Picture) needs { std.sys.Fs } fails { Failed } { std.sys.Fs.write(path, write_png(p)) catch { _ => fail Failed { why: "could not write $path" } } }
 
@@ -64,12 +72,12 @@ priv fn Screen.at_home(mut x: Screen, a: Args) needs { ui.Raw } fails { Failed }
 priv fn Screen.row_named(mut x: Screen, label: str) -> str needs { ui.Raw } fails { Failed } {
     let all = x.dump()?.all()
     for t in x.p.choices() { for n in all { if n.key == popup.home_key(t) && kit.lower(n.name).contains(kit.lower(label)) { return n.key.clone() } } }
-    fail Failed { why: "no row matches '$label'" }
+    fail Failed { why: "no row matches '$label'", wrong: true }
 }
 
 priv fn Screen.at_page(mut x: Screen, name: str, a: Args) needs { ui.Raw } fails { Failed } {
     let route = route_of(name)
-    if popup.open_sheet(route, x.c, x.d) is .None { fail Failed { why: "no page '$name'" } }
+    if popup.open_sheet(route, x.c, x.d) is .None { fail Failed { why: "no page '$name'", wrong: true } }
     x.p.win.room = height_of(a)
     x.fresh()
     x.order(.Open { route })?
@@ -84,8 +92,9 @@ priv fn Screen.at_page(mut x: Screen, name: str, a: Args) needs { ui.Raw } fails
         x.fresh(); x.s.u.focus(WIN, look.key(id, .Main)); x.step(0.3)?
     }
     if a.id("--edit") is .Some(id) {
-        if x.dump()?.at(look.key(id, .Main)) is .None { fail Failed { why: "no field '$id'" } }
+        if x.dump()?.at(look.key(id, .Main)) is .None { fail Failed { why: "no field '$id'", wrong: true } }
         x.press(look.key(id, .Main))?
+        x.let_go()?
     }
     if a.value("--type") is .Some(text) { x.typed(text)? }
     if a.has("--select-all") { x.key("a", 2)? }
@@ -94,14 +103,15 @@ priv fn Screen.at_page(mut x: Screen, name: str, a: Args) needs { ui.Raw } fails
     if a.has("--confirm") { fx.push(.Ask { title: "Delete this entry?", body: "It is removed from this computer and cannot be recovered.", action: "Delete", destructive: true, then: .DeleteEntry { id: 1 } }) }
     if !fx.is_empty() { let t = popup.Todo {}; x.p.run(mut t, fx); x.fresh(); x.step(0.3)? }
 }
-pub fn height_of(a: Args) -> f32 { std.num.clamp(a.number("--height") ?? look.PAGE_MOST, look.PAGE_LEAST, 2000.0) }
+/// A lower screen than that the Rust app did not take into account.
+pub fn height_of(a: Args) -> f32 { std.num.clamp(a.number("--height") ?? look.PAGE_MOST, 240.0, 2000.0) }
 /// `row:<n>` of the list, or the number of an item.
 priv fn Screen.item_key(x: Screen, what: str) -> str fails { Failed } {
     let id: Option<u32> = if after(what, "row:") is .Some(i) {
         if natural(i) is .Some(n) && n < x.p.body().rows.to_u64() { .Some(x.p.stops().first + n.to_u32()) } else { .None }
     } else if natural(what) is .Some(n) { .Some(n.to_u32()) } else { .None }
     if id is .Some(id) && x.p.stops().place(id) is .Some(_) { return look.key(id, .Main) }
-    fail Failed { why: "no item '$what' to hover" }
+    fail Failed { why: "no item '$what' to hover", wrong: true }
 }
 /// Points per pixel and theme of the pretended display. Nothing slides into place, a picture shows the end of it.
 pub fn Stage.set_env(mut s: Stage, dark: bool, scale: f32) needs { ui.Raw } fails { Failed } {

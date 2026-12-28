@@ -2,6 +2,7 @@
 namespace visual
 
 priv const LIST: u32 = 7001
+priv const HOTKEY: u32 = 14
 
 priv fn field(id: u32, label: str, hint: str, value: str, kind: page.FieldKind, error: Option<str>) -> page.Item {
     .Field { id, label: label.clone(), hint: hint.clone(), value: value.clone(), rev: 1, kind, error: error.clone(), max: 4000 }
@@ -73,15 +74,26 @@ priv fn long_list() -> page.Body {
     }
 }
 
-priv struct Gallery { s: Stage, b: page.Body, title: str, p: look.Palette, most: f32, now: look.Now = look.Now {}, a: Args, serial: u32 = 0 }
+priv struct Gallery { s: Stage, b: page.Body, title: str, p: look.Palette, most: f32, now: look.Now = look.Now {}, a: Args, serial: u32 = 0, from: u32 = 0, to: u32 = 12 }
 
-/// Takes the arguments of a page except those for typing.
+/// Takes the arguments of a page; `--edit` works on fields only.
 pub fn draw_gallery(path: str, a: Args, list: bool) -> Picture needs { ui.Raw, std.sys.Fs } fails { Failed } {
     let g = Gallery {
         s: Stage.new(), b: if list { long_list() } else { page.Body { head: all_kinds() } }, title: if list { "History" } else { "Gallery" }
         p: look.palette(a.has("--dark"), a.os()), most: height_of(a), a: Args { list: a.list.clone() }
     }
+    if a.id("--edit") is .Some(id) && !g.is_field(id) { fail Failed { why: "no field '$id'", wrong: true } }
+    let over = if a.value("--hover") is .Some(what) { g.item_of(what)? } else { 0 }
     g.s.set_env(a.has("--dark"), a.scale())?
+    // Whatever happens, the next one finds no window.
+    let p = try { g.shoot(path, over)? } catch { e => { g.close()?; fail e.clone() } }
+    g.close()?
+    p
+}
+priv fn Gallery.close(mut g: Gallery) needs { ui.Raw } fails { Failed } { g.s.u.close(WIN); g.s.step(0.0)?; let _ = g.s.take() }
+/// `over`: the item under the pointer, 0 for none.
+priv fn Gallery.shoot(mut g: Gallery, path: str, over: u32) -> Picture needs { ui.Raw, std.sys.Fs } fails { Failed } {
+    let a = Args { list: g.a.list.clone() }
     let margin = 2.0 * look.margin(g.p)
     let w = look.PAGE_W + margin
     g.s.u.open_window(WIN, "OpenTalk", w, g.most + margin, tree.TRANSPARENT | tree.BORDERLESS, .Center)
@@ -96,24 +108,48 @@ pub fn draw_gallery(path: str, a: Args, list: bool) -> Picture needs { ui.Raw, s
         g.s.step(1.0)?
         g.fill()?
     }
-    if a.value("--hover") is .Some(what) {
-        let id = if after(what, "row:") is .Some(i) { 100 + (natural(i) ?? 0).to_u32() % 1000 } else { (natural(what) ?? 0).to_u32() }
+    if over > 0 {
         let n = g.s.next()
-        g.s.u.t_hover(n, WIN, look.key(id, .Main))
-        let _ = g.s.wait() catch { _ => fail Failed { why: "no item '$what' to hover" } }
-        g.now.hovered = .Some((id, .Main))
-        g.rows(0, 12)
+        g.s.u.t_hover(n, WIN, look.key(over, .Main))
+        // A row that is out of sight is not there.
+        let _ = try g.s.wait()
+        g.now.hovered = .Some((over, .Main))
+        g.rows(g.from, g.to)
         g.show()?
+    }
+    if a.id("--edit") is .Some(id) {
+        let n = g.s.next()
+        g.s.u.t_press(n, WIN, look.key(id, .Main))
+        let _ = g.s.wait()?
+        g.now.focused = .Some(id)
+        if id == HOTKEY { g.now.hotkey = .Some((id, "")) }
+        g.show()?
+        if a.value("--type") is .Some(text) { let n = g.s.next(); g.s.u.t_text(n, WIN, text); let _ = g.s.wait()? }
+        if a.has("--select-all") { let n = g.s.next(); g.s.u.t_key(n, WIN, "a", 2); let _ = g.s.wait()? }
     }
     let u = tree.Ui.new()
     lay_out(mut u, w, g.most + margin) { mut u => g.draw(mut u) }
     let h = g.s.height(mut u)?
     g.s.u.resize(WIN, w, h)
     g.s.step(0.5)?
-    let out = between(g.before(0x000000FF, path)?, g.before(0xFFFFFFFF, path)?)?
-    g.s.u.close(WIN)
-    g.s.step(0.0)?
-    out
+    // As in `Screen.picture`.
+    let shown = g.s.picture(WIN, path)?
+    let black = g.before(0x000000FF, path)?
+    between(shown, black, g.before(0xFFFFFFFF, path)?)?
+}
+priv fn Gallery.is_field(g: Gallery, id: u32) -> bool { g.b.head.any({ i => i is .Field { id: x, .. } && x == id }) }
+/// The number of an item, or of `row:<n>` in the list.
+priv fn Gallery.item_of(g: Gallery, what: str) -> u32 fails { Failed } {
+    if after(what, "row:") is .Some(i) { if natural(i) is .Some(n) && n < g.b.rows.to_u64() { return 100 + n.to_u32() } }
+    else if natural(what) is .Some(n) { for i in g.b.head { if number_of(i) == .Some(n.to_u32()) { return n.to_u32() } } }
+    fail Failed { why: "no item '$what' to hover", wrong: true }
+}
+priv fn number_of(i: page.Item) -> Option<u32> {
+    match i {
+        .Toggle { id, .. } | .Segmented { id, .. } | .Choice { id, .. } | .Radio { id, .. } | .Field { id, .. } | .Press { id, .. } => .Some(id)
+        .Line { row } => .Some(row.id)
+        _ => .None
+    }
 }
 priv fn Gallery.draw(g: Gallery, mut u: tree.Ui) {
     look.card(mut u, g.p, g.title, look.PAGE_W, look.PAGE_LEAST, g.most) { mut u =>
@@ -143,6 +179,6 @@ priv fn Gallery.show(mut g: Gallery) needs { ui.Raw } fails { Failed } {
 priv fn Gallery.rows(mut g: Gallery, from: u32, to: u32) { for i in from..std.num.min(to, g.b.rows) { look.put_row(mut g.s.u, g.p, LIST, i, dictation(100 + i, i), g.now) } }
 /// Sends the rows that the bridge asked for.
 priv fn Gallery.fill(mut g: Gallery) needs { ui.Raw } fails { Failed } {
-    for e in g.s.take() { if e is .Visible { from, to, .. } { g.rows(from, to) } }
+    for e in g.s.take() { if e is .Visible { from, to, .. } { g.from = from; g.to = to; g.rows(from, to) } }
     g.s.step(0.5)?
 }

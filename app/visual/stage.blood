@@ -2,7 +2,11 @@
 namespace visual
 
 @derive(Eq, Show)
-pub struct Failed { pub why: str }
+pub struct Failed {
+    pub why: str
+    /// The arguments ask for something that is not there.
+    pub wrong: bool = false
+}
 
 /// The one window that a picture is taken of.
 pub const WIN: u32 = 1
@@ -22,14 +26,20 @@ pub fn Stage.new() -> Stage {
 /// Runs `f` beside a Rune without a screen. What it says went wrong, or that Rune
 /// did not end in order; "" when all is well. Call it on the main thread. `font`: a CSS list, empty for Rune's own.
 pub fn with_rune(font: str, f: || -> str) -> str needs { ui.Raw, std.tasks.Tasks } {
-    let trouble = ""
+    let (trouble, code) = beside(font, f)
+    if trouble == "" && code != 0 { "Rune ended with $code" } else { trouble }
+}
+/// `with_rune` for who has to know what kind of trouble it was.
+pub fn outcome(font: str, f: || -> Option<Failed>) -> Option<Failed> needs { ui.Raw, std.tasks.Tasks } {
+    let (trouble, code) = beside(font, f)
+    if trouble is .None && code != 0 { .Some(Failed { why: "Rune ended with $code" }) } else { trouble }
+}
+priv fn beside<T>(font: str, f: || -> T) -> (T, i32) needs { ui.Raw, std.tasks.Tasks } {
     scope {
         let script = fork { let t = f(); let u = tree.Ui.new(); u.quit(); ui.send(mut u); t }
         let code = ui.run_with(ui.Options { headless: true, app_id: "com.opentalk.OpenTalk", name: "OpenTalk", sans: font.clone() })
-        trouble = std.tasks.Task.join_ok(move script)
-        if trouble == "" && code != 0 { trouble = "Rune ended with $code" }
+        (std.tasks.Task.join_ok(move script), code)
     }
-    trouble
 }
 
 /// The number of the next request, whose answer `wait` waits for.

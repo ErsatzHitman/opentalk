@@ -15,6 +15,8 @@ pub struct Screen {
     pub now: u64 = 10000
     wake: Option<u64> = .None
     serial: u32 = 1000000
+    /// When summer and winter time were on, for the entries: a time and its distance from UTC. Others are in UTC.
+    pub zones: Vec<(i64, i64)> = []
     /// What the popup gave the runner, without `Wake` and what is answered here.
     pub outs: Vec<popup.Out> = []
     /// Questions about the data that wait for `settle`.
@@ -68,13 +70,14 @@ pub fn Screen.tell(mut x: Screen, move i: popup.In) {
 /// The popup hears the settings and the data as they are now.
 pub fn Screen.fresh(mut x: Screen) { x.tell(.Data { cfg: x.c.clone(), data: x.d.clone(), phase: x.phase, dark: x.dark }) }
 
+priv fn Screen.offset_of(x: Screen, ts: i64) -> i64 { for (at, off) in x.zones { if at == ts { return off } }; 0 }
 pub fn Screen.answer(mut x: Screen, need: page.Need) {
     match need {
         .History { limit, query } => {
             let all = [e.clone() for e in x.file if query.is_empty() || hist.matches(e, query)]
             let n = std.num.min(limit.to_u64(), all.len())
             x.d.history = hist.Recent { entries: all[..n].to_vec(), more: all.len() > n }
-            x.d.entry_offsets = [0 for _ in 0..n]
+            x.d.entry_offsets = [x.offset_of(e.ts) for e in x.d.history.entries]
             x.d.history_limit = limit
             x.d.query = query.clone()
         }
@@ -122,11 +125,12 @@ pub fn Screen.wheel(mut x: Screen, dy: f32) needs { ui.Raw } fails { Failed } {
     x.step(0.6)?
 }
 /// A picture of the popup, with its shadow, before nothing; by way of the file `path`. It is the last thing that is done
-/// with the window: its content is drawn once more with a wall behind it.
+/// with the window: its content is drawn once more with a wall behind it. That makes new nodes of it, which are not
+/// scrolled and know nothing of the pointer, so these two only say how clear the shadow is.
 pub fn Screen.picture(mut x: Screen, path: str) -> Picture needs { ui.Raw, std.sys.Fs } fails { Failed } {
+    let shown = x.s.picture(WIN, path)?
     let black = x.before(0x000000FF, path)?
-    let white = x.before(0xFFFFFFFF, path)?
-    between(black, white)?
+    between(shown, black, x.before(0xFFFFFFFF, path)?)?
 }
 priv fn Screen.before(mut x: Screen, wall: u32, path: str) -> Picture needs { ui.Raw, std.sys.Fs } fails { Failed } {
     x.serial += 1
@@ -146,8 +150,11 @@ pub fn Screen.fit(mut x: Screen) needs { ui.Raw } fails { Failed } {
     x.s.u.resize(WIN, w, h)
     x.step(0.1)?
 }
+/// Takes the pointer off whatever it is on: to the empty line above the first item of a page.
+pub fn Screen.let_go(mut x: Screen) needs { ui.Raw } fails { Failed } { x.hover(popup.TOP)? }
 /// Closes the window and forgets what the bridge says about it, so that another popup can have its number.
 pub fn Screen.leave(mut x: Screen) needs { ui.Raw } fails { Failed } {
+    if !x.p.is_open() { return }
     x.s.u.close(WIN)
     x.s.step(0.0)?
     let _ = x.s.take()

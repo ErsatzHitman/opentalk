@@ -85,7 +85,7 @@ priv fn Screen.follow(mut x: Screen, name: str, to: nav.Route, by: By) needs { u
 @derive(Copy)
 priv enum By { Pointer, Tab, Arrows }
 priv fn everywhere(by: By) -> str needs { ui.Raw, std.tasks.Tasks, std.sys.Fs } {
-    with_rune(FONT) { try { let x = closed(); x.walk_all(by)?; "" } catch { Failed { why } => why.clone() } }
+    with_rune(FONT) { try { let x = closed(); x.walk_all(by)?; "" } catch { Failed { why, .. } => why.clone() } }
 }
 priv fn Screen.walk_all(mut x: Screen, by: By) needs { ui.Raw } fails { Failed } {
     x.order(if by is .Pointer { .Toggle } else { .ToggleByKeys })?
@@ -125,7 +125,7 @@ priv fn speaks(mut x: Screen) needs { ui.Raw } fails { Failed } {
     must(none == NAMELESS.to_vec(), "without a name: $none")?
 }
 test "a screen reader gets the title, a name for whatever can be pressed, and what is switched on" {
-    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert with_rune(FONT) { try { let x = closed(); speaks(mut x)?; "" } catch { Failed { why } => why.clone() } } == "" }
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert with_rune(FONT) { try { let x = closed(); speaks(mut x)?; "" } catch { Failed { why, .. } => why.clone() } } == "" }
 }
 
 // --- one setting of each kind
@@ -157,7 +157,7 @@ priv fn settings(mut x: Screen) needs { ui.Raw } fails { Failed } {
     must(x.saved("phrase")?.rewrite_trigger == "make it short", "the phrase was not saved")?
 }
 test "switches, choices, lists and fields save what is done to them" {
-    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert with_rune(FONT) { try { let x = closed(); settings(mut x)?; "" } catch { Failed { why } => why.clone() } } == "" }
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert with_rune(FONT) { try { let x = closed(); settings(mut x)?; "" } catch { Failed { why, .. } => why.clone() } } == "" }
 }
 priv fn things(mut x: Screen) needs { ui.Raw } fails { Failed } {
     x.order(.Open { route: .SttCloud })?
@@ -189,7 +189,7 @@ priv fn things(mut x: Screen) needs { ui.Raw } fails { Failed } {
     must(!x.saved("word that goes")?.dictionary.contains("Kubernetes") && !x.dump()?.says("Kubernetes"), "the word is still there")?
 }
 test "a key, a snippet and words are saved, and a word is removed" {
-    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert with_rune(FONT) { try { let x = closed(); things(mut x)?; "" } catch { Failed { why } => why.clone() } } == "" }
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert with_rune(FONT) { try { let x = closed(); things(mut x)?; "" } catch { Failed { why, .. } => why.clone() } } == "" }
 }
 priv fn shortcut(mut x: Screen) needs { ui.Raw } fails { Failed } {
     x.order(.Open { route: .Settings { section: .Hotkeys } })?
@@ -214,7 +214,7 @@ priv fn shortcut(mut x: Screen) needs { ui.Raw } fails { Failed } {
     must(x.saved("reset")?.hotkey == conf.Config {}.hotkey, "the shortcut was not reset")?
 }
 test "a shortcut is recorded, and Escape keeps the old one" {
-    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert with_rune(FONT) { try { let x = closed(); shortcut(mut x)?; "" } catch { Failed { why } => why.clone() } } == "" }
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert with_rune(FONT) { try { let x = closed(); shortcut(mut x)?; "" } catch { Failed { why, .. } => why.clone() } } == "" }
 }
 
 // --- questions and searching
@@ -235,7 +235,7 @@ priv fn question(mut x: Screen) needs { ui.Raw } fails { Failed } {
     must(!x.dump()?.says("Copy 05:54"), "the dictations are still there")?
 }
 test "a question is answered with no and with yes" {
-    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert with_rune(FONT) { try { let x = closed(); question(mut x)?; "" } catch { Failed { why } => why.clone() } } == "" }
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert with_rune(FONT) { try { let x = closed(); question(mut x)?; "" } catch { Failed { why, .. } => why.clone() } } == "" }
 }
 priv fn search(mut x: Screen) needs { ui.Raw } fails { Failed } {
     x.order(.Open { route: .History })?
@@ -251,5 +251,17 @@ priv fn search(mut x: Screen) needs { ui.Raw } fails { Failed } {
     must(x.p.route() == .History && !x.dump()?.says("Copy Yesterday 03:59"), "the entry is still in the list")?
 }
 test "a search leaves what it finds, and an entry is deleted from its page" {
-    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert with_rune(FONT) { try { let x = closed(); search(mut x)?; "" } catch { Failed { why } => why.clone() } } == "" }
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert with_rune(FONT) { try { let x = closed(); search(mut x)?; "" } catch { Failed { why, .. } => why.clone() } } == "" }
+}
+priv fn clocks(mut x: Screen) needs { ui.Raw } fails { Failed } {
+    // An hour east of here, and two on the day before.
+    x.d.utc_offset = 3600
+    x.zones = [(e.ts, if e.ts == 1798343996406 { 7200i64 } else { 3600 }) for e in x.file]
+    x.answer(.History { limit: 200, query: "" })
+    x.order(.Open { route: .History })?
+    let page = x.dump()?
+    must(page.says("Copy 06:54") && page.says("Copy Yesterday 05:59"), "the times are not those of the clocks here")?
+}
+test "the entries have the time of the clocks here, with the summer time of their day" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert with_rune(FONT) { try { let x = closed(); clocks(mut x)?; "" } catch { Failed { why, .. } => why.clone() } } == "" }
 }

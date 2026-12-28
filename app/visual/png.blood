@@ -70,15 +70,16 @@ priv fn chunk(mut out: Vec<u8>, kind: [u8], body: [u8]) {
     out.push_bytes(b.view_of())
 }
 
-/// What was drawn over black in one and over white in the other: how much of each comes through says how clear it is.
-pub fn between(black: Picture, white: Picture) -> Picture fails { Failed } {
-    if (black.w, black.h) != (white.w, white.h) { fail Failed { why: "two pictures of one thing differ in size" } }
+/// `shown` was drawn over black. How clear each point is, says how much comes through where the same shapes are drawn
+/// over black and over white; what lies on solid ground may differ between `shown` and these two.
+pub fn between(shown: Picture, black: Picture, white: Picture) -> Picture fails { Failed } {
+    if (black.w, black.h) != (white.w, white.h) || (black.w, black.h) != (shown.w, shown.h) { fail Failed { why: "two pictures of one thing differ in size" } }
     let out = Picture { w: black.w, h: black.h, rgba: Vec.with_capacity(black.rgba.len()) }
     for i in 0..black.w * black.h {
         let through: u32 = 0
         for c in 0u64..3 { through = std.num.max(through, std.u32.saturating_sub(white.rgba[i * 4 + c].to_u32(), black.rgba[i * 4 + c].to_u32())) }
         let a = 255 - through
-        for c in 0u64..3 { out.rgba.push(if a == 0 { 0 } else { std.num.min((black.rgba[i * 4 + c].to_u32() * 255 + a / 2) / a, 255).to_u8() }) }
+        for c in 0u64..3 { out.rgba.push(if a == 0 { 0 } else { std.num.min((shown.rgba[i * 4 + c].to_u32() * 255 + a / 2) / a, 255).to_u8() }) }
         out.rgba.push(a.to_u8())
     }
     out

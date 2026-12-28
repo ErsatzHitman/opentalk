@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import time
+from fnmatch import fnmatch
 from pathlib import Path
 
 import numpy as np
@@ -115,7 +116,7 @@ def draw(program, shots, out):
         lines.append("\t".join(str(file) if a is None else a for a in [*command, "--os", "windows"]))
     todo = out / "list.txt"
     todo.write_text("\n".join(lines) + "\n")
-    env = dict(os.environ, OPENTALK_HOME=str(HERE / "home"))
+    env = dict(os.environ, OPENTALK_HOME=str(HERE / "home"), TZ="UTC")
     env["LD_LIBRARY_PATH"] = f"{ROOT / 'app/ui/vendor/linux'}:{env.get('LD_LIBRARY_PATH', '')}"
     r = subprocess.run([str(program), str(todo)], cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True, timeout=280)
     said = r.stdout.splitlines()
@@ -164,13 +165,13 @@ def mean(a):
 
 
 def foreign(a, b, across=REACH):
-    """Pixels of `a` with a colour that lies outside those around the same place in `b`. Rune strews gradients with noise
+    """Which pixels of `a` have a colour that lies outside those around the same place in `b`, and how far. Rune strews gradients with noise
     against banding: there the mean of a pixel and its neighbours counts, and it alone may be twice as far."""
     low, high = spread(b, np.minimum, across, REACH), spread(b, np.maximum, across, REACH)
     far = np.maximum(low - a, a - high).max(axis=2)
     m = mean(a)
     far_mean = np.maximum(low - m, m - high).max(axis=2)
-    return (far > 2 * COLOUR) | ((far > COLOUR) & (far_mean > COLOUR))
+    return (far > 2 * COLOUR) | ((far > COLOUR) & (far_mean > COLOUR)), far
 
 
 def has_tall_edge(mask):
@@ -203,9 +204,9 @@ def groups(mask, near=12):
 
 
 def own(a, b):
-    """The places where `a` has something that `b` has not."""
+    """The places where `a` has something that `b` has not, and how much the colours differ there."""
     out = []
-    mask = foreign(a, b)
+    mask, far = foreign(a, b)
     for x0, y0, x1, y1 in groups(mask):
         here = mask[y0:y1, x0:x1]
         if here.sum() < SPECK:
@@ -213,10 +214,10 @@ def own(a, b):
         if not has_tall_edge(here):
             r = LETTERS + 1
             t, l = max(y0 - r, 0), max(x0 - r, 0)
-            wider = foreign(a[t:y1 + r, l:x1 + r], b[t:y1 + r, l:x1 + r], LETTERS)[y0 - t:y1 - t, x0 - l:x1 - l]
+            wider = foreign(a[t:y1 + r, l:x1 + r], b[t:y1 + r, l:x1 + r], LETTERS)[0][y0 - t:y1 - t, x0 - l:x1 - l]
             if (here & wider).sum() < SPECK:
                 continue
-        out.append((x0, y0, x1, y1))
+        out.append((x0, y0, x1, y1, int(far[y0:y1, x0:x1][here].max())))
     return out
 
 
@@ -227,20 +228,26 @@ def light(a):
 
 
 def differences(name, ours, ref):
-    """What differs: a rectangle, or "size", and how to say it."""
+    """What differs: a rectangle and how far its colours are off, or a word; how to say it; and in which picture. A part
+    that has moved is a picture of its own, `moved/<name>`."""
     a, b = before_grey(ours), before_grey(ref)
-    if name.startswith("pill-timeline/"):
+    if (room := expected.moving(name)) is not None:
         got, want = light(a), light(b)
         far = max(abs(g - w) for g, w in zip(got, want))
-        return [((0, 0, 0, 0), f"the pill is within {got} and not {want}")] if far > expected.moving(name) else []
+        return [("edge", f"the pill is within {got} and not {want}", name)] if far > room else []
     out = []
     h, w = min(a.shape[0], b.shape[0]), min(a.shape[1], b.shape[1])
     if abs(a.shape[0] - b.shape[0]) > REACH or abs(a.shape[1] - b.shape[1]) > REACH:
-        out.append(("size", f"is {a.shape[1]}x{a.shape[0]} and not {b.shape[1]}x{b.shape[0]}"))
-    a, b = a[:h, :w], b[:h, :w]
-    out += [(g, f"something new within {g}") for g in own(a, b)]
-    out += [(g, f"something missing within {g}") for g in own(b, a)]
+        out.append(("size", f"is {a.shape[1]}x{a.shape[0]} and not {b.shape[1]}x{b.shape[0]}", name))
+    for (x0, y0, x1, y1), down in (m[1:] for m in expected.MOVED if fnmatch(name, m[0])):
+        there, was = a[y0 + down:y1 + down, x0:x1], b[y0:y1, x0:x1]
+        out += [(g, f"{what} within {g[:4]} of what is at {x0}, {y0 + down}, {g[4]} off", f"moved/{name}") for what, g in unlike(there, was)]
+    out += [(g, f"{what} within {g[:4]}, {g[4]} off", name) for what, g in unlike(a[:h, :w], b[:h, :w])]
     return out
+
+
+def unlike(a, b):
+    return [("something new", g) for g in own(a, b)] + [("something missing", g) for g in own(b, a)]
 
 
 def judge(found, used):
@@ -305,7 +312,7 @@ def main():
         if name in bad:
             results.append((name, [bad[name]], []))
             continue
-        found = [(*d, name) for d in differences(name, out / "ours" / f"{name}.png", REF / f"{name}.png")]
+        found = differences(name, out / "ours" / f"{name}.png", REF / f"{name}.png")
         results.append((name, *judge(found, used)))
     trouble = [f"{name}: {n}" for name, new, _ in results for n in new]
     trouble += [f"{name}: nothing draws this picture" for name in sorted(left_out)]

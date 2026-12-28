@@ -10,6 +10,7 @@ test "arguments that are wrong end with 2, before Rune starts" {
             assert render_pill(list) == 2
         }
         assert render_popup([]) == 2 && render_popup(["--dark"]) == 2
+        assert Args { list: ["--dark", "x.png", "--recent"] }.file() == .Some("x.png")
         assert pill_trouble(Args { list: ["sleeping", "0", "x.png"] }).starts_with("unknown state 'sleeping' (expected one of: idle, hover")
         assert pill_trouble(Args { list: ["idle", "soon", "x.png"] }) == "invalid t_ms 'soon' (expected 0..=600000)"
         for s in states() { assert pill_trouble(Args { list: [s.clone(), "600000", "x.png"] }) == "" }
@@ -45,4 +46,87 @@ test "a page of an empty data folder is written to a file" {
 }
 test "a file that cannot be written ends with 1" {
     provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert render_pill(["idle", "0", "/nowhere/at/all.png"]) == 1 }
+}
+
+priv fn args(line: str) -> Args { Args { list: line.split(" ") } }
+priv fn off(a: Picture, b: Picture, at: u64) -> i32 { std.i32.abs(a.rgba[at].to_i32() - b.rgba[at].to_i32()) }
+/// How many points of two pictures of the same size differ by more than noise.
+priv fn unlike(a: Picture, b: Picture) -> u64 {
+    if (a.w, a.h) != (b.w, b.h) { return a.w * a.h }
+    let n = 0u64
+    for i in 0..a.w * a.h { if off(a, b, i * 4) + off(a, b, i * 4 + 1) + off(a, b, i * 4 + 2) > 12 { n += 1 } }
+    n
+}
+/// The popup that these arguments draw. The window is closed again whatever comes of it.
+priv fn popup_of(file: str, line: str) -> Picture needs { ui.Raw, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    draw_popup(file, args("$file --os windows --now 1798437300000 $line"), Home {}, "9.9.9")?
+    read_picture(file)?
+}
+priv fn moved(file: str) needs { ui.Raw, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let plain = popup_of(file, "--page settings:cleanup")?
+    if unlike(plain, popup_of(file, "--page settings:cleanup")?) != 0 { fail Failed { why: "two pictures of the same differ" } }
+    for (what, most) in [("--scroll 300", 60000u64), ("--hover 1", 20000), ("--edit 2 --type abc", 6000), ("--edit 2 --select-all", 6000), ("--focus 1", 6000)] {
+        let n = unlike(plain, popup_of(file, "--page settings:cleanup $what")?)
+        if n < 300 || n > most { fail Failed { why: "$what changes $n points" } }
+    }
+    let gallery = popup_of(file, "--page gallery --scroll 500")?
+    for (what, least) in [("--edit 12 --type abc", 100u64), ("--edit 14", 300), ("--hover 14", 300)] {
+        let n = unlike(gallery, popup_of(file, "--page gallery --scroll 500 $what")?)
+        if n < least || n > 9000 { fail Failed { why: "gallery, $what changes $n points" } }
+    }
+}
+test "scrolling, the pointer, typing and the keys show in the picture" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/x.png"
+        assert with_rune(FONT) { try { moved(file)?; "" } catch { Failed { why, .. } => why.clone() } } == ""
+    }
+}
+priv fn refused(file: str) needs { ui.Raw, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    for (line, said) in [
+        ("--page nonsense", "no page 'nonsense'"), ("--page picker:zz", "no page 'picker:zz'"), ("--hover zz", "no row matches 'zz'")
+        ("--page settings --hover 999", "no item '999' to hover"), ("--page settings --hover row:9", "no item 'row:9' to hover")
+        ("--page history --edit 999", "no field '999'"), ("--page gallery --hover row:9", "no item 'row:9' to hover")
+        ("--page gallery-list --hover row:500", "no item 'row:500' to hover"), ("--page gallery --edit 1", "no field '1'")
+    ] {
+        let e = try popup_of(file, line)
+        if !(e is .Err(Failed { why, wrong: true }) && why == said) { fail Failed { why: "$line does not say $said" } }
+        // The next one finds no window of it.
+        let _ = popup_of(file, "--page dictionary")?
+    }
+    for (line, said) in [("--backdrop none.png", "cannot read backdrop none.png: could not read none.png"), ("--app-icon none.png", "could not load icon 'none.png'")] {
+        let e = try draw_pill("idle", 0, file, args(line))
+        if !(e is .Err(Failed { why, .. }) && why == said) { fail Failed { why: "$line does not say $said" } }
+        let _ = draw_pill("idle", 0, file, args("--dark"))?
+    }
+}
+test "what is not there is a wrong argument, and does not spoil the next picture" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/x.png"
+        assert with_rune(FONT) { try { refused(file)?; "" } catch { Failed { why, .. } => why.clone() } } == ""
+        assert render_popup(["--os", file.clone(), "--page", "nonsense"]) == 2
+    }
+}
+priv fn cut(file: str) needs { ui.Raw, std.sys.Fs } fails { Failed } {
+    let whole = draw_pill("idle", 0, file, args("--dark"))?
+    for (line, want) in [
+        ("--crop 10,20,30,40", (30u64, 40u64)), ("--crop 10,x,20,30,40", (30, 40)), ("--crop 5000,0,30,40", whole), ("--crop 1,2,3", whole)
+        ("--upscale 3 --crop 0,0,9,9", (27, 27)), ("--upscale 2.5", whole)
+    ] { let got = draw_pill("idle", 0, file, args(line))?; if got != want { fail Failed { why: "$line: ${got.0} x ${got.1}" } } }
+    let _ = draw_pill("recording", 0, file, args("--app-icon ../tests/golden/fixtures/explorer_icon.png --dump-icon $file.icon"))?
+    let (a, b) = (read_picture("$file.icon")?, read_picture("../tests/golden/fixtures/explorer_icon.png")?)
+    if a.rgba != b.rgba || a.w != b.w { fail Failed { why: "the icon was not kept" } }
+    let wide = try draw_pill("idle", 0, file, args("--app-icon ../tests/fixtures/pill_backdrops/white.png"))
+    if !(wide is .Err(_)) { fail Failed { why: "an icon that is not square" } }
+}
+test "a part, a larger picture and the icon are as in the Rust app" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/x.png"
+        assert with_rune(FONT) { try { cut(file)?; "" } catch { Failed { why, .. } => why.clone() } } == ""
+    }
 }
