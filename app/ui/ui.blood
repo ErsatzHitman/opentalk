@@ -25,7 +25,7 @@ pub fn next(mut buf: std.bytes.Bytes, timeout_ms: i64) -> tree.Event needs { Raw
     loop {
         let size = buf.len()
         n = Raw.next_event(mut buf.slice_mut(0, size), timeout_ms)
-        if n >= -1 { break }
+        if n >= -1 || n == PANICKED { break }
         buf.resize((-2 - n).to_u64(), 0)
     }
     if n == 0 { return tree.Event.Woken }
@@ -34,17 +34,29 @@ pub fn next(mut buf: std.bytes.Bytes, timeout_ms: i64) -> tree.Event needs { Raw
 }
 
 /// The protocol this package and `tree` speak.
-pub const ABI: u32 = 1
+pub const ABI: u32 = 2
 /// Returned by `run` when the library beside the program is of another version.
 pub const WRONG_LIBRARY: i32 = 90
+/// What `submit` and `next_event` answer after an error inside the bridge.
+priv const PANICKED: i64 = -9223372036854775807 - 1
 
-/// Runs the UI on this thread, which must be the main one, until `quit`. Not 0: it never started.
+/// `accessory`: macOS shows no Dock icon. `x11_overlays`: on Wayland without layer-shell (GNOME)
+/// overlays that take no keys go through X11. `sans` and `mono` are CSS lists; empty: Rune's own.
+pub struct Options { headless: bool = false, accessory: bool = false, x11_overlays: bool = false, app_id: str, name: str, sans: str = "", mono: str = "", fonts: Vec<Vec<u8>> = [] }
+
+/// Runs the UI on this thread, which must be the main one, until `quit`. Not 0: it never started,
+/// or it ended by itself; standard error has the reason.
 pub fn run(headless: bool, app_id: str, name: str) -> i32 needs { Raw } {
+    run_with(Options { headless, app_id: app_id.clone(), name: name.clone() })
+}
+pub fn run_with(o: Options) -> i32 needs { Raw } {
     if Raw.abi_version() != ABI { return WRONG_LIBRARY }
-    let o = tree.Ui.new()
-    o.u32(1); o.u8(if headless { 1 } else { 0 }); o.u8(0)
-    o.s(app_id); o.s(name); o.s(""); o.s(""); o.u32(0)
-    Raw.run(o.bytes())
+    let b = tree.Ui.new()
+    b.u32(ABI)
+    for on in [o.headless, o.accessory, o.x11_overlays] { b.u8(if on { 1 } else { 0 }) }
+    b.s(o.app_id); b.s(o.name); b.s(o.sans); b.s(o.mono); b.u32(o.fonts.len().to_u32())
+    for f in o.fonts { b.block(f) }
+    Raw.run(b.bytes())
 }
 
 /// Sets live values, `(id, a, b)`; from any thread, without a tree.

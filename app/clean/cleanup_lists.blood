@@ -1,0 +1,241 @@
+/// Which words count as what. Every function takes a word that `fold_word` has made lower case.
+namespace clean
+
+/// Whether a word is a hesitation, however long it is drawn out ("ummm", "hmmm").
+/// `english` adds the sounds that are words in other languages (German "um", "er").
+priv fn is_hesitation(w: str, english: bool) -> bool {
+    if w.len() < 2 || w.len() > 16 { return false }
+    let n: u64 = 0
+    for _ in w.chars() { n += 1 }
+    if n < 2 || n > 8 { return false }
+    match squeeze(w) {
+        "uh" | "uhm" | "erm" | "hm" | "äh" | "ähm" | "öh" | "öhm" | "ehm" | "euh" | "heu" | "э" | "эм" | "m" => true
+        "um" => english
+        // "err" is a word
+        "er" => english && n == 2
+        _ => false
+    }
+}
+
+/// Each run of one character shortened to a single one.
+priv fn squeeze(w: str) -> str {
+    let out = ""
+    let last: Option<std.text.Char> = .None
+    for c in w.chars() {
+        let same = last is .Some(before) && before == c
+        if !same { out.push_char(c) }
+        last = .Some(c)
+    }
+    out
+}
+
+/// Two sounds that mean something together ("uh huh", "mm hmm", "uh oh"). The first one is squeezed.
+priv fn is_backchannel(first: str, next: str) -> bool {
+    match first {
+        "uh" => next is "huh" | "oh"
+        "m" => next is "hm" | "hmm" | "hmmm" | "mm" | "mmm"
+        _ => false
+    }
+}
+
+/// Function words that nobody repeats on purpose. Not in it: words that are doubled for good reason ("had", "that",
+/// "very"), "no", "so", "can", "will", "do" and numbers.
+priv fn is_stutter_word(w: str) -> bool {
+    w is "i" | "we'd" | "we'll" | "we've" | "you'd" | "you'll" | "you've" | "they'd" | "they'll" | "they've" | "he'd" | "he'll" |
+        "she'd" | "she'll" | "it'll" | "i've" | "i'll" | "i'd" | "i'm" | "we're" | "you're" | "they're" | "he's" | "she's" |
+        "it's" | "that's" | "there's" | "we" | "you" | "he" | "she" | "they" | "it" | "the" | "a" | "an" | "and" | "but" | "or" |
+        "to" | "of" | "in" | "on" | "at" | "for" | "with" | "by" | "from" | "as" | "if" | "my" | "your" | "our" | "his" | "her" |
+        "their" | "its" | "is" | "are" | "was" | "were" | "be" | "have" | "has" | "would" | "should" | "could" | "this" | "there" |
+        "because"
+}
+
+/// Words that are a stutter even across a comma ("I, I think").
+priv fn is_comma_stutter_word(w: str) -> bool {
+    w is "i" | "we" | "they" | "he" | "she" | "the" | "a" | "an" | "and" | "but" | "to" | "of" | "it" | "is" | "was" | "are" | "my" |
+        "that's" | "it's" | "i'm" | "i've" | "i'll" | "i'd" | "we're" | "they're" | "he's" | "she's" | "we'd" | "we'll" | "we've" |
+        "they'd" | "they'll" | "they've" | "he'd" | "she'd"
+}
+
+/// Of the two commas around a filler one stays before these ("I don't know, uh, maybe Tuesday").
+priv fn is_comma_keeper(w: str) -> bool {
+    w is "so" | "then" | "maybe" | "perhaps" | "anyway" | "however" | "well" | "now" | "okay" | "ok" | "yes" | "no" | "but" | "yet" |
+        "honestly" | "actually" | "first" | "finally" | "also" | "next" | "still" | "instead" | "otherwise" | "right" |
+        "sure"
+}
+
+/// Of the two commas around a filler one stays behind these ("Well, uh, I think").
+priv fn is_discourse_opener(w: str) -> bool {
+    w is "well" | "so" | "yes" | "no" | "okay" | "ok" | "right" | "anyway" | "oh" | "hi" | "hello" | "now" | "look" | "listen" | "sure" |
+        "yeah" | "yep" | "alright" | "honestly" | "however" | "also" | "then" | "first" | "finally" | "actually" | "basically" |
+        "hey" | "thanks" | "sorry" | "please" | "wait"
+}
+
+/// Behind these, "like" before a bare verb is a filler ("should like ship").
+priv fn is_modal_or_to(w: str) -> bool {
+    w is "should" | "could" | "would" | "can" | "will" | "shall" | "must" | "might" | "may" | "to" | "gonna" | "gotta" | "wanna" |
+        "can't" | "won't" | "shouldn't" | "couldn't" | "wouldn't" | "cannot"
+}
+
+/// Bare verbs for the rule of `is_modal_or_to`. Verbs that are also things one may like (use, work, play, order, show)
+/// are left out on purpose.
+priv fn is_bare_verb(w: str) -> bool {
+    w is "ship" | "go" | "get" | "make" | "send" | "take" | "put" | "think" | "see" | "add" | "say" | "write" | "read" | "build" |
+        "deploy" | "merge" | "fix" | "update" | "create" | "open" | "close" | "keep" | "give" | "tell" | "ask" | "find" | "bring" |
+        "meet" | "discuss" | "figure" | "sort" | "wrap" | "kick" | "hold" | "wait" | "come" | "leave" | "begin" | "stop" | "pick" |
+        "grab" | "share" | "upload" | "download" | "install" | "schedule" | "buy" | "sell" | "pay" | "cancel" | "remove" |
+        "delete" | "edit" | "save" | "launch" | "publish" | "submit" | "approve" | "move" | "talk" | "look" | "check" | "start" |
+        "finish" | "review" | "test" | "run" | "reach" | "set" | "hit" | "do" | "be" | "have" | "let" | "try" | "ping" | "loop" |
+        "sync" | "circle" | "touch" | "dive" | "jump" | "push" | "pull" | "walk" | "sit" | "stand" | "call"
+}
+
+priv fn is_copula(w: str) -> bool {
+    match w {
+        "is" | "are" | "was" | "were" | "am" | "be" | "been" => true
+        _ => w.ends_with("'s") || w.ends_with("’s") || w.ends_with("'re") || w.ends_with("’re") || w.ends_with("'m") || w.ends_with("’m")
+    }
+}
+
+/// Before these, "like" is a filler and no comparison.
+priv fn is_intensifier(w: str) -> bool {
+    w is "totally" | "really" | "super" | "completely" | "absolutely" | "extremely" | "literally" | "basically" | "actually" |
+        "definitely" | "seriously" | "honestly" | "obviously" | "kinda" | "pretty" | "almost" | "probably" | "maybe" | "just" |
+        "so" | "very" | "quite" | "about" | "around" | "approximately"
+}
+
+/// Words that open a clause: a filler before them is a pause.
+priv fn is_clause_start(w: str) -> bool {
+    w is "i" | "we" | "they" | "he" | "she" | "there" | "so" | "and" | "but" | "because" | "if" | "when" | "then" | "just" | "really" |
+        "totally" | "actually" | "basically" | "literally" | "it's" | "i'm" | "i'd" | "i'll" | "i've" | "we're" | "they're" |
+        "that's" | "he's" | "she's" | "there's" | "let's"
+}
+
+/// Behind one of these at the start of a sentence, the commas around a filler were pauses ("That, uh, was the plan").
+priv fn is_function_start(w: str) -> bool {
+    match w {
+        "that" | "this" | "these" | "those" | "who" | "what" | "which" | "here" | "all" | "one" | "do" | "does" | "did" | "can" |
+            "will" | "may" | "might" | "must" | "not" | "has" | "had" | "been" | "am" | "when" | "where" | "how" | "why" | "no" |
+            "some" | "any" | "every" | "each" => true
+        _ => is_clause_start(w) || is_stutter_word(w)
+    }
+}
+
+priv fn is_conjunction(w: str) -> bool {
+    w is "and" | "but" | "so" | "then" | "because" | "or"
+}
+
+/// Their full stop does not end a sentence. "etc" and "no" usually do end one.
+priv fn is_abbreviation(w: str) -> bool {
+    w is "mr" | "mrs" | "ms" | "dr" | "prof" | "sr" | "jr" | "vs" | "e.g" | "i.e" | "st" | "mt" | "approx" | "inc" | "ltd" | "corp" |
+        "fig" | "cf" | "al" | "u.s" | "u.k" | "a.m" | "p.m"
+}
+
+/// Signs of English. Words that other languages have too ("to", "is", "so", "okay") are left out.
+priv fn is_english_marker(w: str) -> bool {
+    w is "the" | "and" | "that" | "this" | "think" | "you" | "your" | "with" | "would" | "should" | "could" | "have" | "has" | "are" |
+        "my" | "it's" | "i'm" | "i'll" | "i've" | "i'd" | "don't" | "can't" | "won't" | "that's" | "there's" | "what's" | "please" |
+        "because" | "about" | "really" | "going" | "they" | "them" | "then" | "than" | "been" | "were" | "from" | "which" |
+        "there" | "here" | "thanks" | "thought" | "believe" | "wish" | "did"
+}
+
+/// Signs of German, Portuguese, Dutch and the Scandinavian languages, where "um" and "er" are words.
+priv fn is_other_marker(w: str) -> bool {
+    w is "ich" | "und" | "nicht" | "ist" | "das" | "der" | "die" | "ein" | "eine" | "mit" | "auf" | "für" | "wir" | "sie" | "zu" |
+        "nein" | "aber" | "auch" | "wenn" | "dass" | "noch" | "bitte" | "danke" | "uhr" | "sind" | "habe" | "haben" | "wird" |
+        "kann" | "wie" | "ja" | "dem" | "den" | "im" | "es" | "von" | "não" | "nao" | "uma" | "você" | "voce" | "com" | "para" |
+        "obrigado" | "obrigada" | "sim" | "está" | "estou" | "isso" | "mais" | "muito" | "também" | "são" | "foi" | "os" | "as" |
+        "dos" | "het" | "een" | "niet" | "ik" | "dat" | "je" | "ze" | "maar" | "ook" | "dank" | "nee" | "zijn" | "van" | "voor" |
+        "met" | "ben" | "wij" | "og" | "jeg" | "ikke" | "det" | "att" | "och" | "är" | "inte" | "för" | "med" | "som" |
+        "har"
+}
+
+/// Signs of French.
+priv fn is_french_marker(w: str) -> bool {
+    w is "le" | "les" | "est" | "vous" | "nous" | "pas" | "une" | "des" | "du" | "que" | "qui" | "pour" | "dans" | "avec" | "merci" |
+        "bonjour" | "c'est" | "j'ai" | "je" | "ça" | "très" | "oui" | "non"
+}
+
+/// In front of "new line" these make it a thing and no command ("a new line of products").
+priv fn is_determiner(w: str) -> bool {
+    w is "a" | "an" | "the" | "this" | "that" | "each" | "every" | "another" | "one" | "per" | "any" | "no" | "my" | "your" | "our" |
+        "their" | "his" | "her" | "its"
+}
+
+/// What speech recognizers write in brackets when nobody spoke; blanks for `_` and `-`.
+priv fn is_sound_label(w: str) -> bool {
+    w is "blank audio" | "blank" | "music" | "music playing" | "music plays" | "silence" | "silent" | "applause" | "laughter" |
+        "laughs" | "laughing" | "noise" | "background noise" | "inaudible" | "no speech" | "sound" | "sounds" | "cough" | "coughs" |
+        "coughing" | "sigh" | "sighs" | "sniffs" | "typing" | "keyboard clicking" | "clicking" | "pause" | "foreign" |
+        "speaking foreign language" | "crosstalk" | "unintelligible" | "static" | "beep" | "ringing" | "phone ringing" |
+        "no audio" | "audio" | "silence ." | "music ♪" | "video playback" | "singing"
+}
+
+/// Digits as they are said, for numbers read aloud.
+priv fn is_spoken_digit(w: str) -> bool {
+    w is "zero" | "one" | "two" | "three" | "four" | "five" | "six" | "seven" | "eight" | "nine" | "oh"
+}
+
+/// What speech recognizers write for silence or music.
+priv const INVENTED: [str; 58] = [
+    "thank you for watching"
+    "thank you for watching this video"
+    "thank you so much for watching"
+    "thanks for watching"
+    "thanks for watching and see you in the next video"
+    "please subscribe"
+    "please subscribe to my channel"
+    "subscribe to my channel"
+    "don't forget to subscribe"
+    "like and subscribe"
+    "please like and subscribe"
+    "see you in the next video"
+    "see you in the next one"
+    "see you next time"
+    "thank you for listening"
+    "thanks for listening"
+    "subtitles by the amara.org community"
+    "amara.org"
+    "transcribed by"
+    "продолжение следует"
+    "субтитры сделал dimatorzok"
+    "субтитры создавал dimatorzok"
+    "спасибо за просмотр"
+    "спасибо за внимание"
+    "подписывайтесь на канал"
+    "редактор субтитров а.семкин корректор а.егорова"
+    "sous-titres réalisés par la communauté d'amara.org"
+    "sous-titrage st' 501"
+    "merci d'avoir regardé cette vidéo"
+    "merci d'avoir regardé"
+    "abonnez-vous"
+    "untertitel der amara.org-community"
+    "untertitel im auftrag des zdf für funk, 2017"
+    "untertitelung des zdf, 2020"
+    "vielen dank fürs zuschauen"
+    "danke fürs zuschauen"
+    "vielen dank für ihre aufmerksamkeit"
+    "gracias por ver el video"
+    "gracias por ver"
+    "suscríbete"
+    "suscríbete al canal"
+    "subtítulos realizados por la comunidad de amara.org"
+    "obrigado por assistir"
+    "legendas pela comunidade amara.org"
+    "inscreva-se no canal"
+    "grazie per la visione"
+    "sottotitoli creati dalla comunità amara.org"
+    "iscriviti al canale"
+    "ご視聴ありがとうございました"
+    "ご視聴ありがとうございます"
+    "最後までご視聴いただきありがとうございました"
+    "チャンネル登録お願いします"
+    "チャンネル登録よろしくお願いします"
+    "谢谢观看"
+    "謝謝觀看"
+    "感谢观看"
+    "字幕由amara.org社群提供"
+    "请不吝点赞 订阅 转发 打赏支持明镜与点点栏目"
+]
+
+/// Japanese hesitations, the longest first: each is cut out of the running text.
+priv const JA_FILLERS: [str; 6] = ["えーっと", "えーと", "ええと", "えっと", "あのー", "あのう"]
+priv const ZH_FILLERS: [str; 1] = ["呃"]
