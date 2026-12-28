@@ -1,0 +1,244 @@
+/// The process among others: a second process, and Windows that locks, sleeps and logs off.
+namespace winsys
+
+priv fn heard(ms: u64) -> Option<plat.HostEvent> needs { plat.Host } { plat.Host.next(ms) }
+priv fn window() -> u64 needs { winsys.sys.W } { winsys.sys.W.FindWindowW(winsys.sys.wide("OpenTalkDaemon"), 0) }
+
+priv fn second_start() -> bool needs { plat.Host } {
+    let open: nav.Order = .OpenPage { route: .Dictionary }
+    let a = plat.Host.claim() is .Taken
+    let b = plat.Host.send(.QueryPhase, 2000) == Option.Some(3)
+    let c = plat.Host.send(open, 1000) == Option.Some(0) && plat.Host.send(.OpenHome, 1000) == Option.Some(0)
+    let d = plat.Host.send(.Press, 1000) == Option.Some(0) && plat.Host.send(.Release, 1000) == Option.Some(0) && plat.Host.send(.Quit, 1000) == Option.Some(0)
+    a && b && c && d
+}
+@target(os: "windows") @timeout(ms: 60000)
+test "a second start hands its orders over and leaves" {
+    provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, HostEntry, bench.C, std.sys.Host, std.sys.Threads.Live } {
+        if bench.part() == "second" {
+            assert provide { WinHost() } { second_start() }
+            return
+        }
+        bench.alone()
+        provide { WinHost() } {
+            assert plat.Host.send(.Reload, 0) == Option.None
+            assert plat.Host.claim() is .First
+            assert plat.Host.claim() is .First
+            assert plat.Host.send(.QueryPhase, 1000) == Option.Some(1)
+            plat.Host.set_phase(3)
+            let (said, ok) = bench.again("second")?
+            if !ok { std.sys.Stdio.eprintln(said) }
+            assert ok
+            assert heard(1000) == Option.Some(.Order { order: .OpenPage { route: .Dictionary } })
+            for o in [nav.Order.OpenHome, nav.Order.Press, nav.Order.Release, nav.Order.Quit] { assert heard(1000) == Option.Some(.Order { order: o }) }
+            assert heard(50) == Option.None
+            plat.Host.release()
+            assert window() == 0
+            // Once more: everything works again.
+            assert plat.Host.claim() is .First
+            assert plat.Host.send(.Reload, 1000) == Option.Some(0)
+            assert heard(1000) == Option.Some(.Order { order: .Reload })
+        }
+        assert window() == 0
+    } }
+}
+
+@target(os: "windows") @timeout(ms: 60000)
+test "the names of the Rust app are taken, and its messages understood" {
+    provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, HostEntry, std.sys.Host, std.sys.Threads.Live } {
+        bench.alone()
+        // The old version runs: its mutex, and no window yet.
+        let old = winsys.sys.W.CreateMutexW(0, 0, winsys.sys.wide("Local\\OpenTalk.Daemon"))
+        provide { WinHost() } {
+            assert plat.Host.claim() is .Taken
+            let _ = winsys.sys.W.CloseHandle(old)
+            assert plat.Host.claim() is .First
+            let h = window()
+            assert h != 0
+            for id in 0x8000u32..0x800Fu32 { let _ = winsys.sys.W.PostMessageW(h, id, 0xFFFF, 0) }
+            for o in [nav.Order.Reload, .OpenHome, .Toggle, .Cancel, .Retry, .Quit, .Start, .Stop, .OpenHome, .Press, .Release] {
+                assert heard(1000) == Option.Some(.Order { order: o })
+            }
+            assert heard(50) == Option.None
+        }
+    } }
+}
+
+@target(os: "windows") @timeout(ms: 60000)
+test "lock, sleep, theme, layout and devices are announced" {
+    provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, HostEntry, bench.C, std.sys.Host, std.sys.Threads.Live } {
+        bench.alone()
+        provide { WinHost() } {
+            assert plat.Host.claim() is .First
+            while heard(400) is .Some(_) {} // Wine may announce its devices at the start
+            let h = window()
+            assert bench.C.SendMessageW(h, 0x2B1, 7, 0) == 0 && heard(0) == Option.Some(plat.HostEvent.Locked)
+            assert bench.C.SendMessageW(h, 0x2B1, 8, 0) == 0 && heard(0) == Option.Some(plat.HostEvent.Unlocked)
+            assert bench.C.SendMessageW(h, 0x2B1, 5, 0) == 0 && heard(0) == Option.None // log-on
+            assert bench.C.SendMessageW(h, 0x218, 4, 0) == 1 && heard(0) == Option.Some(plat.HostEvent.Sleeping)
+            assert bench.C.SendMessageW(h, 0x218, 0x12, 0) == 1 && heard(0) == Option.Some(plat.HostEvent.Woke)
+            assert bench.C.SendMessageW(h, 0x218, 0xA, 0) == 1 && heard(0) == Option.None // battery
+            let _ = bench.C.SendMessageW(h, 0x51, 0, 0)
+            assert heard(0) == Option.Some(plat.HostEvent.LayoutChanged)
+            let _ = bench.C.SendMessageW(h, winsys.sys.W.RegisterWindowMessageW(winsys.sys.wide("SHELLHOOK")), 8, 0)
+            assert heard(0) == Option.Some(plat.HostEvent.LayoutChanged)
+            // Text of this process: a sent WM_SETTINGCHANGE would carry it over by itself.
+            for (name, want) in [("ImmersiveColorSet", Option.Some(plat.HostEvent.ThemeChanged)), ("Environment", Option.None)] {
+                let text = winsys.sys.wide_bytes(name)
+                let p = winsys.sys.W.LocalAlloc(0x40, text.len())
+                winsys.sys.W.copy_in(p, text, text.len())
+                let _ = bench.C.SendMessageW(h, 0x1A, 0, p)
+                let _ = winsys.sys.W.LocalFree(p)
+                assert heard(0) == want
+            }
+        }
+    } }
+}
+
+@target(os: "windows") @timeout(ms: 60000)
+test "a burst of device changes is one event" {
+    provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, HostEntry, std.sys.Host, std.sys.Threads.Live } {
+        bench.alone()
+        provide { WinHost() } {
+            assert plat.Host.claim() is .First
+            while heard(400) is .Some(_) {}
+            // The object Windows calls, used as Windows uses it.
+            let cookie = winsys.com.keep()
+            let ear = listen_for_devices(window())
+            assert ear.memory != 0
+            let me = winsys.com.query(ear.memory, winsys.sys.Guid { a: 0x7991eec9, b: 0x7e89, c: 0x4d85, d: 0xc060ec3c706c9083 }, "itself")?
+            assert me == ear.memory
+            assert (try winsys.com.query(me, winsys.sys.Guid { a: 1, b: 2, c: 3, d: 4 }, "nothing")) is .Err(_)
+            for _ in 0..5u64 { assert winsys.com.tell(me, 5, 0); winsys.sys.W.Sleep(20) }
+            assert winsys.com.tell(me, 7, 0) // a property changed: no news
+            winsys.com.release(me)
+            assert heard(100) == Option.None
+            assert heard(2000) == Option.Some(plat.HostEvent.DevicesChanged)
+            assert heard(400) == Option.None
+            stop_listening(ear)
+            winsys.com.let_go(cookie)
+        }
+    } }
+}
+
+/// The log-off, as Windows does it, in a thread; what the two answers were and how long they took.
+priv struct LogOff { h: u64, out: std.sync.Sink<(i64, u64)> }
+priv fn log_off(move l: LogOff) needs { bench.C } {
+    let LogOff { h, out } = move l
+    let from = bench.now()
+    let yes = bench.C.SendMessageW(h, 0x11, 0, 0)
+    let _ = bench.C.SendMessageW(h, 0x16, 1, 0)
+    let _ = out.send((yes, bench.now() - from))
+    out.release()
+}
+@target(os: "windows") @timeout(ms: 60000)
+test "a log-off waits until everything is saved, but not for ever" {
+    provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, HostEntry, bench.C, std.sys.Host, std.sys.Threads.Live } {
+        bench.alone()
+        for work in [300u32, 4500u32] {
+            let crew: std.sync.Channel<std.sys.Thread<()>> = std.sync.Channel.new(0)
+            let took: std.sync.Channel<(i64, u64)> = std.sync.Channel.new(0)
+            provide { WinHost() } {
+                assert plat.Host.claim() is .First
+                while heard(400) is .Some(_) {}
+                assert bench.C.SendMessageW(window(), 0x16, 0, 0) == 0 && heard(0) == Option.None // called off
+                if winsys.sys.start("log-off", crew, move LogOff { h: window(), out: took.sink() }, { move l => log_off(move l) }) is .Some(l) { log_off(move l) }
+                assert heard(1000) == Option.Some(plat.HostEvent.SessionEnds)
+                winsys.sys.W.Sleep(work) // the app saves
+                plat.Host.release()
+            }
+            let (yes, ms) = took.recv() ?? (0, 0)
+            winsys.sys.disband(move crew)
+            took.release()
+            assert yes == 1
+            assert if work < 4000 { ms >= 290 && ms < 2000 } else { ms >= 3900 && ms < 4450 }
+        }
+    } }
+}
+
+@target(os: "windows") @timeout(ms: 60000)
+test "sleep waits a moment for a recording to end" {
+    provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, HostEntry, bench.C, std.sys.Host, std.sys.Threads.Live } {
+        bench.alone()
+        provide { WinHost() } {
+            assert plat.Host.claim() is .First
+            while heard(400) is .Some(_) {}
+            for (phase, least, most) in [(1u64, 0u64, 300u64), (3u64, 1400u64, 2500u64)] {
+                plat.Host.set_phase(phase)
+                let from = bench.now()
+                assert bench.C.SendMessageW(window(), 0x218, 4, 0) == 1
+                let ms = bench.now() - from
+                assert heard(0) == Option.Some(plat.HostEvent.Sleeping)
+                assert ms >= least && ms <= most
+            }
+        }
+    } }
+}
+
+@target(os: "windows") @timeout(ms: 60000)
+test "a program that asks every window to close ends OpenTalk, as at a log-off" {
+    provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, HostEntry, bench.C, std.sys.Host, std.sys.Threads.Live } {
+        bench.alone()
+        provide { WinHost() } {
+            assert plat.Host.claim() is .First
+            while heard(400) is .Some(_) {}
+            // `taskkill` without /F, and installers.
+            assert winsys.sys.W.PostMessageW(window(), 0x10, 0, 0) != 0
+            assert heard(1000) == Option.Some(plat.HostEvent.SessionEnds)
+            // Until the app has left, others still reach it.
+            assert plat.Host.send(.Reload, 1000) == Option.Some(0) && heard(1000) == Option.Some(.Order { order: .Reload })
+        }
+        assert window() == 0
+    } }
+}
+
+@target(os: "windows") @timeout(ms: 60000)
+test "a phase of 0 is no answer" {
+    provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, HostEntry, std.sys.Host, std.sys.Threads.Live } {
+        bench.alone()
+        provide { WinHost() } {
+            assert plat.Host.claim() is .First
+            for (code, want) in [(0u64, Option.None<u64>), (2u64, Option.Some(2u64)), (4u64, Option.Some(4u64))] {
+                plat.Host.set_phase(code)
+                assert plat.Host.send(.QueryPhase, 1000) == want
+            }
+        }
+    } }
+}
+
+@target(os: "windows") @timeout(ms: 60000)
+test "Windows may call from threads of its own" {
+    provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, HostEntry, bench.C, std.sys.Host, std.sys.Threads.Live } {
+        bench.alone()
+        provide { WinHost() } {
+            assert plat.Host.claim() is .First
+            while heard(400) is .Some(_) {}
+            let p = winsys.sys.W.LocalAlloc(0x40, 16)
+            winsys.sys.put_word(p + 8, window())
+            for _ in 0..100u64 { assert bench.foreign(HostEntry.mm_news().raw(), p) == 0 && bench.foreign(HostEntry.mm_ref().raw(), p) == 1 }
+            let _ = winsys.sys.W.LocalFree(p)
+            assert heard(2000) == Option.Some(plat.HostEvent.DevicesChanged)
+        }
+    } }
+}
+
+@target(os: "windows") @timeout(ms: 60000)
+test "nothing is left behind by an instance, the lock or an icon" {
+    provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, HostEntry, bench.C, std.sys.Host, std.sys.Threads.Live } {
+        bench.alone()
+        let explorer = "${winsys.sys.env("SystemRoot")}\\explorer.exe"
+        let before: (u64, u64, u64) = (0, 0, 0)
+        provide { WinHost(), WinGuard } {
+            for round in 0..40u64 {
+                assert plat.Host.claim() is .First
+                plat.Host.release()
+                assert store.Guard.enter()
+                store.Guard.leave()
+                assert look_up(explorer, 0, 32) is .Some(_)
+                if round == 9 { before = bench.held() } // libraries are loaded by now
+            }
+        }
+        let after = bench.held()
+        if after.0 > before.0 + 8 || after.1 > before.1 + 3 || after.2 > before.2 + 3 { std.sys.Stdio.eprintln("before $before, after $after"); assert false }
+    } }
+}

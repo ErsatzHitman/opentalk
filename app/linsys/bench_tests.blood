@@ -8,7 +8,15 @@ pub shareable extern service C {
     pub fn exit(code: i32) = "_exit"
     pub fn kill(pid: i32, sig: i32) -> i32 = "kill"
     pub fn setuid(uid: u32) -> i32 = "setuid"
+    priv fn setrlimit(kind: i32, @ptr both: [u64]) -> i32 = "setrlimit"
 }
+/// No file may grow beyond `n` bytes: what a full disk does to a write.
+pub fn largest_file(n: u64) needs { C, linsys.os.Libc } {
+    let _ = linsys.os.Libc.signal(25, 1) // SIGXFSZ, or the write ends the process
+    let _ = C.setrlimit(1, [n, 0xFFFFFFFFFFFFFFFF])
+}
+/// How many descriptors this process may have; the system's own limit is 4096 or more.
+pub fn descriptors(n: u64) needs { C } { let _ = C.setrlimit(7, [n, 4096]) }
 pub fn set(name: str, value: str) needs { C } {
     provide { std.mem.Arena } {
         let n = std.ffi.CStr.from_str(name) ?? return
@@ -37,12 +45,15 @@ priv fn appears(path: str) needs { std.sys.Fs, std.sys.Clock } {
 }
 pub fn nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
 
+/// Stops (`-STOP`) or continues (`-CONT`) what [[bus]] started, which is the child of `timeout`.
+pub fn tell(pid: u64, sig: str) needs { std.sys.Process } { let c = std.sys.command("pkill"); c.args = [sig.clone(), "-P", "$pid"]; let _ = std.sys.Process.run(c) ?? return }
 /// One bus that serves as session and as system bus. End it with [[stop]].
 pub fn bus(dir: str) -> u64 needs { C, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
-    let conf = "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\" \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\"><busconfig><type>session</type><listen>unix:path=$dir/bus</listen><auth>EXTERNAL</auth><policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/><allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>"
+    let conf = "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\" \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\"><busconfig><type>session</type><listen>unix:path=$dir/bus</listen><servicedir>$dir/services</servicedir><auth>EXTERNAL</auth><policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/><allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>"
     std.sys.Fs.write("$dir/bus.conf", std.bytes.of_str(conf))?
-    let pid = background("dbus-daemon --nofork --config-file=\"$$1/bus.conf\"", dir)?
-    appears("$dir/bus")
+    let pid = background("dbus-daemon --nofork --print-address=3 --config-file=\"$$1/bus.conf\" 3>\"$$1/ready\"", dir)?
+    // It writes its address once it listens; the socket's file is there before that and refuses callers.
+    for _ in 0..1000u64 { if (std.sys.Fs.read("$dir/ready") ?? []).len() > 0 { break }; nap(10) }
     for k in ["DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS"] { set(k, "unix:path=$dir/bus") }
     pid
 }

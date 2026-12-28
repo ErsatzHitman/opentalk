@@ -49,6 +49,11 @@ pub fn inhibit(sys: dbus.Bus, what: str) -> i32 needs { dbus.Sys } {
     -1
 }
 
+/// Does `sender`, a unique name, belong to logind? A signal sent straight to us passes by the rules above.
+pub fn is_logind(sys: dbus.Bus, sender: str) -> bool needs { dbus.Sys } {
+    let r = sys.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner", [.Str(LOGIND)], 1000) ?? []
+    r == [dbus.Val.Str(sender.clone())]
+}
 pub fn event_of(m: dbus.Msg) -> Option<Event> {
     let on = m.args.len() > 0 && m.args[0].truth() == Option.Some(true)
     match m.member {
