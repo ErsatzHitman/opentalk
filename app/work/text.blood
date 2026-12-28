@@ -1,0 +1,155 @@
+/// From what was heard to the text for the app (07, section 4): cleanup, then the spoken rewrite command or the AI
+/// cleanup, then the snippets. No failure in here costs the user the dictation.
+namespace work
+
+/// What the spoken rewrite command did.
+@derive(Eq, Show)
+pub enum Rewrite {
+    /// The phrase was not said, or the command is off.
+    None
+    Done
+    /// So few words that the model could not make them fewer.
+    Skipped
+    /// The text stays as it was dictated.
+    Failed { fault: api.Fault }
+    /// Nothing but the phrase was said.
+    NoText
+}
+pub fn Rewrite.label(r: Rewrite) -> str {
+    match r { .None => "none", .Done => "done", .Skipped => "skipped", .Failed { .. } => "failed", .NoText => "nothing" }
+}
+
+@derive(Eq, Show)
+pub struct Cleaned {
+    /// What the recognizer wrote, untouched.
+    pub raw: str
+    /// Empty when no word is left, or only the rewrite phrase was said.
+    pub text: str
+    pub ai_cleaned: bool = false
+    /// Why the AI cleanup was wanted and not used.
+    pub cleanup_error: Option<str> = .None
+    /// Everything in here, the calls to the model included.
+    pub ms: f64 = 0.0
+    pub rewrite: Rewrite = .None
+    /// The text that was rewritten, without the phrase.
+    pub original: Option<str> = .None
+}
+
+/// The rewrite is asked for from this many words on, or whenever the user said how.
+priv const REWRITE_MIN_WORDS: u64 = 4
+
+/// `speech_ms`: how much speech the recording has. Lasts as long as one call to the model; a cancel of `seq` ends that.
+pub fn polish(seq: u64, c: conf.Config, t: stt.Transcript, speech_ms: u64) -> Cleaned needs { Net } {
+    polish_with(c, t, speech_ms, { text => try llm.cleanup(seq, text, c, c.language, Servers.ai()) }, { text, how => try llm.rewrite(seq, text, how, c, Servers.ai()) })
+}
+
+/// [[polish]] with the two questions to the model as arguments.
+priv fn polish_with(c: conf.Config, t: stt.Transcript, speech_ms: u64, cleanup: |str| -> Result<str, api.Fault>, rewrite: |str, Option<str>| -> Result<str, api.Fault>) -> Cleaned
+    needs { std.sys.Clock, store.Log } {
+    let start = std.sys.Clock.now()
+    let cx = clean.Context.of(c, t.language, speech_ms)
+    let text = clean.before_ai(t.text, cx)
+    let out = match (if text == "" { clean.Detected.No } else { spoken_command(c, cx, text) }) {
+        .No => with_cleanup(c, t.text, text, cleanup)
+        .OnlyPhrase => { store.Log.say("ai", "rewrite phrase with nothing to rewrite"); Cleaned { raw: t.text.clone(), text: "", rewrite: .NoText } }
+        .Yes { body, instructions } => with_rewrite(t.text, body, instructions, rewrite)
+    }
+    // Last, so that no model sees or changes what the user saved word for word
+    if out.text != "" { out.text = clean.expand_snippets(out.text, c.snippets) }
+    out.ms = ms_since(start)
+    out
+}
+
+/// The phrase is cleaned like the dictation: "rewrite, um, this concisely" is the phrase as well.
+priv fn spoken_command(c: conf.Config, cx: clean.Context, text: str) -> clean.Detected needs { store.Log } {
+    let phrase = c.rewrite_trigger_effective() ?? { return .No }
+    match move try clean.Trigger.check(phrase, cx) {
+        .Ok(t) => clean.detect(text, t)
+        .Err(why) => { store.Log.warn("ai", "the rewrite phrase of the settings cannot be used (${why.message()})"); .No }
+    }
+}
+
+priv fn with_cleanup(c: conf.Config, raw: str, text: str, ask: |str| -> Result<str, api.Fault>) -> Cleaned needs { std.sys.Clock, store.Log } {
+    let out = Cleaned { raw: raw.clone(), text: text.clone() }
+    if text == "" || !c.ai_cleanup.enabled { return out }
+    let start = std.sys.Clock.now()
+    match move ask(text) {
+        .Ok(reply) => if kit.trim(reply) == "" {
+            // Allowed for a word or two, which must not disappear
+            out.cleanup_error = .Some("the model returned nothing")
+            store.Log.warn("ai", "cleanup returned nothing for ${text.len()} characters; keeping the transcript")
+        } else {
+            out.text = kit.trim(reply).clone()
+            out.ai_cleaned = true
+            store.Log.say("ai", "cleanup answered in ${whole_ms(start)} ms")
+        }
+        .Err(f) => {
+            let why = ai_reason(f)
+            store.Log.warn("ai", "cleanup failed after ${whole_ms(start)} ms ($why); keeping the transcript")
+            out.cleanup_error = .Some(why)
+        }
+    }
+    out
+}
+
+/// Takes the place of the cleanup: one trip to the model, whose prompt asks for clean text too. After a failure there is
+/// no second trip; the user has waited long enough.
+priv fn with_rewrite(raw: str, body: str, how: Option<str>, ask: |str, Option<str>| -> Result<str, api.Fault>) -> Cleaned needs { std.sys.Clock, store.Log } {
+    let words = clean.word_count(body)
+    let out = Cleaned { raw: raw.clone(), text: body.clone(), rewrite: .Skipped }
+    let extra = if how is .Some(h) { ", instructions ${clean.word_count(h)} words" } else { "" }
+    store.Log.say("ai", "rewrite asked for; body $words words$extra")
+    if words < REWRITE_MIN_WORDS && how is .None { return out }
+    let start = std.sys.Clock.now()
+    let failed: Option<api.Fault> = .None
+    match move ask(body, how) {
+        .Ok(reply) => if kit.trim(reply) == "" { failed = .Some(api.ai_invalid("empty rewrite")) } else {
+            out.text = kit.trim(reply).clone()
+            out.original = .Some(body.clone())
+            out.rewrite = .Done
+            store.Log.say("ai", "rewrite answered in ${whole_ms(start)} ms")
+        }
+        .Err(f) => failed = .Some(move f)
+    }
+    if failed is .Some(f) {
+        store.Log.warn("ai", "rewrite failed after ${whole_ms(start)} ms (${ai_reason(f)}); pasting the text as dictated")
+        out.rewrite = .Failed { fault: f.clone() }
+    }
+    out
+}
+
+/// The failure in one line, for the log and `--transcribe-file`, in the form of the Rust app.
+pub fn ai_reason(f: api.Fault) -> str {
+    if f.status is .Some(s) { return "Http { status: $s, detail: ${std.json.encode(f.detail)} }" }
+    match f.code {
+        .NotConfigured => "NotConfigured"
+        .Timeout => "Timeout"
+        .Cancelled => "Cancelled"
+        .Other => "InvalidOutput(${std.json.encode(f.detail)})"
+        _ => "Network(${std.json.encode(connection_words(f))})"
+    }
+}
+/// The detail of a connection that failed, where "network error" is said already.
+priv fn connection_words(f: api.Fault) -> str { (f.detail.strip_prefix("network error: ") ?? f.detail).clone() }
+
+/// The address of the user's own AI server cannot be used. Then the words about a missing key would be wrong.
+priv fn bad_address(c: conf.Config, f: api.Fault) -> bool {
+    f.code is .NotConfigured && c.ai_cleanup.provider is .Custom && kit.trim(c.ai_cleanup.custom_base_url) != "" && (try api.check_base(c.ai_cleanup.custom_base_url)) is .Err(_)
+}
+
+/// The card for a rewrite that fell back to the text as it was dictated.
+priv fn rewrite_card(c: conf.Config, f: api.Fault) -> core.Card {
+    if bad_address(c, f) { return core.Card { title: "Check your AI server address", body: "Pasted your text as dictated. ${f.detail}" } }
+    let (title, body) = api.ai_card(f)
+    core.Card { title, body }
+}
+
+/// The card for a dictation that was only the rewrite phrase.
+priv fn no_text_card(c: conf.Config) -> core.Card {
+    let phrase = kit.trim(c.rewrite_trigger)
+    core.Card { title: "Nothing to rewrite", body: if phrase == "" { "Say your message first, then the rewrite phrase." } else { "Say your message first, then \"$phrase\"." } }
+}
+
+priv fn ms_between(from_ns: u64, to_ns: u64) -> f64 { to_ns.saturating_sub(from_ns).to_f64() / 1_000_000.0 }
+priv fn ms_since(from_ns: u64) -> f64 needs { std.sys.Clock } { ms_between(from_ns, std.sys.Clock.now()) }
+priv fn whole_ms(from_ns: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_sub(from_ns) / 1_000_000 }

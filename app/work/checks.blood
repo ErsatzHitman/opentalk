@@ -1,0 +1,84 @@
+/// What is looked at before a recording, and what the "Test" buttons do.
+namespace work
+
+priv const SET_UP: str = "Set up speech-to-text"
+
+/// May a recording start? If not, the card says what is missing. When that is a permission or access to the saved keys,
+/// the system is asked to ask the user, who then dictates again.
+pub fn ready(c: conf.Config) -> Option<core.Card> needs { plat.Secrets, plat.Consent, local.Engine, Servers } {
+    if no_engine(c) is .Some(card) { return .Some(card) }
+    let (title, body) = match plat.Consent.now().microphone {
+        .Granted | .SomeApps => return .None
+        .NotAsked => {
+            plat.Consent.ask_microphone()
+            ("Allow the microphone", "macOS asks whether OpenTalk may use the microphone. Allow it, then dictate again.")
+        }
+        .Denied => ("Microphone access is off", "Turn OpenTalk on in System Settings > Privacy & Security > Microphone.")
+    }
+    .Some(core.Card { title, body })
+}
+
+/// Why nothing could transcribe: no model, no key, no address.
+priv fn no_engine(c: conf.Config) -> Option<core.Card> needs { plat.Secrets, local.Engine, Servers } {
+    if c.stt.engine is .Local {
+        if local.problem(c) is .Some(f) { return .Some(core.Card { title: SET_UP, body: f.message.clone() }) }
+        return .None
+    }
+    let .Err(fault) = try stt.login(c, Servers.speech()) else { return .None }
+    if c.stt.provider is .Custom {
+        let blank = kit.trim(Servers.speech()) == "" && kit.trim(c.stt.custom_base_url) == ""
+        return .Some(core.Card { title: SET_UP, body: if blank { "Enter your server address in Settings > Speech-to-Text." } else { fault.message.clone() } })
+    }
+    match plat.Secrets.state() {
+        .Asking { say } => { plat.Secrets.ask(); .Some(locked_card(std.os.target() is .MacOs, say)) }
+        .Refused { say } => { plat.Secrets.ask(); .Some(locked_card(std.os.target() is .MacOs, say)) }
+        .Broken { say } => .Some(core.Card { title: "Your saved keys cannot be read", body: say.clone() })
+        .Ready | .FileOnly => .Some(core.Card { title: "Add your ${catalog.stt(c.stt.provider).name} key", body: "Open Settings > Speech-to-Text to add it." })
+    }
+}
+
+/// The key is there, but the user has yet to let the system hand it out.
+priv fn locked_card(mac: bool, say: str) -> core.Card {
+    if mac { return core.Card { title: "Allow keychain access", body: "macOS asks whether OpenTalk may read your saved keys. Choose Always Allow, then dictate again." } }
+    core.Card { title: "Unlock your keyring", body: "$say." }
+}
+
+/// No recording has this number, and nobody cancels it.
+priv const TEST_SEQ: u64 = 0xffff_ffff_ffff_ffff
+
+pub const SAMPLE_TEXT: str = "um so i think we should uh ship the new release on friday you know because the the client is waiting"
+
+/// The "Test" buttons: `sample` through the speech engine, or [[SAMPLE_TEXT]] through the AI model.
+pub fn probe(kind: core.TestKind, c: conf.Config, sample: mic.Audio) -> core.TestResult needs { stt.Speech, Net } {
+    let start = std.sys.Clock.now()
+    match kind {
+        .Speech => {
+            if sample.samples.is_empty() { return not_ok(kind, "embedded sample is unreadable") }
+            match move try stt.Speech.finish(TEST_SEQ, c, sample) {
+                .Ok((t, _)) => core.TestResult { kind, ok: true, badge: "Transcribed in ${whole_ms(start)} ms", text: t.text }
+                .Err(f) => not_ok(kind, f.message)
+            }
+        }
+        .Ai => {
+            // The model of the feature in use: that of the rewrite when only the rewrite is on
+            let task: conf.LlmTask = if !c.ai_cleanup.enabled && c.ai_cleanup.rewrite_enabled { .Rewrite } else { .Cleanup }
+            let seen = catalog.for_llm_task(c, task)
+            match move try llm.cleanup(TEST_SEQ, SAMPLE_TEXT, seen, seen.language, Servers.ai()) {
+                .Ok(text) => core.TestResult { kind, ok: true, badge: "Cleaned in ${whole_ms(start)} ms", text }
+                .Err(f) => not_ok(kind, ai_test_words(seen, f))
+            }
+        }
+    }
+}
+
+priv fn not_ok(kind: core.TestKind, why: str) -> core.TestResult { core.TestResult { kind, ok: false, badge: "Failed", text: why.clone() } }
+
+priv fn ai_test_words(c: conf.Config, f: api.Fault) -> str {
+    if f.status is .Some(s) { return "HTTP $s: ${f.detail}" }
+    match f.code {
+        .NotConfigured => if bad_address(c, f) { f.detail.clone() } else { "Not configured: add an API key and a model." }
+        .Timeout => "The model did not answer in time."
+        .Other => "The reply was rejected: ${f.detail}"
+        _ => "Network error: ${connection_words(f)}"
+    }
+}

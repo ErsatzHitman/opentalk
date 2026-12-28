@@ -1,0 +1,51 @@
+/// The lines of the history.
+namespace work
+
+/// The app that got the text, or would have.
+@derive(Eq, Show)
+priv struct App { name: Option<str> = .None, exe: Option<str> = .None, path: Option<str> = .None }
+
+/// The bubble shows the name the app gives itself; the history has the same one. Without the bubble no app is looked up.
+priv fn app_of(c: conf.Config, target: Option<plat.Target>) -> App needs { plat.Apps } {
+    let .Some(t) = target else { return App {} }
+    let name = friendly_name(t)
+    if c.show_app_bubble && plat.Apps.icon(t, NAME_ICON) is .Some(i) && i.name != "" { name = i.name.clone() }
+    App { name: .Some(name), exe: .Some(t.exe.clone()), path: if t.path == "" { .None } else { .Some(t.path.clone()) } }
+}
+/// Only the name is wanted: the smallest picture is the quickest.
+priv const NAME_ICON: u32 = 16
+
+/// "Notepad" for `notepad.exe`. A bundle of macOS has its name already, "Visual Studio Code.app".
+priv fn friendly_name(t: plat.Target) -> str {
+    let path = t.path.clone()
+    while path.ends_with("/") { path = without(path, "/") }
+    if path.ends_with(".app") { let parts = path.split("/"); return without(parts[parts.len() - 1], ".app") }
+    if t.exe.ends_with(".app") { return without(t.exe, ".app") }
+    kit.upper_first(without(without(t.exe, ".exe"), ".EXE"))
+}
+
+priv fn without(s: str, end: str) -> str { (s.strip_suffix(end) ?? s).clone() }
+
+/// What transcribes: the provider and its model, or `local` and the local model.
+pub fn engine(c: conf.Config) -> (str, str) {
+    if c.stt.engine is .Local { ("local", c.stt.local_model.clone()) } else { (c.stt.provider.id(), catalog.stt_model(c)) }
+}
+
+priv fn entry_of(c: conf.Config, app: App) -> hist.Entry needs { std.sys.Clock } {
+    let (provider, model) = engine(c)
+    hist.Entry { ts: std.sys.Clock.wall().ns / 1_000_000, app_name: app.name.clone(), app_exe: app.exe.clone(), app_path: app.path.clone(), provider, model }
+}
+
+/// A dictation without a usable word; `.None` when the user does not want to see those.
+priv fn discarded(job: Job, raw: str, speech_ms: u64) -> Option<hist.Entry> needs { plat.Apps, std.sys.Clock } {
+    if !job.cfg.save_discarded { return .None }
+    .Some(hist.Entry { status: .Discarded, raw: raw.clone(), duration_ms: speech_ms, ..entry_of(job.cfg, app_of(job.cfg, job.target)) })
+}
+
+/// `text` is what was delivered, `raw` all that was heard, `original` what a rewrite began with.
+priv fn text_entry(c: conf.Config, app: App, t: Cleaned, speech_ms: u64, latency_ms: u64) -> hist.Entry needs { std.sys.Clock } {
+    hist.Entry {
+        text: t.text.clone(), raw: t.raw.clone(), duration_ms: speech_ms, latency_ms, ai_cleaned: t.ai_cleaned, cleanup_failed: t.cleanup_error.is_some()
+        rewritten: t.rewrite is .Done, original: t.original.clone(), ..entry_of(c, app)
+    }
+}

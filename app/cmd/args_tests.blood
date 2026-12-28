@@ -1,0 +1,74 @@
+namespace cmd
+
+priv fn asked(line: str) -> Run fails { Bad } { parse_on([w.clone() for w in line.split(" ") if w != ""], false)? }
+priv fn asked_mac(line: str) -> Run fails { Bad } { parse_on(line.split(" "), true)? }
+
+test "every option of the Rust app is known" {
+    assert asked("")? == Run.App { page: .None }
+    assert asked("--hidden")? == Run.Background
+    assert asked("--settings")? == Run.App { page: .Some("settings") } && nav.Route.parse(.Some("settings")) == .SettingsIndex
+    assert asked("--settings stt:local more")? == Run.App { page: .Some("stt:local") }
+    assert asked("--transcribe-file a.wav --provider groq --no-llm")? == Run.TranscribeFile { path: "a.wav", options: ["--provider", "groq", "--no-llm"] }
+    assert asked("--render-pill recording 300 o.png --dark")? == Run.RenderPill { args: ["recording", "300", "o.png", "--dark"] }
+    assert asked("--render-tray-popup o.png")? == Run.RenderPopup { args: ["o.png"] }
+    assert asked("--bench latency 5")? == Run.Bench { args: ["latency", "5"] } && asked("--bench")? == Run.Bench { args: [] }
+    assert asked_mac("--pill-demo recording 5")? == Run.ShowPill { args: ["recording", "5"] } && asked_mac("--popup-demo home 5")? == Run.ShowPopup { args: ["home", "5"] }
+}
+
+test "orders to the running app, and which of them start it" {
+    let table: Vec<(str, nav.Order, bool)> = [
+        ("--toggle", .Toggle, true), ("toggle", .Toggle, true), ("--start", .Start, true), ("--press", .Press, true), ("press", .Press, true)
+        ("--release", .Release, false), ("release", .Release, false), ("--stop", .Stop, false), ("--cancel", .Cancel, false), ("cancel", .Cancel, false)
+        ("--retry", .Retry, false), ("--quit", .Quit, false)
+        ("--bench toggle", .Toggle, false), ("--bench start", .Start, false), ("--bench stop", .Stop, false), ("--bench cancel", .Cancel, false)
+        ("--bench quit", .Quit, false), ("--bench retry", .Retry, false), ("--bench reload", .Reload, false)
+        ("--bench settings", .OpenPage { route: .SettingsIndex }, false), ("--bench settings settings:stt", .OpenPage { route: .Settings { section: .SpeechToText } }, false)
+        ("--bench settings nonsense", .OpenPage { route: .Home }, false)
+    ]
+    for (line, order, start) in table { assert asked(line)? == Run.Tell { order, start } }
+}
+
+test "words that ask about the program" {
+    assert asked("--help")? == Run.Help && asked("-h")? == Run.Help && asked("--version")? == Run.Version && asked("-V")? == Run.Version
+    assert asked("--licenses")? == Run.Licences && asked("--selftest")? == Run.SelfTest
+}
+
+test "the mock server takes its options from the words in any order" {
+    assert asked("--mock-stt")? == Run.MockStt { port: 0 } && asked("--bench mock-stt")? == Run.MockStt { port: 0 }
+    let all = asked("--bench mock-stt --llm-status 500 --port 4711 --delay-ms 40 --text Hi --llm-text Short. --llm-delay-ms 7 --status 429")?
+    assert all == Run.MockStt { port: 4711, mock: Mock { text: "Hi", delay_ms: 40, status: 429, llm_text: .Some("Short."), llm_status: 500, llm_delay_ms: 7 } }
+    // What is no number counts as not given
+    assert asked("--mock-stt --port x --delay-ms --llm-status 7 --status 1000000")? == Run.MockStt { port: 0 }
+    assert asked("--mock-stt --port 65536")? == Run.MockStt { port: 0 }
+}
+
+test "a wrong option is an error and no start" {
+    for line in ["--toggel", "-x", "stop", "start.wav", "--pill-demo", "--popup-demo", "-psn_0_1234"] {
+        let word = line
+        assert (try asked(line)) == .Err(Bad { why: "unknown option '$word' (opentalk --help lists them all)" })
+    }
+    assert asked_mac("-psn_0_1234")? == Run.App { page: .None }
+    assert (try asked("--transcribe-file")) == .Err(Bad { why: TRANSCRIBE_USAGE }) && (try asked("--transcribe-file --llm a.wav")) == .Err(Bad { why: TRANSCRIBE_USAGE })
+    assert WRONG_USE == 2
+}
+
+test "a flag has the word behind it" {
+    let words: Vec<str> = ["x.wav", "--provider", "groq", "--model"]
+    assert flag(words, "--provider") == .Some("groq") && flag(words, "--model") == .None && flag(words, "--local") == .None
+}
+
+test "the help fits the system and a terminal" {
+    let (linux, mac, windows) = (help_on(.Linux), help_on(.MacOs), help_on(.Windows))
+    assert linux.contains("--press ") && linux.contains(".local/share/opentalk") && !linux.contains("--popup-demo")
+    assert mac.contains("--popup-demo") && mac.contains("Library/Application Support/OpenTalk") && !mac.contains("--press")
+    assert windows.contains("%APPDATA%\\OpenTalk") && !windows.contains("--press") && !windows.contains("--popup-demo")
+    for text in [linux, mac, windows] {
+        assert text.ends_with("names.\n") && !text.contains("\n\n\n")
+        for line in text.split("\n") { assert line.len() <= 110 }
+        // Whatever it names is known
+        for raw in kit.words(text) {
+            let word = raw.replace(",", "")
+            if word.starts_with("--") && text.contains("\n  $word ") { assert (try parse_on([word.clone(), "x"], text.contains("Library/"))) is .Ok(_) }
+        }
+    }
+}

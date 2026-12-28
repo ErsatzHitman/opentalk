@@ -15,6 +15,8 @@ pub enum Heard {
 pub shareable service Sessions {
     /// The number of the session it replaced, 0 for none.
     fn open(seq: u64, c: conf.Config) -> u64
+    /// The live one, 0 for none.
+    fn live() -> u64
     fn feed(seq: u64, move pcm: Vec<i16>)
     fn drop(seq: u64)
     fn stop()
@@ -40,29 +42,30 @@ pub layer Sessions.Live(): Sessions {
     let answers: std.sync.Channel<(u64, Heard)> = std.sync.Channel.new(0)
     defer drop_answers(move answers)
     /// The live session, 0 for none.
-    let live: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let now: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
 
     fn open(seq: u64, c: conf.Config) -> u64 {
-        let before = live.swap(seq, .AcqRel)
+        let before = now.swap(seq, .AcqRel)
         // Packet 0 belongs to nobody: it wakes a lane that still waits for the old session. It is sent
         // before any packet of the new one, so the lane leaves without taking one of those.
         let _ = packets.send((0, []))
         let _ = talks.send(.Some(Talk { seq, cfg: c.clone() }))
         before
     }
-    fn feed(seq: u64, move pcm: Vec<i16>) { if live.load(.Acquire) == seq { let _ = packets.send((seq, move pcm)) } }
+    fn live() -> u64 { now.load(.Acquire) }
+    fn feed(seq: u64, move pcm: Vec<i16>) { if now.load(.Acquire) == seq { let _ = packets.send((seq, move pcm)) } }
     fn drop(seq: u64) {
-        let (_, was) = live.compare_exchange(seq, 0, .AcqRel, .Acquire)
+        let (_, was) = now.compare_exchange(seq, 0, .AcqRel, .Acquire)
         if was { let _ = packets.send((0, [])) }
     }
     fn stop() {
-        live.store(0, .Release)
+        now.store(0, .Release)
         let _ = packets.send((0, []))
         let _ = talks.send(.None)
     }
     fn wait(seq: u64, ms: u64) -> Heard {
         let left = ms
-        while live.load(.Acquire) == seq && left > 0 {
+        while now.load(.Acquire) == seq && left > 0 {
             let slice = std.num.min(left, 50)
             left -= slice
             if answers.recv_timeout(slice * 1000000) is .Ok((n, h)) {
@@ -75,19 +78,19 @@ pub layer Sessions.Live(): Sessions {
     }
     fn next() -> Option<Talk> {
         loop {
-            let got: Option<Talk> = try { talks.recv()? } catch { _ => .None }
-            match move got {
-                .Some(t) => if live.load(.Acquire) == t.seq { return .Some(move t) }
+            let t = talks.recv() ?? return .None
+            match move t {
+                .Some(talk) => if now.load(.Acquire) == talk.seq { return .Some(move talk) }
                 .None => return .None
             }
         }
     }
     fn packet(seq: u64) -> Vec<i16> {
-        while live.load(.Acquire) == seq {
+        while now.load(.Acquire) == seq {
             let (n, pcm) = packets.recv() ?? (0, [])
             if n == seq { return pcm }
         }
         []
     }
-    fn answer(seq: u64, move h: Heard) { if live.load(.Acquire) == seq { let _ = answers.send((seq, move h)) } }
+    fn answer(seq: u64, move h: Heard) { if now.load(.Acquire) == seq { let _ = answers.send((seq, move h)) } }
 }

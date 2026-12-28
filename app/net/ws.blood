@@ -55,7 +55,7 @@ priv fn ws_new(req: Request, agent: str) -> Ws needs { std.sys.Random } {
 }
 
 /// What a server answers to `Sec-WebSocket-Key`.
-priv fn ws_accept(key: str) -> str {
+pub fn ws_accept(key: str) -> str {
     let digest = std.crypto.sha1("$key$WS_GUID")
     std.enc.base64_str(digest, .Standard)
 }
