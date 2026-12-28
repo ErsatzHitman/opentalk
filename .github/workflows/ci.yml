@@ -63,7 +63,7 @@ jobs:
 
   windows:
     runs-on: windows-2025
-    timeout-minutes: 60
+    timeout-minutes: 90 # the tests that draw take long there, and say nothing before the last of them has ended
     steps:
       - run: git config --global core.autocrlf false # the test data are LF
       - uses: actions/checkout@v4

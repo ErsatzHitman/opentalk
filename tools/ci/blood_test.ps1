@@ -16,16 +16,19 @@ if ($env:RUNNER_ENVIRONMENT -eq "github-hosted") {
         Copy-Item $dll.FullName $to
     }
 } else { Write-Warning "Tests that need runebridge.dll or libcurl.dll fail here unless both are in System32" }
-$packages = if ($args) { $args } else { (python tools\ci\test_packages.py windows) -split " " }
-# These draw with Rune. The runners have no graphics driver, so Direct3D's software renderer WARP does it, and each of these
-# tests first waits until Rune's largest shader is compiled, which takes WARP many times what a driver needs. Rune gives its
-# own such tests up to 300 seconds. The times are printed, so that this limit can come down to what they need.
-$draw = @($packages | Where-Object { $_ -in "lookdraw", "pilldraw", "visual" })
-$rest = @($packages | Where-Object { $_ -notin $draw })
+# The runners have no graphics driver, so Direct3D's software renderer WARP draws the pictures. Before a test has its first
+# one, WARP translates Rune's largest shader, which took more than 30 seconds, the usual limit, with four tests at a time.
+# Rune gives tests of its own that do this up to 300 seconds. The times are printed, so that this limit can come down.
+$draws = "--timeout", "300", "--slowest", "50"
 foreach ($dll in "d3d10warp.dll", "d3dcompiler_47.dll") { "$dll $((Get-Item "$env:SystemRoot\System32\$dll").VersionInfo.ProductVersion)" }
+if ($args) { Set-Location app; blood test @args @draws; exit }
+$rest = (python tools\ci\test_packages.py windows rest) -split " "
+$drawing = (python tools\ci\test_packages.py windows drawing) -split " "
 Set-Location app
-$PSNativeCommandUseErrorActionPreference = $false # the second run also comes after a failure of the first
+$PSNativeCommandUseErrorActionPreference = $false # what draws is also run after a failure of the others
 $bad = $false
-if ($rest) { blood test @rest; if ($LASTEXITCODE) { $bad = $true } }
-if ($draw) { blood test @draw --timeout 120 --slowest 50; if ($LASTEXITCODE) { $bad = $true } }
+blood test @rest
+if ($LASTEXITCODE) { $bad = $true }
+blood test @drawing @draws
+if ($LASTEXITCODE) { $bad = $true }
 if ($bad) { exit 1 }
