@@ -66,6 +66,32 @@ pub layer Http.Live(cfg: Config): Http needs { Curl, std.sys.Random } {
     fn stop() { post(multi, cmds, .Stop) }
 }
 
+/// [[Http.Live]] for the app: `run` first asks the desktop for its proxies, which may take 2 s. What was started waits
+/// in the queue until then, and nobody else does.
+pub layer Http.Desktop(cfg: Config, from: Desktop): Http needs { Curl, std.sys.Random, std.sys.Fs, std.sys.Process } {
+    let multi: u64 = multi_open()
+    defer multi_close(multi)
+    let cmds: std.sync.Channel<Cmd> = std.sync.Channel.unbounded<Cmd>()
+    defer cmds_close(move cmds)
+    let ids: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+    fn start(move req: Request) -> Call { enqueue(multi, cmds, ids, move req, false) }
+    fn connect(move req: Request) -> Call { enqueue(multi, cmds, ids, move req, true) }
+    fn prewarm(url: str) {
+        let o = origin(url)
+        if o != "" { forget(enqueue(multi, cmds, ids, Request { method: "HEAD", url: "$o/", timeout_ms: 5_000 }, false)) }
+    }
+    fn next(c: Call, timeout_ms: u64) -> Option<Event> { take_event(multi, c, timeout_ms) }
+    fn say(c: Call, move m: Message) { post(multi, cmds, .Say { id: c.id, m }) }
+    fn bye(c: Call, code: u16, reason: str) { post(multi, cmds, .Bye { id: c.id, code, reason: reason.clone() }) }
+    fn close(move c: Call) {
+        let id = c.id
+        forget(move c)
+        post(multi, cmds, .Cancel { id })
+    }
+    fn run() { engine(multi, cmds, Config { system: desktop_proxies(from), ..cfg.clone() }) }
+    fn stop() { post(multi, cmds, .Stop) }
+}
+
 /// `None` = nothing within the time.
 priv fn receive(c: Call, timeout_ms: u64) -> Option<Event> {
     // The engine always sends a last event, so a closed channel means this task is cancelled.
