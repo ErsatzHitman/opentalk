@@ -12,16 +12,13 @@ pub struct Gemini {
     priv open_partial: str = ""
     priv finalize_sent: bool = false
     priv turn_ended: bool = false
+    priv spoken: Spoken = Spoken {}
     priv fault: Option<api.Fault> = .None
 }
 
 priv const GEMINI_MODEL: str = "gemini-3.5-transcribe-live"
 /// Google takes 1000 and promises quality for 100.
 priv const GEMINI_HINTS: u64 = 100
-/// The noise of a room is at 0.003 to 0.010, speech above 0.0105: only sound this loud is a new turn
-/// and not the rest of one the server has closed.
-priv const SPEECH_RMS: f32 = 0.012
-
 pub fn Gemini.new(o: stt.Options, l: stt.Login) -> Gemini fails { api.Fault } {
     let key = key_of(l, "Gemini")?
     let path = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${net.percent_encode(key)}"
@@ -60,7 +57,7 @@ priv fn Gemini.content(mut g: Gemini, v: std.json.Value) -> bool {
     let whole = kit.trim(words_at(v, ["inputTranscription", "text"])).clone()
     if whole != "" { g.segments.push(whole); g.open_partial = ""; changed = true }
     // A turn also ends in a pause, long before the key is released; loud sound opens the next.
-    if says_yes(v, "generationComplete") { g.turn_ended = true; changed = true }
+    if says_yes(v, "generationComplete") { g.turn_ended = true; g.spoken.turn_over(g.finalize_sent); changed = true }
     changed
 }
 
@@ -71,7 +68,7 @@ impl Protocol for Gemini {
     fn opening(x: Self) -> Option<Act> { .Some(.Send { text: x.setup.clone() }) }
     fn ready(x: Self) -> bool { x.ready }
     fn frame(mut x: Self, pcm: [i16]) -> Act {
-        if x.turn_ended && rms(pcm) >= SPEECH_RMS { x.turn_ended = false }
+        if x.spoken.sent(pcm) { x.turn_ended = false }
         .Send { text: "{\"realtimeInput\":{\"audio\":{\"data\":\"${std.enc.base64_str(pcm_bytes(pcm), .Standard)}\",\"mimeType\":\"audio/pcm;rate=16000\"}}}" }
     }
     fn heard(mut x: Self, v: std.json.Value, mut out: Vec<Act>) -> bool {
@@ -85,6 +82,7 @@ impl Protocol for Gemini {
     fn patience_ms(x: Self) -> u64 { 3000 }
     fn finalized(x: Self) -> bool { x.finalize_sent }
     fn done(x: Self) -> bool { x.finalize_sent && x.turn_ended }
+    fn doubtful(x: Self) -> bool { x.spoken.unanswered() }
     fn pending(x: Self) -> bool { x.open_turn() != "" }
     fn text(x: Self) -> str {
         let all = x.segments.clone()

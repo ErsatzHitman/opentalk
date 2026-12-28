@@ -50,6 +50,10 @@ test "keys are hidden in any text" (seed: u64) {
     }
 }
 
+test "keys are hidden as JSON writes them" {
+    assert ai_detail("{\"fault\":\"no such value ab12\\/cd34ef\"}", ["ab12/cd34ef"]) == "{\"fault\":\"no such value [redacted]\"}"
+}
+
 test "words for a broken connection" {
     let p = Peer { name: "Groq" }
     let own = Peer { name: "Custom", self_hosted: true }
