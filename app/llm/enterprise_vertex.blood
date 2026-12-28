@@ -1,0 +1,101 @@
+/// Google Vertex AI: the key of a service account signs a request for a token, the token opens `generateContent`.
+namespace llm
+
+priv const GOOGLE_TOKENS: str = "https://oauth2.googleapis.com/token"
+priv const GOOGLE_SCOPE: str = "https://www.googleapis.com/auth/cloud-platform"
+/// A token is not used in its last minute, so that it does not end under way.
+priv const GOOGLE_MARGIN_S: u64 = 60
+/// What Google gives when the answer does not say.
+priv const GOOGLE_LIFE_S: u64 = 3_600
+
+/// The parts we need of the file that Google hands out.
+@derive(std.Json) priv struct ServiceAccount { client_email: str, private_key: str, project_id: str = "" }
+
+priv fn vertex(mut e: Errand, base: str, a: Ask, c: conf.Config) -> str
+    needs { net.Http, api.Cancels, api.Tokens, crypt.Crypt, plat.Secrets, std.sys.Clock } fails { api.Fault } {
+    let account = service_account(login_secret("vertex_service_account_json")?)?
+    e.hidden.append_move(key_lines(account.private_key))
+    let project = or_else(c.ai_cleanup.vertex_project, account.project_id)
+    let place = or_else(c.ai_cleanup.vertex_location, "us-central1")
+    let model = kit.trim(a.model).clone()
+    if project == "" { fail not_set_up("no Google Cloud project") }
+    if !is_host_label(place) { fail not_set_up("no usable Vertex location") }
+    if model == "" { fail not_set_up("no Vertex model") }
+    let (token_url, origin) = if base != "" { ("$base/token", base.clone()) } else { (GOOGLE_TOKENS.clone(), vertex_origin(place)) }
+    let body = vertex_body(model, a.system, a.user)
+    let first = ask_cloud(e, vertex_request(origin, project, place, model, google_token(mut e, account, token_url)?, body))?
+    if first.status != 401 { return vertex_text(cloud_json(e, first, "JSON")?, e.hidden)? }
+    // Withdrawn, or over before its time.
+    api.Tokens.forget(token_name(account, token_url))
+    let second = ask_cloud(e, vertex_request(origin, project, place, model, google_token(mut e, account, token_url)?, body))?
+    vertex_text(cloud_json(e, second, "JSON")?, e.hidden)?
+}
+
+/// Nothing of the file is in the error.
+priv fn service_account(file: str) -> ServiceAccount fails { api.Fault } {
+    match move try std.json.decode<ServiceAccount>(file) { .Ok(a) => a, .Err(_) => fail not_set_up("the service account is not the JSON file that Google hands out") }
+}
+
+/// The key without its first and last line. Piece by piece it is found in every notation of a line break.
+priv fn key_lines(pem: str) -> Vec<str> {
+    let lines = [kit.trim(l).clone() for l in pem.replace("-----", "\n").split("\n")]
+    lines.retain { l => l != "" && !l.starts_with("BEGIN ") && !l.starts_with("END ") }
+    lines
+}
+
+priv fn vertex_origin(place: str) -> str { if place == "global" { "https://aiplatform.googleapis.com" } else { "https://$place-aiplatform.googleapis.com" } }
+
+priv fn vertex_request(origin: str, project: str, place: str, model: str, token: str, body: str) -> net.Request {
+    let url = "$origin/v1/projects/${crypt.percent_encode(project)}/locations/$place/publishers/google/models/${crypt.percent_encode(model)}:generateContent"
+    json_post(url, body).with("Authorization", "Bearer $token")
+}
+
+/// As for Gemini itself.
+priv fn vertex_body(model: str, system: str, user: str) -> str { gemini_body(bare_model(model), system, user, output_budget(user)) }
+
+/// Why it holds no text comes from the provider, so `hidden` is taken out of it.
+priv fn vertex_text(v: std.json.Value, hidden: Vec<str>) -> str fails { api.Fault } {
+    let answer = first(v, "candidates")
+    let said = list(part(answer, "content"), "parts")
+    said.retain { p => part(p, "thought").as_bool() != .Some(true) }
+    let text = texts(said)
+    if kit.trim(text) != "" { return text }
+    let why = text_at(answer, "finishReason") ?? (text_at(part(v, "promptFeedback"), "blockReason") ?? "no text")
+    fail api.ai_invalid("empty completion (${api.scrub(why, hidden)})")
+}
+
+/// A key that was replaced gets a new token.
+priv fn token_name(a: ServiceAccount, token_url: str) -> str needs { crypt.Crypt } { "$token_url ${a.client_email} ${crypt.hex(crypt.Crypt.sha256(a.private_key))}" }
+
+/// The token at hand, or a new one. It is hidden from then on.
+priv fn google_token(mut e: Errand, a: ServiceAccount, token_url: str) -> str
+    needs { net.Http, api.Cancels, api.Tokens, crypt.Crypt, std.sys.Clock } fails { api.Fault } {
+    let name = token_name(a, token_url)
+    let token = api.Tokens.find(name) ?? new_google_token(mut e, a, token_url, name)?
+    e.hidden.push(token.clone())
+    token
+}
+
+priv fn new_google_token(mut e: Errand, a: ServiceAccount, token_url: str, name: str) -> str
+    needs { net.Http, api.Cancels, api.Tokens, crypt.Crypt, std.sys.Clock } fails { api.Fault } {
+    let jwt = google_jwt(a, token_url, unix_now()) ?? { fail not_set_up("the private key of the service account cannot be used") }
+    e.hidden.push(jwt.clone())
+    let r = ask_cloud(e, token_request(token_url, jwt))?
+    let v = cloud_json(e, r, "token JSON")?
+    let token = text_at(v, "access_token") ?? ""
+    if token == "" { fail api.ai_invalid("token response without access_token") }
+    let life = part(v, "expires_in").as_u64() ?? GOOGLE_LIFE_S
+    api.Tokens.keep(name, token, std.u64.saturating_sub(std.num.min(life, 86_400), GOOGLE_MARGIN_S) * 1_000)
+    token
+}
+
+/// Good for an hour from `now`, in Unix seconds. `.None`: the key cannot be used.
+priv fn google_jwt(a: ServiceAccount, audience: str, now: u64) -> Option<str> needs { crypt.Crypt } {
+    let claims = "{\"aud\":${std.json.encode(audience)},\"exp\":${now + 3_600},\"iat\":$now,\"iss\":${std.json.encode(a.client_email)},\"scope\":\"$GOOGLE_SCOPE\"}"
+    crypt.jwt_rs256(a.private_key, claims)
+}
+
+priv fn token_request(token_url: str, jwt: str) -> net.Request {
+    let form = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=$jwt"
+    net.Request.post(token_url, "application/x-www-form-urlencoded", std.bytes.of_str(form))
+}

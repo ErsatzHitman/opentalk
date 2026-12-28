@@ -1,0 +1,121 @@
+/// What the providers share: one request with its errors, and the parts of requests and answers.
+namespace stt
+
+/// Largest upload of the providers that name no other limit.
+priv const UPLOAD_LIMIT: u64 = 26_214_400
+/// For sound that travels inside JSON.
+priv const INLINE_LIMIT: u64 = 14_680_064
+
+/// Who asks whom. `keys` never show up in an error.
+priv struct Caller { seq: u64, peer: api.Peer, base: str, keys: Vec<str>, timeout_ms: u64 }
+
+/// `model` goes into messages; "" for providers that have only one. Fails without a key.
+priv fn new_caller(seq: u64, p: conf.SttProvider, model: str, o: Options, l: Login) -> Caller fails { api.Fault } {
+    let name = catalog.stt(p).name
+    if own_key(l) == "" { fail api.not_configured(name) }
+    Caller {
+        seq, peer: api.Peer { name, model: if model == "" { .None } else { .Some(model.clone()) } }, base: base_of(p, l) ?? ""
+        keys: secrets(l), timeout_ms: limit_ms(o)
+    }
+}
+
+priv fn own_key(l: Login) -> str { kit.trim(l.key).clone() }
+priv fn secrets(l: Login) -> Vec<str> {
+    let all = [own_key(l), field(l, "client_secret")]
+    all.retain { s => s != "" }
+    all
+}
+/// One of `extra`, "" if it is missing.
+priv fn field(l: Login, name: str) -> str {
+    for (k, v) in l.extra { if k == name { return kit.trim(v).clone() } }
+    ""
+}
+priv fn limit_ms(o: Options) -> u64 { if o.timeout_ms == 0 { 30_000 } else { o.timeout_ms } }
+priv fn model_or(o: Options, usual: str) -> str { if kit.trim(o.model) == "" { usual.clone() } else { kit.trim(o.model).clone() } }
+/// The language as it was set, `.None` to have it detected.
+priv fn spoken(o: Options) -> Option<str> { if o.language is .Some(l) && l != "" && l != "auto" { .Some(l.clone()) } else { .None } }
+priv fn short_language(o: Options) -> Option<str> { if spoken(o) is .Some(l) { .Some(base_language(l)) } else { .None } }
+
+/// "en" for `en-US`, "zh" for `zh_CN`.
+priv fn base_language(l: str) -> str { kit.lower(kit.trim(l.replace("_", "-").split("-")[0])) }
+
+priv fn without_slashes(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    url[..end].clone()
+}
+
+/// The recording as a file, unless it is larger than the provider takes.
+priv fn wav(c: Caller, a: mic.Audio, limit: u64) -> Vec<u8> fails { api.Fault } {
+    let size = 44 + a.samples.len() * 2
+    if size > limit {
+        fail api.Fault { code: .PayloadTooLarge, message: api.message_for(.PayloadTooLarge, c.peer), detail: "$size bytes exceeds the $limit byte limit" }
+    }
+    a.to_wav()
+}
+
+/// The answer to `r` if it is a 2xx.
+priv fn ask(c: Caller, move r: net.Request) -> net.Response needs { net.Http, api.Cancels } fails { api.Fault } {
+    r.timeout_ms = c.timeout_ms
+    match move try api.call_for(c.seq, c.peer, move r) {
+        .Ok(answer) => api.check(c.peer, move answer, c.keys)?
+        // What a proxy or the system says about a connection comes as it is.
+        .Err(f) => { f.detail = api.redact(f.detail, c.keys); fail f }
+    }
+}
+
+priv fn unusable(c: Caller, why: str, body: str) -> api.Fault { api.bad_response(c.peer, why, body, c.keys) }
+
+priv fn json(c: Caller, body: str) -> std.json.Value fails { api.Fault } {
+    match move try std.json.decode<std.json.Value>(body) { .Ok(v) => v, .Err(why) => fail unusable(c, "invalid JSON (${why_not_json(why, body)})", body) }
+}
+
+/// For the log, in the words of the Rust app where a body is no JSON at all: an error page, plain text, nothing.
+priv fn why_not_json(why: std.json.Bad, body: str) -> str {
+    let raw = std.bytes.of_str(body)
+    let at = raw.len() - std.bytes.of_str(kit.trim_start(body)).len()
+    let place = std.json.Bad { at, ..why.clone() }.location(raw)
+    if at == raw.len() { return "EOF while parsing a value at line ${place.line} column ${place.column - 1}" }
+    for word in ["null", "true", "false"] {
+        if raw[at] != word.byte(0) { continue }
+        for i in 1..word.len() {
+            if at + i < raw.len() && raw[at + i] != word.byte(i) { return "expected ident at line ${place.line} column ${place.column + i}" }
+        }
+    }
+    let starts = raw[at] is '{' | '[' | '"' | '-' | 'n' | 't' | 'f' || (raw[at] >= '0' && raw[at] <= '9')
+    if !starts { return "expected value at line ${place.line} column ${place.column}" }
+    // Not what was found there: that could be a piece of a key.
+    let there = why.location(raw)
+    "expected ${why.expected} at line ${there.line} column ${there.column}"
+}
+
+/// The string at `key`.
+priv fn text_at(v: std.json.Value, key: str) -> Option<str> { if v.get_view(key) is .Some(x) { x.as_str() } else { .None } }
+
+/// `{"text": "...", "language": "..."}`, the answer of most providers.
+priv fn plain(c: Caller, body: str) -> Transcript fails { api.Fault } {
+    let v = json(c, body)?
+    let .Some(text) = text_at(v, "text") else { fail unusable(c, "no `text` field", body) }
+    let language = kit.trim(text_at(v, "language") ?? "").clone()
+    Transcript { text, language: if language == "" { .None } else { .Some(language) } }
+}
+
+/// The first hundred hints, each cut to 50 characters.
+priv fn key_terms(hints: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in hints {
+        let t = kit.trim(h)
+        if t != "" && out.len() < 100 { out.push(t[..end_of(t, 50)].clone()) }
+    }
+    out
+}
+
+/// Where the character after the first `max` begins.
+priv fn end_of(s: str, max: u64) -> u64 {
+    let n = 0u64
+    for (at, _) in s.char_indices() {
+        if n == max { return at }
+        n += 1
+    }
+    s.len()
+}

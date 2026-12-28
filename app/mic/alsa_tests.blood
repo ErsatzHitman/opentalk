@@ -22,9 +22,9 @@ priv fn alsa_only(dir: str, device: str) needs { std.sys.Fs, TestEnv } fails { s
     }
 }
 
+@target(os: "linux")
 test "ALSA: found, recorded and given back when there is no sound server" {
-    let ran = if std.os.target() is .Linux { provide { std.sys.Host, TestEnv, PulseSys, Alsa } { provide { Capture.Pulse, Capture.OrAlsa, Mic.Live(), std.tasks.PoolTasks } { records_alsa()? } }; true } else { false }
-    assert ran == (std.os.target() is .Linux)
+    provide { std.sys.Host, TestEnv, PulseSys, Alsa } { provide { Capture.Pulse, Capture.OrAlsa, Mic.Live(), std.tasks.PoolTasks } { records_alsa()? } }
 }
 priv fn records_alsa() needs { std.sys.Fs, std.sys.Env, std.sys.Random, TestEnv, Capture, Mic, std.tasks.Tasks } fails { std.sys.IoError } {
     let tmp = std.r#test.TempDir.new()?
@@ -54,9 +54,9 @@ priv fn records_alsa() needs { std.sys.Fs, std.sys.Env, std.sys.Random, TestEnv,
     }
 }
 
+@target(os: "linux")
 test "ALSA: a card that cannot be opened is named" {
-    let ran = if std.os.target() is .Linux { provide { std.sys.Host, TestEnv, PulseSys, Alsa } { provide { Capture.Pulse, Capture.OrAlsa } { refuses_alsa()? } }; true } else { false }
-    assert ran == (std.os.target() is .Linux)
+    provide { std.sys.Host, TestEnv, PulseSys, Alsa } { provide { Capture.Pulse, Capture.OrAlsa } { refuses_alsa()? } }
 }
 priv fn refuses_alsa() needs { std.sys.Fs, std.sys.Env, std.sys.Random, TestEnv, Capture } fails { std.sys.IoError } {
     let tmp = std.r#test.TempDir.new()?

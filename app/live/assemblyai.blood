@@ -1,0 +1,130 @@
+/// AssemblyAI Universal Streaming v3. The key buys a token for one minute, and the token opens the socket.
+namespace live
+
+pub struct Assembly {
+    priv server: str
+    priv key: str
+    priv model: str
+    priv hints: Vec<str>
+    priv token: str = ""
+    priv began: bool = false
+    priv turns: Vec<Turn> = []
+    priv partial: str = ""
+    /// The turn `partial` belongs to.
+    priv partial_order: Option<u64> = .None
+    priv finalize_sent: bool = false
+    priv flushed: bool = false
+    priv terminated: bool = false
+    priv fault: Option<api.Fault> = .None
+}
+/// A turn comes twice, as heard and with capitals and commas. Where a number is missing, `plain` tells
+/// that it is the same; two numbers tell better, because a word can be said twice.
+priv struct Turn { order: Option<u64>, plain: str, text: str }
+
+priv const ASSEMBLY_HINTS: u64 = 100
+/// Ends, with the second try of `api.call`, before a session's 8 s after the sound do.
+priv const TOKEN_MS: u64 = 7_500
+
+pub fn Assembly.new(o: stt.Options, l: stt.Login) -> Assembly fails { api.Fault } {
+    Assembly {
+        key: key_of(l, "AssemblyAI")?, server: server(l, "wss://streaming.assemblyai.com")
+        model: kit.trim(o.model).clone(), hints: hint_words(o.hints, ASSEMBLY_HINTS)
+    }
+}
+
+/// All that follows `/v3/ws?`.
+priv fn assembly_query(token: str, model: str, hints: Vec<str>) -> str {
+    let q = "sample_rate=16000&encoding=pcm_s16le&format_turns=true&token=${net.percent_encode(token)}"
+    if model != "" { q.push("&speech_model=${net.percent_encode(model)}") }
+    if !hints.is_empty() { q.push("&keyterms_prompt=${net.percent_encode(std.json.encode(hints))}") }
+    q
+}
+
+/// Small letters and single blanks, no signs.
+priv fn plain(text: str) -> str {
+    let out = ""
+    for c in kit.lower(text).chars() { if kit.is_alphanumeric(c) || kit.is_whitespace(c) { out.push_char(c) } else { out.push(" ") } }
+    kit.one_line(out)
+}
+
+priv fn Assembly.turn(mut a: Assembly, v: std.json.Value) -> bool {
+    let text = kit.trim(words_at(v, ["transcript"])).clone()
+    if text == "" { return false }
+    let order: Option<u64> = match v.get_view("turn_order") { .Some(n) => n.as_u64(), .None => .None }
+    if !says_yes(v, "end_of_turn") {
+        let changed = a.partial != text
+        a.partial = text
+        a.partial_order = order
+        return changed
+    }
+    let formatted = says_yes(v, "turn_is_formatted")
+    let words = plain(text)
+    if words == "" { return false }
+    // The formatted copy of an earlier turn says nothing about the one that is being spoken.
+    let earlier = if order is .Some(n) && a.partial_order is .Some(open) { n < open } else { false }
+    if !earlier { a.partial = ""; a.partial_order = .None }
+    if a.finalize_sent && formatted && a.partial == "" { a.flushed = true }
+    a.keep_turn(order, words, text, formatted)
+}
+
+/// Each turn once, formatted if it came so.
+priv fn Assembly.keep_turn(mut a: Assembly, order: Option<u64>, words: str, text: str, formatted: bool) -> bool {
+    let same: Option<u64> = .None
+    if order is .Some { for i in 0..a.turns.len() { if a.turns[i].order == order { same = .Some(i) } } }
+    let n = a.turns.len()
+    if same is .None && n > 0 && a.turns[n - 1].plain == words && (order is .None || a.turns[n - 1].order is .None) { same = .Some(n - 1) }
+    let .Some(i) = same else {
+        a.turns.push(Turn { order, plain: words.clone(), text: text.clone() })
+        return true
+    }
+    if !formatted || a.turns[i].text == text { return false }
+    a.turns[i].text = text.clone()
+    a.turns[i].plain = words.clone()
+    true
+}
+
+impl Protocol for Assembly {
+    fn name(x: Self) -> str { "AssemblyAI" }
+    fn secrets(x: Self) -> Vec<str> { if x.token == "" { [x.key.clone()] } else { [x.key.clone(), x.token.clone()] } }
+    fn token_request(x: Self) -> Option<net.Request> {
+        // ws -> http, wss -> https
+        .Some(net.Request.get("http${x.server[2..]}/v3/token?expires_in_seconds=60").with("Authorization", x.key).timeout(TOKEN_MS))
+    }
+    fn take_token(mut x: Self, r: net.Response) fails { api.Fault } {
+        let body = r.text()
+        let v = std.json.Value.parse(body) ?? std.json.object().finish()
+        if !r.ok() {
+            let why = words_at(v, ["error"])
+            fail api.live_refused("AssemblyAI", r.status, if why == "" { body } else { why }, Protocol.secrets(x))
+        }
+        x.token = words_at(v, ["token"])
+        if x.token == "" { fail api.Fault { code: .Other, message: "AssemblyAI did not return a streaming token.", detail: "no token in response" } }
+    }
+    fn request(x: Self) -> net.Request { net.Request.get("${x.server}/v3/ws?${assembly_query(x.token, x.model, x.hints)}") }
+    fn ready(x: Self) -> bool { x.began }
+    fn frame(mut x: Self, pcm: [i16]) -> Act { .SendBytes { bytes: pcm_bytes(pcm) } }
+    // Less than 50 ms in a frame closes the session.
+    fn pads(x: Self) -> bool { true }
+    fn heard(mut x: Self, v: std.json.Value, mut out: Vec<Act>) -> bool {
+        match words_at(v, ["type"]) {
+            "Begin" => { x.began = true; true }
+            "Turn" => x.turn(v)
+            "Termination" => { x.terminated = true; true }
+            "Error" => {
+                let why = words_at(v, ["error"])
+                if why == "" { why = words_at(v, ["message"]) }
+                x.fault = .Some(told(x, "AssemblyAI reported an error.", if why == "" { "AssemblyAI error" } else { why }))
+                true
+            }
+            _ => false
+        }
+    }
+    fn finalize(mut x: Self) -> Act { x.finalize_sent = true; .Send { text: r#"{"type":"ForceEndpoint"}"# } }
+    fn finalized(x: Self) -> bool { x.finalize_sent }
+    fn done(x: Self) -> bool { x.flushed || x.terminated }
+    fn pending(x: Self) -> bool { x.partial != "" }
+    fn text(x: Self) -> str { if x.turns.is_empty() { x.partial.clone() } else { std.text.join([t.text.clone() for t in x.turns], " ") } }
+    fn goodbye(x: Self) -> Option<str> { .Some(r#"{"type":"Terminate"}"#) }
+    fn fault(x: Self) -> Option<api.Fault> { x.fault.clone() }
+    fn set_fault(mut x: Self, f: api.Fault) { x.fault = .Some(f.clone()) }
+}

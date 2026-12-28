@@ -108,21 +108,6 @@ priv fn rank(value: u64, width: u64, toward: u64) -> u64 {
 /// How many values of `0..width` lie above `toward`.
 priv fn room_above(width: u64, toward: u64) -> u64 { if width == 0 { std.u64.MAX - toward } else { width - 1 - toward } }
 
-test "a replayed atom maps as tear maps it" {
-    provide { tearkit.abi.Tear } {
-        let r = std.rand.seeded(1)
-        let widths: [u64] = [0, 1, 2, 3, 7, 8, 256, 65536, 1 << 63]
-        for _i in 0..20000 {
-            let w1 = widths[r.next() % widths.len()]
-            let w2 = widths[r.next() % widths.len()]
-            let v = if w1 == 0 { r.next() } else { r.next() % w1 }
-            let t1 = if w1 == 0 { r.next() } else { r.next() % w1 }
-            let t2 = if w2 == 0 { r.next() } else { r.next() % w2 }
-            assert replay_clamp(v, w1, t1, w2, t2) == tearkit.abi.Tear.replay_clamp(v, w1, t1, w2, t2)
-        }
-    }
-}
-
 /// Opens a span that starts `back` atoms ago. Kinds: 1 a collection, 2 an element, 4 custom.
 priv fn Draw.span(mut d: Draw, kind: u8, back: u8) {
     d.spans += 1

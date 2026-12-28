@@ -1,0 +1,125 @@
+/// OpenRouter: a chat model that hears, asked to write down what it heard.
+namespace stt
+
+priv const TASK: str = "You are a verbatim speech-to-text engine. Transcribe the audio exactly as spoken, in the language spoken; never translate. Reply with the transcript text only: no preamble, no quotation marks, no markdown, no timestamps, no speaker labels, no commentary. Use natural punctuation and capitalisation. If there is no intelligible speech, reply with nothing."
+priv const VOCABULARY_CHARS: u64 = 4000
+
+@derive(std.Json) priv struct ChatSound { data: str, format: str = "wav" }
+@derive(std.Json) priv struct ChatPart { @std.Json(omit_empty) input_audio: Option<ChatSound> = .None, @std.Json(omit_empty) text: str = "", @std.Json(rename: "type") kind: str }
+@derive(std.Json) priv struct ChatSystem { content: str, role: str = "system" }
+@derive(std.Json) priv struct ChatUser { content: Vec<ChatPart>, role: str = "user" }
+
+priv fn openrouter(seq: u64, audio: mic.Audio, o: Options, l: Login) -> Transcript needs { net.Http, api.Cancels } fails { api.Fault } {
+    let model = model_or(o, "google/gemini-3.5-flash-lite")
+    let c = new_caller(seq, .Openrouter, model, o, l)?
+    let sound = ChatSound { data: std.enc.base64_str(wav(c, audio, INLINE_LIMIT)?, .Standard) }
+    let user = ChatUser { content: [ChatPart { kind: "text", text: "Transcribe this audio." }, ChatPart { kind: "input_audio", input_audio: .Some(move sound) }] }
+    let system = std.json.encode(ChatSystem { content: chat_task(o) })
+    let question = "{\"messages\":[$system,${std.json.encode(user)}],\"model\":${std.json.encode(model)},\"temperature\":0}"
+    let r = net.Request.post("${c.base}/chat/completions", "application/json", std.bytes.of_str(question))
+        .with("Authorization", "Bearer ${own_key(l)}")
+        .with("HTTP-Referer", "https://github.com/ErsatzHitman/opentalk")
+        .with("X-Title", "OpenTalk")
+    let body = ask(c, move r)?.text()
+    Transcript { text: chat_text(json(c, body)?, body, c.keys)? }
+}
+
+priv fn chat_task(o: Options) -> str {
+    let out = TASK.clone()
+    if short_language(o) is .Some(l) { out.push(" The speaker is speaking the language with ISO 639-1 code \"$l\".") }
+    let words = clean.hint_prompt(o.hints, VOCABULARY_CHARS)
+    if words != "" { out.push(" Spell these names and terms exactly as written when they are spoken: $words.") }
+    out
+}
+
+/// `body` is `v` as it came. Failures of the provider behind OpenRouter come as `error`, sometimes with status 200.
+priv fn chat_text(v: std.json.Value, body: str, keys: Vec<str>) -> str fails { api.Fault } {
+    let who = api.Peer { name: "OpenRouter" }
+    if v.get_view("error") is .Some(e) && !(e is .Null) {
+        let code = (if e.get_view("code") is .Some(n) { n.as_u64() } else { Option<u64>.None }) ?? 502
+        let status = if code >= 400 && code < 600 { code.to_u32() } else { 502 }
+        let said = text_at(e, "message") ?? ""
+        let f = api.classify(who, status, "$said $body", keys)
+        f.detail = "HTTP $status in body: ${api.redact(said, keys)}"
+        fail f
+    }
+    let choices = items_at(v, "choices")
+    let nothing = std.json.Value.Null
+    let message = if choices.get_view(0) is .Some(first) { first.get("message") ?? nothing.clone() } else { nothing.clone() }
+    let text = match message.get("content") ?? nothing {
+        .Str { value } => value.clone()
+        .List { .. } => std.text.join([text_at(x, "text") ?? "" for x in items_at(message, "content")], "")
+        .Null if !choices.is_empty() => ""
+        _ => { fail api.bad_response(who, "no choices[0].message.content", body, keys) }
+    }
+    bare_transcript(text)
+}
+
+priv const INTROS: [str; 11] = [
+    "here is", "here's", "here are", "sure", "certainly", "okay", "ok,", "the transcription", "the transcript", "transcription", "transcript",
+]
+
+/// The transcript without what chat models like to put around it: a code fence, a line that announces it, a label,
+/// quotation marks. Empty when the answer says that nothing was heard.
+priv fn bare_transcript(raw: str) -> str {
+    let t = kit.trim(raw).clone()
+    if t.starts_with("```") {
+        t = t[(t.find("\n") ?? t.len() - 1) + 1..].clone()
+        t = kit.trim(t[..t.rfind("```") ?? t.len()]).clone()
+    }
+    let line_end: Option<u64> = try t.find("\n")
+    if line_end is .Some(i) {
+        let first = kit.lower(kit.trim(t[..i]))
+        if first.ends_with(":") && starts_with_any(first, INTROS) { t = kit.trim(t[i + 1..]).clone() }
+    }
+    for label in ["transcription:", "transcript:"] {
+        let n = label.len()
+        if t.len() > n && t.is_char_boundary(n) && net.eq_ignore_case(t[..n], label) { t = kit.trim(t[n..]).clone(); break }
+    }
+    for (open, close) in [("\"", "\""), ("“", "”")] {
+        let inner = within(t, open, close) ?? { continue }
+        if !inner.contains(open) && !inner.contains(close) { t = kit.trim(inner).clone(); break }
+    }
+    if is_placeholder(t) || is_refusal(t) { "" } else { t }
+}
+
+priv fn starts_with_any(s: str, all: [str]) -> bool {
+    for x in all { if s.starts_with(x) { return true } }
+    false
+}
+priv fn contains_any(s: str, all: [str]) -> bool {
+    for x in all { if s.contains(x) { return true } }
+    false
+}
+
+/// What stands between `open` and `close`, if `s` begins and ends with them.
+priv fn within(s: str, open: str, close: str) -> Option<str> {
+    if s.len() >= open.len() + close.len() && s.starts_with(open) && s.ends_with(close) { .Some(s[open.len()..s.len() - close.len()].clone()) } else { .None }
+}
+
+priv const APOLOGIES: [str; 9] = ["i'm sorry", "i am sorry", "sorry,", "sorry!", "i can't", "i cannot", "i'm unable", "i am unable", "unfortunately"]
+priv const ABOUT_AUDIO: [str; 18] = [
+    "transcribe the audio", "transcribe this audio", "transcribe audio", "transcribe the provided audio", "no audio", "audio was provided",
+    "audio provided", "audio attached", "audio file attached", "audio content", "receive any audio", "receive the audio", "access to the audio",
+    "access to audio", "listen to audio", "listen to the audio", "process audio", "process the audio",
+]
+
+/// A model that got no sound says so in prose. Narrow on purpose: a short apology about the sound itself, so that a
+/// dictated "I can't transcribe the interview until Friday" stays.
+priv fn is_refusal(t: str) -> bool {
+    let low = kit.lower(kit.trim(t)).replace("’", "'")
+    low.char_count() <= 240 && starts_with_any(low, APOLOGIES) && contains_any(low, ABOUT_AUDIO)
+}
+
+priv const NOTHING_HEARD: [str; 12] = [
+    "no output", "no audio", "no speech", "no transcript", "silence", "silent", "inaudible", "unintelligible", "blank", "empty", "background noise", "music",
+]
+
+/// A note in brackets instead of a text, such as `(No output)` or `[silence]`.
+priv fn is_placeholder(t: str) -> bool {
+    for (open, close) in [("(", ")"), ("[", "]"), ("*", "*"), ("<", ">")] {
+        let .Some(note) = within(t, open, close) else { continue }
+        return !contains_any(note, ["(", ")", "[", "]"]) && kit.words(note).len() <= 6 && contains_any(kit.lower(note), NOTHING_HEARD)
+    }
+    false
+}

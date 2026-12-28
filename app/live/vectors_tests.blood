@@ -1,0 +1,133 @@
+/// The Rust app's own sessions without a socket: 45 scripts over the four providers, and what is in them.
+namespace live
+
+priv const KEY: str = "test-key-123456"
+priv const TOKEN: str = "tok-1234567890"
+
+@derive(std.Json) priv struct Asked { model: str, language: Option<str> = .None, hints: Vec<str> = [] }
+@derive(std.Json) priv struct Given { options: Asked, provider: str }
+@derive(std.Json) priv struct Path { opts: Asked }
+
+priv fn options(a: Asked) -> stt.Options { stt.Options { model: a.model.clone(), language: a.language.clone(), hints: a.hints.clone() } }
+priv fn js<T: std.Json>(x: T) -> std.json.Value { std.json.Value.parse(std.json.encode(x)) ?? std.json.object().finish() }
+priv fn record(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for f in fields { o.push(f.0, f.1) }
+    o.finish()
+}
+priv fn list(all: Vec<std.json.Value>) -> std.json.Value { js(all) }
+priv fn nothing() -> std.json.Value { js(Option<str>.None) }
+
+priv fn message(a: Act) -> std.json.Value {
+    match a {
+        .Send { text } => record([("text_json", std.json.Value.parse(text) ?? js(text))])
+        .SendBytes { bytes } => record([("binary_hex", js(std.enc.hex_str(bytes)))])
+        _ => js("no message")
+    }
+}
+priv fn messages(all: Vec<Act>) -> std.json.Value { list([message(a) for a in all]) }
+priv fn sent(text: Option<str>) -> std.json.Value { list(match text { .Some(t) => [message(.Send { text: t.clone() })], .None => [] }) }
+
+priv fn error(f: Option<api.Fault>) -> std.json.Value {
+    let .Some(x) = f else { return nothing() }
+    record([("code", js("${x.code}"["Code.".len()..].clone())), ("detail", js(x.detail)), ("message", js(x.message)), ("status", js(x.status))])
+}
+priv fn state<P: Protocol>(p: P) -> std.json.Value {
+    record([
+        ("ready", js(Protocol.ready(p))), ("done", js(Protocol.done(p))), ("partial_pending", js(Protocol.pending(p)))
+        ("text", js(Protocol.text(p))), ("error", error(Protocol.fault(p)))
+    ])
+}
+
+/// Does what the script says and writes down what the Rust app wrote down.
+priv fn play<P: Protocol>(mut p: P, want: std.json.Value) -> std.json.Value fails { std.NotFound, api.Fault } {
+    let before = nothing()
+    if Protocol.token_request(p) is .Some(r) {
+        before = list([record([("method", js(r.method)), ("path", js(r.url["https://streaming.assemblyai.com".len()..].clone())), ("authorization", js(net.find_header(r.headers, "Authorization") ?? ""))])])
+        Protocol.take_token(mut p, net.Response { status: 200, headers: [], body: std.bytes.of_str("{\"token\":\"$TOKEN\"}") })?
+    }
+    let r = Protocol.request(p)
+    let connect = record([("url", js(r.url)), ("headers", list([js([h.name.clone(), h.value.clone()].to_vec()) for h in r.headers]))])
+    let opening: Vec<Act> = match Protocol.opening(p) { .Some(a) => [a.clone()], .None => [] }
+    let quiet = message(Protocol.frame(mut p, [0, 1, -1, 256]))
+    let steps: Vec<std.json.Value> = []
+    let script = want.get("steps")?
+    for i in 0..script.len() {
+        let step = script.at(i)?.get("step")?
+        let did = if step.get_view("server") is .Some(m) {
+            let out: Vec<Act> = []
+            let changed = digest(mut p, m.as_str() ?? std.json.encode(m), mut out)
+            record([("server", m.to_owned()), ("changed", js(changed)), ("client_sends", messages(out))])
+        } else if step.get_view("close") is .Some(code) {
+            note_close(mut p, (code.as_u64() ?? 0).to_u16(), "reason $KEY")
+            step.clone()
+        } else { record([("finalize", messages([Protocol.finalize(mut p)]))]) }
+        steps.push(record([("step", did), ("state", state(p))]))
+    }
+    let alive = match Protocol.keep_alive(p) { .Some((ms, text)) => list([js(ms), message(.Send { text })]), .None => nothing() }
+    record([
+        ("name", js(Protocol.name(p))), ("http_before_connect", before), ("connect", connect), ("on_open", messages(opening))
+        ("encode_4_samples_0_1_-1_256", quiet), ("pad_tail", js(Protocol.pads(p))), ("ceiling_ms", js(Protocol.patience_ms(p)))
+        ("keepalive", alive), ("steps", list(steps)), ("closing", sent(Protocol.goodbye(p)))
+    ])
+}
+
+test "whole sessions as in rust" {
+    provide { std.sys.Host } {
+        let all = golden.cases("stt/stt.streaming.sessions.json")?
+        assert all.len() == 45
+        let l = stt.Login { key: KEY }
+        for c in all {
+            let g = std.json.decode<Given>(c.given)?
+            let o = options(g.options)
+            let want = std.json.Value.parse(c.want)?
+            let got = match g.provider {
+                "deepgram" => { let p = Deepgram.new(o, l)?; play(mut p, want)? }
+                "assemblyai" => { let p = Assembly.new(o, l)?; play(mut p, want)? }
+                "openai" => { let p = Realtime.new(o, l)?; play(mut p, want)? }
+                _ => { let p = Gemini.new(o, l)?; play(mut p, want)? }
+            }
+            assert golden.same(std.json.encode(got), c.want)?
+        }
+    }
+}
+
+test "messages and addresses as in rust" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("stt/stt.streaming.deepgram.listen_path.json", { g =>
+            let path = listen_path(options(std.json.decode<Path>(std.json.encode(g))?.opts))
+            let model = if path.contains("model=nova-3&") { "nova-3" } else { "nova-2" }
+            std.json.encode([path, model].to_vec())
+        })? == ""
+        assert golden.mismatches("stt/stt.streaming.assemblyai.ws_query.json", { g =>
+            std.json.encode(assembly_query(golden.text(g, "token") ?? "", golden.text(g, "model") ?? "", std.json.decode<Vec<str>>(std.json.encode(g.get("keyterms") ?? nothing()))?))
+        })? == ""
+        assert golden.mismatches("stt/stt.streaming.openai_realtime.session_update.json", { g =>
+            let language: Option<str> = match g.get_view("language") { .Some(x) => x.as_str(), .None => .None }
+            session_update(golden.text(g, "model") ?? "", language)
+        })? == ""
+        assert golden.mismatches("stt/stt.streaming.gemini_live.setup_message.json", { g => setup_message(options(std.json.decode<Asked>(std.json.encode(g))?)) })? == ""
+    }
+}
+
+@derive(std.Json) priv struct Pcm { pcm: Vec<i16> = [], src: Vec<i16> = [] }
+@derive(std.Json) priv struct Hints { hints: Vec<str>, max: u64 }
+
+test "words and sound as in rust" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("stt/stt.streaming.assemblyai.normalize.json", { g => std.json.encode(plain(golden.text(g, "text") ?? "?")) })? == ""
+        assert golden.mismatches("stt/stt.streaming.util.base_language.json", { g => std.json.encode(base_language(golden.text(g, "lang") ?? "?")) })? == ""
+        assert golden.mismatches("stt/stt.streaming.util.explicit_language.json", { g =>
+            let language: Option<str> = match g.get_view("lang") { .Some(x) => x.as_str(), .None => .None }
+            std.json.encode(chosen_language(stt.Options { model: "", language }))
+        })? == ""
+        assert golden.mismatches("stt/stt.streaming.util.clean_hints.json", { g => let h = std.json.decode<Hints>(std.json.encode(g))?; std.json.encode(hint_words(h.hints, h.max)) })? == ""
+        assert golden.mismatches("stt/stt.streaming.util.percent_encode.json", { g => std.json.encode(net.percent_encode(golden.text(g, "s") ?? "?")) })? == ""
+        assert golden.mismatches("stt/stt.streaming.util.percent_decode.json", { g => std.json.encode(net.percent_decode(golden.text(g, "s") ?? "?")) })? == ""
+        assert golden.mismatches("stt/stt.streaming.util.pcm_to_le_bytes.json", { g => std.json.encode(pcm_bytes(std.json.decode<Pcm>(std.json.encode(g))?.pcm)) })? == ""
+        assert golden.mismatches("stt/stt.streaming.util.upsample_16k_to_24k.json", { g => std.json.encode(to_24k(std.json.decode<Pcm>(std.json.encode(g))?.src)) })? == ""
+        for c in golden.cases("stt/stt.streaming.util.rms.json")? {
+            assert rms(std.json.decode<Pcm>(c.given)?.pcm) == std.json.decode<f64>(c.want)?.to_f32()
+        }
+    }
+}

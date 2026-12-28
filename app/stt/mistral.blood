@@ -1,0 +1,22 @@
+/// Mistral: OpenAI's form with a header of its own, and hints word by word.
+namespace stt
+
+priv fn mistral(seq: u64, audio: mic.Audio, o: Options, l: Login) -> Transcript needs { net.Http, api.Cancels, std.sys.Random } fails { api.Fault } {
+    let model = model_or(o, "voxtral-mini-latest")
+    let c = new_caller(seq, .Mistral, model, o, l)?
+    let m = net.Multipart.new()
+    m.file("file", "audio.wav", "audio/wav", wav(c, audio, UPLOAD_LIMIT)?)
+    m.text("model", model)
+    if short_language(o) is .Some(x) { m.text("language", x) }
+    for w in bias_words(o.hints) { m.text("context_bias", w) }
+    let (kind, body) = m.finish()
+    let r = net.Request.post("${c.base}/audio/transcriptions", kind, move body).with("x-api-key", own_key(l))
+    plain(c, ask(c, move r)?.text())?
+}
+
+/// The first hundred words of the hints.
+priv fn bias_words(hints: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in hints { for w in kit.words(h.replace(",", " ")) { if out.len() < 100 { out.push(w.clone()) } } }
+    out
+}
