@@ -10,6 +10,7 @@ Package {
         Dep { name: "core" }
         Dep { name: "crypt", allow_ffi: true }
         Dep { name: "dbus", allow_ffi: true }
+        Dep { name: "fake", caps: [.Clock, .Fs] }
         Dep { name: "flow" }
         Dep { name: "hist" }
         Dep { name: "hotkey" }

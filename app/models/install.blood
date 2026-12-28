@@ -23,7 +23,8 @@ priv struct Shelf {
     /// A wrong byte is among them, at `bad_at` of its file.
     bad: bool = false
     bad_at: u64 = 0
-    /// Wrong bytes were thrown away, but perhaps not before the app died.
+    /// Wrong bytes were thrown away since the app started; and: perhaps not before it died.
+    was_bad: bool = false
     doubt: bool = false
     /// Why it may fail.
     trouble: str = ""
@@ -58,6 +59,8 @@ priv struct Yard {
     broken: Vec<(str, str)> = []
     labels: Vec<str> = []
 }
+
+priv fn Shelf.throws_away(mut s: Shelf) { s.was_bad = s.was_bad || s.bad; s.bad = false }
 
 /// Two tasks look at it, one at a time.
 priv fn in_yard<T>(h: u64, f: |mut Yard| -> T from { f }) -> T { loop { if std.hot.try_with_box_mut<Yard, T>(h, f) is .Some(x) { return x } } }
@@ -149,7 +152,7 @@ priv fn Yard.look_at_request(mut y: Yard) {
     while due < 2 && (s.have[due] == WARES[m].1[due].1 || (s.unsure[due] && due < i)) { due += 1 }
     if !(s.unsure[i] && i <= due) { y.wants(i == due && from == s.have[i], "goes-on-where-it-was", "file $i from byte $from, not file $due from ${s.have[due]}") }
     // The app may have died before the wrong byte was on the disk
-    if s.unsure[i] && from <= s.bad_at { y.shelves[m].bad = false }
+    if s.unsure[i] && from <= s.bad_at { y.shelves[m].throws_away() }
     for k in 0..i { y.shelves[m].have[k] = WARES[m].1[k].1; y.shelves[m].unsure[k] = false }
     y.shelves[m].have[i] = from
     y.shelves[m].unsure[i] = false
@@ -185,13 +188,13 @@ priv fn Yard.serves(mut y: Yard, a: tearkit.host.Action) -> Option<net.Event> {
             .Some(head(status, from, size))
         }
         "Answers" => { y.headed = true; .Some(head(status, from, size)) }
-        "Answers from the start" => { y.headed = true; y.shelves[m].have[i] = 0; y.shelves[m].bad = false; .Some(head(200, 0, size)) }
+        "Answers from the start" => { y.headed = true; y.shelves[m].have[i] = 0; y.shelves[m].throws_away(); .Some(head(200, 0, size)) }
         "Half" => { let to = from + (size - from + 1) / 2; y.shelves[m].have[i] = to; .Some(.Data { bytes: std.slice.to_vec(all[from..to]) }) }
         "Rest" => { y.fills(); y.down = [.Done]; .Some(.Data { bytes: std.slice.to_vec(all[from..]) }) }
         "Wrong byte" => { y.shelves[m].have[i] = from + 1; if !y.shelves[m].bad { y.shelves[m].bad = true; y.shelves[m].bad_at = from }; .Some(.Data { bytes: [all[from] ^ 1] }) }
         "Breaks" => { y.shelves[m].trouble = if from == size && y.shelves[m].bad { "perhaps wrong bytes" } else { "network" }; if from == size { y.shelves[m].have[i] = size }; .Some(.Failed { why: .Network { msg: "gone" } }) }
         "Cut short" => { y.shelves[m].trouble = "cut short"; .Some(.Done) }
-        "Not found" => { y.shelves[m].trouble = "not found"; y.shelves[m].bad = false; y.shelves[m].have[i] = 0; .Some(.Head { status: 404, headers: [] }) }
+        "Not found" => { y.shelves[m].trouble = "not found"; y.shelves[m].throws_away(); y.shelves[m].have[i] = 0; .Some(.Head { status: 404, headers: [] }) }
         _ => .None
     }
 }
@@ -281,7 +284,7 @@ priv fn Yard.follow(mut y: Yard, notes: Vec<catalog.Progress>) {
             y.shelves[m] = if s.trouble == "perhaps wrong bytes" {
                 // The next try checks a file that is whole; after the last one it stays as it is
                 Shelf { clean: false, unsure: [true, true, true], ..s }
-            } else if s.bad && s.trouble != "network" || s.trouble == "cut short" { Shelf { installed: s.installed } } else { Shelf { clean: false, ..s } }
+            } else if s.bad && s.trouble != "network" || s.trouble == "cut short" { Shelf { installed: s.installed, was_bad: true } } else { Shelf { clean: false, ..s } }
         } else { return }
         let _ = y.queue.remove(0) ?? 0
     }
@@ -291,7 +294,7 @@ priv fn Yard.drops(mut y: Yard, m: u64) {
     if !y.queue.is_empty() && y.queue[0] == m { y.ending = .Some(m); y.labels.push("cancelled at work") }
     y.queue.retain { x => x != m }
     y.listed.retain { x => x != m }
-    y.shelves[m] = Shelf { installed: y.shelves[m].installed, doubt: y.shelves[m].bad || y.shelves[m].doubt }
+    y.shelves[m] = Shelf { installed: y.shelves[m].installed, was_bad: y.shelves[m].was_bad || y.shelves[m].bad, doubt: y.shelves[m].doubt }
 }
 
 /// The app from its start to its end, or until it dies.
@@ -341,7 +344,8 @@ priv fn Yard.starts(mut y: Yard, here: Vec<str>) {
         let now = here.contains(WARES[m].0)
         // It may have died between the last step of an installation or a removal and our knowledge of it
         if y.dead && (s.unsure[0] || !s.clean || y.ending == .Some(m) || s.installed != now) { y.shelves[m].installed = now }
-        if !y.dead { y.shelves[m].doubt = false }
+        y.shelves[m].doubt = s.doubt || y.dead && s.was_bad
+        y.shelves[m].was_bad = false
         if y.dead { y.shelves[m].unsure = [true, true, true] }
         if y.dead { y.shelves[m].clean = false }
     }
