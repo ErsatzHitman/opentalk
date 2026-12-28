@@ -87,6 +87,7 @@ pub fn Choices.upto(mut c: Choices, weight: u64, name: str, key: str, max: u64) 
 /// Offers a family of actions tear draws and shrinks itself; `gen` is a generator description
 /// (`{"kind":"object","fields":{..}}`).
 pub fn Choices.generated(mut c: Choices, weight: u64, name: str, gen: str) {
+    if weight == 0 { return }
     Choices.sep(mut c)
     c.out.push_str("{\"weight\":")
     c.out.push_u64(weight)

@@ -3,6 +3,7 @@ Package {
     name: "models"
     entry: "models.main"
     deps: [
+        Dep { name: "api", allow_ffi: true }
         Dep { name: "clean" }
         Dep { name: "conf" }
         Dep { name: "core" }
@@ -14,6 +15,7 @@ Package {
         Dep { name: "look" }
         Dep { name: "mic", allow_ffi: true }
         Dep { name: "nav" }
+        Dep { name: "net", allow_ffi: true }
         Dep { name: "page" }
         Dep { name: "plat" }
         Dep { name: "popup" }

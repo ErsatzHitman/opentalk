@@ -5,7 +5,7 @@ namespace models
 priv fn cover(label: str, min_percent: u64) -> tearkit.host.Cover { tearkit.host.Cover { label: label.clone(), min_percent } }
 
 /// Name and planted bugs of each model.
-priv const MODELS: [str; 8] = [
+priv const MODELS: [str; 9] = [
     "dictation stale-result old-timer late-microphone forgotten-room",
     "paste blind-to-copies deaf-to-cancel own-text-saved",
     "matcher lost-release swallow-forgotten mask-forgotten",
@@ -14,6 +14,7 @@ priv const MODELS: [str; 8] = [
     "sessions answer-of-another drop-forgotten",
     "settings no-gate reset-overtakes old-test",
     "room mute-before-note resume-lost late-begin",
+    "live packet-lost deaf-to-cancel hasty-server",
 ]
 
 pub fn main() -> u8 {
@@ -41,6 +42,7 @@ priv fn serve(name: str) needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.tasks
             "sessions" => while tearkit.host.Stage.begin(sessions_info()) is .Some(o) { sessions(o) }
             "settings" => while tearkit.host.Stage.begin(settings_info()) is .Some(o) { settings(o) }
             "room" => while tearkit.host.Stage.begin(room_info()) is .Some(o) { room_model(o) }
+            "live" => while tearkit.host.Stage.begin(live_info()) is .Some(o) { live_model(o) }
             _ => ()
         }
         tearkit.host.Stage.problem()

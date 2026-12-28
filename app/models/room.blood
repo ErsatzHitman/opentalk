@@ -138,6 +138,7 @@ priv layer Devices(h: u64): plat.Output, plat.Players, mic.Cues, std.sys.Clock {
 
     fn play(c: mic.Cue) {
         at_home(h) { mut w =>
+            if c is .Start { w.wants(w.dead || w.rec is .Some(_), "start-cue-of-a-recording", "nobody records") }
             if c is .Stop { w.wants(w.dead || w.boxes[w.chosen].missed || !w.boxes[w.chosen].ours, "stop-cue-is-heard", "the speakers are still muted") }
         }
     }
