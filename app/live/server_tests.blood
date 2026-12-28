@@ -20,7 +20,7 @@
 ///   gemini_live_setup_first..: ge-flow. gemini_unfinalized_turn..: ge-partial
 ///   gemini_rejected_key..: ge-close-1008. never_ready_provider..: ge-mute
 ///   desktop_tls_loopback..: "over a checked secure connection". desktop_session_cpu_budget: "a session costs little"
-/// Those of the single protocols and of util.rs are in `protocol_tests` and `vectors_tests`.
+/// Those of the single protocols are in `protocol_tests` and `vectors_tests`.
 namespace live
 
 priv const KEY1: str = "test-key-123"

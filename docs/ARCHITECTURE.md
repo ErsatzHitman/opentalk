@@ -1,31 +1,29 @@
 # OpenTalk in Blood and Rune: architecture
 
-For the agents who build it. `R` = `/tmp/claude-0/s/600662639169/scratchpad/port/research`, `P` = `/tmp/claude-0/s/600662639169/scratchpad/port`. "02 §3" means section 3 of `R/02-*.md`; those reports hold the details and working snippets, this file holds what ties them together. Where a report and this file differ, this file wins; where either differs from the compiler, the compiler wins.
+What ties the packages in `app/` together; the details are in the code. How to build and test is in
+[DEVELOPMENT.md](DEVELOPMENT.md). The app replaces one written in Rust, which is in the git history
+(`tools/release/LAST_RUST.md` names its last commit); "the Rust app" below means that one.
 
-Marks: **[ran]** ran here on Linux, **[wine]** ran under Wine, **[built]** compiled only, **[not run]** a claim nobody has tested.
-
-The contracts are code: `P/contracts/` is a Blood workspace with all 50 packages. `blood check` passes, `blood test` passes 74 of 75 tests (the 75th needs Tear's library), `opentalk --selftest` opens Rune through the bridge headless and exits 0 [ran], and machine code is made for windows-x64, macos-arm64, macos-x64 and linux-arm64 [built].
-
-A review found eleven problems in the first version. All are fixed here, in the contracts and in the plan; section 16 says which suggested ways were not taken, and why.
+Marks: **[ran]** ran on Linux, **[wine]** ran under Wine, **[built]** compiled only, **[not run]** a claim nobody has tested.
 
 ## 1. Decisions
 
 | Topic | Decision | Why |
 |---|---|---|
-| Layout | Blood workspace in `app/`, one folder per package; Rust bridge in `bridge/` | The old Rust app stays in `src/` until every defect is closed (wave 8), so both can be compared |
+| Layout | Blood workspace in `app/`, one folder per package; Rust bridge in `bridge/` | One toolchain for the app; the bridge is the only thing that knows Rune |
 | Language split | Blood for everything; Rust only in `bridge/` (generic, knows nothing of OpenTalk); C only: `mic/native/ring.c` (macOS realtime callback), `winput/cell.c` (hook state), `tools/loopback/*.c` (keeps the speech server on 127.0.0.1), Rune's own | These three cannot be done in Blood: a realtime thread, a hook called from any thread, code loaded into a foreign process |
 | State | One loop owns all state. `core.step` is pure: message in, state changed, commands out | No locks, and Tear can drive every order of events |
 | Services | App code asks for `plat.*` services and never names a system. Layers are chosen only in `opentalk/main.blood` | Parallel work, fakes in tests |
 | Pages and pill | Pure packages that take facts and return items, effects and a tree in bytes | Testable without a window; `tree` has no C in it |
 | Crypto and TLS | libcurl with the system's TLS; `CommonCrypto`/`BCrypt`/OpenSSL; libsodium; DPAPI. Never the `tls`, `crypto` and `http` packages that come with Blood | Blood's own are unaudited |
 | macOS | Minimum 15.0. Drops 13 and 14, whose users keep the last Rust release (section 11) | Blood's runtime needs 14.4, and no runner can test 14 |
-| Linux data | One folder `${XDG_DATA_HOME:-~/.local/share}/opentalk`, 0700 | 06 §4; report 07's split into `~/.config` is not used |
-| Linux libraries | rpath `$ORIGIN/lib` through the linker wrapper `tools/linux/cc/clang` (`BLOOD_CC`), `BLOOD_NO_RELR=1` | 10 §4 [ran]; no patchelf needed |
+| Linux data | One folder `${XDG_DATA_HOME:-~/.local/share}/opentalk`, 0700 | Easy to find, to copy and to delete |
+| Linux libraries | rpath `$ORIGIN/lib` through the linker wrapper `tools/linux/cc/clang` (`BLOOD_CC`), `BLOOD_NO_RELR=1` | [ran]; no patchelf needed |
 | Version | 2.0.0, in `app/opentalk/package.blood` and `opentalk.VERSION` | The Rust app is 1.0.0; downloads change form (folder on Windows) |
 | Config | `config.json` stays version 3, unknown keys are kept | Users can go back to the Rust app |
 | Uploads | WAV, as now | Same requests as the vectors |
-| Not ported | The liquid neck between pill, cancel button and toast; glass refraction on Windows; Segoe glyphs | Rune cannot merge glass, and the vector icons exist. Slide, scale and fade stay. macOS uses Rune's glass material, Windows and Linux the flat colours of 08 §3.3 |
-| Fixed on the way | https check for custom AI URLs; keys hidden in all provider errors; hashes for all 15 local models, and the real size of two of them; `aws_session_token` as a secret name | 07 §11 |
+| Not ported | The liquid neck between pill, cancel button and toast; glass refraction on Windows; Segoe glyphs | Rune cannot merge glass, and the vector icons exist. Slide, scale and fade stay. macOS uses Rune's glass material, Windows and Linux flat colours |
+| Fixed on the way | https check for custom AI URLs; keys hidden in all provider errors; hashes for all 15 local models, and the real size of two of them; `aws_session_token` as a secret name | Faults of the Rust app |
 | Linux additions | `--press`, `--release` (and bare `press release toggle cancel`), messages 0x800C and 0x800D | Compositors without a global shortcut portal call us |
 
 ## 2. Folders
@@ -34,16 +32,13 @@ A review found eleven problems in the first version. All are fixed here, in the 
 app/                      Blood workspace: workspace.blood, one folder per package (section 3)
 app/<pkg>/package.blood   manifest; *.blood; *_tests.blood; native/ C sources; vendor/ (git-ignored)
 bridge/                   Rust crate `runebridge`, cdylib, Rune at rev f4321f4f8fc8134970ad66fc1e69e94c995770d0, Cargo.lock
-tests/vectors/            35,318 cases from the Rust app (07 §3); read with `golden.cases`
-tests/ref/                reference pictures (08 §6)
-tests/desktop/{linux,windows,macos}/   tests on a real desktop
-tests/PARITY.md           every feature of the Rust app with its Blood file and test (wave 7)
+tests/vectors/            35,318 cases recorded from the Rust app; read with `golden.cases`
+tests/ref/                reference pictures
 tools/dev/                check.sh, vendor.sh, grants.py, cc/clang (links tests against vendored libraries)
 tools/gen/                generators of Blood constants (catalog.py, assets.py); local_models.json, the hashes of the local models
-tools/{native,ci,linux,windows,macos,release,loopback,tear,shots}/
-.github/workflows/        ci build smoke macos release, desktop-{linux,windows}, tear
-android/                  as today; its shared Rust files move to android/rust/shared/
-src/ Cargo.toml build.rs tests/*.rs    the Rust app; removed in wave 8
+tools/{native,ci,linux,windows,macos,release,loopback,shots}/
+.github/workflows/        ci build macos release
+android/                  the Android app; its Rust files are in android/rust/
 ```
 
 All commands run in `app/`: `cd app && blood check`, `blood test clean`, `blood build opentalk.main -o ../build/opentalk`.
@@ -54,7 +49,7 @@ Blood runs pure tests with an emptied environment, so `LD_LIBRARY_PATH` does not
 
 ## 3. Packages
 
-"pure" = `caps: []`, no C: no files, clock, threads or system. Manifests, with all dependencies, exist in the seed; the table is their content. **Do not add a dependency that is not in the manifest without the change rule (section 13).**
+"pure" = `caps: []`, no C: no files, clock, threads or system. The table is what the manifests say.
 
 | Package | Kind | May use | What |
 |---|---|---|---|
@@ -227,11 +222,11 @@ Every way out goes through `App.quit`: tray, pill menu, `--quit`, SIGTERM, log-o
 
 ### 5.5 Focus and time
 
-Speed goals, measured by the `latency` log line (format in `src/daemon/latency.rs`): key to pill under 50 ms, stop to upload under 30 ms. Send the pill's tree before anything else.
+Speed goals, measured by the `latency` log line (format in `app/work/latency.blood`): key to pill under 50 ms, stop to upload under 30 ms. Send the pill's tree before anything else.
 
 ## 6. Contracts
 
-The files are the contract; read them before writing. The important ones:
+The files are the contract. The important ones:
 
 | File | Services and types |
 |---|---|
@@ -265,11 +260,9 @@ Others: `work.Sessions.Live()` and, inside it, `work.SpeechLive()`, `local.Engin
 
 A layer in another package has a free name: `pub layer WinLogin: plat.Login { .. }` [built, see `fake`].
 
-Stubs: a function not written yet returns something neutral and its line ends in `// STUB <package id>`. Its owner removes the comment with the stub. `grep -rn "// STUB" app` must be empty at the end of wave 5, and stays so.
-
 ## 7. Bridge protocol
 
-Six C functions, one batch format, one event format: 02 §2 and §3, with tables of every number. `app/tree/tree.blood` is the only writer and reader; `bridge/src` the only other place that knows the numbers. Rules:
+Six C functions, one batch format, one event format: `bridge/PROTOCOL.md`, with tables of every number. `app/tree/tree.blood` is the only writer and reader; `bridge/src` the only other place that knows the numbers. Rules:
 
 - A window has one tree. The app sends a whole new tree with a `serial`; the bridge compares. Lists send only the rows that `Visible` asked for.
 - Tokens are `u64`: `look.token(id, part)`. The bridge returns them untouched.
@@ -278,11 +271,9 @@ Six C functions, one batch format, one event format: 02 §2 and §3, with tables
 - `rb_submit` refuses a bad batch as a whole and gives the offset; that is a bug in `tree`, and `ui.send` traps. A panic gets a number of its own that cannot be an offset (today -100 can). After Rune has ended every batch is accepted and ignored, `quit` included.
 - New numbers are added at the end of a table; `rb_abi_version` and `ui.ABI` go up together. `ui.run` does not start a library of another version.
 
-To add in wave 2 (02 §12 and what 08 needs): an event for capabilities (tray, overlays, position, blur) and overlay failure; environment choice of X11 for overlays under GNOME; easing curves with delay; place of an overlay after a drag; event "app opened again" (macOS); event 45 `QuitRequested` and the hold for a lost X server (section 5.4); in `tree`, all operations and events that 02 §3 lists and `tree.blood` lacks (hover border, focus ring, conic, pulse, modal, enter/leave, wrap, truncate, max width, notification, colour scheme, announcement, tray highlight, pictures, live shape, tray rectangle, window position, theme event, key event, focus event); edge placement on the display under the pointer; a plain message when Vulkan is missing.
-
 ## 8. Files on disk
 
-06 §4 has every folder, field, default and byte layout. In short: data folder `%APPDATA%\OpenTalk`, `~/Library/Application Support/OpenTalk`, `~/.local/share/opentalk`; `OPENTALK_HOME` replaces it and makes a test instance (no launch at login, key in a file). `config.json` (pretty, version 3, unknown keys kept), `secrets.json` (DPAPI blobs, or XChaCha20-Poly1305 under a master key in keychain or Secret Service), `history.jsonl` (compact lines, appended under a lock), `muted-device.txt`, `logs/`, `local/` (engine and models). Files of the Rust app are read and written unchanged, tested by vectors and by opening the same folder with both.
+Data folder `%APPDATA%\OpenTalk`, `~/Library/Application Support/OpenTalk`, `~/.local/share/opentalk`; `OPENTALK_HOME` replaces it and makes a test instance (no launch at login, key in a file). `config.json` (pretty, version 3, unknown keys kept), `secrets.json` (DPAPI blobs, or XChaCha20-Poly1305 under a master key in keychain or Secret Service), `history.jsonl` (compact lines, appended under a lock), `muted-device.txt`, `logs/`, `local/` (engine and models). Files of the Rust app are read and written unchanged, tested by vectors and by opening the same folder with both.
 
 **Two master keys on Linux.** The key may lie in `master.key` (no keyring at the time) or in the Secret Service. `linsys.vault.pick` holds the rule [ran]: the file is used as long as it opens what is saved, and the keyring is then not asked; if the file opens nothing, the keyring's key is tried; if neither fits, the file serves for new values and the old ones stay unreadable where they are. No key is ever moved, replaced or deleted, so a keyring that appears later changes nothing.
 
@@ -301,53 +292,48 @@ Writes: temporary file beside the target, flush, rename. Failed recordings are k
 | Front app | foreground event | NSWorkspace | `_NET_ACTIVE_WINDOW` | toplevel protocol | none: no app bubble |
 | Tray | Rune | Rune | StatusNotifier | same | GNOME: none, so the window opens at start |
 | Pill | overlay | overlay, glass | overlay | layer shell | KDE layer shell; GNOME through XWayland |
-| Report | 05 §3, 06 | 05 §4, 06 | 05 §5 | 05 §5 | 05 §5, 02 §11 |
 
 When Linux offers less, the app says so: `KeyRoute` tells the Hotkeys page what to show, `flow.Outcome.CopiedOnly` tells the user to paste.
 
-Choosing a layer: `if std.os.target() is .Windows { provide { winput.WinKeys(), .. } { run() } } else ..` in `main`; code for other systems is left out of the program [built]. A `@c_fn` needs `@target(os: "..")`: without it, the macOS callback `otk_tap` broke the Linux link (`undefined symbol: CGEventGetFlags`) [ran]. A `@c_fn` in a package other than `main`'s must be reachable from `main`, or it is dropped (01 §17).
+Choosing a layer: `if std.os.target() is .Windows { provide { winput.WinKeys(), .. } { run() } } else ..` in `main`; code for other systems is left out of the program [built]. A `@c_fn` needs `@target(os: "..")`: without it, the macOS callback `otk_tap` broke the Linux link (`undefined symbol: CGEventGetFlags`) [ran]. A `@c_fn` in a package other than `main`'s must be reachable from `main`, or it is dropped.
 
 ## 10. Tests
 
 | Level | Tool | Where | When |
 |---|---|---|---|
 | Unit | `blood test` | beside the code | every change |
-| Same as Rust | vectors, `golden.cases(file)` | `<pkg>/vectors_tests.blood` | every change. **A module is ported when all its files pass**, 0 mismatches |
-| Orders of events | Tear models (`tear test --host`) | `app/models`, programs in Blood | CI 500 runs, nightly 100,000 |
-| Any input | Tear properties (`tearkit.pbt`) | `app/models/*_tests.blood` | CI, nightly longer |
+| Same as Rust | vectors, `golden.cases(file)` | `<pkg>/vectors_tests.blood` | every change. 0 mismatches |
+| Orders of events | Tear models (`tear test --host`) | `app/models`, programs in Blood | by hand |
+| Any input | Tear properties (`tearkit.pbt`) | `app/models/*_tests.blood` | every change |
 | Providers | mock server `--mock-stt`, scripted `net.Http` | stt, live, llm, work | every change |
 | UI without a screen | bridge test commands, accessibility dump | `app/visual` | CI |
 | Looks | `--render-*` against `tests/ref`: positions within 2 px, colours within 3 of 255 on flat areas; text is not compared | `tools/shots` | CI, by eye when changed |
-| Real desktop | Xvfb and openbox, sway; Windows and macOS runners | `tests/desktop` | pull requests |
-| All targets | `--emit ir` for five targets; `P/check-targets.sh` with Wine | CI, locally | every change |
+| Real desktop | Xvfb and openbox; programs driven against macOS | `app/opentalk/test/desktop.sh`, `tools/ci/real_mac.py` | by hand; CI |
+| All targets | `--emit ir` for five targets | `tools/dev/check.sh` | every change |
 
 `blood test` runs the tests of one package at the same time, each in a process of its own. What a machine has only once (the clipboard, a named mutex, a window class, a fixed port or path) therefore belongs to a single test, as in `winput`, or behind a lock, as `bench.alone` in `winsys`. Files go into the test's own temporary folder; `/dev/null` does not exist on Windows.
 
 Tests that compare pictures put those that differ, ours and the wanted one, into `build/pictures`; CI keeps them as `pictures-<system>`. The Windows runners have no graphics driver, so Direct3D draws there with WARP, as it does for transparent windows of a user in a virtual machine. A first picture takes WARP half a minute and more when four tests run at a time: tests that draw have 300 seconds there instead of 30, and wait for an answer of the bridge without a limit of their own.
 
-Cleanup is not idempotent, in Rust either; that property holds only with filler mode Off and line breaks off (09 §6). A Tear model or property counts only if a planted bug makes it fail. Tear is pinned: commit 1e5ab1d, `@anomaly/tear@0.4.0`; its 17 to 27 MB library is fetched, not committed.
-
-"Tear until it finds nothing" means: all models and properties run with new seeds, 100,000 runs each and at least 30 minutes together, three rounds in a row without a finding (wave 9). Every finding becomes a fixed test first, then a fix.
+Cleanup is not idempotent, in Rust either; that property holds only with filler mode Off and line breaks off. A Tear model or property counts only if a planted bug makes it fail. Tear is pinned: commit 1e5ab1d, `@anomaly/tear@0.4.0`; its 17 to 27 MB library is fetched, not committed.
 
 ## 11. CI and release
 
-Drafts in `P/ship/draft`, described in 10. Names change to this layout: `APP_ENTRY=opentalk.main`, `APP_MANIFEST=app/opentalk/package.blood`, `BRIDGE_VENDOR=app/ui/vendor`, `CURL_VENDOR=app/net/vendor/win-x64`, `SODIUM_VENDOR=app/seal/native`; commands run in `app/`; the `path:` list of `action.yml`, `package.ps1` and `LD_LIBRARY_PATH`/`DYLD_LIBRARY_PATH` follow.
+Macs: GitHub gives this repository about one Apple silicon Mac at a time and cancels a job that has waited 15 minutes for one. `macos.yml`, called by `ci.yml` and `release.yml`, therefore has one job for each system, macos-26 and then macos-15, which do everything one after another; a new check for a Mac becomes a step there and not a job or a workflow of its own. On `main` only `release.yml` calls it. The signing secrets and the tests never share a machine.
 
-Macs: GitHub gives this repository about one Apple silicon Mac at a time and cancels a job that has waited 15 minutes for one. `macos.yml`, called by `ci.yml` and `release.yml`, therefore has one job for each system, macos-26 and then macos-15, which do everything one after another; a new check for a Mac, also the desktop tests, becomes a step there and not a job or a workflow of its own. On `main` only `release.yml` calls it. The signing secrets and the tests never share a machine.
+Packages: `OpenTalk-windows-x64.zip` (folder with exe, `runebridge.dll`, `libcurl.dll`, `vcruntime140.dll`, loopback DLL), `OpenTalk.dmg` (universal), `OpenTalk-linux-x86_64.tar.gz` and AppImage, each with `.sha256`. The loopback libraries are built and signed with the app and lie beside it. `OpenTalk.apk` and other hand-made files stay in the `latest` release. Signing uses the secrets of the workflow.
 
-Packages: `OpenTalk-windows-x64.zip` (folder with exe, `runebridge.dll`, `libcurl.dll`, `vcruntime140.dll`, loopback DLL), `OpenTalk.dmg` (universal), `OpenTalk-linux-x86_64.tar.gz` and AppImage, each with `.sha256`. The loopback libraries are built and signed with the app and lie beside it; the Rust app unpacked them at run time. `OpenTalk.apk` and other hand-made files stay in the `latest` release. Signing uses the workflow secrets as today; nobody reads the signing folder.
-
-**Channels.** The rolling release `latest` holds the Rust exe, the only DMG for macOS 13 and 14, and the apk. The port must not replace them by accident:
+**Channels.** The rolling release `latest` holds the Rust exe, the only DMG for macOS 13 and 14, and the apk. Version 2 must not replace them by accident:
 
 1. `tools/release/channel` says `next`. A push to `main` builds and smoke-tests, and publishes nothing. "Run workflow" replaces the pre-release `next`. `latest` is never touched, and a tag `v2*` is refused.
 2. The owner publishes the last Rust commit as an ordinary release `v1.1.0` with exe and DMG (steps in `tools/release/LAST_RUST.md`). README and the notes of 2.0.0 link it for macOS 13 and 14.
-3. When desktop-windows and desktop-macos are green, the owner changes the channel to `latest`: one line, reviewed. `publish.sh` stops if `v1.1.0` or one of its two files is missing.
+3. When `ci` is green on Windows and the Macs and the preview works on real computers, the owner changes the channel to `latest`: one line, reviewed. `publish.sh` stops if `v1.1.0` or one of its two files is missing.
 
-**What only the owner can allow**, and no agent does by itself: pushing the branch; running the desktop workflows on it; the tag `v1.1.0`; the change of channel; the tag `v2.0.0`. Until then Windows and macOS stay unproven, and results must say so.
+The tag `v1.1.0`, the change of channel and the tag `v2.0.0` are steps of the owner.
 
 ## 12. Rules for code
 
-1. ASCII doc comments that say what the reader cannot see; no history, no names of agents or waves. Names over comments. Functions fit on a screen.
+1. ASCII doc comments that say what the reader cannot see; no history. Names over comments. Functions fit on a screen.
 2. `pub` or `priv` on everything; a new `pub` that another package needs is a contract change.
 3. Never `std.text.lower/upper`, `.lower()`, `.upper()`, `.trim()`, `split_whitespace` on user text: use `kit`. `tools/dev/check.sh` greps for them (allowed: `kit`, and lines ending in `// ascii`).
 4. A trap ends the program. No index, `assert` or `?? unreachable` on data from outside; parse functions `fail`.
@@ -358,72 +344,11 @@ Packages: `OpenTalk-windows-x64.zip` (folder with exe, `runebridge.dll`, `libcur
 9. Generated files say so in line 1, name their generator, and CI checks that a new run gives the same bytes.
 10. Before a commit: `tools/dev/check.sh` (check, lint without new warnings, tests of the package, IR for five targets).
 
-## 13. Working in parallel
+## 13. What is not proven
 
-- One agent, one package of work, one git worktree, one branch. Touch only the files your package owns.
-- The contracts of the seed are fixed. If one is wrong: change it in your branch as a separate commit titled `contract: ...`, keep it additive (new field with default, new function), and say so in your result. The merger applies it to `app/` before the next wave. Never edit another package's code.
-- `fake` has a layer for every `plat` service and for `store.Guard`. Beside each stands a service that moves it: `provide { fake.Host() } { fake.HostCtl.say(.SessionEnds) }`. Its keys go through the real matcher.
-- Tests needing another package's stub use `fake` or a scripted layer. If a result depends on code of the same wave, mark the test `// after <package>`; the merger runs all of them.
-- Defects in another package go into your result, with a script or test that shows them. Wave 7 (`fix-round`) closes them all with the right to change every file of the port, while the Rust app is still there to compare with. Only `app-main`, which is alone in its wave, may fix a line that blocks it.
-- After each wave: merge, `blood check`, all tests, IR for five targets, `grep STUB`, then the next wave.
-- The container has 4 CPUs: `cargo -j2`, reuse the built bridge (`tools/dev/vendor.sh`).
-
-## 14. Work packages
-
-Full briefs are in the plan returned with this file. "Owns" is everything the package may change.
-
-| Id | Wave | Owns | After |
-|---|---|---|---|
-| seed | 1 | first copy of `app/`, `tests/vectors`, `tests/ref`, `tools/dev`, `.gitignore` | - |
-| base | 2 | `app/{kit,conf,nav,catalog,golden}`, `tools/gen/catalog.py` | seed |
-| core | 2 | `app/{core,hotkey,flow,plat,fake}` | seed |
-| bridge | 2 | `bridge`, `app/{tree,ui}` | seed |
-| ship | 2 | workflows ci build smoke release, `.github/actions`, `tools/{native,ci,linux,windows,macos,release,loopback}`, `assets/{linux,macos}` | seed |
-| android | 2 | `android` | - |
-| net | 2 | `app/{crypt,net,api}` | seed |
-| audio | 2 | `app/{mic,room}` | seed |
-| win-input, win-system | 2 | `app/winput`; `app/winsys` | seed |
-| mac-input, mac-system | 2 | `app/macin`; `app/{macsys,objc}` | seed |
-| lin-input, lin-system | 2 | `app/{x11,wl,portal,linput}`; `app/{linsys,dbus,seal}` | seed |
-| assets | 2 | `app/assets`, `tools/gen/assets.py` | seed |
-| clean, dict | 3 | `app/clean`, split by file | base |
-| store | 3 | `app/{store,hist}` | base |
-| stt-batch, stt-live | 3 | `app/stt`; `app/live` | base net |
-| llm-core, llm-enterprise | 3 | `app/llm`, split by file | base net |
-| local | 3 | `app/local` | base net |
-| look, pill | 3 | `app/look`; `app/pill` | base bridge assets |
-| popup | 3 | `app/{popup,page}` | base bridge assets |
-| setpages, datapages | 3 | `app/setpages`; `app/datapages` | base |
-| work, cmd | 4 | `app/work`; `app/cmd` | base core net, wave 3 |
-| runner | 4 | `app/runner` | base core bridge net audio assets, wave 3 |
-| visual | 4 | `app/visual`, `tools/shots` | look pill popup pages |
-| tear-core | 4 | `app/{models,tearkit}`, `tools/tear`, `tear.yml` | waves 2, 3 |
-| app-main | 5 | `app/opentalk`, `app/workspace.blood` | runner work cmd visual ship, all system packages, wave 3 |
-| docs | 6 | `README.md SECURITY.md THIRD_PARTY_NOTICES.md docs bench` | app-main ship |
-| desktop-linux, -windows, -macos | 6 | `tests/desktop/<os>`, `desktop-<os>.yml` (for the Mac steps in `macos.yml`) | app-main |
-| fix-round | 7 | everything of the port, `tests/PARITY.md`; not the Rust app | waves 4 to 6, android |
-| cutover | 8 | removes the Rust desktop app, and lines that name it | fix-round |
-| tear-rounds | 9 | everything of the port | cutover |
-
-## 15. What is not proven
-
-- Nothing has run on a real Windows or macOS machine, nor on real GNOME, KDE or Hyprland. The hello app of the seed goes through CI in wave 2 for that reason, if the owner allows the push.
+- Nobody has used the app on a real Windows PC or Mac, nor on real GNOME, KDE or Hyprland.
 - Pill transparency and tray on Windows; glass on macOS; Intel Macs; keychain and permissions after the update from the Rust app.
 - The way macOS quits (section 5.4): read from Rune's source, not run. If it fails, log-out ends the app before the speakers are unmuted; the next start does it from `muted-device.txt`.
 - The second start for a wider pool on macOS, and 32 workers on a machine with one or two CPUs; the runner under load.
 - The session lane with a real provider or the local engine.
 - What a lost Wayland connection does to Rune.
-- Everything behind `// STUB`.
-
-## 16. Points of the review that were rejected
-
-All eleven problems were real. These parts of the suggested fixes were not followed:
-
-| Suggestion | Why not |
-|---|---|
-| A new command "you may quit now" as the answer to macOS | The command `quit` is already the last step of leaving. A second one could be forgotten or come in the wrong order |
-| Rune's `on_quit_request` or `on_quit_cleanup` for Cmd+Q and log-out | A deferred `on_quit_request` answers "no" and cancels the log-out. `on_quit_cleanup` is skipped when the session ends. Both would work for Cmd+Q only |
-| The core still accepts settings after `Quit` | `Shutdown` comes in the same step, and "`Shutdown` is the last command" is a rule the random walks check. Closing the popup before `Quit` saves the edit without weakening it |
-| A message to the core only after the key is saved | `SecretsChanged` also starts a new count for tests. Sent late, it would throw away the answer of a test the user started meanwhile. It goes out at once, and the `Gate` holds back what needs the key |
-| Long waits in C kept off the pool by dedicated threads | A spawned thread cannot reach a layer with state, and `Http`, `Queues` and `Mic` have state. 32 workers, checked at the start, solve the same problem; a sleeping worker costs only its stack |
-| `Mic.packet` returns a bare `(seq, packet)` | It returns an `Option` and takes a limit in ms. Without that the pump could not end when nobody records |

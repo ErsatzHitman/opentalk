@@ -108,7 +108,7 @@ priv fn World.begin(mut w: World) {
     if !(w.s.phase is .Arming) { w.key_at = w.begun_at }
 }
 
-/// The table of `daemon/app/machine.rs`, written down a second time.
+/// The table of the state machine, written down a second time.
 priv fn World.expected(w: World, m: Msg) -> Phase {
     let p = w.s.phase
     let ends = m is .Escape || m is .Cancel || m is .Interrupted

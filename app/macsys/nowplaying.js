@@ -1,4 +1,4 @@
-// Runs in `osascript -l JavaScript - get|pause|resume` (see media_mac.rs), which puts
+// Runs in `osascript -l JavaScript - get|pause|resume` (see media.blood), which puts
 // `const OWNER = null | {pid, bundle, title};` in front. Answers one line of JSON, {r, now}.
 // Apple's own osascript may still ask MediaRemote what is playing; other apps may not (macOS 15.4+).
 ObjC.import('Foundation');

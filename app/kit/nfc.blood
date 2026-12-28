@@ -98,7 +98,7 @@ priv const COMPOSE: [u32; 1368] = [
     0x4E9, 0x308, 0x4EB,
 ]
 
-/// Composition with the app's own small table, as the Rust app's `core/dictionary/nfc.rs`.
+/// Composition with the app's own small table, as in the Rust app.
 pub fn nfc(s: str) -> str {
     let marked = false
     for c in s.chars() { if is_mark(c) { marked = true } }
