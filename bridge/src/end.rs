@@ -63,7 +63,7 @@ mod appkit {
     use rune_objc::cf::{CFRunLoopGetMain, CFRunLoopRef, CFRunLoopWakeUp, kCFRunLoopCommonModes};
     use rune_objc::{AnyObject, RcBlock, autoreleasepool, class, msg_send};
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicU8, Ordering};
 
     /// After this long the answer is "yes" in any case: a program that hangs must not hold up a
     /// log-out.
@@ -71,8 +71,11 @@ mod appkit {
     const TERMINATE_NOW: usize = 1;
     const TERMINATE_LATER: usize = 2;
 
-    /// AppKit waits for an answer.
-    static OPEN: AtomicBool = AtomicBool::new(false);
+    const NONE: u8 = 0;
+    const OPEN: u8 = 1;
+    const ANSWERED: u8 = 2;
+    /// The question of AppKit.
+    static QUESTION: AtomicU8 = AtomicU8::new(NONE);
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C-unwind" {
@@ -87,10 +90,10 @@ mod appkit {
 
     fn asked() -> usize {
         crate::guard(TERMINATE_NOW, || {
-            if crate::ended() {
+            if crate::ended() || QUESTION.load(Ordering::Acquire) == ANSWERED {
                 return TERMINATE_NOW;
             }
-            if !OPEN.swap(true, Ordering::AcqRel) {
+            if QUESTION.compare_exchange(NONE, OPEN, Ordering::AcqRel, Ordering::Acquire).is_ok() {
                 crate::push(crate::wire::Ev::QuitRequested { session: session_ends() });
                 std::thread::spawn(|| {
                     std::thread::sleep(LIMIT);
@@ -113,11 +116,11 @@ mod appkit {
         })
     }
 
-    /// Says yes, once, if the question is open; false when it is not. Any thread. In a turn of the
-    /// main loop of its own: AppKit ends the process inside this call.
+    /// Says yes, once; false when there is no question. Any thread. In a turn of the main loop of
+    /// its own: AppKit ends the process inside this call.
     pub fn answer() -> bool {
-        if !OPEN.swap(false, Ordering::AcqRel) {
-            return false;
+        if QUESTION.compare_exchange(OPEN, ANSWERED, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return QUESTION.load(Ordering::Acquire) == ANSWERED;
         }
         let block = RcBlock::new(|| {
             // SAFETY: the main run loop runs this on the main thread.

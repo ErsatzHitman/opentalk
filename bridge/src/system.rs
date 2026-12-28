@@ -19,6 +19,27 @@ pub fn on_wayland() -> bool {
     false
 }
 
+/// Whether overlays are placed by the compositor, relative to one display.
+pub fn layer_shell() -> bool {
+    #[cfg(target_os = "linux")]
+    if on_wayland() {
+        return wayland::globals().is_some_and(|g| g.iter().any(|g| g == "zwlr_layer_shell_v1"));
+    }
+    false
+}
+
+/// Whether the pointer that drags an overlay is told relative to where the overlay is now. KWin and
+/// Hyprland do; wlroots and Smithay keep to where it was when the button went down, which is what
+/// everybody else means by a drag.
+pub fn drags_follow() -> bool {
+    #[cfg(target_os = "linux")]
+    if layer_shell() {
+        let follows = |g: &String| g.starts_with("hyprland_") || g.starts_with("org_kde_plasma_");
+        return wayland::globals().is_some_and(|g| g.iter().any(follows));
+    }
+    false
+}
+
 /// Before any window is open. An overlay's own report is exact and may differ: one that takes keys
 /// cannot use the X server under GNOME.
 #[cfg(target_os = "linux")]
@@ -31,7 +52,7 @@ pub fn able(x11_overlays: bool) -> Able {
     };
     let has = |name: &str| globals.iter().any(|g| g == name);
     let x11 = x11_overlays && std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
-    let overlay = (has("zwlr_layer_shell_v1") || x11) as u8;
+    let overlay = (layer_shell() || x11) as u8;
     let blur = (has("ext_background_effect_manager_v1") || has("org_kde_kwin_blur_manager")) as u8;
     Able { tray: UNKNOWN, overlay, position: overlay, blur }
 }
@@ -73,9 +94,15 @@ mod wayland {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
+    use std::sync::OnceLock;
     use std::time::Duration;
 
-    pub fn globals() -> Option<Vec<String>> {
+    pub fn globals() -> Option<&'static Vec<String>> {
+        static ASKED: OnceLock<Option<Vec<String>>> = OnceLock::new();
+        ASKED.get_or_init(ask).as_ref()
+    }
+
+    fn ask() -> Option<Vec<String>> {
         let name = PathBuf::from(std::env::var_os("WAYLAND_DISPLAY")?);
         let path =
             if name.is_absolute() { name } else { PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join(name) };

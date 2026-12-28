@@ -89,10 +89,12 @@ fn geometry(w: &mut Win, g: WindowGeometry, _: &mut Tx) -> bool {
     w.moved(|s| (s.size, s.scale) = (size, scale));
     false
 }
-/// Only Wayland's own overlays need it: everywhere else the window's place on the screen comes with its layout.
+/// Only Wayland's own overlays need it: everywhere else the window's place on the screen comes with
+/// its layout. The compositor may have picked the display, and nobody says which: the primary one
+/// stands for it, here and in `drag_to`, so that a drag begins where the overlay is.
 fn placed(w: &mut Win, at: ResolvedPlacement, _: &mut Tx) {
-    let origin = place::areas().iter().find(|a| a.primary).map_or((0.0, 0.0), |a| (a.at[0], a.at[1]));
-    w.moved(|s| (s.at, s.size) = ((at.origin.0 + origin.0, at.origin.1 + origin.1), at.size))
+    let origin = place::primary_corner();
+    w.moved_to((at.origin.0 + origin.0, at.origin.1 + origin.1), Some(at.size))
 }
 fn focus(w: &mut Win, on: bool, _: &mut Tx) {
     state(w.id, if on { 3 } else { 4 })
@@ -212,13 +214,16 @@ impl Hub {
         let unit = if place::in_points() { 1.0 } else { to.scale };
         let Some((i, x, y)) = place::whereabouts(&all, to.at.0 * unit, to.at.1 * unit, to.size) else { return };
         let Some(s) = self.wins.get_mut(&win) else { return };
-        let display = (i + 2).min(255) as u8;
+        let local = system::layer_shell();
+        let origin = place::primary_corner();
+        let (x, y) = if local { (to.at.0 - origin.0, to.at.1 - origin.1) } else { (x, y) };
+        let display = if local { s.display } else { (i + 2).min(255) as u8 };
         let Host::Overlay(h) = &s.host else { return };
         if s.follow {
             s.follow = false;
             h.set_follow_pointer(false)
         }
-        if (s.display != display || done)
+        if (s.display != display || done && !local)
             && let Some(id) = &all[i].id
         {
             h.set_display(DisplayTarget::Id(id.clone()))
@@ -347,6 +352,7 @@ impl Hub {
             }
             let mut w = Win::new(win);
             w.mover = Some(mover);
+            w.follows = system::drags_follow();
             (spec, w)
         }))
     }

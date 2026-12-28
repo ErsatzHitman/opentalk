@@ -128,6 +128,7 @@ pub(crate) fn ended() -> bool {
 
 /// For a UI thread that will end the process when it goes on: closes, and holds it until the rest
 /// of the program has sent `quit`, at most `limit`.
+#[cfg(target_os = "linux")]
 pub(crate) fn close_and_hold(limit: Duration) {
     if close(code::FAILED) {
         return;
@@ -239,8 +240,13 @@ pub unsafe extern "C" fn rb_submit(p: *const u8, n: usize) -> i64 {
         }
         match batch {
             Ok(cmds) => {
+                let quits = cmds.iter().any(|c| matches!(c, Cmd::Quit));
                 lock(&bridge().cmds).extend(cmds);
                 drop(e);
+                // While AppKit waits for the answer its loop may not get to commands.
+                if quits {
+                    end::answer();
+                }
                 wake_ui();
                 0
             }

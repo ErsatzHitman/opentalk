@@ -160,6 +160,33 @@ fn a_press_that_moves_an_overlay_is_no_press() {
     assert_eq!(presses(), 2);
 }
 
+/// Under some compositors the pointer is told relative to the overlay, which has moved meanwhile.
+#[test]
+fn a_drag_told_relative_to_the_overlay_adds_up() {
+    let last: Arc<Mutex<(f32, f32)>> = Arc::default();
+    let mut win = Win::new(8);
+    let kept = last.clone();
+    win.mover = Some(Arc::new(move |_, to, _| *lock(&kept) = to.at));
+    win.follows = true;
+    let mut rt = runtime(win, (200.0, 100.0));
+    rt.set_window_origin((300.0, 200.0));
+    show(&mut rt, read(&keyed(&[113])));
+    let (x, y) = rt.find("k").unwrap();
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.frame(0.016);
+    for _ in 0..4 {
+        std::thread::sleep(DRAG_PACE);
+        rt.pointer_move(x + 10.0, y);
+        rt.frame(0.016);
+        rt.pointer_move(x, y); // the overlay has followed
+        rt.frame(0.016);
+    }
+    rt.pointer_up(x, y);
+    rt.frame(0.016);
+    assert_eq!(*lock(&last), (340.0, 200.0));
+}
+
 /// The same loop in every tree must not take new memory each time.
 #[test]
 fn equal_loops_share_their_frames() {

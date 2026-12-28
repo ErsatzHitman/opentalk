@@ -217,7 +217,7 @@ and else Rune's own short one.
 | 32 | live text | `u32 id, str text` |
 | 33 | live shape | `u32 id, bytes ops` |
 | 34 | forget: 0 live values 1 texts 2 shapes 3 icons 4 pictures 5 lists, from and to included | `u8 what, u32 from, u32 to` |
-| 40 | tray icon; `template`: only its alpha counts | `picture picture, u8 template, str tooltip, items menu, u8 menu on press` |
+| 40 | tray icon; `template`: only its alpha counts, macOS and Windows colour it for their bar; `menu on press` stays as the first one said | `picture picture, u8 template, str tooltip, items menu, u8 menu on press` |
 | 41 | tray icon looks pressed | `u8 on` |
 | 42 | shortcut for the whole system, told when it goes down and up; no chord gives it back | `u32 id, str chord, str desktop id, str description` |
 | 50 | copy; `secret` is hidden from clipboard histories and gone after a minute | `str text, u8 secret` |
@@ -303,6 +303,7 @@ Displays: `[{"name","x","y","w","h","scale","primary","work":[x,y,w,h]}]` in pix
 
 - Wayland does not say where a window is, so event 24 comes only for overlays on layer-shell, and
   the corner in event 21 is otherwise 0, 0.
+- On X11 a new window is told to be at 0, 0 until the window manager has placed it.
 - Linux trays do not say where the icon is: a popup beside it goes to the corner on the panel's side.
 - There is no native menu on Linux: command 55 is refused, and a program opens an overlay at the
   pointer.

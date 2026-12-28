@@ -31,9 +31,11 @@ pub struct Spot {
 /// A press that may become a move of the whole overlay.
 #[derive(Clone, Copy, Default)]
 struct Grab {
-    /// The overlay's corner when the pointer went down.
+    /// The overlay's corner when the pointer went down; with [`Win::follows`] the one it has now.
     from: (f32, f32),
     moving: bool,
+    /// The pointer moved and the overlay has not followed yet.
+    behind: bool,
     last: Option<Instant>,
     /// When a move ended: the press it began with ends about now as well, and is none.
     ended: Option<Instant>,
@@ -44,10 +46,14 @@ pub struct Win {
     pub serial: u32,
     /// Moves and reports overlays; a window needs neither, a headless one has its own.
     pub mover: Option<Mover>,
+    /// A drag is told relative to where the overlay is now, not to where it began.
+    pub follows: bool,
     root: Arc<Node>,
     fields: HashMap<Arc<str>, Field>,
     spot: Cell<Spot>,
     told: Cell<Option<Spot>>,
+    /// Its place is known; Wayland tells it of few.
+    placed: Cell<bool>,
     /// The root's corner inside the window, to tell the window's from the root's on the screen.
     root_at: (f32, f32),
     grab: Grab,
@@ -70,10 +76,12 @@ impl Win {
             id,
             serial: 0,
             mover: None,
+            follows: false,
             root: Arc::new(root),
             fields: HashMap::new(),
             spot: Cell::default(),
             told: Cell::default(),
+            placed: Cell::default(),
             root_at: (0.0, 0.0),
             grab: Grab::default(),
         }
@@ -98,7 +106,17 @@ impl Win {
         push(Ev::Geometry { win: self.id, w: s.size.0, h: s.size.1, scale: s.scale, x: px(s.at.0), y: px(s.at.1) });
         self.tell_place(false);
     }
+    pub fn moved_to(&self, at: (f32, f32), size: Option<(f32, f32)>) {
+        let first = !self.placed.replace(true) && self.told.get().is_some_and(|s| s.at == at);
+        self.moved(|s| (s.at, s.size) = (at, size.unwrap_or(s.size)));
+        if first {
+            self.tell_place(false)
+        }
+    }
     fn tell_place(&self, dragged: bool) {
+        if !self.placed.get() {
+            return;
+        }
         let (s, all) = (self.spot.get(), place::areas());
         let unit = if place::in_points() { 1.0 } else { s.scale };
         if let Some((display, x, y)) = place::whereabouts(&all, s.at.0 * unit, s.at.1 * unit, s.size) {
@@ -111,11 +129,12 @@ impl Win {
     }
     /// An overlay cannot count on the system to move it, so it follows the pointer itself.
     fn dragged(&mut self, d: &Drag) {
-        let Some(mover) = self.mover.clone() else { return };
+        let Some(mover) = self.mover.clone().filter(|_| self.placed.get()) else { return };
         if d.phase == Phase::Down {
             self.grab = Grab { from: self.spot.get().at, ..Grab::default() }
         }
         self.grab.moving |= d.dx.hypot(d.dy) >= DRAG_STARTS;
+        self.grab.behind |= d.phase == Phase::Move;
         let done = d.phase == Phase::Up;
         let early = self.grab.last.is_some_and(|t| t.elapsed() < DRAG_PACE);
         if !self.grab.moving || (early && !done) {
@@ -123,7 +142,12 @@ impl Win {
         }
         self.grab.last = Some(Instant::now());
         let from = self.grab.from;
-        let to = Spot { at: (from.0 + d.dx, from.1 + d.dy), ..self.spot.get() };
+        let by = if self.follows && !self.grab.behind { (0.0, 0.0) } else { (d.dx, d.dy) };
+        let to = Spot { at: (from.0 + by.0, from.1 + by.1), ..self.spot.get() };
+        self.grab.behind = false;
+        if self.follows {
+            self.grab.from = to.at
+        }
         mover(self.id, to, done);
         if done {
             self.spot.set(to);
@@ -187,7 +211,11 @@ pub fn view(w: &Win, cx: &mut Cx<Win>) -> El {
         })
         .on_screen_layout(|w: &mut Win, [x, y, ..]: [f32; 4]| {
             let (rx, ry) = w.root_at;
-            w.moved(|s| s.at = (x - rx, y - ry))
+            let at = (x - rx, y - ry);
+            // What Rune says of every window that Wayland does not place for it.
+            if at != (0.0, 0.0) || !crate::system::on_wayland() {
+                w.moved_to(at, None)
+            }
         })
 }
 

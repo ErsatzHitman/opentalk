@@ -89,7 +89,7 @@ fn origin(place: Place, display: u8, size: (f32, f32)) -> (f32, f32) {
 
 fn put(p: &mut Page, at: (f32, f32)) {
     p.rt.set_window_origin(at);
-    p.rt.update(move |w, _| w.moved(|s| s.at = at));
+    p.rt.update(move |w, _| w.moved_to(at, None));
 }
 
 impl Desk {
@@ -116,7 +116,10 @@ impl Desk {
             rt.update(move |_, tx| tx.set_font_families(sans, mono))
         }
         let scale = self.env.scale;
-        rt.update(move |w, _| w.moved(|s| *s = Spot { size, scale, at }));
+        rt.update(move |w, _| {
+            w.moved(|s| (s.size, s.scale) = (size, scale));
+            w.moved_to(at, None)
+        });
         rt.set_window_origin(at);
         rt.frame(0.0);
         self.pages.insert(win, Page { rt, size });

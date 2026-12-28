@@ -333,8 +333,8 @@ priv fn Ui.items_of(mut u: Ui, items: [Item]) {
     }
 }
 pub fn Ui.tray(mut u: Ui, w: u32, h: u32, rgba: [u8], tooltip: str) { u.tray_with(w, h, rgba, false, tooltip, [], false) }
-/// `template`: macOS colours it, only its alpha counts. `menu_on_press`: the first button opens the
-/// menu too, and no `TrayActivate` comes. A new one takes the place of the old.
+/// `template`: only its alpha counts, macOS and Windows colour it for their bar. `menu_on_press`: the
+/// first button opens the menu too, and no `TrayActivate` comes. A new icon takes the place of the old.
 pub fn Ui.tray_with(mut u: Ui, w: u32, h: u32, rgba: [u8], template: bool, tooltip: str, items: [Item], menu_on_press: bool) {
     u.u8(40); u.picture_of(w, h, rgba); u.flag(template); u.s(tooltip); u.items_of(items); u.flag(menu_on_press)
 }

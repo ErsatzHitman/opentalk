@@ -209,6 +209,12 @@ pub fn corner_on(a: &Area, at: OverlayPlacement, size: (f32, f32), pointer: (f32
     }
 }
 
+/// In desktop units.
+pub fn primary_corner() -> (f32, f32) {
+    let all = areas();
+    all.iter().find(|a| a.primary).or(all.first()).map_or((0.0, 0.0), |a| (a.at[0], a.at[1]))
+}
+
 /// The display a window is on, by its middle, and its corner in points from that display's top
 /// left. `x`, `y` in desktop units.
 pub fn whereabouts(all: &[Area], x: f32, y: f32, size: (f32, f32)) -> Option<(usize, f32, f32)> {
