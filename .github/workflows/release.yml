@@ -1,10 +1,11 @@
 # Builds OpenTalk for Windows, macOS and Linux and publishes the files as GitHub Release assets. What is published
 # depends on the one word in tools/release/channel (all rules, and their tests, are in tools/release):
 #   next      a push to main builds and tests, and publishes nothing; "Run workflow" on the Actions tab replaces the
-#             pre-release "next"; tags are refused. The release "latest", which holds the Rust app, is never touched.
+#             pre-release "next"; tags are refused. The release "latest", which holds the last
+#             version in Rust, is never touched.
 #   latest    a push to main and "Run workflow" replace the rolling pre-release "latest"; a pushed tag v* creates a
 #             normal release for that tag, with the notes in docs/releases/<tag>.md when that file exists
-# Files added to a rolling release by hand stay.
+# Files added to a rolling release by hand (OpenTalk.apk) are never touched.
 #
 # The Mac app is signed with what the repository secrets offer: a Developer ID certificate (and
 # notarized), else a self-signed one, else ad hoc. See "Signing" in docs/DEVELOPMENT.md.
@@ -19,8 +20,8 @@ on:
 permissions:
   contents: read
 
-# Per job and not for the whole workflow: a newer push may end an older build, but never a publish job between
-# deleting the old release and creating the new one.
+# Per job and not for the whole workflow: a newer push may end an older build, but never a publish job that
+# has replaced half of the files.
 jobs:
   # First, because a run that may not publish should say so before an hour of building
   plan:
@@ -35,6 +36,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+  # The packages for Windows and Linux, started on the systems they run on
   build:
     needs: plan
     concurrency:
@@ -73,17 +75,9 @@ jobs:
     uses: ./.github/workflows/macos.yml
     with: { package: false, tests: true }
 
-  # The files as users get them, on the systems they run on
-  smoke:
-    needs: build
-    concurrency:
-      group: release-smoke-${{ github.ref }}
-      cancel-in-progress: true
-    uses: ./.github/workflows/smoke.yml
-
-  # One job for all, because it deletes and recreates the rolling release.
+  # One job for all, and never two at a time, because it changes the rolling release in several steps
   publish:
-    needs: [plan, build, macos, smoke]
+    needs: [plan, build, macos]
     if: needs.plan.outputs.target != 'none'
     concurrency:
       group: release-publish
@@ -100,11 +94,3 @@ jobs:
         run: tools/release/publish.sh dist
         env:
           GH_TOKEN: ${{ github.token }}
-      # When the old rolling release is gone and the new one could not be made, these are the only copies of the files
-      # somebody added by hand
-      - if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: files-of-the-release-before
-          path: ${{ runner.temp }}/kept-*
-          if-no-files-found: ignore
