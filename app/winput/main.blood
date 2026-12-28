@@ -1,0 +1,111 @@
+/// The program behind the script in `test/`: the layers the app uses, driven by lines on standard input,
+/// with one line on standard output for everything that happens.
+namespace winput.main
+
+/// Standard input is read by Windows itself, because `std` has no call that gives one line at once.
+shareable extern service Input {
+    @target(os: "windows") fn std_handle(which: u32) -> u64 = "GetStdHandle"
+    @target(os: "windows") fn read_file(h: u64, @ptr mut buf: [u8], n: u32, mut got: u32, overlapped: u64) -> i32 = "ReadFile"
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Threads } {
+    if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { std.tasks.PoolTasks, winput.Win, winput.Com, Input } {
+                provide { winput.WinKeys(), winput.WinBoard() } { drive() }
+            }
+        }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+/// The next line; `rest` keeps what was read behind it.
+priv fn read_line(mut rest: str) -> Option<str> needs { Input } {
+    loop {
+        if (try rest.find("\n")) is .Ok(at) {
+            let line = rest[..at].clone().replace("\r", "")
+            rest = rest[at + 1..].clone()
+            return .Some(line)
+        }
+        let part = Vec.filled<u8>(4096, 0)
+        let n: u32 = 0
+        if Input.read_file(Input.std_handle(0xFFFFFFF6), mut part, 4096, mut n, 0) == 0 || n == 0 { return .None }
+        rest.push(std.text.from_utf8_lossy(part.slice(0, n.to_u64())))
+    }
+}
+
+priv fn drive() needs { std.tasks.Tasks, std.sys.Stdio, Input, winput.Win, plat.Keys, plat.Board } {
+    let pastes: std.sync.Channel<plat.PasteJob> = std.sync.Channel.new(16)
+    let over = Shared.new_atomic(false)
+    scope {
+        let events = fork { while !(over.with() { a => a.load(.Acquire) }) { if plat.Keys.next(100) is .Some(e) { say(event(e)) } } }
+        let lane = fork {
+            while (try pastes.recv()) is .Ok(job) {
+                let from = std.perf.now_ns()
+                let o = plat.Board.paste(job)
+                say("pasted ${job.seq} ${o} after ${(std.perf.now_ns() - from) / 1000000} ms")
+            }
+        }
+        let rest = ""
+        while read_line(mut rest) is .Some(line) { if !obey(line, pastes) { break } }
+        std.sync.Channel.close(pastes)
+        std.tasks.Task.join_ok(move lane)
+        over.with() { a => a.store(true, .Release) }
+        std.tasks.Task.join_ok(move events)
+    }
+    std.sync.Channel.release(move pastes)
+    Shared.release_atomic(move over)
+}
+
+priv fn event(e: plat.KeyEvent) -> str {
+    match e {
+        .Key { event, .. } => "key ${event}"
+        .Captured { accel, done } => if done { "captured $accel" } else { "capturing $accel" }
+        .Front { target } => "front ${target_line(target)}"
+        .CaptureCancelled => "capture cancelled"
+        .NotSwallowed => "not swallowed"
+        .Assigned { label } => "assigned $label"
+        .Lost { why } => "lost $why"
+        .Live => "live"
+    }
+}
+priv fn target_line(t: plat.Target) -> str { "class=${t.class_name} exe=${t.exe}" }
+
+/// False: the end.
+priv fn obey(line: str, pastes: std.sync.Channel<plat.PasteJob>) -> bool needs { std.sys.Stdio, winput.Win, plat.Keys, plat.Board } {
+    let words = line.split(" ")
+    let first = if words.len() > 1 { words[1].clone() } else { "" }
+    let rest = if first.is_empty() { "" } else { line[words[0].len() + 1..].clone() }
+    match words[0] {
+        "start" => plat.Keys.start(spec(first), true)
+        "hotkey" => plat.Keys.tell(.SetHotkey { spec: spec(first) })
+        "esc" => plat.Keys.tell(.EscCapture { on: first == "on" })
+        "capture" => plat.Keys.tell(.BeginCapture)
+        "endcapture" => plat.Keys.tell(.EndCapture)
+        "mask" => plat.Keys.tell(.MaskStartMenu { on: first == "on" })
+        "reset" => plat.Keys.tell(.Reset)
+        "stop" => plat.Keys.stop()
+        "front" => match plat.Keys.front() { .Some(t) => say("is front ${target_line(t)}"), .None => say("is front nothing") }
+        // key <code> <0 = down, 2 = up>: as if another program pressed it
+        "key" => { let _ = winput.send([winput.key_input(number(words, 1).to_u32(), 0, number(words, 2).to_u32(), 0)]) }
+        "prepare" => plat.Board.prepare()
+        "discard" => plat.Board.discard()
+        // paste <seq> <restore|keep> <text>, into the window in front
+        "paste" => {
+            let at = words[0].len() + first.len() + words[2].len() + 3
+            let job = plat.PasteJob { seq: number(words, 1), text: line[at..].clone().replace("|", "\n"), spacing: false, restore: words[2] == "restore", target: plat.Keys.front() }
+            let _ = pastes.send(move job)
+        }
+        "cancel" => plat.Board.cancel(number(words, 1))
+        "copy" => say("copied ${plat.Board.copy(rest)}")
+        "read" => match plat.Board.read() { .Some(t) => say("read $t"), .None => say("read nothing") }
+        "finish" => { plat.Board.finish(); say("finished") }
+        "quit" => return false
+        _ => say("unknown ${words[0]}")
+    }
+    true
+}
+
+priv fn number(words: Vec<str>, i: u64) -> u64 { if i < words.len() { std.num.parse_u64(words[i]) ?? 0 } else { 0 } }
+priv fn spec(accel: str) -> hotkey.Spec { hotkey.parse(accel, .Windows) ?? hotkey.Spec {} }

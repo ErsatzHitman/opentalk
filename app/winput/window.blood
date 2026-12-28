@@ -1,0 +1,208 @@
+/// Windows of other programs: which one a dictation can go to, what it is, and how it comes to the front.
+/// Only calls that ask the system and not the program, so none of them waits for a program that hangs.
+namespace winput
+
+/// Consoles and terminals paste with Ctrl+Shift+V. Those made with Electron share one window class, so
+/// they are known by their program.
+priv const TERMINAL_CLASSES: str = "ConsoleWindowClass CASCADIA_HOSTING_WINDOW_CLASS mintty VirtualConsoleClass PuTTY Alacritty org.wezfurlong.wezterm Hyper TMobaXterm kitty"
+priv const TERMINAL_EXES: str = "termius.exe tabby.exe wave.exe rio.exe windowsterminal.exe wezterm-gui.exe alacritty.exe"
+/// What the user passes on the way to an app: taskbars and their flyouts, the window switchers, the
+/// language switcher. By class, because the windows of the file manager are of the same program and
+/// ordinary targets.
+priv const PASSING_CLASSES: str = "Shell_TrayWnd Shell_SecondaryTrayWnd TopLevelWindowForOverflowXamlIsland NotifyIconOverflowWindow XamlExplorerHostIslandWindow MultitaskingViewFrame TaskSwitcherWnd TaskSwitcherOverlayWnd ForegroundStaging Shell_InputSwitchTopLevelWindow DV2ControlHost Shell_LightDismissOverlay"
+/// Programs that only show flyouts of the shell: Start, Search, quick settings, the emoji panel.
+priv const PASSING_EXES: str = "startmenuexperiencehost.exe searchhost.exe searchapp.exe shellexperiencehost.exe textinputhost.exe"
+
+priv fn listed(list: str, name: str) -> bool {
+    for w in list.split(" ") { if std.text.eq_ignore_ascii_case(w, name) { return true } }
+    false
+}
+pub fn is_terminal(class_name: str, exe: str) -> bool { listed(TERMINAL_CLASSES, class_name) || listed(TERMINAL_EXES, exe) }
+
+pub fn file_name(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '\\' || path.byte(i) == '/' { from = i + 1 } }
+    path[from..].clone()
+}
+
+/// Can a dictation not go there? Our own windows and the shell's passing ones.
+pub fn is_ignored(t: plat.Target, own_pid: u32) -> bool {
+    own_pid != 0 && t.pid == own_pid || listed(PASSING_CLASSES, t.class_name) || listed(PASSING_EXES, t.exe)
+}
+
+/// The target when `fresh` is in front and `last` was the target before.
+pub fn resolve(fresh: Option<plat.Target>, last: Option<plat.Target>, own_pid: u32) -> Option<plat.Target> {
+    if fresh is .Some(t) { if !is_ignored(t, own_pid) { return .Some(t.clone()) } }
+    last.clone()
+}
+
+// --- what a window is
+
+priv fn class_of(hwnd: u64) -> str needs { Win } {
+    let buf: [u16; 256] = [0u16; 256]
+    let n = Win.class_name(hwnd, mut buf, 256)
+    if n <= 0 { "" } else { from_wide(buf, n.to_u64()) }
+}
+priv fn pid_of(hwnd: u64) -> u32 needs { Win } { let pid: u32 = 0; let _ = Win.window_thread(hwnd, mut pid); pid }
+
+/// PROCESS_QUERY_LIMITED_INFORMATION: also given for processes of an administrator.
+priv const LOOK: u32 = 0x1000
+
+priv fn path_of(pid: u32) -> str needs { Win } {
+    let h = Win.open_process(LOOK, 0, pid)
+    if h == 0 { return "" }
+    // The longest path Windows knows.
+    let buf = Vec.filled<u16>(32768, 0)
+    let n: u32 = 32768
+    let ok = Win.image_name(h, 0, mut buf, mut n)
+    let _ = Win.close_handle(h)
+    if ok == 0 { "" } else { from_wide(buf, n.to_u64()) }
+}
+
+fn keep_child(hwnd: u64, mut into: Children) -> i32 {
+    if into.n < 256 { into.at[into.n] = hwnd; into.n += 1 }
+    if into.n < 256 { 1 } else { 0 }
+}
+
+/// Packaged apps sit in a frame of ApplicationFrameHost. The app itself has a CoreWindow inside, or at
+/// least some window of its own; an app that was put to sleep has none.
+priv fn app_in_frame(frame: u64, host: u32) -> u32 needs { Win } {
+    let inside = Children {}
+    let _ = Win.each_child(frame, keep_child, mut inside)
+    let some: u32 = 0
+    for i in 0..inside.n {
+        let pid = pid_of(inside.at[i])
+        if pid == 0 || pid == host { continue }
+        if some == 0 { some = pid }
+        if class_of(inside.at[i]) == "Windows.UI.Core.CoreWindow" { return pid }
+    }
+    if some != 0 { some } else { host }
+}
+
+/// `.None`: no such window (any more).
+pub fn describe(hwnd: u64) -> Option<plat.Target> needs { Win } {
+    if hwnd == 0 { return .None }
+    let pid = pid_of(hwnd)
+    if pid == 0 { return .None }
+    let path = path_of(pid)
+    if std.text.eq_ignore_ascii_case(file_name(path), "ApplicationFrameHost.exe") {
+        let app = app_in_frame(hwnd, pid)
+        let its = if app == pid { "" } else { path_of(app) }
+        if !its.is_empty() { pid = app; path = its }
+    }
+    .Some(plat.Target { id: hwnd, pid, exe: std.text.ascii_lower_str(file_name(path)), path, class_name: class_of(hwnd) })
+}
+
+pub fn front_now() -> Option<plat.Target> needs { Win } { describe(Win.foreground()) }
+
+// --- administrators
+
+priv const MEDIUM: u32 = 0x2000
+priv const HIGH: u32 = 0x3000
+priv const ACCESS_DENIED: u32 = 5
+
+priv enum Level { Known { n: u32 }, Denied, Unknown }
+
+/// The integrity level of a process. `process` is not closed.
+priv fn level_of(process: u64) -> Level needs { Win } {
+    let token: u64 = 0
+    if Win.open_token(process, 8, mut token) == 0 { return if Win.last_error() == ACCESS_DENIED { .Denied } else { .Unknown } }
+    let buf: [u8; 128] = [0u8; 128]
+    let got: u32 = 0
+    // TokenIntegrityLevel: a TOKEN_MANDATORY_LABEL and its SID, whose last word is the level.
+    let ok = Win.token_info(token, 25, mut buf, 128, mut got)
+    let _ = Win.close_handle(token)
+    if ok == 0 || got < 28 || got > 128 { return .Unknown }
+    let at = got.to_u64() - 4
+    .Known { n: buf[at].to_u32() | (buf[at + 1].to_u32() << 8) | (buf[at + 2].to_u32() << 16) | (buf[at + 3].to_u32() << 24) }
+}
+
+/// Windows drops our keys, and says nothing, when the program has more rights than we do. A process
+/// that does not even let us look counts as one.
+pub fn is_above_us(pid: u32) -> bool needs { Win } {
+    let ours = match level_of(Win.this_process()) { .Known { n } => n, _ => MEDIUM }
+    let h = Win.open_process(LOOK, 0, pid)
+    if h == 0 { return Win.last_error() == ACCESS_DENIED && ours < HIGH }
+    let theirs = level_of(h)
+    let _ = Win.close_handle(h)
+    match theirs { .Known { n } => n > ours, .Denied => ours < HIGH, .Unknown => false }
+}
+
+// --- to the front
+
+/// `hwnd` is in front, or a dialog or menu that belongs to it.
+priv fn is_front(hwnd: u64) -> bool needs { Win } {
+    let front = Win.foreground()
+    front != 0 && (front == hwnd || Win.ancestor(front, 3) == hwnd) // GA_ROOTOWNER
+}
+
+/// Brings the window back, 300 ms at most.
+pub fn bring_to_front(hwnd: u64) -> bool needs { Win } {
+    if hwnd == 0 || is_front(hwnd) { return true }
+    // Joining the input of a program that hangs would make us hang with it.
+    if Win.is_window(hwnd) == 0 || Win.is_hung(hwnd) != 0 { return false }
+    for attempt in 0..2 {
+        // Windows lets only the program with the latest input change the window in front. A tap of F24,
+        // which no keyboard has, makes that us.
+        if attempt == 1 { let _ = send([tap(0x87, 0), tap(0x87, 2)]) }
+        ask_for_front(hwnd)
+        for _ in 0..15 {
+            if is_front(hwnd) { return true }
+            pump(10)
+        }
+    }
+    is_front(hwnd)
+}
+
+/// Windows believes the thread that shares its input with the window in front.
+priv fn ask_for_front(hwnd: u64) needs { Win } {
+    let front = Win.foreground()
+    let nobody: u32 = 0
+    let theirs = if front == 0 || Win.is_hung(front) != 0 { 0u32 } else { Win.window_thread(front, mut nobody) }
+    let ours = Win.thread_id()
+    let joined = theirs != 0 && theirs != ours && Win.attach_input(ours, theirs, 1) != 0
+    let _ = Win.allow_foreground(0xFFFFFFFF)
+    if Win.is_iconic(hwnd) != 0 { let _ = Win.show_window(hwnd, 9) } // SW_RESTORE
+    let _ = Win.bring_to_top(hwnd)
+    let _ = Win.set_foreground(hwnd)
+    if joined { let _ = Win.attach_input(ours, theirs, 0) }
+}
+
+// --- our keys
+
+/// One of our own keystrokes; `flags` 2 = release.
+priv fn tap(vk: u32, flags: u32) -> KeyInput needs { Win } { key_input(vk, Win.scan_code(vk, 0), flags, PASTE_MARK) }
+
+pub fn modifiers_held() -> bool needs { Win } {
+    for (_, vk) in hotkey.MOD_KEYS { if Win.key_state(vk.to_i32()) < 0 { return true } }
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Sent { All, Denied, Blocked }
+
+/// Ctrl+V, or Ctrl+Shift+V for terminals, in one batch that no other key can get into.
+pub fn send_paste(terminal: bool) -> Sent needs { Win } {
+    let (ctrl, shift, v) = (hotkey.VK_LCONTROL, hotkey.VK_LSHIFT, 0x56u32)
+    if terminal { send_all([tap(ctrl, 0), tap(shift, 0), tap(v, 0), tap(v, 2), tap(shift, 2), tap(ctrl, 2)]) }
+    else { send_all([tap(ctrl, 0), tap(v, 0), tap(v, 2), tap(ctrl, 2)]) }
+}
+
+/// Text as keystrokes, without the clipboard (KEYEVENTF_UNICODE = 4).
+pub fn type_text(text: str) -> Sent needs { Win } {
+    let keys: Vec<KeyInput> = []
+    for u in std.utf16.utf8_to_utf16(text) {
+        if u == 10 { keys.push(tap(hotkey.VK_RETURN, 0)); keys.push(tap(hotkey.VK_RETURN, 2)) }
+        else if u != 13 { keys.push(key_input(0, u.to_u32(), 4, PASTE_MARK)); keys.push(key_input(0, u.to_u32(), 6, PASTE_MARK)) }
+    }
+    if keys.is_empty() { .All } else { send_all(keys) }
+}
+
+priv fn send_all(keys: [KeyInput]) -> Sent needs { Win } {
+    let n = send(keys)
+    if n == keys.len() { return .All }
+    let why: Sent = if n == 0 && Win.last_error() == ACCESS_DENIED { .Denied } else { .Blocked }
+    // Part of the batch may have left a modifier down.
+    if n > 0 { let _ = send([tap(hotkey.VK_LSHIFT, 2), tap(hotkey.VK_LCONTROL, 2)]) }
+    why
+}

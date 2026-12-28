@@ -1,56 +1,77 @@
-/// Clipboard snapshot, write and restore. Use from one thread that owns [[Board.open]]'s window.
+/// The clipboard: back it up, put text on it, put the backup back. For the one thread that has the window.
 namespace winput
 
-pub struct Rep { format: u32, emf: bool, data: Vec<u8> }
-pub struct Snapshot { reps: Vec<Rep> }
-@derive(Copy) pub struct Board { win: u64 }
+pub struct Rep {
+    pub format: u32
+    pub body: Body
+    /// Windows can make it from another one; it goes first when there is too much.
+    spare: bool = false
+}
+
+pub fn Body.size(b: Body) -> u64 {
+    match b { .Block { bytes } => bytes.len(), .Bitmap { bits, .. } | .Emf { bits } | .Wmf { bits, .. } => bits.len(), .Palette { colours } => colours.len() * 4 }
+}
 
 pub enum ClipRead {
-    /// `seq`: the clipboard's sequence number when it was read.
-    Data { snap: Snapshot, seq: u32 },
-    TooBig,
-    /// Something on it cannot be copied and put back (drawn by its owner, delayed and refused).
-    Opaque,
-    Busy,
+    Data { reps: Vec<Rep> }
+    /// More than the caller's cap. Programs that make their formats only when asked have made them now.
+    TooBig
+    /// More than [[flow.CAP]].
+    Huge
+    /// Another program holds it, or something on it cannot be copied and put back.
+    Failed
 }
 
-pub fn Board.open() -> Board needs { Win } {
-    // HWND_MESSAGE = -3: a window that is never shown. The clipboard needs an owner window, or
-    // SetClipboardData fails after EmptyClipboard.
-    Board { win: Win.create_window(0, wide("STATIC"), wide(""), 0, 0, 0, 0, 0, -3, 0, 0, 0) }
+/// How long to try while another program holds the clipboard: 90 ms for the backup, whose failure harms
+/// nobody; about a second where the user's text or data is at stake.
+@derive(Copy, Eq)
+pub enum Patience { Short, Long }
+
+/// Milliseconds after failed attempt `n` (from 0); `.None`: give up.
+pub fn Patience.after(p: Patience, n: u32) -> Option<u32> {
+    if n >= 9 { return .None }
+    .Some(if p is .Short { 10 } else { std.num.min(10u32 << std.num.min(n, 4), 160) })
 }
 
-/// Wait, but answer messages: a thread that owns a window must never just sleep.
-pub fn pump(ms: u32) needs { Win } {
-    let end = std.perf.now_ns() + ms.to_u64() * 1000000
-    let m = Msg {}
-    while std.perf.now_ns() < end {
-        while Win.peek_message(mut m, 0, 0, 0, 1) != 0 { let _ = Win.dispatch(m) }
-        Win.sleep(5)
+/// The clipboard belongs to a window, or nothing can be put on it.
+@derive(Copy)
+pub struct Clip { win: u64 = 0 }
+
+pub fn Clip.open() -> Clip needs { Win } {
+    // HWND_MESSAGE = -3: a window that is never shown.
+    Clip { win: Win.create_window(0, wide("STATIC"), wide(""), 0, 0, 0, 0, 0, -3, 0, 0, 0) }
+}
+/// What is on the clipboard stays there.
+pub fn Clip.close(c: Clip) needs { Win } { if c.win != 0 { let _ = Win.destroy_window(c.win) } }
+
+/// Takes the clipboard; gives up at `until_ns` at the latest.
+priv fn Clip.enter(c: Clip, p: Patience, until_ns: u64) -> bool needs { Win } {
+    if c.win == 0 { return false }
+    let n: u32 = 0
+    loop {
+        if Win.open_clipboard(c.win) != 0 { return true }
+        let .Some(ms) = p.after(n) else { return false }
+        if std.perf.now_ns() >= until_ns { return false }
+        // Whoever has it may be emptying it, and that waits for the answer of our window.
+        pump(ms)
+        n += 1
     }
-}
-
-/// Another program may hold the clipboard for a moment. `patient`: up to a second, else 100 ms.
-priv fn Board.enter(b: Board, patient: bool) -> bool needs { Win } {
-    let wait: u32 = 10
-    for _ in 0..10 {
-        if Win.open_clipboard(b.win) != 0 { return true }
-        Win.sleep(wait)
-        if patient { wait = std.num.min(wait * 2, 160) }
-    }
-    false
 }
 
 priv const CF_TEXT: u32 = 1
-priv const CF_BITMAP: u32 = 2
-priv const CF_METAFILE: u32 = 3
 priv const CF_OEMTEXT: u32 = 7
 priv const CF_DIB: u32 = 8
-priv const CF_PALETTE: u32 = 9
 priv const CF_UNICODE: u32 = 13
-priv const CF_EMF: u32 = 14
-priv const CF_LOCALE: u32 = 16
 priv const CF_DIBV5: u32 = 17
+priv const CF_OWNER_DISPLAY: u32 = 0x80
+priv const CF_DSP_TEXT: u32 = 0x81
+
+/// Only their owner can draw or free these.
+priv fn is_private(format: u32) -> bool { format == CF_OWNER_DISPLAY || format >= 0x300 && format <= 0x3FF }
+priv fn is_picture(format: u32) -> bool { format == CF_BITMAP || format == CF_DIB || format == CF_DIBV5 }
+
+/// Bookkeeping of OLE that points into the program it came from.
+priv const OLE_NAMES: [str; 4] = ["DataObject", "Ole Private Data", "OleClipboardPersistOnFlush", "Link Source"]
 
 priv fn format_name(f: u32) -> str needs { Win } {
     if f < 0xC000 { return "" }
@@ -59,108 +80,151 @@ priv fn format_name(f: u32) -> str needs { Win } {
     if n <= 0 { "" } else { from_wide(buf, n.to_u64()) }
 }
 
-/// Copy everything that can be put back. Formats Windows makes from others are left out (it makes
-/// them again): the 8-bit texts beside Unicode text, bitmap handles and palettes beside a DIB.
-pub fn Board.snapshot(b: Board, cap: u64, patient: bool) -> ClipRead needs { Win } {
-    if !b.enter(patient) { return .Busy }
-    let seq = Win.sequence()
-    let formats: Vec<u32> = []
+@derive(Copy, Eq)
+priv enum Take { Yes, Spare, No }
+
+/// Windows makes texts of 8 bits from the Unicode text, and any picture format from any other, and
+/// lists them behind the original. Of pictures the first is enough. The program may have given a
+/// second one itself, with transparency, and nobody can tell; so that one is taken while there is room.
+priv fn take(all: [u32], i: u64) -> Take needs { Win } {
+    let f = all[i]
+    let unicode = false
+    for g in all { if g == CF_UNICODE { unicode = true } }
+    if unicode && (f == CF_TEXT || f == CF_OEMTEXT || f == CF_DSP_TEXT) { return .No }
+    let dib = false
+    let picture = false
+    for g in all[0..i] { if is_picture(g) { picture = true }; if g == CF_DIB || g == CF_DIBV5 { dib = true } }
+    if dib && (f == CF_BITMAP || f == CF_PALETTE) { return .No }
+    if f >= 0xC000 { let name = format_name(f); for n in OLE_NAMES { if n == name { return .No } } }
+    if picture && is_picture(f) { .Spare } else { .Yes }
+}
+
+/// Copies everything that can be put back, at most `cap` bytes. `go_on` is asked between two formats:
+/// a program may take seconds to make one. While it makes one we wait as long as Windows does; there
+/// is no call with a limit. [[WinBoard]] therefore limits how long the app waits for us.
+pub fn Clip.read(c: Clip, cap: u64, go_on: || -> bool) -> ClipRead needs { Win } {
+    if !c.enter(.Short, std.u64.MAX) { return .Failed }
+    let r = read_open(cap, go_on)
+    let _ = Win.close_clipboard()
+    r
+}
+
+priv fn read_open(cap: u64, go_on: || -> bool) -> ClipRead needs { Win } {
+    let all: Vec<u32> = []
     let f = Win.next_format(0)
-    while f != 0 { formats.push(f); f = Win.next_format(f) }
-    let has_text = formats.contains(CF_UNICODE)
-    let has_dib = formats.contains(CF_DIB) || formats.contains(CF_DIBV5)
-    let has_emf = formats.contains(CF_EMF)
-    let snap = Snapshot { reps: [] }
+    while f != 0 { if is_private(f) { return .Failed }; all.push(f); f = Win.next_format(f) }
+    let reps: Vec<Rep> = []
     let total: u64 = 0
-    let bad: Option<ClipRead> = .None
-    for f in formats {
-        if (f == CF_TEXT || f == CF_OEMTEXT) && has_text || (f == CF_BITMAP || f == CF_PALETTE) && has_dib || f == CF_METAFILE && has_emf { continue }
-        // The first of the two DIB formats is the original; the other is a conversion.
-        if (f == CF_DIB || f == CF_DIBV5) && snap_has_dib(snap) { continue }
-        // Owner-drawn, private and GDI-object ranges: only their owner can free or draw them.
-        if f == 0x80 || f >= 0x81 && f <= 0x8E || f >= 0x200 && f <= 0x3FF || f == CF_BITMAP || f == CF_PALETTE || f == CF_METAFILE { bad = .Some(.Opaque); break }
-        let name = format_name(f)
-        // OLE's bookkeeping: it points into the owner's process and means nothing later.
-        if name == "DataObject" || name == "Ole Private Data" || name == "OleClipboardPersistOnFlush" || name == "Link Source" { continue }
+    let kept = true
+    for i in 0..all.len() {
+        let f = all[i]
+        let how = take(all, i)
+        if how is .No { continue }
+        if !go_on() { return .Failed }
         let h = Win.get_data(f)
-        if h == 0 { if name.is_empty() && f != CF_LOCALE { bad = .Some(.Opaque); break } else { continue } }
-        if f == CF_EMF {
-            // A metafile is a GDI handle: its bits go through a fixed block (GMEM_FIXED: handle = address).
-            let n = Win.emf_bits(h, 0, 0)
-            total += n.to_u64()
-            let p = Win.global_alloc(0, n.to_u64())
-            if n == 0 || total > cap || p == 0 { bad = .Some(if total > cap { ClipRead.TooBig } else { ClipRead.Opaque }); let _ = Win.global_free(p); break }
-            let _ = Win.emf_bits(h, n, p)
-            let data = Vec.filled<u8>(n.to_u64(), 0)
-            Win.copy_in(mut data.items.slice_mut(0, n.to_u64()), p, n.to_u64())
-            let _ = Win.global_free(p)
-            snap.reps.push(Rep { format: f, emf: true, data: move data })
-        } else {
-            let n = Win.global_size(h)
-            total += n
-            if total > cap { bad = .Some(.TooBig); break }
-            let p = Win.global_lock(h)
-            if p == 0 { bad = .Some(.Opaque); break }
-            let data = Vec.filled<u8>(n, 0)
-            Win.copy_in(mut data.items.slice_mut(0, n), p, n)
-            let _ = Win.global_unlock(h)
-            snap.reps.push(Rep { format: f, emf: false, data: move data })
+        let size: u64 = 0
+        if h != 0 && is_object(f) { size = object_size(f, h) ?? 0 } else if h != 0 { size = Win.global_size(h) }
+        if how is .Spare && (size == 0 || !kept || size > cap - total) { continue }
+        if h == 0 || size == 0 && is_object(f) { return .Failed }
+        if size == 0 { continue }
+        if size > cap - std.num.min(total, cap) { for r in take_spare(mut reps) { total -= r.body.size() } }
+        total += size
+        if total > flow.CAP { return .Huge }
+        if total > cap { kept = false; reps = [] }
+        if !kept { continue }
+        let .Some(body) = read_one(f, h, size) else { return .Failed }
+        reps.push(Rep { format: f, body, spare: how is .Spare })
+    }
+    if kept { .Data { reps: move reps } } else { .TooBig }
+}
+
+priv fn take_spare(mut reps: Vec<Rep>) -> Vec<Rep> {
+    let out: Vec<Rep> = []
+    let i: u64 = 0
+    while i < reps.len() {
+        if !reps[i].spare { i += 1; continue }
+        if (try reps.remove(i)) is .Ok(r) { out.push(move r) }
+    }
+    out
+}
+
+priv fn read_one(format: u32, h: u64, size: u64) -> Option<Body> needs { Win } {
+    if is_object(format) { return read_object(format, h, size) }
+    let at = Win.global_lock(h)
+    if at == 0 { return .None }
+    let bytes = Vec.filled<u8>(size, 0)
+    Win.copy_in(mut bytes, at, size)
+    let _ = Win.global_unlock(h)
+    .Some(.Block { bytes: move bytes })
+}
+
+/// Clipboard managers, the history (Win+V) and the clipboard of the cloud leave content with these
+/// alone; for the first the name is enough, the others want a 0.
+priv const PRIVATE_NAMES: [str; 3] = ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"]
+
+priv fn put_private(there: [Rep]) needs { Win } {
+    for n in PRIVATE_NAMES {
+        let f = Win.register_format(wide(n))
+        let had = f == 0
+        for r in there { if r.format == f { had = true } }
+        if !had { let _ = put_block(f, [0, 0, 0, 0]) }
+    }
+}
+
+/// UTF-16 with a NUL behind it. A line break alone is a box in simple text fields, so it becomes CR LF.
+pub fn clip_text(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let before: u16 = 0
+    for u in wide(text) {
+        if u == 10 && before != 13 { out.push(13); out.push(0) }
+        out.push((u & 255).to_u8())
+        out.push((u >> 8).to_u8())
+        before = u
+    }
+    out
+}
+
+/// Replaces the clipboard by `text`, and keeps it out of its history.
+pub fn Clip.put_text(c: Clip, text: str, until_ns: u64) -> bool needs { Win } {
+    if !c.enter(.Long, until_ns) { return false }
+    let ok = Win.empty_clipboard() != 0
+    if ok {
+        ok = put_block(CF_UNICODE, clip_text(text))
+        put_private([])
+    }
+    let _ = Win.close_clipboard()
+    ok
+}
+
+/// Puts the backup back, unless the clipboard is no longer our own text with number `seq`. False: that
+/// could not be done, and our text is still there.
+pub fn Clip.restore(c: Clip, reps: [Rep], seq: u32, until_ns: u64) -> bool needs { Win } {
+    if !c.enter(.Long, until_ns) { return false }
+    // From here to the end nobody else can change it.
+    let ours = Win.sequence() == seq && Win.clipboard_owner() == c.win
+    let ok = true
+    if ours {
+        ok = Win.empty_clipboard() != 0
+        if ok {
+            for r in reps { if !put(r.format, r.body) { ok = false } }
+            // The history has it already. An empty clipboard stays empty.
+            if reps.len() > 0 { put_private(reps) }
         }
     }
     let _ = Win.close_clipboard()
-    if bad is .Some(why) { return why }
-    .Data { snap: move snap, seq }
+    ok
 }
 
-priv fn snap_has_dib(s: Snapshot) -> bool {
-    for r in s.reps { if r.format == CF_DIB || r.format == CF_DIBV5 { return true } }
-    false
-}
-
-/// Hand one block to the clipboard, which owns it from then on.
-priv fn put(f: u32, data: [u8]) -> bool needs { Win } {
-    // GMEM_MOVEABLE; an empty block would come back as "discarded".
-    let h = Win.global_alloc(2, std.num.max(data.len(), 1))
-    if h == 0 { return false }
-    let p = Win.global_lock(h)
-    if data.len() > 0 { Win.copy_out(p, data, data.len()) }
-    let _ = Win.global_unlock(h)
-    if Win.set_data(f, h) != 0 { return true }
-    let _ = Win.global_free(h)
-    false
-}
-
-/// Keep clipboard managers, Win+V history and the cloud clipboard away from this content.
-priv fn put_private() needs { Win } {
-    for n in ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"] {
-        let _ = put(Win.register_format(wide(n)), [0, 0, 0, 0])
-    }
-}
-
-/// Returns the new sequence number, `.None` when the clipboard stayed as it was.
-pub fn Board.put_text(b: Board, text: str, keep_from_history: bool) -> Option<u32> needs { Win } {
-    if !b.enter(true) { return .None }
-    let _ = Win.empty_clipboard()
-    // Edit controls want CRLF.
-    let crlf = text.replace("\r\n", "\n").replace("\n", "\r\n")
-    let raw: Vec<u8> = []
-    for u in wide(crlf) { raw.push((u & 255).to_u8()); raw.push((u >> 8).to_u8()) }
-    let ok = put(CF_UNICODE, raw)
-    if keep_from_history { put_private() }
+pub fn Clip.read_text(c: Clip) -> Option<str> needs { Win } {
+    if !c.enter(.Short, std.u64.MAX) { return .None }
+    let h = Win.get_data(CF_UNICODE)
+    let text: Option<str> = .None
+    if h != 0 { if read_one(CF_UNICODE, h, Win.global_size(h)) is .Some(.Block { bytes }) { text = .Some(text_of(bytes)) } }
     let _ = Win.close_clipboard()
-    if ok { .Some(Win.sequence()) } else { .None }
+    text
 }
-
-/// Put the snapshot back unless someone else changed the clipboard after `seq`.
-pub fn Board.restore(b: Board, snap: Snapshot, seq: u32) -> bool needs { Win } {
-    if !b.enter(true) { return false }
-    if Win.sequence() != seq { let _ = Win.close_clipboard(); return false }
-    let _ = Win.empty_clipboard()
-    for r in snap.reps {
-        if r.emf { let _ = Win.set_data(r.format, Win.emf_make(r.data.len().to_u32(), r.data)) } else { let _ = put(r.format, r.data) }
-    }
-    // The user's own content is in the history already: a second entry would be noise.
-    if !snap.reps.is_empty() { put_private() }
-    let _ = Win.close_clipboard()
-    true
+priv fn text_of(bytes: [u8]) -> str {
+    let units: Vec<u16> = []
+    for i in 0..bytes.len() / 2 { units.push(bytes[2 * i].to_u16() | (bytes[2 * i + 1].to_u16() << 8)) }
+    from_wide(units, units.len())
 }

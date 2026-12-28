@@ -1,0 +1,158 @@
+/// `plat.Board` for Windows: one thread that has the clipboard window and does everything with it.
+namespace winput
+
+priv enum BoardOrder { Prepare, Discard, Paste { job: plat.PasteJob }, Copy { text: str }, Read, Finish, Quit }
+priv enum Answer { Done, Outcome { o: flow.Outcome }, Copied { ok: bool }, Text { t: Option<str> } }
+
+/// `to`: whoever waits for the answer, until `until_ns`. After that the order is not carried out.
+priv linear struct Letter { what: BoardOrder, to: std.sync.Sink<Answer>, until_ns: u64 }
+
+priv linear struct BoardJob {
+    letters: std.sync.Channel<Letter>
+    taken_back: Shared<Mutex<Vec<u64>>>
+    bell: Bell
+}
+
+/// How long the app waits for an answer. A program that makes its clipboard formats only when asked can
+/// take seconds; one that hangs takes for ever, and then the paste is given up.
+priv const PASTE_NS: u64 = 20000000000
+priv const COPY_NS: u64 = 3000000000
+priv const FINISH_NS: u64 = 1000000000
+
+pub layer WinBoard(): plat.Board needs { std.sys.Threads, Win, Com } {
+    let bell: Bell = Bell.new()
+    defer Bell.close(bell)
+    let taken_back: Shared<Mutex<Vec<u64>>> = no_seqs()
+    defer drop_seqs(move taken_back)
+    let crew: std.sync.Channel<std.sys.Thread<()>> = std.sync.Channel.new(1)
+    defer join_all(move crew)
+    let letters: std.sync.Sink<Letter> = start_board(bell, taken_back, crew)
+    defer end_board(move letters, bell)
+    fn prepare() { tell(letters, bell, .Prepare) }
+    fn discard() { tell(letters, bell, .Discard) }
+    fn paste(job: plat.PasteJob) -> flow.Outcome {
+        match move ask(letters, bell, .Paste { job: job.clone() }, PASTE_NS) {
+            .Outcome { o } => o
+            // It must not come after all, when nobody expects it any more.
+            _ => { take_back(taken_back, job.seq); .CopiedOnly { reason: flow.BUSY } }
+        }
+    }
+    fn cancel(seq: u64) { take_back(taken_back, seq) }
+    fn copy(text: str) -> bool { match move ask(letters, bell, .Copy { text: text.clone() }, COPY_NS) { .Copied { ok } => ok, _ => false } }
+    fn read() -> Option<str> { match move ask(letters, bell, .Read, COPY_NS) { .Text { t } => t, _ => .None } }
+    fn finish() { let _ = ask(letters, bell, .Finish, FINISH_NS) }
+}
+
+priv fn no_seqs() -> Shared<Mutex<Vec<u64>>> { let none: Vec<u64> = []; Shared.new_mutex(move none) }
+priv fn drop_seqs(move s: Shared<Mutex<Vec<u64>>>) { Shared.release_mutex(move s) }
+/// Remembered also for a paste that is not under way yet; the last ones will do.
+priv fn take_back(s: Shared<Mutex<Vec<u64>>>, seq: u64) {
+    s.with_mutex() { mut list => list.push(seq); if list.len() > 32 { let _ = try list.remove(0) } }
+}
+
+priv fn start_board(bell: Bell, taken_back: Shared<Mutex<Vec<u64>>>, crew: std.sync.Channel<std.sys.Thread<()>>) -> std.sync.Sink<Letter> needs { std.sys.Threads, Win, Com } {
+    let letters: std.sync.Channel<Letter> = std.sync.Channel.unbounded()
+    let to = letters.sink()
+    let job = BoardJob { letters: move letters, taken_back: taken_back.share(), bell }
+    // Without a thread every letter comes back unanswered: "could not be placed on the clipboard".
+    if move start_thread("clipboard", crew, move job, { move j => run_board(move j) }) is .Some(j) {
+        let BoardJob { letters, taken_back, .. } = move j
+        burn(move letters)
+        Shared.release_mutex(move taken_back)
+    }
+    to
+}
+priv fn end_board(move letters: std.sync.Sink<Letter>, bell: Bell) needs { Win } {
+    tell(letters, bell, .Quit)
+    std.sync.Sink.release(move letters)
+}
+
+/// Letters nobody read: who waits for one learns that there is no answer.
+priv fn burn(move letters: std.sync.Channel<Letter>) { std.sync.Channel.close_drain(move letters) { move l => l.burn() } }
+priv fn Letter.burn(move l: Letter) { let Letter { to, .. } = move l; std.sync.Sink.release(move to) }
+
+priv fn post(letters: std.sync.Sink<Letter>, bell: Bell, move what: BoardOrder, back: std.sync.Channel<Answer>, until_ns: u64) needs { Win } {
+    match move letters.send(Letter { what: move what, to: back.sink(), until_ns }) {
+        .Ok(_) => bell.ring()
+        .Err(e) => match move e { .Full { item } | .Closed { item } => item.burn() }
+    }
+}
+/// `.Done` also when there is no answer in time.
+priv fn ask(letters: std.sync.Sink<Letter>, bell: Bell, move what: BoardOrder, limit_ns: u64) -> Answer needs { Win } {
+    let back: std.sync.Channel<Answer> = std.sync.Channel.new(1)
+    post(letters, bell, move what, back, std.perf.now_ns() + limit_ns)
+    let answer = match move back.recv_timeout(limit_ns) { .Ok(a) => a, .Err(_) => Answer.Done }
+    std.sync.Channel.release(move back)
+    answer
+}
+/// Without waiting.
+priv fn tell(letters: std.sync.Sink<Letter>, bell: Bell, move what: BoardOrder) needs { Win } {
+    let back: std.sync.Channel<Answer> = std.sync.Channel.new(1)
+    post(letters, bell, move what, back, std.u64.MAX)
+    std.sync.Channel.release(move back)
+}
+
+priv fn run_board(move j: BoardJob) needs { std.sys.Threads, Win, Com } {
+    let BoardJob { letters, taken_back, bell } = move j
+    match move std.hot.try_box_new<Hands>(Hands.open(bell, move taken_back)) {
+        .Ok(h) => {
+            provide { Fingers(h) } { serve(letters, bell, h) }
+            Hands.close(std.hot.box_into_inner<Hands>(h))
+        }
+        .Err(h) => h.close()
+    }
+    burn(move letters)
+}
+
+priv fn serve(letters: std.sync.Channel<Letter>, bell: Bell, h: u64) needs { flow.Desk, Win } {
+    let p = flow.Paster {}
+    loop {
+        while move letters.try_recv() is .Ok(l) {
+            let Letter { what, to, until_ns } = move l
+            let quit = what is .Quit
+            if std.perf.now_ns() < until_ns { let _ = to.send(obey(mut p, h, move what)) }
+            std.sync.Sink.release(move to)
+            if quit { return }
+        }
+        p.tick()
+        let due = p.due()
+        let now = std.perf.now_ns()
+        bell.sleep(if due == 0 { std.u32.MAX } else if due <= now { 0 } else { ((due - now) / 1000000 + 1).to_u32() })
+        answer_messages()
+    }
+}
+
+priv fn obey(mut p: flow.Paster, h: u64, move what: BoardOrder) -> Answer needs { flow.Desk, Win } {
+    match move what {
+        .Prepare => { p.prepare(); .Done }
+        .Discard => { p.discard(); .Done }
+        .Paste { job } => {
+            let a = std.hot.box_take<Hands>(h)
+            a.aim(job)
+            std.hot.box_put(h, move a)
+            let o = p.paste(job.text, job.spacing, job.restore)
+            // The window in front has more rights than the target had.
+            let denied = std.hot.with_box<Hands, bool>(h, { a => a.denied })
+            if denied && o == (flow.Outcome.CopiedOnly { reason: flow.BLOCKED }) { o = .CopiedOnly { reason: ELEVATED } }
+            .Outcome { o }
+        }
+        .Copy { text } => { let a = std.hot.box_take<Hands>(h); let ok = a.clip.put_text(text, std.u64.MAX); std.hot.box_put(h, move a); .Copied { ok } }
+        .Read => { let a = std.hot.box_take<Hands>(h); let t = a.clip.read_text(); std.hot.box_put(h, move a); .Text { t } }
+        .Finish => { finish(mut p, h); .Done }
+        .Quit => .Done
+    }
+}
+
+/// Within [[FINISH_NS]]: the app in front keeps the half second it has to read the text, then the user's
+/// clipboard goes back. What is on the clipboard outlives us.
+priv fn finish(mut p: flow.Paster, h: u64) needs { flow.Desk, Win } {
+    let end = std.perf.now_ns() + FINISH_NS - 50000000
+    std.hot.with_box_mut<Hands, ()>(h, { mut a => a.until_ns = end })
+    p.discard()
+    let due = p.due()
+    if due != 0 {
+        while std.perf.now_ns() < due && std.perf.now_ns() < end { flow.Desk.wait(5) }
+        p.tick()
+    }
+    std.hot.with_box_mut<Hands, ()>(h, { mut a => a.until_ns = std.u64.MAX })
+}
