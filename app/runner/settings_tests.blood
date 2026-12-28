@@ -117,7 +117,7 @@ test "a dictation right after a slow save uses the new key, and a second value w
         let world = fork { around("/d") }
         let r = Rig.new(conf.Config {})
         r.on_keys()
-        fake.SecretsCtl.takes_ms(40)
+        fake.SecretsCtl.takes_ms(400)
         r.saves_key("first")
         r.wants(.SetSecret { name: "openai", value: .Some("second") })
         r.press()
