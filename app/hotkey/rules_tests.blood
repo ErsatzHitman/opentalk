@@ -13,7 +13,11 @@ test "every spelling of a modifier and of a key is read" {
 test "a key without a name is labelled by its number" {
     assert label("Ctrl+0x07", .Windows) == "Ctrl + 0x07" && label("0xE8", .Mac) == "0xE8" && hex(0) == "00" && hex(0x1234ABCD) == "1234ABCD"
     assert label("Control+Fn", .Mac) == "Ctrl + Fn" && label("Globe", .Mac) == "Fn" && label("Super+Delete", .Mac) == "Cmd + Forward Delete"
-    assert label("Control+Enter", .Mac) == "Ctrl + Return" && label("RightCommand", .Mac) == "Right Cmd" && label("\u{3000}x y\u{2028}", .Mac) == "x y"
+    assert label("Control+Enter", .Mac) == "Ctrl + Return" && label("RightCommand", .Mac) == "Right Cmd" && label("RightWin", .Windows) == "Right Win" && label("\u{3000}x y\u{2028}", .Mac) == "x y"
+}
+
+test "Linux names the Super key the same alone and in a combination" {
+    assert label("RightWin", .Linux) == "Right Super" && label("Ctrl+LeftWin", .Linux) == "Ctrl + Left Super" && label("Super+F8", .Linux) == "Super + F8"
 }
 
 test "a modifier as the main key fires on its own side only and always passes" {
@@ -217,4 +221,50 @@ test "events and stamps survive their trip through a message" {
     let now: u64 = 50000000000
     assert event_time(now - 9500000, now) == now - 9500000 && event_time(now, now) == now && event_time(now - STAMP_MAX_AGE_NS, now) == now - STAMP_MAX_AGE_NS
     assert event_time(0, now) == now && event_time(now + 1, now) == now && event_time(now - STAMP_MAX_AGE_NS - 1, now) == now
+}
+
+test "a reset leaves nothing of the old press, and keeps the modifiers the system reports" {
+    // Win is down during the reset: the next swallowed key makes its release count as used.
+    let r = rig("F8", .Windows)?
+    assert r.m.reset(Held { mods: M_LWIN }) is .None
+    assert r.m.step(0x77, true, false, Held { mods: M_LWIN }, 1.0).swallow && r.m.step(0x77, false, false, Held { mods: M_LWIN }, 1.0).swallow
+    assert r.m.step(VK_LWIN, false, false, Held { mods: M_LWIN }, 1.0).mask
+    // The combination of before the reset owes no mask any more.
+    let s = rig("Control+Super", .Windows)?
+    assert s.play("+LC +LW") == ". D" && s.m.reset(s.held()) == Option.Some(Event.Up) && s.play("-LW") == "."
+    let t = rig("F8", .Windows)?
+    t.m.esc_capture = true
+    assert t.play("+Esc") == "Es" && t.m.reset(Held {}) is .None && t.play("-Esc") == "."
+    // Nor can a new hotkey be interrupted because the old one could.
+    let u = rig("Control+Super", .Mac)?
+    assert u.play("+LC +LW") == ". D" && u.m.set_spec(parse("RightAlt", .Mac)?, u.held()) == Option.Some(Event.Up) && u.play("+RA +Q") == "D ."
+}
+
+test "a new press of a swallowed key whose modifier went first is an ordinary key" {
+    let r = rig("Control+Space", .Mac)?
+    assert r.play("+LC +Space -LC") == ". Ds U" && r.m.new_press(VK_SPACE) is .None && r.play("+Space -Space") == ". ."
+}
+
+test "a capture that timed out gives all keys back" {
+    let r = rig("F8", .Windows)?
+    let _ = r.m.begin_capture(Held {}, 0.0)
+    assert r.play("+LC") == "us"
+    r.now = CAPTURE_LIMIT_MS
+    assert r.play("+B") == "us"
+    r.now += 1.0
+    assert r.play("+A -LC -B") == "c . ." && r.m.capture_result() is .None && r.play("+F8") == "Ds"
+}
+
+test "Win released unseen under a held key owes no mask, and a cancelled capture lasts until Esc is up" {
+    let r = rig("F8", .Windows)?
+    assert r.play("+LW +F8") == ". Ds"
+    r.down.clear()
+    assert r.play("-F8 +LW -LW") == "Us . ."
+    // A synthetic release of a key that the recorder took is taken as well.
+    let _ = r.m.begin_capture(Held {}, 0.0)
+    assert r.play("+A") == "us"
+    let _ = r.m.end_capture(Held {})
+    assert r.key(0x41, false, true, false) == "s" && r.key(0x41, false, true, false) == "."
+    let _ = r.m.begin_capture(Held {}, 0.0)
+    assert r.play("+Esc") == "cs" && r.m.capture_busy() && r.play("-Esc") == "s" && !r.m.capture_busy() && r.m.capture_active()
 }

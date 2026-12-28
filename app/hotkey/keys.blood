@@ -149,6 +149,11 @@ priv fn mac_label(vk: u32) -> Option<str> {
     else { .None }
 }
 
+/// The side keys carry the word that [[win_label]] uses.
+priv fn linux_label(vk: u32) -> Option<str> {
+    if vk == VK_LWIN { .Some("Left Super") } else if vk == VK_RWIN { .Some("Right Super") } else { .None }
+}
+
 @derive(Copy, Eq, Show)
 pub struct Spec {
     ctrl: bool = false
@@ -324,7 +329,7 @@ pub fn label(accel: str, os: Os) -> str {
     if p.shift { parts.push("Shift") }
     if p.win { parts.push(win_label(os)) }
     if p.vk != 0 {
-        let name: Option<str> = if os is .Mac { mac_label(p.vk) } else { .None }
+        let name: Option<str> = match os { .Mac => mac_label(p.vk), .Linux => linux_label(p.vk), .Windows => .None }
         if name is .None { name = plain_name(p.vk, "Num ") }
         for row in KEY_ROWS { if name is .None && row.vk == p.vk { name = .Some(row.label.clone()) } }
         parts.push(name ?? "0x${hex(p.vk)}")

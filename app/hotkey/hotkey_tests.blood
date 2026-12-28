@@ -54,7 +54,7 @@ test "accelerators read as in the Rust app" {
     for (s, vk) in [("a", 0x41u32), ("7", 0x37u32), ("F8", 0x77u32), ("F24", 0x87u32), ("Num9", 0x69u32), ("numpad0", 0x60u32), ("0x75", 0x75u32),
         ("Esc", VK_ESCAPE), ("PgUp", VK_PRIOR), ("Right", VK_RIGHT), ("RightAlt", VK_RMENU), ("RightCmd", VK_RWIN), ("`", VK_OEM_3), ("\\", VK_OEM_5),
         ("VolumeUp", VK_VOLUME_UP), ("MediaPrev", VK_MEDIA_PREV_TRACK), ("Capslock", VK_CAPITAL)] { assert parse(s, w)?.vk == vk }
-    for s in ["", "  ", "Ctrl+", "+Ctrl", "Ctrl+Foo", "A+B", "Ctrl+F1+F2", "F0", "F25", "F01", "0x00", "0x1FF", "0xZZ", "Fn"] {
+    for s in ["", "  ", "Ctrl+", "+Ctrl", "Ctrl+Foo", "A+B", "Ctrl+F1+F2", "F0", "F25", "F01", "0x00", "0x1FF", "0xZZ", "0x", "0x1000000000000000000000001", "Fn"] {
         assert (try parse(s, w)).is_err()
     }
     assert parse("Globe", .Mac)?.vk == VK_FN
