@@ -4,7 +4,7 @@ use crate::{
     place::{self, Ask, Target, displays_json},
     push, reg, system, take_cmds,
     view::{Drags, Mover, Spot, Win, left_over, view},
-    wire::{Able, Cmd, Ev, Options, Place},
+    wire::{Able, Cmd, Ev, Node, Options, Place},
 };
 use rune::*;
 use std::collections::HashMap;
@@ -45,6 +45,11 @@ struct Slot {
     shown: bool,
     keys: bool,
     follow: bool,
+    /// It is an overlay that the processor draws.
+    painted: bool,
+    /// As it was opened, and the last tree: for an overlay that is made a second time.
+    flags: u32,
+    tree: Option<(u32, Arc<Node>)>,
     outside: bool,
     /// What was told last, so that it is told once.
     able: Able,
@@ -91,6 +96,8 @@ struct Hub {
     /// The last number given to a window or a shortcut.
     nr: u64,
     able: Able,
+    /// Overlays are drawn by the processor; unknown before the first one.
+    by_processor: Option<bool>,
     /// Whether overlays show what is behind them, and when that was asked.
     see_through: bool,
     asked: Option<Instant>,
@@ -196,6 +203,7 @@ pub fn run(o: Options) -> Result<(), String> {
         shortcuts: HashMap::new(),
         nr: 0,
         able: system::able(o.x11_overlays),
+        by_processor: None,
         see_through: true,
         asked: None,
     };
@@ -316,6 +324,11 @@ impl Hub {
         let Host::Overlay(h) = &s.host else { return };
         if !up {
             let why = h.failure().unwrap_or_else(|| "the system cannot show it".into());
+            if cfg!(windows) && !std::mem::replace(&mut s.painted, true) {
+                crate::say(format_args!("overlay {win}: {why}; the processor draws it from now on"));
+                self.by_processor = Some(true);
+                return self.open_again(win);
+            }
             // An ordinary window can do without a graphics card, an overlay cannot.
             let why =
                 if why.contains("GPU") { format!("there is no graphics driver that works here ({why})") } else { why };
@@ -342,6 +355,41 @@ impl Hub {
             self.now_able(Able { overlay: able.overlay, position: able.position, ..self.able })
         }
     }
+    /// The graphics card, or what stands in for it, cannot draw this overlay: a new one takes its place,
+    /// and the app does not notice.
+    fn open_again(&mut self, win: u32) {
+        let Some(s) = self.wins.remove(&win) else { return };
+        s.gone.store(true, Ordering::Release);
+        if let Host::Overlay(h) = &s.host {
+            h.close()
+        }
+        let follow = if s.follow { flag::FOLLOW } else { 0 };
+        self.open(Want {
+            win,
+            overlay: true,
+            title: String::new(),
+            size: s.size,
+            min: (0.0, 0.0),
+            flags: s.flags & !flag::FOLLOW | follow | flag::HIDDEN,
+            place: s.place,
+            display: s.display,
+        });
+        if let Some((serial, root)) = s.tree {
+            self.set_tree(win, serial, true, root)
+        }
+        if let (true, Some(new)) = (s.shown, self.wins.get_mut(&win)) {
+            new.shown = true;
+            if let Host::Overlay(h) = &new.host {
+                new.show(h, true)
+            }
+        }
+    }
+    fn set_tree(&mut self, win: u32, serial: u32, instant: bool, root: Arc<Node>) {
+        if let Some(s) = self.wins.get_mut(&win) {
+            s.tree = Some((serial, root.clone()))
+        }
+        self.with(win, move |w, tx| w.set_tree(serial, instant, root, tx))
+    }
     fn now_able(&mut self, able: Able) {
         if std::mem::replace(&mut self.able, able) != able {
             push(Ev::Able { win: 0, able })
@@ -353,6 +401,7 @@ impl Hub {
         let follow = w.overlay && on(flag::FOLLOW);
         let target = self.resolve(w.place, w.size, w.display, follow);
         let plain = w.overlay && self.must_be_plain(on(flag::KEYS));
+        let painted = w.overlay && !plain && *self.by_processor.get_or_insert_with(system::no_graphics_card);
         let mut state_of = Win::new(win);
         self.nr += 1;
         (state_of.nr, state_of.display) = (self.nr, w.display);
@@ -366,11 +415,14 @@ impl Hub {
             shown,
             keys: on(flag::KEYS),
             follow,
+            painted,
+            flags: w.flags,
+            tree: None,
             outside,
             able: Able::default(),
             told: false,
             host: if w.overlay && !plain {
-                self.overlay(&w, state_of, target, follow)
+                self.overlay(&w, state_of, target, follow, painted)
             } else {
                 self.window(w, state_of, target, plain)
             },
@@ -437,7 +489,7 @@ impl Hub {
         Host::Window(handle, window)
     }
 
-    fn overlay(&self, w: &Want, mut state: Win, t: Target, follow: bool) -> Host {
+    fn overlay(&self, w: &Want, mut state: Win, t: Target, follow: bool, painted: bool) -> Host {
         let on = |f: u32| w.flags & f != 0;
         let options = OverlayOptions {
             placement: Some(t.at),
@@ -460,6 +512,7 @@ impl Hub {
             let name = Box::leak(format!("w{win}").into_boxed_str());
             let mut spec = OverlaySpec::new(name, size, view)
                 .options(options)
+                .renderer(if painted { RendererKind::Cpu } else { RendererKind::Gpu })
                 .on_focus(focus)
                 .on_key(left_over)
                 .on_availability(available)
@@ -541,9 +594,7 @@ impl Hub {
             Cmd::Open { win, kind, title, size, min, flags, place, display } => {
                 self.open(Want { win, overlay: kind != 0, title, size, min, flags, place, display })
             }
-            Cmd::Tree { win, serial, instant, root } => {
-                self.with(win, move |w, tx| w.set_tree(serial, instant, root, tx))
-            }
+            Cmd::Tree { win, serial, instant, root } => self.set_tree(win, serial, instant, root),
             Cmd::Show { win, focus } => self.show(win, focus),
             Cmd::Hide { win } => self.hide(win),
             Cmd::Close { win } => self.close(win),

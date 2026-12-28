@@ -37,7 +37,8 @@ rune-window = { git = "https://github.com/anomalyco/rune", rev = "f4321f4f8fc813
 # shaders reads beyond a table when it takes Rune's largest precompiled one: shadows become white boxes. That shader draws
 # what has no smaller one of its own (gradients, inner shadows) and, unless something scrolls, the whole first picture.
 # With this feature Rune compiles it from its source there, with the d3dcompiler_47.dll of Windows, once per start of
-# the program. Machines with a graphics driver never do.
+# the program. Machines with a graphics driver never do. Overlays get along without Direct3D there (`no_graphics_card`
+# in system.rs); this is for pictures without a screen, and for a transparent window in place of an overlay.
 [target.'cfg(windows)'.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "f4321f4f8fc8134970ad66fc1e69e94c995770d0", default-features = false, features = ["wgsl-compiler"] }
 
