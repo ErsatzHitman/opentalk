@@ -1,0 +1,91 @@
+/// What the session asks of a provider, and what it makes of the answers. Nothing here waits or sends.
+namespace live
+
+/// The provider's half of a session, in the order it is used.
+pub trait Protocol {
+    /// For messages: "Deepgram".
+    fn name(x: Self) -> str
+    /// Never to appear in a message or the log.
+    fn secrets(x: Self) -> Vec<str>
+    /// A request that must be answered before the socket is opened, and its answer.
+    fn token_request(x: Self) -> Option<net.Request> { .None }
+    fn take_token(mut x: Self, r: net.Response) fails { api.Fault } {}
+    fn request(x: Self) -> net.Request
+    /// The first message on the open socket.
+    fn opening(x: Self) -> Option<Act> { .None }
+    /// The provider takes sound now; before this it would be lost.
+    fn ready(x: Self) -> bool
+    /// 50 ms of sound at 16 kHz; the last piece may be shorter.
+    fn frame(mut x: Self, pcm: [i16]) -> Act
+    /// The last piece must be filled up with silence.
+    fn pads(x: Self) -> bool { false }
+    /// What to say after how many ms without sound, to keep the line open.
+    fn keep_alive(x: Self) -> Option<(u64, str)> { .None }
+    /// One message of the server; replies go to `out`. True when it changed what the session knows.
+    fn heard(mut x: Self, v: std.json.Value, mut out: Vec<Act>) -> bool
+    /// The sound is over: asks for the rest of the text.
+    fn finalize(mut x: Self) -> Act
+    /// After [[finalize]], how long the text may take.
+    fn patience_ms(x: Self) -> u64 { 2000 }
+    fn finalized(x: Self) -> bool
+    /// The server says that there is nothing more to come.
+    fn done(x: Self) -> bool
+    /// Words were heard whose final form is still missing.
+    fn pending(x: Self) -> bool
+    /// What is known so far, the words of [[pending]] included.
+    fn text(x: Self) -> str
+    fn goodbye(x: Self) -> Option<str> { .None }
+    /// What a close code of the server means.
+    fn close_means(x: Self, code: u16) -> (api.Code, str) { (.Unreachable, "${Protocol.name(x)} closed the connection.") }
+    /// The first failure the server told of.
+    fn fault(x: Self) -> Option<api.Fault>
+    fn set_fault(mut x: Self, f: api.Fault)
+}
+
+/// What to do about one message of the server. `Final` or `Broken`, if any, comes last.
+pub fn hear<P: Protocol>(mut p: P, text: str) -> Vec<Act> {
+    let out: Vec<Act> = []
+    if digest(mut p, text, mut out) && verdict(p) is .Some(a) { out.push(a) }
+    out
+}
+
+/// Anything that is not JSON is passed over, as is every message no protocol names.
+priv fn digest<P: Protocol>(mut p: P, text: str, mut out: Vec<Act>) -> bool {
+    match try std.json.Value.parse(text) { .Ok(v) => Protocol.heard(mut p, v, mut out), .Err(_) => false }
+}
+
+/// The sound is over. The server may have confirmed all of the text before.
+pub fn finish<P: Protocol>(mut p: P) -> Vec<Act> {
+    let out = [Protocol.finalize(mut p)]
+    if verdict(p) is .Some(a) { out.push(a) }
+    out
+}
+
+/// The server closed the socket before it confirmed the text, so some of it may be missing.
+pub fn hung_up<P: Protocol>(mut p: P, code: u16, reason: str) -> Act {
+    note_close(mut p, code, reason)
+    let name = Protocol.name(p)
+    .Broken { fault: Protocol.fault(p) ?? api.Fault {
+        code: .Unreachable, message: "$name closed before confirming the final transcript.", detail: "connection lost; transcript may be incomplete"
+    } }
+}
+
+/// 1000 and 1005 are an ordinary end, and net's 1006 is none at all.
+priv fn note_close<P: Protocol>(mut p: P, code: u16, reason: str) {
+    if code == 1000 || code == 1005 || Protocol.fault(p) is .Some { return }
+    if code == 1006 { Protocol.set_fault(mut p, api.live_closed(Protocol.name(p))); return }
+    let (what, message) = Protocol.close_means(p, code)
+    Protocol.set_fault(mut p, api.Fault { code: what, message, detail: "close $code: ${api.scrub(reason, Protocol.secrets(p))}" })
+}
+
+/// The session ends here: with an error the server told of, or with all of the text.
+priv fn verdict<P: Protocol>(p: P) -> Option<Act> {
+    if Protocol.fault(p) is .Some(fault) { return .Some(.Broken { fault: fault.clone() }) }
+    if !Protocol.finalized(p) || !Protocol.done(p) || Protocol.pending(p) { return .None }
+    .Some(.Final { t: stt.Transcript { text: kit.trim(Protocol.text(p)).clone() } })
+}
+
+/// The server's own words about an error, without keys.
+priv fn told<P: Protocol>(p: P, message: str, detail: str) -> api.Fault {
+    api.Fault { code: .Other, message: message.clone(), detail: api.scrub(detail, Protocol.secrets(p)) }
+}

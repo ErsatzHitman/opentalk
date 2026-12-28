@@ -1,0 +1,85 @@
+/// Deepgram: `wss://api.deepgram.com/v1/listen`, raw sound in binary frames.
+namespace live
+
+pub struct Deepgram {
+    priv url: str
+    priv key: str
+    priv segments: Vec<str> = []
+    priv partial: str = ""
+    priv finalize_sent: bool = false
+    priv flushed: bool = false
+    priv fault: Option<api.Fault> = .None
+}
+
+/// Languages of Nova-3; the others are heard by Nova-2.
+priv const NOVA3: [str; 48] = [
+    "ar", "be", "bn", "bs", "bg", "ca", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de", "el", "he", "hi", "hu", "id", "it", "ja",
+    "kn", "ko", "lv", "lt", "mk", "ms", "mr", "no", "fa", "pl", "pt", "ro", "ru", "sr", "sk", "sl", "es", "sv", "tl", "ta", "te", "tr",
+    "uk", "ur", "vi", "multi",
+]
+priv const DEEPGRAM_HINTS: u64 = 100
+
+pub fn Deepgram.new(o: stt.Options, l: stt.Login) -> Deepgram fails { api.Fault } {
+    Deepgram { key: key_of(l, "Deepgram")?, url: "${server(l, "wss://api.deepgram.com")}${listen_path(o)}" }
+}
+
+priv fn knows_nova3(language: str) -> bool {
+    let (whole, base) = (kit.lower(language), base_language(language))
+    for known in NOVA3 { if known == whole || known == base { return true } }
+    false
+}
+
+/// The model of the settings is not used: it is always Nova-3, and a language decides otherwise.
+priv fn listen_path(o: stt.Options) -> str {
+    let language = chosen_language(o)
+    let nova3 = match language { .Some(l) => knows_nova3(l), .None => true }
+    let q = "/v1/listen?encoding=linear16&sample_rate=16000&channels=1&model=${if nova3 { "nova-3" } else { "nova-2" }}&punctuate=true&interim_results=true"
+    if language is .Some(l) { q.push("&language=${net.percent_encode(l)}") }
+    for word in hint_words(o.hints, DEEPGRAM_HINTS) { q.push("&${if nova3 { "keyterm" } else { "keywords" }}=${net.percent_encode(word)}") }
+    q
+}
+
+/// A final segment replaces the partial one, and segments add up.
+priv fn Deepgram.results(mut d: Deepgram, v: std.json.Value) -> bool {
+    let words = ""
+    if v.get_view("channel") is .Some(ch) && ch.get_view("alternatives") is .Some(all) && all.at_view(0) is .Some(best) { words = kit.trim(words_at(best, ["transcript"])).clone() }
+    let from_finalize = says_yes(v, "from_finalize")
+    if from_finalize && d.finalize_sent { d.flushed = true }
+    if from_finalize || says_yes(v, "is_final") {
+        d.partial = ""
+        if words != "" { d.segments.push(words) }
+        return true
+    }
+    let changed = d.partial != words
+    d.partial = words
+    changed
+}
+
+impl Protocol for Deepgram {
+    fn name(x: Self) -> str { "Deepgram" }
+    fn secrets(x: Self) -> Vec<str> { [x.key.clone()] }
+    fn request(x: Self) -> net.Request { net.Request.get(x.url).with("Authorization", "Token ${x.key}") }
+    fn ready(x: Self) -> bool { true }
+    fn frame(mut x: Self, pcm: [i16]) -> Act { .SendBytes { bytes: pcm_bytes(pcm) } }
+    fn keep_alive(x: Self) -> Option<(u64, str)> { .Some((3000, r#"{"type":"KeepAlive"}"#)) }
+    fn heard(mut x: Self, v: std.json.Value, mut out: Vec<Act>) -> bool {
+        match words_at(v, ["type"]) {
+            "Results" => x.results(v)
+            "Error" => {
+                let why = words_at(v, ["description"])
+                if why == "" { why = words_at(v, ["message"]) }
+                x.fault = .Some(told(x, "Deepgram reported an error.", if why == "" { "Deepgram error" } else { why }))
+                true
+            }
+            _ => false
+        }
+    }
+    fn finalize(mut x: Self) -> Act { x.finalize_sent = true; .Send { text: r#"{"type":"Finalize"}"# } }
+    fn finalized(x: Self) -> bool { x.finalize_sent }
+    fn done(x: Self) -> bool { x.flushed }
+    fn pending(x: Self) -> bool { x.partial != "" }
+    fn text(x: Self) -> str { if x.segments.is_empty() { x.partial.clone() } else { std.text.join(x.segments, " ") } }
+    fn goodbye(x: Self) -> Option<str> { .Some(r#"{"type":"CloseStream"}"#) }
+    fn fault(x: Self) -> Option<api.Fault> { x.fault.clone() }
+    fn set_fault(mut x: Self, f: api.Fault) { x.fault = .Some(f.clone()) }
+}

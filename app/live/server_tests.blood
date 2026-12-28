@@ -1,0 +1,677 @@
+/// Whole sessions against a server on this computer. The first part of a path names what the server
+/// does; a connection's messages are answered by the path it asked for.
+///
+/// Where the Rust app's streaming tests are, by the scene here or by the test's name:
+///   get_returns_providers.., start_requires_preference..: "which address, and which models stream"
+///   ws_base_override_rules: the same; no environment variable is read here
+///   start_reports_missing_key: "without a key there is no session"
+///   start_uses_default_model..: aa-default. deepgram_handshake..: dg-flow
+///   deepgram_waits_for_delayed_finalization..: dg-late. provider_error_after_a_final_segment..: dg-error
+///   deepgram_requires_finalize_reply..: dg-unconfirmed. deepgram_outstanding_partial..: dg-partial
+///   silent_server_without_finalize_ack..: dg-mute. finish_without_any_audio..: dg-never
+///   pre_open_overflow..: dg-never, dg-slow. deepgram_sends_keepalive..: dg-alive
+///   server_frame_split_across_tcp_segments..: dg-split-N. cancel_closes.., dropping_a_session..: dg-mute
+///   cancel_while_connecting..: dg-never, aa-mute. upgrade_refusal_is_classified..: dg-refuse, aa-refuse
+///   unreachable_server_is_reported: port 1. connection_dropped_mid_session..: dg-drop
+///   unconfirmed_text_is_rejected_after_a_reset_under_parallel_load: dg-drop, eight at once
+///   assemblyai_token_mint..: aa-flow. assemblyai_token_failure.., .._echoing_the_account_key..: aa-401, aa-500
+///   assemblyai_ws_error_frame_and_close..: aa-error, aa-3005. assemblyai_audio_waits_for_begin: aa-late
+///   openai_realtime_session_update..: oa-flow. openai_realtime_error_event..: oa-error
+///   gemini_live_setup_first..: ge-flow. gemini_unfinalized_turn..: ge-partial
+///   gemini_rejected_key..: ge-close-1008. never_ready_provider..: ge-mute
+///   desktop_tls_loopback..: the certificates of `net`. desktop_session_cpu_budget: "a session costs little"
+/// Those of the single protocols and of util.rs are in `protocol_tests` and `vectors_tests`.
+namespace live
+
+priv const KEY1: str = "test-key-123"
+/// Without a prefix that gives a key away, so that only knowing it hides it.
+priv const KEY2: str = "as3f9a1c77b25e0d84aa6c1e"
+priv const TOKEN2: str = "tmp.7c1d0e9a4b2f3Q+/z"
+
+/// What a recording does next.
+priv enum Cue {
+    Pcm { pcm: Vec<i16> }
+    Pause { ms: u64 }
+    /// Until the server has had sound for this scene, 10 s at most.
+    Heard { name: str }
+    Cancel
+}
+
+priv shareable service Voice {
+    fn load(seq: u64, cues: Vec<Cue>)
+    fn next(seq: u64) -> Vec<i16>
+}
+priv layer Voice.Live(): Voice needs { net.Mock, api.Cancels, std.sys.Clock } {
+    let all: std.sync.Shared<std.sync.Mutex<Vec<(u64, Vec<Cue>)>>> = no_cues()
+    fn load(seq: u64, cues: Vec<Cue>) { std.sync.Shared.with_mutex(all) { mut a => a.push((seq, cues.clone())) } }
+    fn next(seq: u64) -> Vec<i16> {
+        loop {
+            let cue: Option<Cue> = std.sync.Shared.with_mutex(all) { mut a => next_of(mut a, seq) }
+            match cue {
+                .Some(.Pcm { pcm }) => return pcm.clone()
+                .Some(.Pause { ms }) => nap(ms)
+                .Some(.Heard { name }) => for _ in 0..5000u64 { if !sound_messages(name).is_empty() { break }; nap(2) }
+                .Some(.Cancel) => { api.Cancels.cancel(seq); return [] }
+                .None => return []
+            }
+        }
+    }
+}
+priv fn no_cues() -> std.sync.Shared<std.sync.Mutex<Vec<(u64, Vec<Cue>)>>> { std.sync.Shared.new_mutex<Vec<(u64, Vec<Cue>)>>([]) }
+priv fn next_of(mut a: Vec<(u64, Vec<Cue>)>, seq: u64) -> Option<Cue> {
+    for i in 0..a.len() { if a[i].0 == seq && !a[i].1.is_empty() { return .Some(a[i].1.remove(0) ?? .Cancel) } }
+    .None
+}
+priv fn nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+
+// ---- what the server saw
+
+/// `/scene/v1/listen` -> `scene`
+priv fn scene(target: str) -> str { target.split("/").get(1) ?? "" }
+/// Everything that belongs to a scene. A connection may serve several, one after the other.
+priv fn seen(name: str) -> Vec<net.Asked> needs { net.Mock } {
+    let on: Vec<u64> = []
+    let out: Vec<net.Asked> = []
+    for a in net.Mock.asked() {
+        if a.what == .Request { on.retain() { c => c != a.conn }; if scene(a.target) == name { on.push(a.conn) } }
+        if on.contains(a.conn) { out.push(a.clone()) }
+    }
+    out
+}
+priv fn has_sound(a: net.Asked) -> bool { a.what == .Binary || (a.what == .Text && (a.text().contains("input_audio_buffer.append") || a.text().contains("\"realtimeInput\":{\"audio\":"))) }
+priv fn sound_messages(name: str) -> Vec<net.Asked> needs { net.Mock } { [a.clone() for a in seen(name) if has_sound(a)] }
+/// Messages without sound.
+priv fn texts(name: str) -> Vec<str> needs { net.Mock } { [a.text() for a in seen(name) if a.what == .Text && !has_sound(a)] }
+/// The sound a scene got, as samples.
+priv fn sound_of(name: str) -> Vec<i16> needs { net.Mock } {
+    let out: Vec<i16> = []
+    for a in sound_messages(name) { for x in samples(a) { out.push(x) } }
+    out
+}
+priv fn samples(a: net.Asked) -> Vec<i16> {
+    let bytes = a.body.clone()
+    if a.what == .Text {
+        let v = std.json.Value.parse(a.text()) ?? nothing()
+        let b64 = words_at(v, ["audio"])
+        if b64 == "" { b64 = words_at(v, ["realtimeInput", "audio", "data"]) }
+        bytes = std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard) ?? []
+    }
+    [(bytes[2 * i].to_u16() | bytes[2 * i + 1].to_u16() << 8).to_i16() for i in 0..bytes.len() / 2]
+}
+priv fn soon(ok: || -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..2500u64 { if ok() { return true }; nap(2) }
+    false
+}
+
+// ---- what the server says
+
+priv fn say_text(s: str) -> net.Act { .Say { text: s.clone() } }
+priv fn dg(text: str, final: bool, last: bool) -> net.Act {
+    say_text("{\"type\":\"Results\",\"is_final\":$final,\"from_finalize\":$last,\"channel\":{\"alternatives\":[{\"transcript\":\"$text\"}]}}")
+}
+priv fn turn(text: str, end: bool, formatted: bool, order: u64) -> str {
+    "{\"type\":\"Turn\",\"turn_order\":$order,\"turn_is_formatted\":$formatted,\"end_of_turn\":$end,\"transcript\":\"$text\"}"
+}
+priv fn accept() -> net.Act { .Accept { headers: [] } }
+priv fn raw_401(body: str) -> net.Act { .Raw { bytes: std.bytes.of_str("HTTP/1.1 401 No\r\nContent-Length: ${body.len()}\r\n\r\n$body") } }
+
+/// The server's part. `first`: the first sound of this connection.
+priv fn answers(a: net.Asked) -> Vec<net.Act> needs { net.Mock } {
+    if a.what is .Left | .Bye | .Ping | .Pong { return [] }
+    let name = ""
+    for b in net.Mock.asked() { if b.conn == a.conn && b.what == .Request { name = scene(b.target) } }
+    let count = 0u64
+    if has_sound(a) { for b in net.Mock.asked() { if b.conn == a.conn && has_sound(b) { count += 1 } } }
+    let first = count == 1
+    let stop = a.what == .Text && !has_sound(a) && (a.text().contains("\"Finalize\"") || a.text().contains("ForceEndpoint") || a.text().contains("commit") || a.text().contains("audioStreamEnd"))
+    if name.starts_with("dg") { return deepgram_server(name, a, first, stop) }
+    if name.starts_with("aa") { return assembly_server(name, a, first, stop) }
+    if name.starts_with("oa") { return openai_server(name, a, first, stop) }
+    gemini_server(name, a, first, stop)
+}
+
+priv fn deepgram_server(name: str, a: net.Asked, first: bool, stop: bool) -> Vec<net.Act> {
+    if a.what == .Request {
+        return match name {
+            "dg-refuse" => [raw_401("invalid credentials sk-live-1 for $KEY1")]
+            "dg-never" => []
+            "dg-slow" => [.Wait { ms: 400 }, accept()]
+            _ => [accept()]
+        }
+    }
+    if name.starts_with("dg-close-") && first {
+        return [dg("first words", true, false), .Bye { code: (name[9..].parse_u64() ?? 0).to_u16(), reason: "reason $KEY1" }]
+    }
+    if name.starts_with("dg-split-") && stop { return in_two(name[9..].parse_u64() ?? 0) }
+    if name.starts_with("dg-noise-") && first { return [.Raw { bytes: noise(name[9..].parse_u64() ?? 0) }] }
+    match name {
+        "dg-flow" => if first { [dg("hel", false, false), dg("hello", true, false), dg("wor", false, false)] } else if stop { [dg("world", true, true)] } else { [] }
+        "dg-late" => if first { [dg("first words", true, false)] } else if stop { [.Wait { ms: 500 }, dg("last words", true, true)] } else { [] }
+        "dg-error" => if first { [dg("first words", true, false), say_text("{\"type\":\"Error\",\"description\":\"Invalid credentials. Token $KEY1\"}")] } else { [] }
+        "dg-unconfirmed" => if first { [dg("just one segment", true, false)] } else { [] }
+        "dg-partial" => if first { [dg("only a partial", false, false)] } else { [] }
+        "dg-slow" | "dg-alive" => if stop { [dg("all", true, true)] } else { [] }
+        "dg-drop" => if first { [dg("kept text", true, false), .Wait { ms: 150 }, .Cut] } else { [] }
+        "dg-gone" => if first { [.Cut] } else { [] }
+        "dg-cut-short" => if stop { [dg("world", true, false), .Cut] } else { [] }
+        _ => []
+    }
+}
+
+/// A frame as it goes over the wire.
+priv fn frame(op: u8, last: bool, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [op | if last { 0x80 } else { 0u8 }]
+    if body.len < 126 { out.push(body.len.to_u8()) } else { out.push(126); out.push((body.len >> 8).to_u8()); out.push((body.len & 255).to_u8()) }
+    for b in body { out.push(b) }
+    out
+}
+priv fn results(text: str, final: bool, last: bool) -> Vec<u8> { match dg(text, final, last) { .Say { text: json } => std.bytes.of_str(json), _ => [] } }
+
+/// Three messages: whole, in three pieces with a ping between, and in a binary frame.
+priv fn burst() -> Vec<u8> {
+    let out = frame(1, true, results("Gr\u{fc}", false, false))
+    let long = results("Gr\u{fc}\u{df}e aus \u{6771}\u{4eac}", true, false)
+    out.push_bytes(frame(1, false, long[..80]))
+    out.push_bytes(frame(9, true, b"hi"))
+    out.push_bytes(frame(0, false, long[80..95]))
+    out.push_bytes(frame(0, true, long[95..]))
+    out.push_bytes(frame(2, true, results("Ende", true, true)))
+    out
+}
+/// The same bytes, the second part of them later.
+priv fn in_two(at: u64) -> Vec<net.Act> {
+    let all = burst()
+    let n = std.num.min(at, all.len())
+    [.Raw { bytes: all[..n].to_vec() }, .Wait { ms: 1 }, .Raw { bytes: all[n..].to_vec() }]
+}
+/// Bytes without a sense, the same for each seed. Half of them begin like a frame of text.
+priv fn noise(seed: u64) -> Vec<u8> {
+    let x = seed * 7919 + 12345
+    let body: Vec<u8> = []
+    for _ in 0..seed % 120 + 1 { x = (x * 1_103_515_245 + 12_345) % 2_147_483_648; body.push((x >> 16 & 255).to_u8()) }
+    if seed & 1 == 0 { body } else { frame(if seed & 2 == 0 { 1 } else { 2 }, true, body) }
+}
+
+priv fn assembly_server(name: str, a: net.Asked, first: bool, stop: bool) -> Vec<net.Act> {
+    if a.what == .Request && a.target.contains("/v3/token") {
+        return match name {
+            "aa-401" => [net.reply(401, "{\"error\":\"Invalid API key $KEY2\"}")]
+            "aa-500" => [net.reply(500, "upstream failure for Authorization: $KEY2")]
+            "aa-empty" => [net.reply(200, "{\"token\":\"\"}")]
+            "aa-odd" => [net.reply(200, "<html>")]
+            "aa-mute" => []
+            _ => [net.reply(200, "{\"token\":\"$TOKEN2\"}")]
+        }
+    }
+    let begin = say_text(r#"{"type":"Begin","id":"s","expires_at":1}"#)
+    if a.what == .Request {
+        return match name {
+            "aa-refuse" => [raw_401("denied: $KEY2 / $TOKEN2")]
+            "aa-late" => [accept(), .Wait { ms: 400 }, begin]
+            _ => [accept(), begin]
+        }
+    }
+    match name {
+        "aa-error" => if first { [say_text("{\"type\":\"Error\",\"error\":\"bad session: key $KEY2 token $TOKEN2\"}")] } else { [] }
+        "aa-3005" => if first { [.Bye { code: 3005, reason: "session $TOKEN2 of account $KEY2 expired" }] } else { [] }
+        // The server ends the session in the middle of the sound.
+        "aa-ends" => if first { [say_text(turn("half of it", true, true, 0)), say_text(r#"{"type":"Termination"}"#), .Bye { code: 1000, reason: "" }] } else { [] }
+        _ => if first { [say_text(turn("hello wor", false, false, 0))] }
+            else if stop { [say_text(turn("hello world", true, false, 0)), say_text(turn("Hello, world.", true, true, 0))] }
+            else { [] }
+    }
+}
+
+priv fn openai_server(name: str, a: net.Asked, first: bool, stop: bool) -> Vec<net.Act> {
+    if a.what == .Request { return [accept(), say_text(r#"{"type":"session.created","session":{}}"#)] }
+    if a.text().contains("session.update") { return [say_text(r#"{"type":"session.updated","session":{}}"#)] }
+    if name == "oa-error" {
+        return if stop { [say_text("{\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"Incorrect API key provided: $KEY1\"}}")] } else { [] }
+    }
+    let item = "\"item_id\":\"i1\""
+    if first { return [say_text("{\"type\":\"conversation.item.input_audio_transcription.delta\",$item,\"delta\":\"hel\"}")] }
+    if !stop { return [] }
+    [say_text("{\"type\":\"input_audio_buffer.committed\",$item}"), say_text("{\"type\":\"conversation.item.input_audio_transcription.completed\",$item,\"transcript\":\"hello there\"}")]
+}
+
+priv fn gemini_server(name: str, a: net.Asked, first: bool, stop: bool) -> Vec<net.Act> {
+    if a.what == .Request { return [accept()] }
+    if name == "ge-mute" { return [] }
+    if a.text().contains("\"setup\"") {
+        return if name.starts_with("ge-close-") { [.Bye { code: (name[9..].parse_u64() ?? 0).to_u16(), reason: "API key not valid $KEY1" }] }
+            else { [.Wait { ms: 150 }, say_text(r#"{"setupComplete":{}}"#)] }
+    }
+    // Live answers in binary frames too.
+    if first { return [.Frame { op: 2, last: true, body: std.bytes.of_str(r#"{"serverContent":{"interimInputTranscription":{"text":"good mor"}}}"#) }] }
+    if stop && name == "ge-open" { return [say_text(r#"{"serverContent":{"interimInputTranscription":{"text":"Good mor"},"generationComplete":true}}"#), .Wait { ms: 50 }, .Bye { code: 1000, reason: "" }] }
+    if stop && name != "ge-partial" { return [say_text(r#"{"serverContent":{"inputTranscription":{"text":"Good morning."},"generationComplete":true}}"#)] }
+    []
+}
+
+// ---- one session
+
+priv struct Met { r: Result<stt.Transcript, api.Fault>, ms: u64 }
+priv fn Met.text(m: Met) -> str { match m.r { .Ok(t) => t.text.clone(), .Err(f) => "$f" } }
+priv fn Met.fault(m: Met) -> api.Fault { match m.r { .Err(f) => f.clone(), .Ok(t) => { assert t.text == "a fault"; api.Fault { code: .Other, message: "" } } } }
+
+/// The goodbye may take its time here, so that a busy computer does not swallow it.
+priv fn calm() -> Limits { Limits { goodbye_ms: 3000 } }
+
+/// Speaks `cues` to the scene `name`, in which the first two letters name the provider.
+priv fn meet(seq: u64, name: str, o: stt.Options, lim: Limits, cues: Vec<Cue>) -> Met
+    needs { net.Mock, Voice, net.Http, api.Cancels, std.sys.Clock, std.tasks.Tasks } {
+    let p: conf.SttProvider = match name[..2] { "dg" => .Deepgram, "aa" => .Assemblyai, "oa" => .Openai, _ => .Gemini }
+    let l = stt.Login { key: if p is .Assemblyai { KEY2 } else { KEY1 }, base_url: "ws${net.Mock.url()[4..]}/$name" }
+    Voice.load(seq, cues)
+    let t0 = std.sys.Clock.now()
+    let r = try session_in(lim, seq, p, o, l, { || Voice.next(seq) })
+    Met { r, ms: (std.sys.Clock.now() - t0) / 1_000_000 }
+}
+priv fn opts(model: str) -> stt.Options { stt.Options { model: model.clone() } }
+
+/// `n` samples that alternate around zero.
+priv fn tone(n: u64, loud: i16) -> Vec<i16> { [if i & 1 == 0 { loud } else { 0 - loud } for i in 0..n] }
+priv fn pieces(pcm: Vec<i16>, size: u64) -> Vec<Cue> {
+    let out: Vec<Cue> = []
+    let at = 0u64
+    while at < pcm.len() { let to = std.num.min(at + size, pcm.len()); out.push(.Pcm { pcm: pcm[at..to].to_vec() }); at = to }
+    out
+}
+priv fn then(a: Vec<Cue>, b: Vec<Cue>) -> Vec<Cue> { let all = a.clone(); for c in b { all.push(c.clone()) }; all }
+priv fn clean(f: api.Fault) -> bool {
+    let all = "$f"
+    !all.contains(KEY1) && !all.contains(KEY2) && !all.contains(TOKEN2) && !all.contains("7c1d0e9a4b2f3Q") && !all.contains("sk-live-1")
+}
+
+test "deepgram: handshake, frames, finalize, goodbye" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, api.Cancels.Live(), net.Http.Live(net.Config {}), net.Mock.Live(0), Voice.Live() } {
+        scope {
+            let engine = fork { net.Http.run() }
+            let server = fork { net.serve(answers) }
+            let o = stt.Options { model: "nova-3", language: .Some("en-US"), hints: ["OpenTalk", "Whispr"] }
+            // Three frames of 50 ms and a rest, in uneven packets.
+            let m = meet(1, "dg-flow", o, calm(), pieces(tone(2700, 1000), 450))
+            assert m.text() == "hello world"
+            assert soon({ || texts("dg-flow").len() >= 2 })
+            let all = seen("dg-flow")
+            assert all[0].target == "/dg-flow/v1/listen?encoding=linear16&sample_rate=16000&channels=1&model=nova-3&punctuate=true&interim_results=true&language=en-US&keyterm=OpenTalk&keyterm=Whispr"
+            assert all[0].header("Authorization") == "Token $KEY1"
+            assert [a.body.len() for a in sound_messages("dg-flow")] == [1600, 1600, 1600, 600]
+            assert texts("dg-flow") == [r#"{"type":"Finalize"}"#, r#"{"type":"CloseStream"}"#]
+            assert sound_of("dg-flow") == tone(2700, 1000)
+
+            assert meet(2, "dg-late", opts("nova-3"), Limits {}, pieces(tone(1600, 500), 800)).text() == "first words last words"
+            // Nothing recorded: nothing to wait for.
+            let none = meet(3, "dg-never", opts("nova-3"), Limits {}, [])
+            assert none.text() == "" && none.ms < 1000
+
+            let e = meet(4, "dg-error", opts("nova-3"), Limits {}, pieces(tone(1600, 500), 800)).fault()
+            assert e.code == .Other && e.message == "Deepgram reported an error." && e.detail.contains("[redacted]") && clean(e)
+            let r = meet(5, "dg-refuse", opts("nova-3"), Limits {}, pieces(tone(800, 100), 800)).fault()
+            assert r.code == .AuthFailed && r.status == .Some(401) && r.message == "Deepgram rejected your API key." && clean(r)
+            net.Http.stop()
+            net.Mock.stop()
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "no answer in time is an error, never a part of the text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, api.Cancels.Live(), net.Http.Live(net.Config {}), net.Mock.Live(0), Voice.Live() } {
+        scope {
+            let engine = fork { net.Http.run() }
+            let server = fork { net.serve(answers) }
+            let two = pieces(tone(1600, 500), 800)
+            scope {
+                // Side by side, because each waits for its limit.
+                let a = fork { meet(1, "dg-unconfirmed", opts("nova-3"), Limits {}, two) }
+                let b = fork { meet(2, "dg-partial", opts("nova-3"), Limits {}, two) }
+                let c = fork { meet(3, "dg-mute", opts("nova-3"), Limits {}, [.Pcm { pcm: tone(800, 0) }]) }
+                let d = fork { meet(4, "ge-partial", opts("gemini-3.5-transcribe-live"), Limits {}, two) }
+                let e = fork { meet(8, "dg-never", opts("nova-3"), Limits {}, two) }
+                for m in [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c)] {
+                    assert m.fault().code == .Timeout && m.fault().message == "Deepgram did not confirm the final transcript in time."
+                    assert m.ms >= 1950 && m.ms < 6000
+                }
+                let g = std.tasks.Task.join_ok(move d)
+                assert g.fault().code == .Timeout && g.ms >= 3100 && g.ms < 8000
+                // 8 s from the end of the sound, whatever is still missing.
+                let h = std.tasks.Task.join_ok(move e)
+                assert h.fault().code == .Timeout && h.ms >= 7950 && h.ms < 10_000
+            }
+            assert texts("dg-unconfirmed")[0] == r#"{"type":"Finalize"}"#
+
+            // The socket is open and the provider never ready.
+            let m = meet(5, "ge-mute", opts(""), Limits { ready_ms: 300 }, pieces(tone(800, 1), 800)).fault()
+            assert m.code == .Timeout && m.message == "Gemini did not become ready in time."
+            assert sound_messages("ge-mute").is_empty()
+            // Neither the upgrade nor the token comes.
+            let n = meet(6, "dg-never", opts("nova-3"), Limits { finish_ms: 300 }, pieces(tone(800, 1), 800))
+            assert n.fault().code == .Timeout && n.ms >= 290 && n.ms < 2000
+            let o = meet(7, "dg-never", opts("nova-3"), Limits { open_ms: 200 }, pieces(tone(800, 1), 800)).fault()
+            assert o.code == .Timeout && o.message == "Deepgram did not respond in time."
+            net.Http.stop()
+            net.Mock.stop()
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "a slow start loses no sound, and too slow a one is an error" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, api.Cancels.Live(), net.Http.Live(net.Config {}), net.Mock.Live(0), Voice.Live() } {
+        scope {
+            let engine = fork { net.Http.run() }
+            let server = fork { net.serve(answers) }
+            let pcm = [(i * 7919 & 0xffff).to_u16().to_i16() for i in 0..52_000u64]
+            // 47,000 samples wait for the server, the others come later.
+            let cues = then(then(pieces(pcm[..47_000].to_vec(), 1111), [.Heard { name: "dg-slow" }]), pieces(pcm[47_000..].to_vec(), 333))
+            assert meet(1, "dg-slow", opts("nova-3"), Limits {}, cues).text() == "all"
+            assert sound_of("dg-slow") == pcm
+            assert sound_messages("dg-slow").len() == 65
+
+            // One sample more than 3 s.
+            let m = meet(2, "dg-never", opts("nova-3"), Limits {}, pieces(tone(48_001, 800), 800))
+            assert m.fault().code == .Timeout && m.fault().message == "The streaming connection opened too slowly. Try again."
+            assert m.ms < 2000
+            let whole = meet(3, "aa-late", opts("universal-3-5-pro"), Limits {}, pieces(tone(1600, 1), 1600))
+            assert whole.text() == "Hello, world."
+            // Nothing before `Begin`.
+            let all = seen("aa-late")
+            assert ["${a.what}" for a in all if a.what != .Left][..4] == ["What.Request", "What.Request", "What.Binary", "What.Binary"]
+            net.Http.stop()
+            net.Mock.stop()
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "a connection that breaks is an error, whatever was heard before" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, api.Cancels.Live(), net.Http.Live(net.Config {}), net.Mock.Live(0), Voice.Live() } {
+        scope {
+            let engine = fork { net.Http.run() }
+            let server = fork { net.serve(answers) }
+            let long = then(pieces(tone(1600, 100), 800), [.Pause { ms: 400 }])
+            let more = then(long, pieces(tone(8000, 100), 800))
+            for (seq, name) in [(1u64, "dg-drop"), (2, "dg-gone"), (3, "dg-cut-short")] {
+                let f = meet(seq, name, opts("nova-3"), Limits {}, more).fault()
+                assert f.code == .Unreachable && f.message == "Deepgram closed the connection."
+            }
+            let open = meet(4, "ge-open", opts(""), Limits {}, more).fault()
+            assert open.code == .Unreachable && open.message == "Gemini closed before confirming the final transcript."
+            let codes = [("dg-close-1000", api.Code.Unreachable, "before confirming"), ("dg-close-1011", .Unreachable, "close 1011"), ("dg-close-4001", .Unreachable, "close 4001"),
+                ("ge-close-1007", .AuthFailed, "close 1007"), ("ge-close-1008", .AuthFailed, "close 1008"), ("ge-close-1011", .Unavailable, "close 1011"), ("ge-close-1001", .Unreachable, "close 1001")]
+            let seq = 10u64
+            for (name, code, words) in codes {
+                let f = meet(seq, name, opts(""), Limits {}, more).fault()
+                assert f.code == code && "$f".contains(words) && clean(f)
+                seq += 1
+            }
+            // Eight at once.
+            scope {
+                let all = Vec.new_linear<std.tasks.Task<Met, std.tasks.NoError>>()
+                for i in 0..8u64 { all.push_linear(fork { meet(100 + i, "dg-drop", opts("nova-3"), Limits {}, more) }) }
+                all.drain_with { move t => assert std.tasks.Task.join_ok(move t).fault().code == .Unreachable }
+            }
+            let l = stt.Login { key: KEY1, base_url: "ws://127.0.0.1:1" }
+            Voice.load(50, pieces(tone(800, 100), 800))
+            let f = try session_in(Limits {}, 50, .Deepgram, opts("nova-3"), l, { || Voice.next(50) })
+            assert f is .Err(x) && x.code == .Unreachable && x.message == "Could not reach Deepgram."
+            net.Http.stop()
+            net.Mock.stop()
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "after a cancel nothing more is said" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, api.Cancels.Live(), net.Http.Live(net.Config {}), net.Mock.Live(0), Voice.Live() } {
+        scope {
+            let engine = fork { net.Http.run() }
+            let server = fork { net.serve(answers) }
+            let two = pieces(tone(1600, 100), 800)
+            // While someone speaks.
+            let a = meet(1, "dg-mute", opts("nova-3"), Limits {}, then(two, [.Heard { name: "dg-mute" }, .Cancel]))
+            assert a.fault() == api.live_cancelled() && a.ms < 2000
+            assert soon({ || seen("dg-mute").any() { x => x.what == .Left } })
+            assert texts("dg-mute").is_empty()
+            // Before the socket is open, and before there is a token.
+            let b = meet(2, "dg-never", opts("nova-3"), Limits {}, then(two, [.Pause { ms: 100 }, .Cancel]))
+            assert b.fault().code == .Cancelled && b.ms < 1000
+            let c = meet(3, "aa-mute", opts("universal-3-5-pro"), Limits {}, then(two, [.Pause { ms: 100 }, .Cancel]))
+            assert c.fault().code == .Cancelled && c.ms < 1000
+            // While the last words are awaited.
+            scope {
+                let t = fork { meet(4, "ge-partial", opts(""), Limits {}, two) }
+                assert soon({ || texts("ge-partial").len() == 2 })
+                let t0 = std.sys.Clock.now()
+                api.Cancels.cancel(4)
+                assert std.tasks.Task.join_ok(move t).fault().code == .Cancelled
+                assert std.sys.Clock.now() - t0 < 1_000_000_000
+            }
+            assert soon({ || seen("ge-partial").any() { x => x.what == .Left } })
+            assert texts("ge-partial").len() == 2
+            net.Http.stop()
+            net.Mock.stop()
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "a sign of life when the microphone stalls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, api.Cancels.Live(), net.Http.Live(net.Config {}), net.Mock.Live(0), Voice.Live() } {
+        scope {
+            let engine = fork { net.Http.run() }
+            let server = fork { net.serve(answers) }
+            let one: Vec<Cue> = [.Pcm { pcm: tone(800, 100) }]
+            let m = meet(1, "dg-alive", opts("nova-3"), Limits {}, then(then(one, [.Pause { ms: 3300 }]), one))
+            assert m.text() == "all"
+            assert texts("dg-alive")[..2] == [r#"{"type":"KeepAlive"}"#, r#"{"type":"Finalize"}"#]
+            net.Http.stop()
+            net.Mock.stop()
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "assemblyai: token, begin, padded end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, api.Cancels.Live(), net.Http.Live(net.Config {}), net.Mock.Live(0), Voice.Live() } {
+        scope {
+            let engine = fork { net.Http.run() }
+            let server = fork { net.serve(answers) }
+            let o = stt.Options { model: "universal-3-5-pro", hints: ["OpenTalk"] }
+            assert meet(1, "aa-flow", o, calm(), pieces(tone(1000, 700), 500)).text() == "Hello, world."
+            assert soon({ || texts("aa-flow").len() >= 2 })
+            let asked = [a.clone() for a in seen("aa-flow") if a.what == .Request]
+            assert asked.len() == 2
+            assert asked[0].method == "GET" && asked[0].target == "/aa-flow/v3/token?expires_in_seconds=60" && asked[0].header("Authorization") == KEY2
+            assert asked[1].target == "/aa-flow/v3/ws?sample_rate=16000&encoding=pcm_s16le&format_turns=true&token=tmp.7c1d0e9a4b2f3Q%2B%2Fz&speech_model=universal-3-5-pro&keyterms_prompt=%5B%22OpenTalk%22%5D"
+            assert asked[1].header("Authorization") == ""
+            assert [a.body.len() for a in sound_messages("aa-flow")] == [1600, 1600]
+            let heard = sound_of("aa-flow")
+            assert heard[..1000].to_vec() == tone(1000, 700) && heard[1000..].to_vec() == Vec.filled<i16>(600, 0)
+            assert texts("aa-flow") == [r#"{"type":"ForceEndpoint"}"#, r#"{"type":"Terminate"}"#]
+            net.Http.stop()
+            net.Mock.stop()
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "assemblyai: failures, without the key or the token in them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, api.Cancels.Live(), net.Http.Live(net.Config {}), net.Mock.Live(0), Voice.Live() } {
+        scope {
+            let engine = fork { net.Http.run() }
+            let server = fork { net.serve(answers) }
+            let two = pieces(tone(1600, 500), 800)
+            let cases = [("aa-401", api.Code.AuthFailed, Option.Some(401u32)), ("aa-500", .Unavailable, .Some(500)), ("aa-empty", .Other, .None), ("aa-odd", .Other, .None), ("aa-refuse", .AuthFailed, .Some(401)), ("aa-error", .Other, .None), ("aa-3005", .Unreachable, .None), ("aa-ends", .Unreachable, .None)]
+            let seq = 1u64
+            for (name, code, status) in cases {
+                let f = meet(seq, name, opts("universal-3-5-pro"), Limits {}, then(then(two, [.Pause { ms: 200 }]), two)).fault()
+                assert f.code == code && f.status == status && clean(f)
+                if name is "aa-401" | "aa-500" | "aa-error" | "aa-refuse" | "aa-3005" { assert f.detail.contains("[redacted]") }
+                seq += 1
+            }
+            assert [a.target.contains("/v3/ws") for a in seen("aa-401") if a.what == .Request] == [false]
+            net.Http.stop()
+            net.Mock.stop()
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "openai: update, sound at 24 kHz, commit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, api.Cancels.Live(), net.Http.Live(net.Config {}), net.Mock.Live(0), Voice.Live() } {
+        scope {
+            let engine = fork { net.Http.run() }
+            let server = fork { net.serve(answers) }
+            let pcm = tone(1600, 1200)
+            let m = meet(1, "oa-flow", stt.Options { model: "gpt-4o-transcribe", language: .Some("en") }, Limits {}, pieces(pcm, 400))
+            assert m.text() == "hello there" && m.ms < 1800
+            let all = seen("oa-flow")
+            assert all[0].target == "/oa-flow/v1/realtime?intent=transcription" && all[0].header("Authorization") == "Bearer $KEY1"
+            assert texts("oa-flow") == [session_update("gpt-4o-transcribe", .Some("en")), r#"{"type":"input_audio_buffer.commit"}"#]
+            assert [samples(a).len() for a in sound_messages("oa-flow")] == [1200, 1200]
+            assert samples(sound_messages("oa-flow")[0]) == to_24k(pcm[..800])
+            let f = meet(2, "oa-error", opts("gpt-4o-mini-transcribe"), Limits {}, pieces(pcm, 800)).fault()
+            assert f.code == .Other && f.message == "OpenAI Realtime reported an error." && f.detail.contains("[redacted]") && clean(f)
+            net.Http.stop()
+            net.Mock.stop()
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "gemini: setup first, then sound, then the end of it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, api.Cancels.Live(), net.Http.Live(net.Config {}), net.Mock.Live(0), Voice.Live() } {
+        scope {
+            let engine = fork { net.Http.run() }
+            let server = fork { net.serve(answers) }
+            let o = stt.Options { model: "gemini-3.5-transcribe-live", language: .Some("en"), hints: ["OpenTalk"] }
+            let m = meet(1, "ge-flow", o, Limits {}, pieces(tone(1900, 3000), 700))
+            assert m.text() == "Good morning." && m.ms < 2800
+            let all = seen("ge-flow")
+            assert all[0].target == "/ge-flow/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$KEY1"
+            assert texts("ge-flow") == [setup_message(o), r#"{"realtimeInput":{"audioStreamEnd":true}}"#]
+            assert [samples(a).len() for a in sound_messages("ge-flow")] == [800, 800, 300]
+            assert sound_of("ge-flow") == tone(1900, 3000)
+            net.Http.stop()
+            net.Mock.stop()
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "the text is the same wherever the stream is cut" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, api.Cancels.Live(), net.Http.Live(net.Config {}), net.Mock.Live(0), Voice.Live() } {
+        scope {
+            let engine = fork { net.Http.run() }
+            let server = fork { net.serve(answers) }
+            let cuts = burst().len() + 1
+            let good = 0u64
+            for from in 0..cuts / 8 + 1 {
+                scope {
+                    let all = Vec.new_linear<std.tasks.Task<Met, std.tasks.NoError>>()
+                    for n in from * 8..std.num.min(from * 8 + 8, cuts) { all.push_linear(fork { meet(n + 1, "dg-split-$n", opts("nova-3"), Limits { goodbye_ms: 1 }, pieces(tone(800, 100), 800)) }) }
+                    all.drain_with { move t => if std.tasks.Task.join_ok(move t).text() == "Gr\u{fc}\u{df}e aus \u{6771}\u{4eac} Ende" { good += 1 } }
+                }
+            }
+            assert good == cuts && cuts > 300
+            net.Http.stop()
+            net.Mock.stop()
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "senseless bytes are an error" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, api.Cancels.Live(), net.Http.Live(net.Config {}), net.Mock.Live(0), Voice.Live() } {
+        scope {
+            let engine = fork { net.Http.run() }
+            let server = fork { net.serve(answers) }
+            let bad = 0u64
+            for from in 0..12u64 {
+                scope {
+                    let all = Vec.new_linear<std.tasks.Task<Met, std.tasks.NoError>>()
+                    for n in from * 8..from * 8 + 8 { all.push_linear(fork { meet(n + 1, "dg-noise-$n", opts("nova-3"), Limits { finish_ms: 200, goodbye_ms: 1 }, pieces(tone(800, 100), 800)) }) }
+                    all.drain_with { move t => if std.tasks.Task.join_ok(move t).r is .Err(_) { bad += 1 } }
+                }
+            }
+            assert bad == 96
+            net.Http.stop()
+            net.Mock.stop()
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "the settings choose the provider and the model" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, api.Cancels.Live(), net.Http.Live(net.Config {}), net.Mock.Live(0), Voice.Live() } {
+        scope {
+            let engine = fork { net.Http.run() }
+            let server = fork { net.serve(answers) }
+            let c = conf.Config {}
+            c.stt.provider = .Assemblyai
+            Voice.load(1, pieces(tone(800, 100), 800))
+            let l = stt.Login { key: KEY2, base_url: "ws${net.Mock.url()[4..]}/aa-default" }
+            assert (try session(1, c, stt.Options { model: "" }, l, { || Voice.next(1) })) is .Ok(t) && t.text == "Hello, world."
+            assert seen("aa-default").any() { a => a.target.contains("&speech_model=universal-3-5-pro") }
+            // No transport for this one, whatever the table of models says; it does not even listen.
+            c.stt.provider = .Corti
+            assert (try session(2, c, stt.Options { model: "" }, l, { || Voice.next(2) })) is .Err(f) && f.code == .Other
+            net.Http.stop()
+            net.Mock.stop()
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+/// Processor time of this process in ms; only Linux tells it in a file.
+priv fn cpu_ms() -> Option<u64> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/stat") ?? return .None
+    // Hundredths of a second, of the program and of the system for it.
+    let f = text.split(") ").get(1) ?? return .None
+    let all = [x.clone() for x in f.split(" ")]
+    if all.len() < 13 { return .None }
+    .Some(((all[11].parse_u64() ?? 0) + (all[12].parse_u64() ?? 0)) * 10)
+}
+
+/// Without a look at what came before, which costs more than the session.
+priv fn brief(a: net.Asked) -> Vec<net.Act> {
+    if a.what == .Request { return [accept()] }
+    if a.what == .Text && a.text().contains("Finalize") { [dg("all", true, true)] } else { [] }
+}
+
+test "a session costs little" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, api.Cancels.Live(), net.Http.Live(net.Config {}), net.Mock.Live(0), Voice.Live() } {
+        scope {
+            let engine = fork { net.Http.run() }
+            let server = fork { net.serve(brief) }
+            // 5 s as a microphone gives them, for less than 3 % of a processor.
+            let cues: Vec<Cue> = []
+            for _ in 0..100u64 { cues.push(.Pcm { pcm: tone(800, 3000) }); cues.push(.Pause { ms: 50 }) }
+            // The server here looks for work every millisecond; that is not the session's.
+            let start = cpu_ms()
+            nap(5000)
+            let before = cpu_ms()
+            assert meet(1, "dg-brief", opts("nova-3"), Limits {}, cues).text() == "all"
+            if start is .Some(a) && before is .Some(b) && cpu_ms() is .Some(d) { assert d - b < b - a + 150 }
+            net.Http.stop()
+            net.Mock.stop()
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
