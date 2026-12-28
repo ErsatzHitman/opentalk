@@ -140,12 +140,12 @@ Rules the types do not show:
 | `lane_jobs` | 3 | `work.run`, tests |
 | `lane_files` | 1 | **everything that writes** (config, history, keys, launch at login, reset) and reads of the history, in the order given |
 | `lane_system` | 2 | slow questions that change nothing: devices, app icons, login state |
-| `room.run` | 1 | cues, mute, media |
+| `room.run` | 2 | cues and mute; media, which can be slow |
 | `mic.run_recorder`, `mic.run_cues`, `Http.run`, `Engine.run` | 4 | as named |
 | bars | 1 | 30 times a second while recording: `Mic.level` to `ui.set_live`; asleep otherwise (`Mic.arm_wake`) |
 | hook thread, clipboard thread, host window or socket, D-Bus waits, CoreAudio mute, keychain question | `Thread.spawn` inside a system layer | calls that block, or that a system ties to one thread |
 
-**The pool.** These are 21 forks that live as long as the app, and each holds a worker. Blood's pool is as wide as `BLOOD_THREADS`, or the number of CPUs when that is not set, and it is made on first use: `std.os.args()` is enough, and so is a thread that a library started. If it is too narrow the last forks never run, without any message. `opentalk/start.blood` therefore does two things, and `main` calls them in this order:
+**The pool.** These are 22 forks that live as long as the app, and each holds a worker. Blood's pool is as wide as `BLOOD_THREADS`, or the number of CPUs when that is not set, and it is made on first use: `std.os.args()` is enough, and so is a thread that a library started. If it is too narrow the last forks never run, without any message. `opentalk/start.blood` therefore does two things, and `main` calls them in this order:
 
 1. Its very first statement sets `BLOOD_THREADS=32` (`setenv`, `_putenv_s`) [ran, wine].
 2. With the pool in place it asks `Tasks.width()`. If that is below 32, it starts the program again once with the variable set (`exec_replace`, not on Windows; `OPENTALK_WIDENED` prevents a loop). Arguments with spaces and UTF-8 survive [ran, also with a library that started a thread first].

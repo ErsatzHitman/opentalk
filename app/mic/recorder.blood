@@ -78,8 +78,8 @@ pub enum Cmd {
 
 /// The app's side of the recorder, reachable from every task. State lives in the layer.
 pub shareable service Mic {
-    /// Open `device` in the background and keep it parked for `hold_secs` after the last use (0:
-    /// until told otherwise). Never lights a microphone indicator.
+    /// The settings: open `device` in the background and keep it parked for `hold_secs` after the last
+    /// use; 0 keeps nothing open between recordings. Never lights a microphone indicator.
     fn prepare(device: Option<str>, hold_secs: u32)
     fn revalidate()
     /// A recording ended: keep the stream parked for `secs` more, or close it now (0).
