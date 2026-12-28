@@ -12,7 +12,7 @@ priv layer NoKeys: plat.Secrets {
 
 test "the session lane is a fork beside the app, and a broken session falls back" {
     provide { net.Curl, std.sys.Random.Fixed, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, NoKeys, std.tasks.PoolTasks } {
-        provide { net.Http.Live(net.Config {}), api.Cancels.Live(), crypt.Crypt.Live, Sessions.Live() } {
+        provide { net.Http.Live(net.Config {}), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live, Sessions.Live() } {
             provide { local.EngineLive("/d/local") } {
                 provide { SpeechLive() } {
                     scope {
