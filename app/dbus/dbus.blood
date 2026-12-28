@@ -32,9 +32,11 @@ pub shareable extern service Sys {
     priv fn send_numbered(c: Conn, m: RawMsg, mut serial: u32) -> u32 = "dbus_connection_send"
     priv fn reply_to(m: RawMsg) -> u32 = "dbus_message_get_reply_serial"
     priv fn error_of(mut e: CErr, m: RawMsg) -> u32 = "dbus_set_error_from_message"
-    priv fn send_block(c: Conn, m: RawMsg, ms: i32, mut e: CErr) -> Option<RawMsg> = "dbus_connection_send_with_reply_and_block"
-    priv fn add_match(c: Conn, rule: std.ffi.CStr, mut e: CErr) = "dbus_bus_add_match"
-    priv fn request_name(c: Conn, name: std.ffi.CStr, flags: u32, mut e: CErr) -> i32 = "dbus_bus_request_name"
+    priv fn send_asking(c: Conn, m: RawMsg, mut p: u64, ms: i32) -> u32 = "dbus_connection_send_with_reply"
+    priv fn ask_block(p: u64) = "dbus_pending_call_block"
+    priv fn ask_reply(p: u64) -> Option<RawMsg> = "dbus_pending_call_steal_reply"
+    priv fn ask_cancel(p: u64) = "dbus_pending_call_cancel"
+    priv fn ask_unref(p: u64) = "dbus_pending_call_unref"
     priv fn unique_name(c: Conn) -> Option<std.ffi.CStr> = "dbus_bus_get_unique_name"
     priv fn new_call(dest: std.ffi.CStr, path: std.ffi.CStr, iface: std.ffi.CStr, member: std.ffi.CStr) -> Option<RawMsg> = "dbus_message_new_method_call"
     priv fn new_signal(path: std.ffi.CStr, iface: std.ffi.CStr, member: std.ffi.CStr) -> Option<RawMsg> = "dbus_message_new_signal"
@@ -141,7 +143,9 @@ pub fn Val.signature(v: Val) -> str {
     }
 }
 
+/// The bus's own answers and what only has to be sent get this long.
 priv const HELLO_MS: i32 = 2000
+priv const SEND_MS: i32 = 2000
 
 priv fn env(name: std.ffi.CStr) -> str needs { Sys } { text(Sys.getenv(name)) }
 
@@ -207,10 +211,14 @@ pub fn Bus.fd(b: Bus) -> i32 needs { Sys } {
     if Sys.unix_fd(b.conn, mut fd) == 0 { -1 } else { fd }
 }
 
-/// Write out what is queued, at most two seconds.
-priv fn Bus.flush(b: Bus) needs { Sys } {
-    let until = std.perf.now_ns() + 2_000_000_000
-    while Sys.unsent(b.conn) != 0 && std.perf.now_ns() < until { if Sys.read_write(b.conn, 100) == 0 { return } }
+/// Write out what is queued, at most `ms`; `false` when something is left.
+priv fn Bus.flush(b: Bus, ms: i32) -> bool needs { Sys } {
+    let until = std.perf.now_ns() + ms.to_u64() * 1_000_000
+    while Sys.unsent(b.conn) != 0 {
+        let now = std.perf.now_ns()
+        if now >= until || Sys.read_write(b.conn, ((until - now) / 1_000_000 + 1).to_i32()) == 0 { return false }
+    }
+    true
 }
 
 /// Our own unique name (`:1.42`).
@@ -372,14 +380,23 @@ priv fn answer(m: RawMsg) -> Vec<Val> needs { Sys } {
     if Sys.iter_init(m, mut it) == 0 { [] } else { read_all(mut it) }
 }
 
-/// Call a method and wait for its answer (at most `ms`; peers that show a dialog need a long one).
+/// Call a method and wait at most `ms` for its answer (peers that show a dialog need a long one). To hand over a
+/// message larger than the socket's buffer (about 200 KB) may take as long again.
 pub fn Bus.call(b: Bus, dest: str, path: str, iface: str, member: str, args: Vec<Val>, ms: i32) -> Vec<Val> needs { Sys } fails { Failed } {
     let m = compose(Call { dest: dest.clone(), path: path.clone(), iface: iface.clone(), member: member.clone(), args: args.clone() })?
     defer Sys.unref(m)
+    let p: u64 = 0
+    if Sys.send_asking(b.conn, m, mut p, std.num.max(ms, 0)) == 0 { fail no_memory() }
+    if p == 0 { fail gone() }
+    defer Sys.ask_unref(p)
+    // `dbus_pending_call_block` first sends everything, however long the bus takes to read it.
+    if !b.flush(std.num.max(ms, 1)) && b.connected() { Sys.ask_cancel(p); fail late() }
+    Sys.ask_block(p)
+    let .Some(r) = Sys.ask_reply(p) else { fail gone() }
+    defer Sys.unref(r)
     let e = CErr {}
     Sys.error_init(mut e)
-    let .Some(r) = Sys.send_block(b.conn, m, std.num.max(ms, 0), mut e) else { fail take_error(mut e) }
-    defer Sys.unref(r)
+    if Sys.error_of(mut e, r) != 0 { fail take_error(mut e) }
     answer(r)
 }
 
@@ -423,26 +440,16 @@ pub fn Bus.gather(b: Bus, mut calls: Vec<Pending>, ms: i32) -> bool needs { Sys 
     true
 }
 
-/// Receive the signals (or, for a named service, the calls) matching `rule`.
+/// Receive the signals (or, for a named service, the calls) matching `rule`. At most 2 s.
 pub fn Bus.add_match(b: Bus, rule: str) needs { Sys } fails { Failed } {
-    let e = CErr {}
-    Sys.error_init(mut e)
-    provide { std.mem.Arena } {
-        let r = std.ffi.CStr.from_str(rule) catch { _ => fail bad_text() }
-        Sys.add_match(b.conn, r, mut e)
-    }
-    if e.name != 0 { fail take_error(mut e) }
+    let _ = b.call(BUS, BUS_PATH, BUS, "AddMatch", [.Str(rule.clone())], HELLO_MS)?
 }
 
-/// Own a well-known name; `true` when we are its primary owner. Never queues.
+/// Own a well-known name; `true` when we are its primary owner. Never queues. At most 2 s.
 pub fn Bus.own_name(b: Bus, name: str) -> bool needs { Sys } fails { Failed } {
-    let e = CErr {}
-    Sys.error_init(mut e)
-    let r = provide { std.mem.Arena } {
-        Sys.request_name(b.conn, word(.Dest, name)?, 4, mut e)
-    }
-    if e.name != 0 { fail take_error(mut e) }
-    r == 1 || r == 4
+    provide { std.mem.Arena } { let _ = word(.Dest, name)? }
+    let r = b.call(BUS, BUS_PATH, BUS, "RequestName", [.Str(name.clone()), .U32(4)], HELLO_MS)?
+    r == [Val.U32(1)] || r == [Val.U32(4)]
 }
 
 /// The next signal or incoming call, waiting at most `ms` (-1: for ever). `None`: timeout, or the bus is gone
@@ -487,7 +494,7 @@ pub fn Bus.reply(b: Bus, move m: Msg, args: Vec<Val>) needs { Sys } fails { Fail
     defer Sys.unref(r)
     fill(r, args)?
     let _ = Sys.send(b.conn, r, 0)
-    b.flush()
+    let _ = b.flush(SEND_MS)
 }
 
 /// Answer an incoming call with an error and release it.
@@ -502,7 +509,7 @@ pub fn Bus.reply_error(b: Bus, move m: Msg, name: str, message: str) needs { Sys
         }
     }
     Sys.unref(raw)
-    b.flush()
+    let _ = b.flush(SEND_MS)
 }
 
 pub fn Bus.emit(b: Bus, path: str, iface: str, member: str, args: Vec<Val>) needs { Sys } fails { Failed } {
@@ -513,7 +520,7 @@ pub fn Bus.emit(b: Bus, path: str, iface: str, member: str, args: Vec<Val>) need
     defer Sys.unref(m)
     fill(m, args)?
     let _ = Sys.send(b.conn, m, 0)
-    b.flush()
+    let _ = b.flush(SEND_MS)
 }
 
 // ---- Reading values ---------------------------------------------------------------------------
@@ -564,12 +571,14 @@ pub fn Bus.property(b: Bus, dest: str, path: str, iface: str, name: str, ms: i32
     let r = b.call(dest, path, "org.freedesktop.DBus.Properties", "Get", [.Str(iface.clone()), .Str(name.clone())], ms)?
     r.pop() ?? Val.Str("")
 }
-/// Whether someone owns `name` now, or the bus can start it on demand.
-pub fn Bus.available(b: Bus, name: str) -> bool needs { Sys } {
-    let owned = b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", [.Str(name.clone())], 2000) ?? []
-    if owned.len() > 0 && owned[0].truth() == Option.Some(true) { return true }
-    let r = b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListActivatableNames", [], 2000) ?? []
-    if r.len() == 0 { return false }
-    for v in r[0].items() { if v.text() == Option.Some(name.clone()) { return true } }
-    false
+/// Whether someone owns `name` now, or the bus can start it on demand; false when the bus does not say.
+pub fn Bus.available(b: Bus, name: str) -> bool needs { Sys } { b.find(name, HELLO_MS) ?? false }
+/// The same within `ms`; it fails when the bus does not say, which is no "no".
+pub fn Bus.find(b: Bus, name: str, ms: i32) -> bool needs { Sys } fails { Failed } {
+    let until = std.perf.now_ns() + std.num.max(ms, 0).to_u64() * 1_000_000
+    let owned = b.call(BUS, BUS_PATH, BUS, "NameHasOwner", [.Str(name.clone())], ms)?
+    if owned == [Val.Bool(true)] { return true }
+    let now = std.perf.now_ns()
+    let r = b.call(BUS, BUS_PATH, BUS, "ListActivatableNames", [], if now < until { ((until - now) / 1_000_000).to_i32() } else { 0 })?
+    r.len() > 0 && r[0].items().contains(Val.Str(name.clone()))
 }
