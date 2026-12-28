@@ -1,0 +1,323 @@
+/// The dictionary's spelling in a transcript: exact words get its capitals, near misses become its terms.
+/// A character is one place in every list here, so all positions are counted in characters.
+namespace clean
+
+/// Longer terms, blanks not counted, are only found when heard exactly.
+priv const LONGEST_FUZZY: u64 = 48
+
+priv struct Term {
+    text: str
+    folded: Vec<u32>
+}
+
+priv struct Terms {
+    /// Longest first, so that "Open AI Codex" wins over "Open AI".
+    all: Vec<Term>
+    /// Places in `all` by the first folded character.
+    by_first: Map<u32, Vec<u64>>
+}
+
+/// A transcript in characters.
+priv struct Letters {
+    all: Vec<std.text.Char>
+    folded: Vec<u32>
+    /// Byte offset of each character, and of the end.
+    at: Vec<u64>
+}
+
+/// A part of the transcript and the term, its place in a list, that belongs there.
+@derive(Copy)
+priv struct Hit { start: u64, end: u64, term: u64 }
+
+/// Gives words that are in the dictionary its capitals: "openai" becomes "OpenAI".
+pub fn case_fix(text: str, dictionary: Vec<str>) -> str {
+    if text.is_empty() { return "" }
+    let terms = Terms.of(dictionary)
+    if terms.all.is_empty() { return text.clone() }
+    let letters = Letters.of(text)
+    replaced(text, letters, exact(letters, terms), { i => terms.all[i].text.clone() })
+}
+
+/// Turns one to three words that sound like a term into it: "open whisper" becomes "OpenWhispr".
+///
+/// Joined, they may differ from the term without its blanks by one letter, or two if it has nine or more. Never
+/// changed: a common English word, words that already are a term or a part of one, and words as near to a second term.
+pub fn fuzzy_fix(text: str, dictionary: Vec<str>) -> str {
+    if text.is_empty() { return "" }
+    let terms = Terms.of(dictionary)
+    let near = Near.of(terms)
+    if near.all.is_empty() { return text.clone() }
+    let letters = Letters.of(text)
+    replaced(text, letters, near_misses(letters, near, exact(letters, terms)), { i => near.all[i].text.clone() })
+}
+
+priv fn replaced(text: str, letters: Letters, hits: Vec<Hit>, term: |u64| -> str) -> str {
+    let out = ""
+    let done: u64 = 0
+    for h in hits {
+        out.push(text[letters.at[done]..letters.at[h.start]])
+        out.push(term(h.term))
+        done = h.end
+    }
+    out.push(text[letters.at[done]..])
+    out
+}
+
+/// Lower case if that is one character, so that text and term stay side by side; dotted capital I becomes two.
+priv fn fold_one(c: std.text.Char) -> u32 { if c == 0x130 { c } else { std.text.lower_char(c) } }
+
+/// Characters as text; `chars` came out of one.
+priv fn text_of(chars: [u32]) -> str {
+    let out = ""
+    for c in chars { out.push_scalar(c) }
+    out
+}
+
+priv fn Letters.of(text: str) -> Letters {
+    let out = Letters { all: [], folded: [], at: [] }
+    for (at, c) in text.char_indices() {
+        out.all.push(c)
+        out.folded.push(fold_one(c))
+        out.at.push(at)
+    }
+    out.at.push(text.len())
+    out
+}
+
+priv fn Letters.is_word_char(l: Letters, i: u64) -> bool { i < l.all.len() && kit.is_alphanumeric(l.all[i]) }
+
+/// Whether the character before `start` makes the text a piece of something larger, such as a path, an address or a
+/// compound with a hyphen, which stays as it is.
+priv fn Letters.is_glued_left(l: Letters, start: u64) -> bool {
+    if start == 0 { return false }
+    let c = l.all[start - 1]
+    is_glue(c) || ((is_joint(c) || is_apostrophe(c)) && start >= 2 && l.is_word_char(start - 2))
+}
+
+/// The same for the character at `end`; the 's of a possessive does not count.
+priv fn Letters.is_glued_right(l: Letters, end: u64) -> bool {
+    if end >= l.all.len() { return false }
+    let c = l.all[end]
+    if is_apostrophe(c) && end + 1 < l.all.len() && (l.all[end + 1] == 's' || l.all[end + 1] == 'S') && !l.is_word_char(end + 2) { return false }
+    is_glue(c) || ((is_joint(c) || is_apostrophe(c)) && l.is_word_char(end + 1))
+}
+
+priv fn is_apostrophe(c: std.text.Char) -> bool { c == '\'' || c == 0x2019 }
+priv fn is_joint(c: std.text.Char) -> bool { c == '.' || c == '-' || c == ':' || c == 0x2011 }
+priv fn is_glue(c: std.text.Char) -> bool {
+    match c {
+        '/' | '@' | '_' | '\\' | '#' | '$' | '%' | '&' | '+' | '=' | '~' | '*' | '<' | '>' => true
+        _ => false
+    }
+}
+
+priv fn Terms.of(dictionary: Vec<str>) -> Terms {
+    let seen: Set<str> = Set.new()
+    let all: Vec<Term> = []
+    for entry in dictionary {
+        let text = kit.trim(entry).clone()
+        let folded = [fold_one(c) for c in text.chars()]
+        if !text.is_empty() && seen.insert(text_of(folded.view_of())) { all.push(Term { text, folded }) }
+    }
+    all.sort_by_key() { t => std.u64.MAX - t.folded.len() }
+    let by_first: Map<u32, Vec<u64>> = Map.new()
+    for i in 0..all.len() { by_first.push_entry(all[i].folded[0], i) }
+    Terms { all, by_first }
+}
+
+/// Where the text has a whole term, capitals aside. From left to right, never one over another.
+priv fn exact(l: Letters, terms: Terms) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let p: u64 = 0
+    while p < l.all.len() {
+        if (p == 0 || !l.is_word_char(p - 1)) && term_at(l, terms, p) is .Some(i) {
+            let end = p + terms.all[i].folded.len()
+            out.push(Hit { start: p, end, term: i })
+            p = end
+        } else { p += 1 }
+    }
+    out
+}
+
+priv fn term_at(l: Letters, terms: Terms, p: u64) -> Option<u64> {
+    let .Some(places) = terms.by_first.get_view(l.folded[p]) else { return .None }
+    if l.is_glued_left(p) { return .None }
+    for i in places {
+        let end = p + terms.all[i].folded.len()
+        if end <= l.all.len() && l.folded.view_of()[p..end] == terms.all[i].folded.view_of() && !l.is_word_char(end) && !l.is_glued_right(end) { return .Some(i) }
+    }
+    .None
+}
+
+priv struct NearTerm {
+    text: str
+    /// Folded, without blanks.
+    compact: Vec<u32>
+    letters: u32
+}
+
+priv struct Near {
+    all: Vec<NearTerm>
+    /// Places in `all` by `near_key`.
+    by_key: Map<u64, Vec<u64>>
+    /// Every term, folded, with single blanks.
+    whole: Set<str>
+}
+
+priv fn Near.of(terms: Terms) -> Near {
+    let out = Near { all: [], by_key: Map.new(), whole: Set.new() }
+    for t in terms.all {
+        out.whole.insert(kit.one_line(text_of(t.folded.view_of())))
+        let compact = [fold_one(c) for c in t.text.chars() if !kit.is_whitespace(c)]
+        if compact.len() < 4 || compact.len() > LONGEST_FUZZY { continue }
+        out.by_key.push_entry(near_key(compact[0], compact.len()), out.all.len())
+        out.all.push(NearTerm { text: t.text.clone(), letters: letters_in(compact), compact })
+    }
+    out
+}
+
+/// First letters are rarely heard wrong, so only terms with the same one are compared; c, k and q count as one, and
+/// so do s and z. No length that is asked for reaches 64.
+priv fn near_key(first: u32, len: u64) -> u64 {
+    let c = match first {
+        'c' | 'q' => 'k'
+        'z' => 's'
+        _ => first
+    }
+    c.to_u64() * 64 + len
+}
+
+/// Which of a to z occur, one bit each. An edit changes at most two bits, which spares most comparisons.
+priv fn letters_in(chars: Vec<u32>) -> u32 {
+    let bits: u32 = 0
+    for c in chars { if c >= 'a' && c <= 'z' { bits = bits | (1u32 << (c - 'a')) } }
+    bits
+}
+
+/// A run of letters and digits.
+priv struct Piece {
+    start: u64
+    end: u64
+    folded: str
+    /// It is a term already, or a part of one.
+    is_right: bool
+}
+
+priv fn pieces_of(l: Letters, right: Vec<Hit>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let next: u64 = 0
+    let i: u64 = 0
+    while i < l.all.len() {
+        if !l.is_word_char(i) { i += 1; continue }
+        let start = i
+        while l.is_word_char(i) { i += 1 }
+        while next < right.len() && right[next].end <= start { next += 1 }
+        let is_right = next < right.len() && right[next].start < i
+        out.push(Piece { start, end: i, folded: text_of(l.folded.view_of()[start..i]), is_right })
+    }
+    out
+}
+
+/// The spans that must become a term of `near`; `right` is where the text already has one.
+priv fn near_misses(l: Letters, near: Near, right: Vec<Hit>) -> Vec<Hit> {
+    let pieces = pieces_of(l, right)
+    let out: Vec<Hit> = []
+    let w: u64 = 0
+    while w < pieces.len() {
+        let best: Option<(u64, u64, u64)> = .None
+        for less in 0u64..3 {
+            let count = 3 - less
+            if w + count > pieces.len() || !can_be_one_term(l, pieces.view_of()[w..w + count]) { continue }
+            if nearest(l, near, pieces.view_of()[w..w + count]) is .Some((distance, term)) {
+                if best is .Some((shorter, _, _)) && shorter <= distance { continue }
+                best = .Some((distance, count, term))
+            }
+        }
+        if best is .Some((_, count, term)) {
+            out.push(Hit { start: pieces[w].start, end: pieces[w + count - 1].end, term })
+            w += count
+        } else { w += 1 }
+    }
+    out
+}
+
+/// Whether these words may be one term that was heard in pieces, or one word that was heard wrong.
+priv fn can_be_one_term(l: Letters, span: [Piece]) -> bool {
+    let letters: u64 = 0
+    for i in 0..span.len() {
+        let len = span[i].end - span[i].start
+        letters += len
+        if span[i].is_right { return false }
+        if span.len() > 1 && (len < 3 || is_function_word(span[i].folded)) { return false }
+        if i > 0 { for at in span[i - 1].end..span[i].start { if !is_blank_in_line(l.all[at]) { return false } } }
+    }
+    if letters < (if span.len() == 1 { 4u64 } else { 5 }) || letters > LONGEST_FUZZY + 2 { return false }
+    !l.is_glued_left(span[0].start) && !l.is_glued_right(span[span.len() - 1].end)
+}
+
+priv fn is_blank_in_line(c: std.text.Char) -> bool { kit.is_whitespace(c) && c != '\n' && c != '\r' }
+
+/// Distance and place of the one term nearest to a span, if it is near enough and the words are not meant as they are.
+priv fn nearest(l: Letters, near: Near, span: [Piece]) -> Option<(u64, u64)> {
+    let said: Vec<u32> = []
+    for piece in span { for i in piece.start..piece.end { said.push(l.folded[i]) } }
+    if said.all({ c => c >= '0' && c <= '9' }) { return .None }
+    let .Some((distance, term)) = nearest_term(l, near, span, said) else { return .None }
+    // "Mahendras" is the user's plural of a term; to replace it would drop the s
+    let compact = near.all[term].compact.view_of()
+    if said.len() == compact.len() + 1 && said[compact.len()] == 's' && said.view_of()[..compact.len()] == compact { return .None }
+    let meant = if span.len() == 1 { is_common_english(span[0].folded) } else { near.whole.contains(std.text.join([p.folded.clone() for p in span], " ")) }
+    if meant { .None } else { .Some((distance, term)) }
+}
+
+/// Two terms at the same distance are none.
+priv fn nearest_term(l: Letters, near: Near, span: [Piece], said: Vec<u32>) -> Option<(u64, u64)> {
+    let best: Option<(u64, u64)> = .None
+    let tie = false
+    let letters = letters_in(said)
+    for len in said.len() - 2..said.len() + 3 {
+        let .Some(places) = near.by_key.get_view(near_key(said[0], len)) else { continue }
+        for i in places {
+            let t = near.all[i]
+            let most: u64 = if len >= 9 { 2 } else { 1 }
+            if std.u32.popcount(letters ^ t.letters).to_u64() > 2 * most { continue }
+            let .Some(distance) = edits(said, t.compact, most) else { continue }
+            if distance == 0 && (span.len() == 1 || is_written(l, span, t.text)) { continue }
+            if best is .Some((shortest, _)) && distance >= shortest {
+                if distance == shortest { tie = true }
+            } else {
+                best = .Some((distance, i))
+                tie = false
+            }
+        }
+    }
+    if tie { .None } else { best }
+}
+
+/// Whether the span is the term letter by letter, blanks and capitals included.
+priv fn is_written(l: Letters, span: [Piece], term: str) -> bool {
+    let at = span[0].start
+    for c in term.chars() {
+        if at >= l.all.len() || l.all[at] != c { return false }
+        at += 1
+    }
+    at == span[span.len() - 1].end
+}
+
+/// How many letters must be put in, left out or changed to make `a` of `b`, unless more than `most`.
+priv fn edits(a: Vec<u32>, b: Vec<u32>, most: u64) -> Option<u64> {
+    let row = [j for j in 0..b.len() + 1]
+    for i in 0..a.len() {
+        let corner = row[0]
+        row[0] = i + 1
+        let least = i + 1
+        for j in 0..b.len() {
+            let changed = if a[i] == b[j] { corner } else { corner + 1 }
+            corner = row[j + 1]
+            row[j + 1] = std.num.min(changed, std.num.min(corner, row[j]) + 1)
+            least = std.num.min(least, row[j + 1])
+        }
+        if least > most { return .None }
+    }
+    if row[b.len()] <= most { .Some(row[b.len()]) } else { .None }
+}
