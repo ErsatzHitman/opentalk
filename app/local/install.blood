@@ -1,0 +1,351 @@
+/// Installing. Everything is fetched and unpacked in `work/<model>/`; the folder of the model appears in one step, when
+/// it is complete. So what was cancelled or failed never looks installed. After a network failure or the end of the
+/// app the download stays there and goes on from its last byte the next time; after a cancel nothing stays.
+namespace local
+
+/// What the installer works with. A test has its own.
+pub struct Shop {
+    /// `local/` in the data folder.
+    root: str
+    models: Vec<catalog.LocalModel>
+    runtime: Runtime
+    /// Our library beside the program.
+    lib: str
+    /// An `http(s)://` folder with the same file names, in place of all download hosts; empty: none.
+    mirror: str = ""
+    /// Free bytes, instead of what the system says.
+    room: Option<u64> = .None
+    /// Pauses before a download that broke off is tried again.
+    pauses: Vec<u64> = [1000, 3000, 10_000]
+}
+
+/// Why an installation ended early.
+@derive(Eq, Show)
+priv enum Halt {
+    Cancelled
+    /// `keep`: the download may go on from where it is.
+    Failed { why: str, keep: bool = false }
+}
+
+priv bundle Tools = { Os, std.sys.Net, net.Http, crypt.Crypt, std.sys.Fs, std.sys.Process, std.sys.Clock }
+
+priv fn failed(why: str) -> Halt { .Failed { why: why.clone() } }
+priv fn io_failed(what: str, e: std.sys.IoError) -> Halt { .Failed { why: "$what: ${io_text(e.kind)}" } }
+
+pub fn Shop.model(s: Shop, id: str) -> Option<catalog.LocalModel> { s.models.find() { m => m.id == id } }
+pub fn Shop.programs(s: Shop) -> str { std.path.join(s.root, s.runtime.dir) }
+pub fn Shop.work(s: Shop, name: str) -> str { std.path.join(std.path.join(s.root, "work"), name) }
+pub fn Shop.url(s: Shop, url: str) -> str { if s.mirror == "" { url.clone() } else { "${s.mirror}/${leaf(url)}" } }
+
+/// The installing lane: one model after the other, and the wishes for a server, until the app leaves.
+priv fn run_lane(d: Shared<Mutex<State>>, orders: std.sync.Channel<u8>, shop: Shop) needs { Tools } {
+    sweep(shop)
+    while !leaving(d) {
+        tend(d, shop)
+        if next_job(d) is .Some(model) { end_job(d, model, job(d, shop, model)) } else { let _ = orders.recv() ?? 0 }
+    }
+}
+
+/// How long an unfinished download is kept.
+priv const KEEP_NS: i64 = 604_800_000_000_000
+
+/// Deletes downloads that nobody went on with for a week: they can have gigabytes, and no page shows them.
+priv fn sweep(shop: Shop) needs { std.sys.Fs, std.sys.Clock } {
+    let work = std.path.join(shop.root, "work")
+    let now = std.sys.Clock.wall().ns
+    for e in std.sys.Fs.list(work) ?? [] {
+        let dir = std.path.join(work, e.name)
+        let last = changed_ns(dir)
+        for f in list_files(dir) { last = std.num.max(last, changed_ns(std.path.join(dir, f))) }
+        if now - last > KEEP_NS { std.sys.Fs.remove_tree(dir) ?? () }
+    }
+}
+priv fn changed_ns(path: str) -> i64 needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => 0 } }
+
+/// Installs one model. What the page shows then; `.None` after a cancel.
+priv fn job(d: Shared<Mutex<State>>, shop: Shop, model: str) -> Option<catalog.Progress> needs { Tools } {
+    let r = try { install(d, shop, model)? }
+    let work = shop.work(model)
+    let keep = leaving(d) || r is .Err(.Failed { keep: true, .. })
+    if !keep { std.sys.Fs.remove_tree(work) ?? () }
+    match r {
+        .Ok(_) => .Some(catalog.Progress { model: model.clone(), stage: .Done })
+        .Err(.Cancelled) => .None
+        .Err(.Failed { why, .. }) => .Some(catalog.Progress { model: model.clone(), stage: .Failed, why: why.clone() })
+    }
+}
+
+/// Goes on? Every callback comes through here, so a server is not kept waiting by a download either.
+priv fn on(d: Shared<Mutex<State>>, shop: Shop) -> bool needs { Tools } {
+    tend(d, shop)
+    d.with_mutex() { mut s => !s.stop && !s.leaving }
+}
+priv fn go_on(d: Shared<Mutex<State>>, shop: Shop) needs { Tools } fails { Halt } { if !on(d, shop) { fail .Cancelled } }
+priv fn show(d: Shared<Mutex<State>>, model: str, stage: catalog.Stage, done: u64, total: Option<u64>) {
+    tell(d) { mut s => note(mut s, catalog.Progress { model: model.clone(), stage, done, total }) }
+}
+
+priv fn install(d: Shared<Mutex<State>>, shop: Shop, model: str) needs { Tools } fails { Halt } {
+    let m = shop.model(model) ?? { fail failed("there is no such model") }
+    if missing_hash(m) is .Some(file) { fail failed("there is no checksum for $file, so it is not downloaded") }
+    let work = shop.work(model)
+    try { std.sys.Fs.make_dir_all(work)? } catch { e => fail io_failed("cannot write to ${shop.root}", e) }
+    keep_parts(work)
+    if std.os.target() is .MacOs { exclude_from_backup(shop.root) }
+    let engine = if runtime_ready(shop.runtime, shop.programs()) { 0 } else { shop.runtime.download() + shop.runtime.size }
+    check_space(shop.root, engine + still_needed(m, work), shop.room)?
+    install_runtime(d, shop, { done, total => show(d, model, .Runtime, done, .Some(total)) }, { || on(d, shop) })?
+    let files = match m.source {
+        .Release { archive, dir, sha256, size } => from_archive(d, shop, m, work, archive, dir, sha256, size)?
+        .HuggingFace { .. } => from_files(d, shop, m, work)?
+    }
+    go_on(d, shop)?
+    commit(d, shop, m, files)?
+}
+
+/// A file that nobody could check.
+priv fn missing_hash(m: catalog.LocalModel) -> Option<str> {
+    match m.source {
+        .Release { archive, sha256, size, .. } => if sha256.len() == 64 && size > 0 { .None } else { .Some(archive.clone()) }
+        .HuggingFace { repo, files, .. } => {
+            if files.is_empty() { return .Some(repo.clone()) }
+            for f in files { if f.sha256.len() != 64 || f.size == 0 || !(safe_path(f.path) is .Some) { return .Some(f.path.clone()) } }
+            .None
+        }
+    }
+}
+
+/// Bytes the disk must still have for a model, besides what is in `work` already.
+priv fn still_needed(m: catalog.LocalModel, work: str) -> u64 needs { std.sys.Fs } {
+    match m.source {
+        .Release { archive, size, .. } => std.u64.saturating_sub(size, have(std.path.join(work, archive))) + unpacked_size(m.id, size)
+        .HuggingFace { files, .. } => {
+            let n: u64 = 0
+            for f in files { n += std.u64.saturating_sub(f.size, have(std.path.join(std.path.join(work, "x"), f.path))) }
+            n
+        }
+    }
+}
+
+// --- fetching
+
+/// Fetches one file, or finds it done from last time. `show` gets the bytes of this file.
+priv fn get(d: Shared<Mutex<State>>, shop: Shop, url: str, dest: str, sha256: str, size: u64, show: |u64| -> () from { show }, go: || -> bool from { go }) needs { Tools } fails { Halt } {
+    // The name without `.part` is only given to what has passed its check
+    if length(dest) == .Some(size) { show(size); return }
+    let from = shop.url(url)
+    let tries: u64 = 0
+    loop {
+        let r = try net.fetch(net.Fetch { url: from.clone(), dest: dest.clone(), sha256: .Some(sha256.clone()), size: .Some(size) }, { done, _total =>
+            if done > 0 { show(done) }
+            go()
+        })
+        let e = match r { .Ok(_) => { settle(dest); return }, .Err(e) => e }
+        if e is .Cancelled { fail .Cancelled }
+        if !(e is .Net { .. }) || tries >= shop.pauses.len() { fail .Failed { why: fetch_text(e, host_of(from), have(dest), size), keep: e is .Net { .. } | .Status { .. } } }
+        let until = std.sys.Clock.now() + shop.pauses[tries] * 1_000_000
+        while std.sys.Clock.now() < until { if !go() { fail .Cancelled }; std.sys.Clock.sleep(std.time.millis(50)) }
+        tries += 1
+    }
+}
+
+/// Brings a file to the disk before anything is built on it: after a power cut no model may be there with holes in it.
+priv fn settle(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+}
+
+priv fn host_of(url: str) -> str { let h = net.host_of(url); if h == "" { "the server" } else { h } }
+
+priv fn fetch_text(e: net.DownloadError, host: str, got: u64, size: u64) -> str {
+    match e {
+        .Net { why } => if got == 0 { "cannot reach $host: ${why.text()}" } else { "the download from $host broke off: ${why.text()}" }
+        .Status { status } => "$host answered HTTP $status"
+        .Disk { .. } => "cannot write the download (disk full?)"
+        .BadHash => "the file from $host failed its integrity check"
+        .WrongSize { size: n } => if n < size { "the download from $host was cut short" } else { "the file from $host failed its integrity check" }
+        .Cancelled => "cancelled"
+    }
+}
+
+/// The app is leaving, which ends a download like a cancel does; a second name keeps what is there of it.
+priv fn keep_part(dest: str) needs { std.sys.Fs } {
+    for end in [".part", ".part.tag"] {
+        std.sys.Fs.remove("$dest$end.kept") ?? ()
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$dest$end"), std.path.OsPath.from_str("$dest$end.kept")) ?? ()
+    }
+}
+/// Both halves of a kept download get their names back, unless the originals are still there.
+priv fn keep_parts(work: str) needs { std.sys.Fs } {
+    for rel in list_files(work) {
+        if !rel.ends_with(".kept") { continue }
+        let kept = std.path.join(work, rel)
+        let name = kept[..kept.len() - 5].clone()
+        if length(name) is .None { std.sys.Fs.rename(kept, name) ?? () } else { std.sys.Fs.remove(kept) ?? () }
+    }
+}
+
+// --- the engine's programs
+
+/// Installs the servers unless they are here. Also makes them safe that an older OpenTalk left.
+priv fn install_runtime(d: Shared<Mutex<State>>, shop: Shop, show: |u64, u64| -> () from { show }, go: || -> bool from { go }) needs { Tools } fails { Halt } {
+    if !claim(d, { mut s => if s.fixing { return false }; s.fixing = true; true }, go) { fail .Cancelled }
+    defer d.with_mutex() { mut s => s.fixing = false }
+    let (r, dest) = (shop.runtime.clone(), shop.programs())
+    let lib = std.sys.Fs.read(shop.lib) ?? []
+    if secure(d, shop) is .Err(why) { fail failed(why) }
+    if runtime_ready(r, dest) { return }
+    if lib.is_empty() { fail failed("${r.lib} is missing beside the program") }
+    let work = shop.work("runtime")
+    let staged = std.path.join(work, "out")
+    let end: Result<(), Halt> = try {
+        std.sys.Fs.make_dir_all(work)?
+        keep_parts(work)
+        std.sys.Fs.remove_tree(staged) ?? ()
+        std.sys.Fs.make_dir_all(staged)?
+        let before: u64 = 0
+        for p in r.packages {
+            let file = std.path.join(work, leaf(p.url))
+            get(d, shop, p.url, file, p.sha256, p.size, { done => show(before + done, r.download()) }, go)?
+            before += p.size
+            if !go() { fail .Cancelled }
+            unpack_package(r, p, file, staged)?
+        }
+        write_new(std.path.join(staged, r.lib), lib, 0o644)?
+        write_new(std.path.join(staged, RUNTIME_NOTE), std.bytes.of_str(r.note), 0o644)?
+        std.sys.Fs.remove_tree(dest) ?? ()
+        std.sys.Fs.rename(staged, dest)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(failed("cannot install the engine: ${io_text(kind)}"))
+        h => .Err(h)
+    }
+    if !(leaving(d) || end is .Err(.Failed { keep: true, .. })) { std.sys.Fs.remove_tree(work) ?? () }
+    if end is .Err(h) { fail h }
+    if !(r.system is .Windows) { remove_others(shop) }
+}
+
+priv fn unpack_package(r: Runtime, p: Package, file: str, staged: str) needs { std.sys.Fs } fails { Halt, std.sys.IoError } {
+    let image = std.sys.Fs.read(file)?
+    let all = try { members(image, p.members)? } catch { u => fail failed(why_text(u)) }
+    for m in all {
+        let image = m.1.clone()
+        if r.system is .Windows && m.0.ends_with(".exe") { try { patch(m.0, mut image, true, r.lib)? } catch { e => fail failed(e.why) } }
+        write_new(std.path.join(staged, m.0), image, 0o755)?
+    }
+}
+
+/// Other versions, and after a migration those of another processor.
+priv fn remove_others(shop: Shop) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(shop.root) ?? [] {
+        if e.kind is .Dir && e.name.starts_with("runtime-") && e.name != shop.runtime.dir { std.sys.Fs.remove_tree(std.path.join(shop.root, e.name)) ?? () }
+    }
+}
+
+// --- a model
+
+/// Fetches and unpacks an archive; the folder with the files.
+priv fn from_archive(d: Shared<Mutex<State>>, shop: Shop, m: catalog.LocalModel, work: str, archive: str, dir: str, sha256: str, size: u64) -> str needs { Tools } fails { Halt } {
+    let file = std.path.join(work, archive)
+    show(d, m.id, .Downloading, 0, .Some(size))
+    get(d, shop, m.source.url(), file, sha256, size, { done => show(d, m.id, .Downloading, done, .Some(size)) }, { || leave_or_go(d, shop, file) })?
+    go_on(d, shop)?
+    let into = std.path.join(work, "x")
+    std.sys.Fs.remove_tree(into) ?? ()
+    let most = unpacked_size(m.id, size)
+    check_space(shop.root, most, shop.room)?
+    show(d, m.id, .Unpacking, 0, .Some(size))
+    // A little more than was measured: the limit is there for an archive that never ends
+    try { untar_bz2(file, into, most + most / 8, { read, all => show(d, m.id, .Unpacking, read, .Some(all)); on(d, shop) })? } catch {
+        u => {
+            std.sys.Fs.remove_tree(into) ?? ()
+            if u is .Cancelled { fail .Cancelled }
+            fail failed(why_text(u))
+        }
+    }
+    std.sys.Fs.remove(file) ?? ()
+    let inner = std.path.join(into, dir)
+    if dir != "" && (std.sys.Fs.exists(inner) ?? false) { inner } else { into }
+}
+
+/// [[on]], and keeps the download when the app leaves.
+priv fn leave_or_go(d: Shared<Mutex<State>>, shop: Shop, file: str) -> bool needs { Tools } {
+    let go = on(d, shop)
+    if !go && leaving(d) { keep_part(file) }
+    go
+}
+
+/// Fetches a repository of Hugging Face, file by file from the list in the catalog, at the pinned commit.
+priv fn from_files(d: Shared<Mutex<State>>, shop: Shop, m: catalog.LocalModel, work: str) -> str needs { Tools } fails { Halt } {
+    let into = std.path.join(work, "x")
+    let (at, files) = match m.source {
+        .HuggingFace { revision, files, .. } => ("${m.source.url()}/resolve/$revision", files.clone())
+        .Release { .. } => ("", Vec<catalog.LocalFile>.new())
+    }
+    let total: u64 = 0
+    for f in files { total += f.size }
+    let before: u64 = 0
+    show(d, m.id, .Downloading, 0, .Some(total))
+    for f in files {
+        let dest = std.path.join(into, f.path)
+        try { std.sys.Fs.make_dir_all(above(dest))? } catch { e => fail io_failed("cannot write to ${shop.root}", e) }
+        get(d, shop, "$at/${f.path}", dest, f.sha256, f.size, { done => show(d, m.id, .Downloading, before + done, .Some(total)) }, { || leave_or_go(d, shop, dest) })?
+        before += f.size
+        go_on(d, shop)?
+    }
+    into
+}
+
+/// Keeps what the model needs, writes its note and moves it into place.
+priv fn commit(d: Shared<Mutex<State>>, shop: Shop, m: catalog.LocalModel, dir: str) needs { Tools } fails { Halt } {
+    let files = list_files(dir)
+    let parts = match resolve(m.kind, files) { .Ok(p) => p, .Err(why) => fail failed(why) }
+    prune(dir, files, parts.values())
+    try {
+        std.sys.Fs.write(std.path.join(dir, MANIFEST), std.bytes.of_str(std.json.encode_pretty(Manifest { id: m.id.clone(), files: parts })))?
+        let dest = model_dir(shop.root, m.id)
+        std.sys.Fs.make_dir_all(std.path.join(shop.root, "models"))?
+        if std.sys.Fs.exists(dest)? { let _ = halt_model(d, m.id); delete_model(dest)? }
+        std.sys.Fs.rename(dir, dest)?
+    } catch { e => fail io_failed("cannot finish the installation", e) }
+}
+
+/// The note goes first: a folder that is only half deleted is no model.
+priv fn delete_model(dir: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { return }
+    std.sys.Fs.remove(std.path.join(dir, MANIFEST)) ?? ()
+    // Windows gives the files of a program free a moment after its end
+    for _ in 0..10u64 {
+        let r = try std.sys.Fs.remove_tree(dir)
+        if r is .Ok(_) { return }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    std.sys.Fs.remove_tree(dir)?
+}
+
+/// Deletes a model, or ends its download.
+priv fn remove_model(d: Shared<Mutex<State>>, shop: Shop, model: str) needs { Tools } {
+    if shop.model(model) is .None { return }
+    cancel_model(d, shop, model)
+    // The lane needs a moment to let go of its files
+    for _ in 0..150u64 {
+        if busy_with(d) != model { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    let r = try {
+        let _ = halt_model(d, model)
+        delete_model(model_dir(shop.root, model))?
+    }
+    tell(d) { mut s =>
+        if r is .Err(e) { note(mut s, catalog.Progress { model: model.clone(), stage: .Failed, why: io_text(e.kind) }) }
+    }
+}
+
+/// Ends a download, or forgets one that failed, with everything that came of it.
+priv fn cancel_model(d: Shared<Mutex<State>>, shop: Shop, model: str) needs { std.sys.Fs, std.sys.Clock } {
+    if shop.model(model) is .None { return }
+    if !ask_cancel(d, model) { std.sys.Fs.remove_tree(shop.work(model)) ?? () }
+}

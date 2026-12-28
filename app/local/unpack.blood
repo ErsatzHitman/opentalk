@@ -1,0 +1,228 @@
+/// Unpacks what the installer downloads: tar in bzip2 or gzip, and single files out of a zip. Only plain files and
+/// folders come out, and only below the folder that was asked for: a link, a device or a path that leads elsewhere
+/// ends the whole installation.
+namespace local
+
+/// How an unpacking ended early.
+@derive(Eq, Show)
+priv enum Unpacked { Damaged { why: str }, Disk { path: str, why: str }, Cancelled }
+
+/// Bytes read from an archive at once.
+priv const READ: u64 = 4_194_304
+priv const TAR_BLOCK: u64 = 512
+/// Longest name record that is read.
+priv const NAME_MAX: u64 = 65_536
+
+/// A path of an archive that stays below the folder it is unpacked into, cleaned of `./`; `.None` for any other.
+priv fn safe_path(rel: str) -> Option<str> {
+    if rel.contains("\\") || rel.contains(":") || rel.contains("\0") || rel.starts_with("/") { return .None }
+    let out: Vec<str> = []
+    for part in rel.split("/") {
+        if part == "" || part == "." { continue }
+        // Windows drops dots and blanks at the end, and two names would become one
+        if part.ends_with(".") || part.ends_with(" ") { return .None }
+        out.push(part.clone())
+    }
+    if out.is_empty() { .None } else { .Some(std.text.join(out, "/")) }
+}
+
+/// Takes a tar as a stream of any pieces and writes its files.
+priv struct Tar {
+    into: str
+    /// Most bytes of files that may come out.
+    most: u64
+    written: u64 = 0
+    head: Vec<u8> = []
+    /// What still belongs to the current file or name record, and the filling after it.
+    left: u64 = 0
+    pad: u64 = 0
+    /// Where the current file goes; empty: it is left out.
+    dest: str = ""
+    /// A name record is being read: `L` or `x`.
+    record: u8 = 0
+    text: Vec<u8> = []
+    /// The name (and size) that a record gave to the next file.
+    name: str = ""
+    size: Option<u64> = .None
+    /// The end mark has come.
+    over: bool = false
+}
+
+priv fn hostile(what: str, name: str) -> Unpacked { .Damaged { why: "the archive holds $what ($name)" } }
+priv fn disk(path: str, kind: std.sys.IoKind) -> Unpacked { .Disk { path: path.clone(), why: io_text(kind) } }
+
+/// Why the disk refused, in words.
+priv fn io_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Denied | .NotPermitted => "no permission"
+        .NotFound => "it is not there"
+        .Exists => "it is there already"
+        .Other { code } => if code == 28 || code == 112 || code == 122 { "the disk is full" } else { "error $code" }
+        _ => "it cannot be used"
+    }
+}
+
+priv fn feed(mut t: Tar, d: [u8]) needs { std.sys.Fs } fails { Unpacked } {
+    let at: u64 = 0
+    while at < d.len && !t.over {
+        if t.left > 0 {
+            let n = std.num.min(t.left, d.len - at)
+            t.left -= n
+            body(mut t, d[at..at + n])?
+            at += n
+            if t.left == 0 && t.record != 0 { end_record(mut t)? }
+        } else if t.pad > 0 {
+            let n = std.num.min(t.pad, d.len - at)
+            t.pad -= n
+            at += n
+        } else {
+            let n = std.num.min(TAR_BLOCK - t.head.len(), d.len - at)
+            t.head.push_bytes(d[at..at + n])
+            at += n
+            if t.head.len() == TAR_BLOCK { header(mut t)?; t.head.clear() }
+        }
+    }
+}
+
+priv fn body(mut t: Tar, d: [u8]) needs { std.sys.Fs } fails { Unpacked } {
+    if t.record != 0 { t.text.push_bytes(d); return }
+    if t.dest == "" { return }
+    try {
+        let fd = std.sys.Fs.open(t.dest, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, d)?
+        // Before the folder gets its final name: after a power cut no model may be there with holes in it
+        if t.left == 0 { std.sys.Fs.sync(fd, .Ordered)? }
+    } catch { std.sys.IoError { kind, .. } => fail disk(t.dest, kind) }
+}
+
+/// A number field: octal digits, or binary with the top bit set.
+priv fn number(d: [u8]) -> Option<u64> {
+    let v: u64 = 0
+    if d[0] & 0x80 != 0 {
+        if d[0] != 0x80 { return .None }
+        for i in 1..d.len { if v >> 56 != 0 { return .None }; v = v << 8 | d[i].to_u64() }
+        return .Some(v)
+    }
+    for c in d {
+        if c == 0 || c == ' ' { if v == 0 { continue }; break }
+        if c < '0' || c > '7' || v >> 60 != 0 { return .None }
+        v = v << 3 | (c - '0').to_u64()
+    }
+    .Some(v)
+}
+priv fn field(d: [u8]) -> str {
+    let n: u64 = 0
+    while n < d.len && d[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(d[..n])
+}
+
+priv fn header(mut t: Tar) needs { std.sys.Fs } fails { Unpacked } {
+    let h = t.head.clone()
+    let sum: u64 = 0
+    for i in 0..TAR_BLOCK { sum += if i >= 148 && i < 156 { 32u64 } else { h[i].to_u64() } }
+    if sum == 256 { t.over = true; return }
+    if number(h[148..156]) != .Some(sum) { fail .Damaged { why: "the archive is damaged (wrong checksum of an entry)" } }
+    let size = number(h[124..136]) ?? { fail .Damaged { why: "the archive is damaged (size of an entry)" } }
+    let kind = h[156]
+    if kind == 'L' || kind == 'x' || kind == 'g' {
+        if size > NAME_MAX { fail .Damaged { why: "the archive is damaged (a name that is too long)" } }
+        t.record = kind
+        t.text = []
+        start(mut t, size)
+        if size == 0 { end_record(mut t)? }
+        return
+    }
+    let name = field(h[0..100])
+    if std.bytes.eq(h[257..263], b"ustar\0") && h[345] != 0 { name = "${field(h[345..500])}/$name" }
+    if t.name != "" { name = t.name.clone(); t.name = "" }
+    if t.size is .Some(n) { size = n; t.size = .None }
+    entry(mut t, name, kind, size)?
+}
+priv fn start(mut t: Tar, size: u64) { t.left = size; t.pad = (TAR_BLOCK - size % TAR_BLOCK) % TAR_BLOCK }
+
+priv fn entry(mut t: Tar, name: str, kind: u8, size: u64) needs { std.sys.Fs } fails { Unpacked } {
+    let folder = kind == '5' || (name.ends_with("/") && (kind == '0' || kind == 0))
+    if !folder && kind != '0' && kind != 0 { fail hostile(if kind == '1' || kind == '2' { "a link" } else { "something that is no file" }, name) }
+    if folder && kit.trim(name) == "./" { return start(mut t, size) }
+    let rel = safe_path(name) ?? { fail hostile("a path that leads elsewhere", name) }
+    let to = std.path.join(t.into, rel)
+    t.dest = ""
+    try {
+        if folder { std.sys.Fs.make_dir_all(to)?; return start(mut t, 0) }
+        start(mut t, size)
+        if is_sample(rel) { return }
+        if size > t.most - t.written { fail .Damaged { why: "the archive is larger than it should be" } }
+        t.written += size
+        std.sys.Fs.make_dir_all(above(to))?
+        std.sys.Fs.close(std.sys.Fs.open(to, .CreateNew)?)?
+        t.dest = to
+    } catch {
+        std.sys.IoError { kind, .. } => fail disk(to, kind)
+        u => fail u
+    }
+}
+
+/// Sounds to try a model with, and the texts for them: they are never written.
+priv fn is_sample(rel: str) -> bool { let n = kit.lower(rel); n.ends_with(".wav") || n.contains("test_wavs/") }
+
+/// A long name (`L`), or `length name=value` lines (`x`). Settings for all files (`g`) say nothing we need.
+priv fn end_record(mut t: Tar) fails { Unpacked } {
+    let (kind, text) = (t.record, move std.mem.replace(mut t.text, []))
+    t.record = 0
+    if kind == 'L' { t.name = field(text) }
+    if kind != 'x' { return }
+    let at: u64 = 0
+    while at < text.len() {
+        let blank = at
+        while blank < text.len() && text[blank] != ' ' { blank += 1 }
+        let n = std.num.parse_u64(std.text.from_utf8_lossy(text[at..blank])) ?? 0
+        if n < blank - at + 2 || n > text.len() - at { fail .Damaged { why: "the archive is damaged (a name record)" } }
+        let line = std.text.from_utf8_lossy(text[blank + 1..at + n - 1])
+        if line.starts_with("path=") { t.name = line[5..].clone() }
+        if line.starts_with("size=") { t.size = .Some(std.num.parse_u64(line[5..]) ?? { fail .Damaged { why: "the archive is damaged (size of an entry)" } }) }
+        if line.starts_with("linkpath=") { fail hostile("a link", line) }
+        at += n
+    }
+}
+
+priv fn done(t: Tar) -> bool { t.left == 0 && t.pad == 0 && t.head.is_empty() && t.record == 0 }
+priv fn new_tar(into: str, most: u64) -> Tar { Tar { into: into.clone(), most } }
+
+/// Unpacks a `.tar.bz2` into a new folder. `on(read, all)` runs for each block of it; false cancels.
+priv fn untar_bz2(archive: str, into: str, most: u64, on: |u64, u64| -> bool from { on }) needs { std.sys.Fs } fails { Unpacked } {
+    let t = new_tar(into, most)
+    let r: Result<(), Unpacked> = try {
+        std.sys.Fs.make_dir_all(into)?
+        let fd = std.sys.Fs.open(archive, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        blocks(fd, std.sys.Fs.size(fd)?, mut t, on)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(disk(archive, kind))
+        u => .Err(u)
+    }
+    if r is .Err(u) { fail u }
+    if !done(t) || t.written == 0 { fail .Damaged { why: "the archive is damaged (cut short)" } }
+}
+
+priv fn blocks(fd: std.os.Fd, all: u64, mut t: Tar, on: |u64, u64| -> bool from { on }) needs { std.sys.Fs } fails { Unpacked, std.sys.IoError } {
+    let z = bz2.Decoder.new()
+    // The part of the archive in hand, and where it begins
+    let buf = std.bytes.Bytes.new()
+    let base: u64 = 0
+    let out: Vec<u8> = []
+    while base < all && !t.over {
+        if !on(base, all) { fail .Cancelled }
+        while buf.len() < bz2.BLOCK_ROOM && base + buf.len() < all { if std.sys.Fs.read_at(fd, base + buf.len(), READ, mut buf)? == 0 { break } }
+        out.clear()
+        let used = try { z.step(buf.view_of(), mut out)? } catch { bz2.Damaged { why } => fail .Damaged { why } }
+        buf.consume(used)
+        base += used
+        feed(mut t, out)?
+    }
+}
+
+priv fn why_text(u: Unpacked) -> str {
+    match u { .Damaged { why } => why.clone(), .Disk { why, .. } => "cannot unpack the download: $why", .Cancelled => "cancelled" }
+}
