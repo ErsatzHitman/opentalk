@@ -14,6 +14,8 @@ priv fn daemon(dir: str) -> Daemon needs { std.sys.Fs, std.sys.Process, std.sys.
 }
 priv fn Daemon.at(d: Daemon) -> str { "unix:path=${d.dir}/bus" }
 priv fn Daemon.stop(d: Daemon) needs { std.sys.Process } { let _ = try std.sys.Process.kill(d.pid, 15) }
+/// A signal for the bus itself, the child of `timeout`.
+priv fn Daemon.tell(d: Daemon, sig: str) needs { std.sys.Process } { let c = std.sys.command("pkill"); c.args = [sig.clone(), "-P", "${d.pid}"]; let _ = std.sys.Process.run(c) ?? return }
 
 /// Waits for `ready`, at most 5 s.
 priv fn soon(ready: || -> bool) -> bool needs { std.sys.Clock } {
@@ -198,6 +200,30 @@ test "no bus is an error at once, and no second bus is started" {
         for at in ["unix:path=/nonexistent/bus", "rubbish"] {
             let opened = match move try Bus.open(at, 500) { .Ok(b) => { b.close(); true }, .Err(_) => false }
             assert !opened
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a bus that stopped reading holds nobody longer than asked" {
+    provide { Sys, std.sys.Host } {
+        let d = daemon(temp()?)?
+        defer d.stop()
+        let b = Bus.open(d.at(), 2000)?
+        defer b.close()
+        d.tell("-STOP")
+        defer d.tell("-CONT")
+        for (what, most) in [("small", 1500u64), ("large", 1500), ("match", 3000), ("own", 3000)] {
+            let t0 = std.perf.now_ns()
+            let refused = match what {
+                "small" => (try b.call(BUS, BUS_PATH, BUS, "ListNames", [], 300)) is .Err(_)
+                "large" => (try ask(b, "Echo", [.Bytes(Vec.filled<u8>(3_000_000, 1))], 300)) is .Err(_)
+                "match" => (try b.add_match("type='signal',interface='org.example.I'")) is .Err(_)
+                _ => (try b.own_name("org.example.Mine")) is .Err(_)
+            }
+            assert refused
+            let took = ms_since(t0)
+            std.test.assert_eq("$what within $most ms, took $took", took < most, true)
         }
     }
 }
