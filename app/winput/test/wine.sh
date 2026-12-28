@@ -2,7 +2,7 @@
 # Hotkey, front window, clipboard and paste in Wine: Xvfb with openbox and Notepad. xdotool's keys come in
 # from the X server, so for Windows they are those of a keyboard; keys of the second driver are injected.
 #   app/winput/test/wine.sh          DRIVE=path/to/driver.exe skips the build, KEEP=1 keeps the folder
-# The build needs MinGW's import libraries as `tools/dev/check.sh` makes them: LIB and BLOOD_CC.
+# Without DRIVE the build needs a clang for Windows and import libraries: BLOOD_CC and LIB.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 app=$(cd "$here/../.." && pwd)
