@@ -1,7 +1,6 @@
 /// The client against a bus of its own, with a service that answers in every way a peer can.
 namespace dbus
 
-
 /// The bus the tests talk to. It ends with the test; `timeout` ends it when the test is killed.
 priv struct Daemon { dir: str, pid: u64 }
 priv fn daemon(dir: str) -> Daemon needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
@@ -16,9 +15,15 @@ priv fn daemon(dir: str) -> Daemon needs { std.sys.Fs, std.sys.Process, std.sys.
 priv fn Daemon.at(d: Daemon) -> str { "unix:path=${d.dir}/bus" }
 priv fn Daemon.stop(d: Daemon) needs { std.sys.Process } { let _ = try std.sys.Process.kill(d.pid, 15) }
 
+/// Waits for `ready`, at most 5 s.
+priv fn soon(ready: || -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..1000u64 { if ready() { return true }; std.sys.Clock.sleep(std.time.millis(5)) }
+    ready()
+}
+
 /// Answers until it is told to quit. `Echo` gives back what it got, `Silent` never answers.
 priv fn service(at: str, name: str) needs { Sys } {
-    let b = Bus.open(at, 2000) catch { _ => return }
+    let b = Bus.open(at, 2000) ?? return
     defer b.close()
     let _ = try b.own_name(name)
     let held: Vec<Msg> = []
@@ -56,7 +61,7 @@ test "every type comes back as it was sent, and a megabyte too" {
             let b = Bus.open(d.at(), 2000)?
             defer b.close()
             let _ = b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames", [], 2000)?
-            while !b.available(S) { std.sys.Clock.sleep(std.time.millis(5)) }
+            assert soon() { => b.available(S) }
             let all: Vec<Val> = [
                 .Byte(7), .Bool(true), .I16(-3), .U16(65535), .I32(-70000), .U32(4000000000), .I64(-5000000000), .U64(18446744073709551615), .F64(1.5)
                 .Str("Grüße"), .Path("/a/b"), .Sig("a{sv}"), variant(.Str("in")), text_array(["x", "y"]), .Arr { of: "(si)", items: [] }
@@ -83,7 +88,7 @@ test "a silent peer, an absent one and a refusal each say so, within the limit" 
             defer std.tasks.Task.join_ok(move peer)
             let b = Bus.open(d.at(), 2000)?
             defer b.close()
-            while !b.available(S) { std.sys.Clock.sleep(std.time.millis(5)) }
+            assert soon() { => b.available(S) }
             let t0 = std.perf.now_ns()
             assert why(try ask(b, "Silent", [], 200)) == "org.freedesktop.DBus.Error.NoReply"
             assert ms_since(t0) >= 190 && ms_since(t0) < 1500
@@ -134,7 +139,7 @@ test "signals arrive after a call read past them, and a bus that ends is noticed
             defer std.tasks.Task.join_ok(move peer)
             let b = Bus.open(d.at(), 2000)?
             defer b.close()
-            while !b.available(S) { std.sys.Clock.sleep(std.time.millis(5)) }
+            assert soon() { => b.available(S) }
             b.add_match("type='signal',interface='org.example.I'")?
             let _ = ask(b, "Shout", [], 1000)?
             let _ = ask(b, "Echo", [], 1000)?
@@ -170,7 +175,7 @@ test "a file descriptor travels, and is closed when nobody wants it" {
             defer std.tasks.Task.join_ok(move peer)
             let b = Bus.open(d.at(), 2000)?
             defer b.close()
-            while !b.available(S) { std.sys.Clock.sleep(std.time.millis(5)) }
+            assert soon() { => b.available(S) }
             let f = std.sys.Fs.open("${d.dir}/f", .Read)?
             defer std.sys.Fs.close_quiet(move f)
             let count = std.sys.Fs.list("/proc/self/fd")?.len()
@@ -181,7 +186,8 @@ test "a file descriptor travels, and is closed when nobody wants it" {
                 assert std.sys.Fs.read_text("/proc/self/fd/$got")? == "hello"
                 close_fds(r)
             }
-            assert std.sys.Fs.list("/proc/self/fd")?.len() == count
+            // The service is a thread of this process, and frees its copies after it has answered.
+            assert soon() { => (std.sys.Fs.list("/proc/self/fd") ?? []).len() == count }
             let _ = ask(b, "Quit", [], 2000)?
         }
     }
@@ -190,7 +196,8 @@ test "a file descriptor travels, and is closed when nobody wants it" {
 test "no bus is an error at once, and no second bus is started" {
     provide { Sys } {
         for at in ["unix:path=/nonexistent/bus", "rubbish"] {
-            match move try Bus.open(at, 500) { .Ok(b) => { b.close(); assert false }, .Err(_) => {} }
+            let opened = match move try Bus.open(at, 500) { .Ok(b) => { b.close(); true }, .Err(_) => false }
+            assert !opened
         }
     }
 }

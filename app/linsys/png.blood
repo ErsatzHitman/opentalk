@@ -36,7 +36,7 @@ pub fn decode(file: [u8]) -> Option<Image> {
         at += 12 + n
     }
     let most = (MAX_SIDE * 8 + 1) * (MAX_SIDE + 8) * 2
-    let raw = std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: most }) catch { _ => return .None }
+    let raw = std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: most }) ?? return .None
     unpack(h, mut raw)
 }
 

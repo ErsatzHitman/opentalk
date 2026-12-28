@@ -11,8 +11,8 @@ pub shareable extern service C {
 }
 pub fn set(name: str, value: str) needs { C } {
     provide { std.mem.Arena } {
-        let n = std.ffi.CStr.from_str(name) catch { _ => return }
-        let v = std.ffi.CStr.from_str(value) catch { _ => return }
+        let n = std.ffi.CStr.from_str(name) ?? return
+        let v = std.ffi.CStr.from_str(value) ?? return
         let _ = C.setenv(n, v, 1)
     }
 }
@@ -57,7 +57,7 @@ pub fn sound(dir: str) -> u64 needs { C, std.sys.Fs, std.sys.Process, std.sys.Cl
 pub fn pactl(words: str) -> str needs { std.sys.Process } {
     let c = std.sys.command("pactl")
     c.args = words.split(" ")
-    (std.sys.Process.run(c) catch { _ => return "failed" }).stdout.trim().clone() // ascii
+    (std.sys.Process.run(c) ?? return "failed").stdout.trim().clone() // ascii
 }
 
 /// Waits until `ready`, at most `ms`.
@@ -72,7 +72,7 @@ pub fn eventually(ms: u64, ready: || -> bool) -> bool needs { std.sys.Clock } {
 /// `say`: signals to send next. `held`: what still delays the machine.
 pub struct Login { pub say: Vec<str> = [], pub held: Vec<str> = [], pub taken: u64 = 0, pub quit: bool = false }
 pub fn logind(st: std.sync.Mutex<Login>) needs { dbus.Sys, linsys.os.Libc } {
-    let b = dbus.Bus.system() catch { _ => return }
+    let b = dbus.Bus.system() ?? return
     defer b.close()
     let _ = try b.own_name("org.freedesktop.login1")
     let locks: Vec<(str, i32)> = []
@@ -115,7 +115,7 @@ priv fn announce(b: dbus.Bus, what: str) needs { dbus.Sys } {
 /// `slow_ms`: every answer takes this long. `calls`: Pause and Play as they came.
 pub struct Playing { pub name: str, pub status: str = "Playing", pub can: bool = true, pub slow_ms: u64 = 0, pub calls: Vec<str> = [], pub up: bool = false, pub quit: bool = false }
 pub fn player(st: std.sync.Mutex<Playing>) needs { dbus.Sys, std.sys.Clock } {
-    let b = dbus.Bus.session() catch { _ => return }
+    let b = dbus.Bus.session() ?? return
     defer b.close()
     let _ = try b.own_name("org.mpris.MediaPlayer2.${st.with { mut s => s.name.clone() }}")
     st.with { mut s => s.up = true }
@@ -145,7 +145,7 @@ priv const COLLECTION: str = "/org/freedesktop/secrets/collection/login"
 priv const DIALOG: str = "/org/freedesktop/secrets/prompt/p1"
 
 pub fn keyring(st: std.sync.Mutex<Ring>) needs { dbus.Sys } {
-    let b = dbus.Bus.session() catch { _ => return }
+    let b = dbus.Bus.session() ?? return
     defer b.close()
     let _ = try b.own_name("org.freedesktop.secrets")
     st.with { mut s => s.up = true }

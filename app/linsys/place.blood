@@ -29,7 +29,7 @@ priv fn private_dir(dir: str) needs { linsys.os.Libc, std.sys.Fs } fails { std.s
     }
     provide { std.mem.Arena } {
         // Only the owner (or root) may do this, so it is also the test for "ours".
-        let c = std.ffi.CStr.from_str(dir) catch { _ => fail std.sys.io(.Invalid, dir) }
+        let c = std.ffi.CStr.from_str(dir) ?? fail std.sys.io(.Invalid, dir)
         if linsys.os.Libc.chmod(c, 448) != 0 { fail std.sys.io(.Denied, dir) }
     }
 }

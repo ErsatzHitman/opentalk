@@ -26,14 +26,14 @@ pub fn acquire(dir: str) -> First needs { linsys.os.Libc, std.sys.Fs } {
 }
 /// The file to lock, 0600 when new, never through a link. -1: not possible. Also for `history.lock`.
 pub fn open_lock(path: str) -> i32 needs { linsys.os.Libc, std.sys.Fs } {
-    let f = std.sys.Fs.open(path, .ReadWriteCreateNoFollow) catch { _ => return -1 }
+    let f = std.sys.Fs.open(path, .ReadWriteCreateNoFollow) ?? return -1
     let fd = linsys.os.Libc.fcntl(f.borrow().raw_fd(), 1030, 3) // F_DUPFD_CLOEXEC: the same open file, so the same lock
     std.sys.Fs.close_quiet(move f)
     fd
 }
 priv fn mode_600(path: str) -> bool needs { linsys.os.Libc } {
     provide { std.mem.Arena } {
-        let c = std.ffi.CStr.from_str(path) catch { _ => return false }
+        let c = std.ffi.CStr.from_str(path) ?? return false
         linsys.os.Libc.chmod(c, 384) == 0
     }
 }
@@ -43,7 +43,7 @@ priv fn with_address(dir: str, f: |[u8]| -> bool) -> bool needs { linsys.os.Libc
     let fd: i32 = -1
     if path.len() > 107 {
         provide { std.mem.Arena } {
-            let c = std.ffi.CStr.from_str(dir) catch { _ => return false }
+            let c = std.ffi.CStr.from_str(dir) ?? return false
             fd = linsys.os.Libc.open(c, 0x200000 | linsys.os.CLOEXEC, 0) // O_PATH
         }
         if fd < 0 { return false }

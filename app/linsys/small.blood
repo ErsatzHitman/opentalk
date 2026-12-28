@@ -50,7 +50,7 @@ pub layer LinuxConsent: plat.Consent {
 pub layer LinuxGuard: store.Guard needs { linsys.os.Libc, std.sys.Fs } {
     let held: std.sync.Atomic<i32> = std.sync.Atomic.new(-1)
     fn enter() -> bool {
-        let dir = linsys.place.data_dir() catch { _ => return false }
+        let dir = linsys.place.data_dir() ?? return false
         let fd = linsys.instance.open_lock("$dir/history.lock")
         if fd < 0 { return false }
         let until = linsys.os.now_ms() + 2000

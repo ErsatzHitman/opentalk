@@ -42,7 +42,9 @@ pub fn is_enabled() -> bool needs { linsys.os.Libc, std.sys.Fs } {
     linsys.desktop.value(g, "Hidden") != "true" && linsys.desktop.value(g, "X-GNOME-Autostart-enabled") != "false" && linsys.desktop.value(g, "Exec").len() > 0
 }
 priv fn current() -> Option<Map<str, str>> needs { linsys.os.Libc, std.sys.Fs } {
-    try { .Some(linsys.desktop.entry(std.sys.Fs.read_text(path()?)?)) } catch { _ => .None }
+    let p = path() ?? return .None
+    let text = std.sys.Fs.read_text(p) ?? return .None
+    .Some(linsys.desktop.entry(text))
 }
 
 pub fn set_enabled(on: bool) needs { linsys.os.Libc, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {

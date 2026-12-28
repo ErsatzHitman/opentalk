@@ -31,7 +31,7 @@ pub shareable extern service Libc {
 /// An environment variable; empty when unset or not UTF-8. A shareable layer cannot use `std.sys.Env`.
 pub fn env(name: str) -> str needs { Libc } {
     provide { std.mem.Arena } {
-        let c = std.ffi.CStr.from_str(name) catch { _ => return "" }
+        let c = std.ffi.CStr.from_str(name) ?? return ""
         if Libc.getenv(c) is .Some(v) { v.to_str() ?? "" } else { "" }
     }
 }

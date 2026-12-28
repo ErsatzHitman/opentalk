@@ -71,14 +71,14 @@ priv fn attributes(app: str) -> dbus.Val {
 /// most `ms`; with `ask` that is the user's time, so run it on a thread of its own, which ends early when the answer is not `wanted` any more.
 pub fn read(app: str, create: bool, ask: bool, ms: u64, wanted: || -> bool) -> Found needs { dbus.Sys, seal.Sys } {
     let p = Patience { until: linsys.os.now_ms() + ms }
-    let b = dbus.Bus.session() catch { _ => return .NoService }
+    let b = dbus.Bus.session() ?? return .NoService
     defer b.close()
     if !b.available(SERVICE) { return if b.connected() { .NoService } else { .Broken("the session bus went away") } }
     read_with(b, app, create, ask, p, wanted) catch { e => .Broken("${e.name}: ${e.message}") }
 }
 /// Is there a keyring service at all? At most a few seconds, normally a few milliseconds.
 pub fn exists() -> bool needs { dbus.Sys } {
-    let b = dbus.Bus.session() catch { _ => return false }
+    let b = dbus.Bus.session() ?? return false
     defer b.close()
     b.available(SERVICE)
 }
@@ -101,7 +101,7 @@ priv fn read_with(b: dbus.Bus, app: str, create: bool, ask: bool, p: Patience, w
         let r = call(b, open[0].text() ?? "/", "Item", "GetSecret", [.Path(session.clone())], p)?
         let parts = if r.len() > 0 { r[0].items() } else { [] }
         if parts.len() < 3 { return .Broken("GetSecret: unexpected answer") }
-        let key = std.enc.base64_decode_vec(parts[2].bytes(), .Standard) catch { _ => return .Broken("the stored key is damaged") }
+        let key = std.enc.base64_decode_vec(parts[2].bytes(), .Standard) ?? return .Broken("the stored key is damaged")
         return if key.len() == 32 { .Key(key) } else { .Broken("the stored key is damaged") }
     }
     if !create { return .Missing }

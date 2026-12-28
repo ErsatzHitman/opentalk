@@ -13,7 +13,9 @@ pub fn env_var_name(name: str) -> str {
 }
 
 priv fn read_store(path: str) -> Option<Map<str, str>> needs { std.sys.Fs } {
-    try { .Some(std.json.decode<Map<str, str>>(std.sys.Fs.read_text(path)?)?) } catch { _ => .None }
+    let text = std.sys.Fs.read_text(path) ?? return .None
+    let found = std.json.decode<Map<str, str>>(text) ?? return .None
+    .Some(found)
 }
 
 /// The sealed value of `name`; `None` also when the file or the entry is damaged.

@@ -133,12 +133,12 @@ priv fn Client.default_output(me: Client) -> Option<str> needs { Sys, Entry, lin
     Sys.free(p)
     let n: u64 = 0
     while n < 511 && b[n] != 0 { n += 1 }
-    if n == 0 { .None } else { .Some(std.text.from_utf8(b[0..n].to_vec()) catch { _ => return .None }) }
+    if n == 0 { .None } else { .Some(std.text.from_utf8(b[0..n].to_vec()) ?? return .None) }
 }
 /// `None`: the device is gone or the server does not answer.
 priv fn Client.is_muted(me: Client, name: str) -> Option<bool> needs { Sys, Entry, linsys.os.Libc } {
     provide { std.mem.Arena } {
-        let n = std.ffi.CStr.from_str(name) catch { _ => return .None }
+        let n = std.ffi.CStr.from_str(name) ?? return .None
         let p = cell()
         let ok = me.finish(Sys.sink_info(me.c, n, Entry.on_sink(), p))
         let b = cell_bytes(p)
@@ -149,7 +149,7 @@ priv fn Client.is_muted(me: Client, name: str) -> Option<bool> needs { Sys, Entr
 }
 priv fn Client.set_muted(me: Client, name: str, on: bool) -> bool needs { Sys, linsys.os.Libc } {
     provide { std.mem.Arena } {
-        let n = std.ffi.CStr.from_str(name) catch { _ => return false }
+        let n = std.ffi.CStr.from_str(name) ?? return false
         me.finish(Sys.sink_mute(me.c, n, if on { 1 } else { 0 }, 0, 0))
     }
 }

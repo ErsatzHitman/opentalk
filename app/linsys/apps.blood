@@ -15,13 +15,14 @@ priv fn data_dirs() -> Vec<str> needs { linsys.os.Libc } {
     out
 }
 priv fn read(path: str, most: u64) -> str needs { std.sys.Fs } {
-    try { std.sys.Fs.read_regular_bounded(path, most)?.to_str()? } catch { _ => "" }
+    let file = std.sys.Fs.read_regular_bounded(path, most) ?? return ""
+    file.to_str() ?? ""
 }
 
 /// `/proc/<pid>/exe`: the program behind a window's process. Empty when it is gone or not ours to see.
 pub fn exe_of(pid: u32) -> str needs { std.sys.Fs } {
     if pid == 0 { return "" }
-    let p = std.sys.Fs.read_link("/proc/$pid/exe") catch { _ => return "" }
+    let p = std.sys.Fs.read_link("/proc/$pid/exe") ?? return ""
     // The kernel adds this when an update replaced the file under a running program.
     p.strip_suffix(" (deleted)") ?? p
 }
@@ -68,10 +69,10 @@ pub fn find(app_id: str, exe: str) -> Option<App> needs { linsys.os.Libc, std.sy
 /// The entries of a folder and its direct subfolders, whose name becomes part of the id.
 priv fn entries(dir: str) -> Vec<(str, str)> needs { std.sys.Fs } {
     let out: Vec<(str, str)> = []
-    for e in std.sys.Fs.list(dir) catch { _ => [] } {
+    for e in std.sys.Fs.list(dir) ?? [] {
         if (try e.name.strip_suffix(".desktop")) is .Ok(id) { out.push(("$dir/${e.name}", id.clone())); continue }
         if !(e.kind is .Dir) { continue }
-        for f in std.sys.Fs.list("$dir/${e.name}") catch { _ => [] } {
+        for f in std.sys.Fs.list("$dir/${e.name}") ?? [] {
             if (try f.name.strip_suffix(".desktop")) is .Ok(id) { out.push(("$dir/${e.name}/${f.name}", "${e.name}-$id")) }
         }
     }
@@ -130,7 +131,7 @@ priv fn themes(dirs: Vec<str>) -> Vec<str> needs { linsys.os.Libc, std.sys.Fs } 
         }
     }
     let rest: Vec<str> = []
-    for d in dirs { for e in std.sys.Fs.list("$d/icons") catch { _ => [] } { if !out.contains(e.name) && !rest.contains(e.name) { rest.push(e.name.clone()) } } }
+    for d in dirs { for e in std.sys.Fs.list("$d/icons") ?? [] { if !out.contains(e.name) && !rest.contains(e.name) { rest.push(e.name.clone()) } } }
     rest.sort()
     for t in rest { out.push(t.clone()) }
     out
@@ -182,7 +183,7 @@ pub fn picture(app: App, size: u32) -> Option<plat.Icon> needs { linsys.os.Libc,
             if text.contains("<svg") { return .Some(plat.Icon { name: app.name.clone(), size, rgba: [], svg: text }) }
             continue
         }
-        let file = std.sys.Fs.read_regular_bounded(c.path, 4194304) catch { _ => continue }
+        let file = std.sys.Fs.read_regular_bounded(c.path, 4194304) ?? continue
         let .Some(p) = linsys.png.decode(file.view_of()) else { continue }
         let fit = linsys.png.fit(p, size.to_u64())
         return .Some(plat.Icon { name: app.name.clone(), size: fit.w.to_u32(), rgba: fit.rgba })

@@ -8,7 +8,7 @@ pub fn groups(text: str) -> Vec<(str, Map<str, str>)> {
         let line = l.trim() // ascii
         if line.starts_with("[") && line.ends_with("]") { out.push((line[1..line.len() - 1].clone(), Map.new())); continue }
         if out.is_empty() || line.starts_with("#") { continue }
-        let i = line.find("=") catch { _ => continue }
+        let i = line.find("=") ?? continue
         let key = line[0..i].trim().clone() // ascii
         let last = out.len() - 1
         if out[last].1.get_view(key) is .None { out[last].1.insert(key, line[i + 1..line.len()].trim().clone()) } // ascii

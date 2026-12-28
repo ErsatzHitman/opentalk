@@ -40,7 +40,7 @@ pub layer LinuxHost(): plat.Host needs { linsys.os.Libc, HostEntry, dbus.Sys, li
     defer shutdown(live, crew, ears)
 
     fn claim() -> plat.Claim {
-        let data = linsys.place.data_dir() catch { _ => return .Failed }
+        let data = linsys.place.data_dir() ?? return .Failed
         let dir = linsys.place.runtime_dir(data)
         live.with { mut l =>
             if l.up { return .First }
@@ -57,7 +57,7 @@ pub layer LinuxHost(): plat.Host needs { linsys.os.Libc, HostEntry, dbus.Sys, li
     }
     fn set_phase(code: u64) { phase.with { a => a.store(code, .Relaxed) } }
     fn send(order: nav.Order, wait_ms: u64) -> Option<u64> {
-        let data = linsys.place.data_dir() catch { _ => return .None }
+        let data = linsys.place.data_dir() ?? return .None
         let token = linsys.os.env("XDG_ACTIVATION_TOKEN")
         if token.len() == 0 { token = linsys.os.env("DESKTOP_STARTUP_ID") }
         let (id, word) = order.encode()
