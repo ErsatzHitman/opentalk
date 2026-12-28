@@ -15,7 +15,7 @@ priv fn cheap(p: Page, i: u32, c: conf.Config, d: page.Data) -> page.Row {
     r
 }
 
-test "a row of 10,000 entries costs no more than one of ten" { // after dict, store
+test "a row of 10,000 entries costs no more than one of ten" {
     for n in [10i64, 10_000] {
         let c = conf.Config { dictionary: ["word$i" for i in 0..n], snippets: [sn("trigger $i", "text $i") for i in 0..n] }
         let last = n.to_u32() - 1

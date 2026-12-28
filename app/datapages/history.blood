@@ -104,7 +104,7 @@ priv fn State.fill(mut s: State, d: page.Data, mut out: Vec<page.Effect>) {
     if s.pool is .Some(pool) && pool.is_from(d, s.want) { return }
     let before = s.newest()
     let pool = s.shelf(d, s.want)
-    s.totals = totals_of(pool.entries)
+    s.totals = hist.totals(pool.entries)
     let more = pool.more
     s.pool = .Some(pool)
     s.refresh()
@@ -112,33 +112,8 @@ priv fn State.fill(mut s: State, d: page.Data, mut out: Vec<page.Effect>) {
 }
 priv fn State.newest(s: State) -> Option<i64> { if s.pool is .Some(pool) && pool.entries.get_view(0) is .Some(e) { .Some(e.id) } else { .None } }
 
-priv fn totals_of(entries: Vec<hist.Entry>) -> hist.Totals {
-    let (t, latency, timed) = (hist.Totals {}, 0u64, 0u64)
-    for e in entries {
-        match e.status {
-            .Failed => t.failed += 1
-            .Discarded => t.discarded += 1
-            .Ok => {
-                t.count += 1
-                t.words += kit.words(e.text).len()
-                if e.latency_ms > 0 { latency = latency.saturating_add(e.latency_ms); timed += 1 }
-            }
-        }
-    }
-    if timed > 0 { t.avg_latency_ms = latency / timed }
-    t
-}
-
 priv fn State.refresh(mut s: State) {
-    let view: Vec<u64> = []
-    let q = s.q()
-    if s.shown() is .Some(shelf) {
-        for i in 0..shelf.entries.len() {
-            let e = shelf.entries[i]
-            if (s.show_discarded || e.status != .Discarded) && (q.is_empty() || hist.matches(e, q)) { view.push(i) }
-        }
-    }
-    s.view = view
+    s.view = if s.shown() is .Some(shelf) { hist.visible(shelf.entries, s.query, s.show_discarded) } else { [] }
 }
 
 /// Older entries exist and there is room for them.
@@ -173,7 +148,7 @@ pub fn State.totals_note(s: State, d: page.Data) -> Option<str> {
     if !pool.more { return .Some(of_pool) }
     match d.totals {
         .Some(all) => .Some(hist.totals_line(all))
-        .None => .Some("Newest ${datapages.build.thousands(pool.entries.len())} entries · $of_pool")
+        .None => .Some("Newest ${hist.thousands(pool.entries.len())} entries · $of_pool")
     }
 }
 
@@ -189,12 +164,12 @@ priv fn State.tail(s: State) -> Vec<page.Item> {
     let v: Vec<page.Item> = []
     if s.pending is .Some(_) { v.push(datapages.build.note("Searching all history…")) }
     if s.hits_shown() && s.hits is .Some(h) && h.shelf.more {
-        v.push(datapages.build.note("Showing the newest ${datapages.build.thousands(h.shelf.entries.len())} matches. Narrow the search to see older ones."))
+        v.push(datapages.build.note("Showing the newest ${hist.thousands(h.shelf.entries.len())} matches. Narrow the search to see older ones."))
     }
     let (any, more) = if s.pool is .Some(pool) { (!pool.entries.is_empty() || pool.more, pool.more) } else { (false, false) }
     if s.q().is_empty() && more {
         v.push(if s.can_load_more() { .Press { id: MORE, label: "Load older", style: .Outline, enabled: true } }
-            else { datapages.build.note("Showing the newest ${datapages.build.thousands(MAX_LOADED.to_u64())}. Search to find older dictations.") })
+            else { datapages.build.note("Showing the newest ${hist.thousands(MAX_LOADED.to_u64())}. Search to find older dictations.") })
     }
     v.push(.Space { h: 4.0 })
     v.push(datapages.build.action("Clear history", "", page.Tool { id: CLEAR, icon: .Trash, tip: "Clear all", tone: .Danger, enabled: any }))

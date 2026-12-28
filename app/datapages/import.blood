@@ -1,8 +1,6 @@
 /// "Import / export" of the dictionary and the snippets.
 namespace datapages.import
 
-const MAX_BYTES: u64 = 4194304
-
 /// `has`: the list is not empty.
 pub fn line(import: u32, copy: u32, clear: u32, has: bool) -> page.Item {
     .Tools { label: "Import / export", sub: "", tools: [
@@ -35,7 +33,7 @@ pub fn Import.fresh(mut i: Import, mut c: conf.Config, d: page.Data) -> Vec<page
 /// Adds the words and snippets of the text, JSON or plain, to the settings.
 priv fn take(mut c: conf.Config, text: str) -> Vec<page.Effect> {
     if kit.trim(text).is_empty() { return say("The clipboard has no text to import.") }
-    if text.len() > MAX_BYTES { return say("The clipboard text is larger than 4 MB.") }
+    if text.len() > clean.MAX_IMPORT_BYTES { return say("The clipboard text is larger than 4 MB.") }
     let found = clean.parse_import(text)
     if found.words.is_empty() && found.snippets.is_empty() { return say("No words or snippets found in the clipboard.") }
     let words = clean.add_words(mut c.dictionary, found.words)

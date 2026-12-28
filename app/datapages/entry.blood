@@ -108,7 +108,7 @@ priv fn meta_line(e: hist.Entry) -> str {
     let id = kit.lower(e.provider)
     let known = catalog.stt_providers().find() { p => p.id == id || kit.lower(p.name) == id }
     let provider = if known is .Some(p) { p.name.clone() } else { e.provider.clone() }
-    with_dot(with_dot(provider, e.model), if e.latency_ms > 0 { hist.latency_label(e.latency_ms) } else { "" })
+    hist.meta_line(e, provider)
 }
 
 // --- what happens

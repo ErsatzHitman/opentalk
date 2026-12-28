@@ -32,7 +32,7 @@ pub fn World.entries(w: World) -> Vec<i64> {
 }
 pub fn World.says(w: World, text: str) -> bool { w.dump().contains(text) }
 
-test "the list shows totals, search, toggle, rows and clear" { // after store
+test "the list shows totals, search, toggle, rows and clear" {
     assert history(sample()).dump() == std.text.join([
         "# History"
         "note: 3 dictations · 11 words · avg 840 ms · 1 failed"
@@ -48,13 +48,13 @@ test "the list shows totals, search, toggle, rows and clear" { // after store
     ], "\n")
 }
 
-test "a row carries the app for its icon, and the name for a letter" { // after store
+test "a row carries the app for its icon, and the name for a letter" {
     let rows = history(sample()).rows()
     assert rows[0].lead == .App { target: plat.Target { id: 0, exe: "slack.exe", path: "C:\\slack.exe" }, name: "Slack" }
     assert rows[3].lead == .App { target: plat.Target { id: 0 }, name: "" }
 }
 
-test "each entry has the offset of its own day" { // after store
+test "each entry has the offset of its own day" {
     let w = history([e(2, ms(2026, 10, 9, 11, 0), "summer"), e(1, ms(2026, 1, 9, 23, 30), "winter")])
     w.d.utc_offset = 7200
     w.d.entry_offsets = [7200, 3600]
@@ -65,7 +65,7 @@ test "each entry has the offset of its own day" { // after store
     assert w.words() == ["13:00", "Jan 10, 01:30"]
 }
 
-test "Show discarded adds the discarded rows" { // after store
+test "Show discarded adds the discarded rows" {
     let w = history(sample())
     assert w.entries() == [5, 4, 2, 1]
     assert w.on(datapages.history.DISCARDED, .Toggled { on: true }) == []
@@ -75,7 +75,7 @@ test "Show discarded adds the discarded rows" { // after store
     assert w.entries() == [5, 4, 2, 1]
 }
 
-test "typing filters the loaded entries" { // after store
+test "typing filters the loaded entries" {
     let w = history(sample())
     w.edit(datapages.history.SEARCH, "slack")
     assert w.entries() == [5]
@@ -92,7 +92,7 @@ test "typing filters the loaded entries" { // after store
     assert w.entries() == [5, 4, 2, 1]
 }
 
-test "a long history loads a part, then Load older reads further" { // after store
+test "a long history loads a part, then Load older reads further" {
     let w = history(many(450))
     assert w.body().rows == 200 && w.says("note: 450 dictations · 900 words · avg 840 ms") && w.says("#3 button Load older")
     let _ = w.press(datapages.history.MORE)
@@ -103,7 +103,7 @@ test "a long history loads a part, then Load older reads further" { // after sto
     assert shown[0] == 450 && shown[449] == 1
 }
 
-test "a full list stops loading, but a search still reaches the rest of the file" { // after store
+test "a full list stops loading, but a search still reaches the rest of the file" {
     let w = history(many(2300))
     for _ in 0..20 { let _ = w.press(datapages.history.MORE) }
     assert w.body().rows == 2000 && !w.says("Load older") && w.says("note: Showing the newest 2,000. Search to find older dictations.")
@@ -115,13 +115,13 @@ test "a full list stops loading, but a search still reaches the rest of the file
     assert w.searches == ["note0005"] && w.entries() == [5]
 }
 
-test "a search with more matches than fit says so" { // after store
+test "a search with more matches than fit says so" {
     let w = history(many(2050))
     let _ = w.commit(datapages.history.SEARCH, "body")
     assert w.body().rows == 2000 && w.says("note: Showing the newest 2,000 matches. Narrow the search to see older ones.")
 }
 
-test "totals that arrive after Clear all do not bring the numbers back" { // after store
+test "totals that arrive after Clear all do not bring the numbers back" {
     let w = history(many(300), true)
     let (first, totals) = (w.orders[0].clone(), page.Effect.Fetch { need: .Totals })
     assert w.orders.len() == 1 && first == .Fetch { need: .History { limit: 200, query: "" } }
@@ -135,12 +135,12 @@ test "totals that arrive after Clear all do not bring the numbers back" { // aft
     assert !w.says("dictations ·") && w.body().rows == 0
 }
 
-test "a complete list needs no scan for the totals" { // after store
+test "a complete list needs no scan for the totals" {
     let w = history(sample())
     assert w.scans == 0 && w.says("3 dictations")
 }
 
-test "the totals say Newest until those of the whole file are known" { // after store
+test "the totals say Newest until those of the whole file are known" {
     let w = history(many(300), true)
     w.carry(.History { limit: 200, query: "" })
     let _ = w.fresh()
@@ -154,7 +154,7 @@ test "before the first answer the page claims nothing" {
     assert w.body().rows == 3
 }
 
-test "Enter over a part of the history searches the whole file" { // after store
+test "Enter over a part of the history searches the whole file" {
     let w = history(many(450))
     w.slow = true
     w.edit(datapages.history.SEARCH, "note007")
@@ -177,7 +177,7 @@ test "Enter over a part of the history searches the whole file" { // after store
     assert w.orders.len() == 1
 }
 
-test "the answer to an older search is not shown" { // after store
+test "the answer to an older search is not shown" {
     let w = history(many(450))
     w.slow = true
     let _ = w.commit(datapages.history.SEARCH, "note001")
@@ -193,7 +193,7 @@ test "the answer to an older search is not shown" { // after store
     assert w.entries().is_empty() && !w.says("Searching")
 }
 
-test "a shorter history that somebody else asked for does not shorten the list" { // after store
+test "a shorter history that somebody else asked for does not shorten the list" {
     let w = history(many(450))
     let _ = w.press(datapages.history.MORE)
     w.carry(.History { limit: 3, query: "" })
@@ -207,7 +207,7 @@ test "a shorter history that somebody else asked for does not shorten the list" 
     assert w.body().rows == 400 && w.entries()[0] == 451 && w.says("451 dictations")
 }
 
-test "a search that was cut off by opening an entry is asked for again" { // after store
+test "a search that was cut off by opening an entry is asked for again" {
     let w = history(many(450))
     w.slow = true
     w.edit(datapages.history.SEARCH, "note04")
@@ -222,7 +222,7 @@ test "a search that was cut off by opening an entry is asked for again" { // aft
     assert w.body().rows == 51 && !w.says("Searching")
 }
 
-test "a row opens the entry or copies its text" { // after store
+test "a row opens the entry or copies its text" {
     let w = history(sample())
     assert w.row(0, .Pressed) == [.Go { route: .HistoryEntry { id: 5 } }]
     assert w.row(0, .Copy) == [.CopyText { text: "Ship it on Friday." }, toast("Copied to clipboard")]
@@ -230,7 +230,7 @@ test "a row opens the entry or copies its text" { // after store
     assert w.row(99, .Pressed) == [] && w.row(0, .Deleted) == []
 }
 
-test "Clear all asks first, then empties the page at once" { // after store
+test "Clear all asks first, then empties the page at once" {
     let w = history(sample())
     assert w.press(datapages.history.CLEAR) == [.Ask {
         title: "Clear history?", body: "This permanently deletes all saved dictations. It cannot be undone.", action: "Clear all", destructive: true, then: .ClearHistory
@@ -251,22 +251,22 @@ test "Clear all asks first, then empties the page at once" { // after store
     assert w.entries() == [9]
 }
 
-test "with history off a banner and the empty list say so" { // after store
+test "with history off a banner and the empty list say so" {
     let w = world(.History, conf.Config { history_enabled: false }, [])
     assert w.says("banner[Warn]: History is off, so new dictations are not saved. You can turn it on under Settings > Privacy & Data.\n#1 field")
     assert w.says("note: No saved dictations.") && !w.says("dictations ·")
 }
 
-test "only discarded entries explain the empty list" { // after store
+test "only discarded entries explain the empty list" {
     assert history([discarded(1, 10)]).says("note: Only discarded dictations so far. Turn on “Show discarded” to see them.")
 }
 
-test "a long text is one line and cut" { // after store
+test "a long text is one line and cut" {
     let r = history([e(1, NOW - 5000, "first line\nsecond   line ${"word ".repeat(100)}")]).rows()[0]
     assert r.secondary.starts_with("first line second line word") && r.secondary.ends_with("...") && r.secondary.char_count() == 242
 }
 
-test "a failed entry without a message, and one that only has a transcript" { // after store
+test "a failed entry without a message, and one that only has a transcript" {
     let rows = history([failed(3, 3, .Some(" \n")), hist.Entry { text: " ", raw: "only\nraw", cleanup_failed: true, latency_ms: 0, ..e(2, 2, "") }]).rows()
     assert rows[0].secondary == "Transcription failed." && rows[1].secondary == "only raw"
     assert rows[1].trailing == .Chevron && rows[1].meta == "" && rows[1].chips == [("STT fallback", page.Tone.Warn)]
@@ -281,7 +281,7 @@ priv fn entry(id: i64, file: Vec<hist.Entry>) -> World {
     w
 }
 
-test "a rewritten entry shows its text, the original and the transcript, each to copy" { // after store
+test "a rewritten entry shows its text, the original and the transcript, each to copy" {
     let w = entry(2, sample())
     assert w.dump() == std.text.join([
         "# Dictation"
@@ -302,24 +302,24 @@ test "a rewritten entry shows its text, the original and the transcript, each to
     assert w.press(datapages.entry.COPY)[0] == .CopyText { text: "Send the report tomorrow." }
 }
 
-test "a rewritten entry without the original says so" { // after store
+test "a rewritten entry without the original says so" {
     let w = entry(1, [hist.Entry { rewritten: true, ..e(1, NOW - 1000, "Short.") }])
     assert w.says("== Before the rewrite\ntext: (not saved)") && !w.says("Copy text before")
 }
 
-test "a plain entry shows its text once" { // after store
+test "a plain entry shows its text once" {
     let w = entry(1, sample())
     assert !w.says("Raw transcript") && !w.says("Before the rewrite") && !w.says("Retry")
     assert w.says("note: Dec 31, 2025, 23:00\n") && w.says("tools Text |  | #1 Copy text\ntext: Happy new year\n---")
 }
 
-test "an entry cleaned by AI shows the transcript" { // after store
+test "an entry cleaned by AI shows the transcript" {
     let w = entry(5, sample())
     assert w.says("banner[Info]: Cleaned up by AI.") && w.says("tools Raw transcript |  | #2 Copy raw transcript\ntext: uh ship it on friday")
     assert w.says("note: Oct 9, 2026, 11:30 · Slack")
 }
 
-test "the line about how it was made" { // after store
+test "the line about how it was made" {
     for provider in ["openai", "OpenAI"] {
         let w = entry(1, [hist.Entry { provider: provider.clone(), model: "whisper-1", latency_ms: 1500, duration_ms: 12000, ..e(1, 0, "a") }])
         assert w.says("note: Jan 1, 1970, 00:00\nnote: OpenAI · whisper-1 · 1.5 s · 12 s of speech\n")
@@ -328,7 +328,7 @@ test "the line about how it was made" { // after store
     assert entry(1, [hist.Entry { provider: "", model: "", latency_ms: 0, cleanup_failed: true, ..e(1, 0, "a") }]).says("00:00\nbanner[Warn]: Cleanup failed · STT fallback\n")
 }
 
-test "the newest failure can be sent again while its recording is kept" { // after store
+test "the newest failure can be sent again while its recording is kept" {
     let list: Vec<hist.Entry> = [failed(9, NOW - 1000, .Some("timeout")), e(8, NOW - 5000, "older")]
     let w = entry(9, list)
     assert w.says("# Dictation\nbanner[Err]: timeout") && w.says("tools  |  | #4 Retry transcription, #5 Delete") && w.says("note: No transcript was recorded.") && !w.says("Copy text")
@@ -349,7 +349,7 @@ test "the newest failure can be sent again while its recording is kept" { // aft
     assert !w.says("Retry") && w.says("timeout")
 }
 
-test "a failure opened from a search learns whether it is the newest" { // after store
+test "a failure opened from a search learns whether it is the newest" {
     let file: Vec<hist.Entry> = [failed(451, NOW, .Some("timeout"))]
     file.append_move(many(450))
     let w = history(file)
@@ -360,13 +360,13 @@ test "a failure opened from a search learns whether it is the newest" { // after
     assert w.says("Retry transcription")
 }
 
-test "a discarded entry offers to recover the recording" { // after store
+test "a discarded entry offers to recover the recording" {
     let w = entry(3, [hist.Entry { duration_ms: 400, ..discarded(3, NOW - 1000) }])
     assert w.says("banner[Warn]: Discarded: too short or silent to paste.") && w.says("#4 Recover recording") && w.says("400 ms of speech")
     assert !w.says("No transcript was recorded")
 }
 
-test "Delete asks, then the entry is gone from the page and from the list" { // after store
+test "Delete asks, then the entry is gone from the page and from the list" {
     let w = entry(2, sample())
     assert w.press(datapages.entry.DELETE) == [.Ask {
         title: "Delete this dictation?", body: "It is removed from your history. This cannot be undone.", action: "Delete", destructive: true, then: .DeleteEntry { id: 2 }
@@ -380,7 +380,7 @@ test "Delete asks, then the entry is gone from the page and from the list" { // 
     assert list.entries() == [5, 4, 1]
 }
 
-test "after a deletion the search behind the page is answered anew" { // after store
+test "after a deletion the search behind the page is answered anew" {
     let w = history(many(450))
     let _ = w.commit(datapages.history.SEARCH, "note007")
     let list = w.p.clone()
@@ -394,7 +394,7 @@ test "after a deletion the search behind the page is answered anew" { // after s
     assert w.body().rows == 200
 }
 
-test "a deleted entry leaves the answer to a search, also when newer data came in between" { // after store
+test "a deleted entry leaves the answer to a search, also when newer data came in between" {
     let w = history(many(450))
     let _ = w.commit(datapages.history.SEARCH, "note007")
     w.carry(.History { limit: 200, query: "" })
@@ -414,7 +414,7 @@ test "a deleted entry leaves the answer to a search, also when newer data came i
     assert w.entries() == [79, 78, 77, 75, 74, 73, 72, 71, 70]
 }
 
-test "an old entry found by a search opens, also when newer data came in between" { // after store
+test "an old entry found by a search opens, also when newer data came in between" {
     for limit in [200u32, 2000] {
         let w = history(many(2300))
         let _ = w.commit(datapages.history.SEARCH, "note0005")
@@ -434,7 +434,7 @@ test "an old entry found by a search opens, also when newer data came in between
     }
 }
 
-test "Load older that was cut off by opening an entry is asked for again" { // after store
+test "Load older that was cut off by opening an entry is asked for again" {
     let w = history(many(450))
     w.slow = true
     let _ = w.press(datapages.history.MORE)
@@ -446,7 +446,7 @@ test "Load older that was cut off by opening an entry is asked for again" { // a
     assert w.body().rows == 400
 }
 
-test "an entry that is not in the data is looked for" { // after store
+test "an entry that is not in the data is looked for" {
     let w = world(.HistoryEntry { id: 5 }, conf.Config {}, sample(), true)
     assert w.dump() == "# Dictation"
     let _ = w.answer()
@@ -455,7 +455,7 @@ test "an entry that is not in the data is looked for" { // after store
     assert far.says("text: note0700 body")
 }
 
-test "a missing entry shows a note and takes no input" { // after store
+test "a missing entry shows a note and takes no input" {
     let w = entry(404, sample())
     assert w.dump() == "# Dictation\nnote: This dictation is no longer in your history." && w.press(datapages.entry.DELETE) == []
     assert world(.HistoryEntry { id: -1 }, conf.Config {}, []).says("no longer in your history")

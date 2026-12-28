@@ -23,18 +23,7 @@ pub fn copy(text: str) -> Vec<page.Effect> { [.CopyText { text: text.clone() }, 
 pub fn fetch_history(limit: u32, query: str) -> page.Effect { .Fetch { need: .History { limit, query: query.clone() } } }
 
 /// "1 word", "1,204 words".
-pub fn counted(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "${thousands(n)} ${what}s" } }
-
-/// "1,234".
-pub fn thousands(n: u64) -> str {
-    let digits = "$n"
-    let out = ""
-    for i in 0..digits.len() {
-        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
-        out.push(digits[i..i + 1])
-    }
-    out
-}
+pub fn counted(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "${hist.thousands(n)} ${what}s" } }
 
 /// The question before a snippet is deleted.
 pub fn ask_delete_snippet(index: u64, trigger: str) -> page.Effect {

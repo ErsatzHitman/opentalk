@@ -67,7 +67,7 @@ priv fn check(k: Walk) {
     if k.w.p is .Dictionary { .. } | .Snippets { .. } { for i in 0..body.rows { assert k.w.p.row(i, k.w.c, k.w.d).primary != "" } }
 }
 
-test "whatever happens, no page traps and the list ends as the file is" { // after dict, store
+test "whatever happens, no page traps and the list ends as the file is" {
     for seed in 1..25u64 {
         let start: nav.Route = if seed % 3 == 0 { .Dictionary } else { .History }
         let k = Walk { w: world(start, conf.Config { dictionary: ["w$i" for i in 0..12] }, many(450), true), seed, next_id: 1000 }
