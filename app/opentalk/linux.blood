@@ -1,0 +1,25 @@
+/// Linux: which layers serve the app.
+namespace opentalk
+
+pub bundle OnLinux = {
+    linsys.os.Libc, linsys.HostEntry, linsys.mute.Sys, linsys.mute.Entry, dbus.Sys, seal.Sys, linput.Os, x11.Xcb, wl.Net, portal.Fd,
+    mic.Pulse, mic.PulseCallbacks, mic.Alsa,
+}
+
+priv fn on_linux(args: Vec<str>, began_ns: u64) -> i32 needs { Libraries, OnLinux, Posix, Crt } {
+    let run = asked(args) ?? return cmd.WRONG_USE
+    if plain(run) is .Some(code) { return code }
+    let s = settings(run)
+    provide { linsys.LinuxShell } {
+        let dir = folder() ?? return 1
+        provide { store.FileLog(dir, log_name(run, args)), linsys.LinuxHost(), linsys.LinuxGuard, linsys.LinuxSecrets(dir) } {
+            let launch = match move first(run, dir, s) { .Go(l) => l, .Over(code) => return code }
+            let d = linput.detect()
+            store.Log.say("", "desktop: ${match d { .X11 => "X11", .Wlroots => "Wayland with virtual keyboard", .Portal => "Wayland with portals", .Bare => "only the clipboard" }}")
+            provide { linput.LinuxKeys(d), linput.LinuxBoard(d), linsys.PulseOutput, linsys.MprisPlayers(), linsys.LinuxLogin, linsys.LinuxApps, linsys.LinuxConsent, mic.Capture.Pulse, mic.Speaker.Pulse } {
+                if !s.recording.is_empty() { provide { mic.Capture.Inject(s.recording.clone(), s.recording_ms) } { return app(launch, dir, s, began_ns) } }
+                provide { mic.Capture.OrAlsa } { app(launch, dir, s, began_ns) }
+            }
+        }
+    }
+}

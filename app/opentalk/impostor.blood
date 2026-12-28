@@ -1,0 +1,138 @@
+/// A server on 127.0.0.1 with a certificate that nobody has signed, for [[check_requests]]. It speaks TLS 1.2 just as
+/// far as a client has to come to judge a certificate: its first flight, properly signed, and then it waits for what
+/// the client makes of it.
+namespace opentalk
+
+/// Made for this and worth nothing: everybody can read it here.
+priv const IMPOSTOR_KEY: str = """
+-----BEGIN PRIVATE KEY-----
+MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQCXwfejuFAPuAdf
+YXQbTDwn1OODLa4WUQbXbZby4QhkxMdOXK2W2MrcRpc/qSZgAQojyxeD/hebJOWj
+5U8xX/1VfZra2Ho0NKmdpTKrGpt3sYrO7nR9n3P8Qzbjwm9i73qebgraI4lTLJMW
+Z1Dgz7r2WK91AdIkG4uqZsPUzvkx5s8TsrY7YzG3YxYs7Ogidl+UlWyLS+wcE4vx
+BjwRonyN81ISF0zzP8pm/ujhllWqI8+wxuKY4/0HVrsXBHrzHoehHhtXaJMxGIJ3
+hIWklWePjIDiXeL28UwQRMyuvcwjNHEFQNZcqkS0dHN2R1VQ6OQL5ybal9K2e8hx
+BygCr+SLAgMBAAECggEACYRJRn6XTWJh2qTkC5bcdOEAWChusN6URRaNxJ3BEX9X
+l6iZ3YpV2mTLiltOA++SFmGKOtBIjwWhfbAyfFWuhNnIyBg9kvWJ0iWFx74g6Wt8
+WXK8YmkJSdS15f2PpPmAoTEkbr6TbOBa5FOb+k/R7oNBlDRbhxZ6do1VkuGx4I5Q
+oabZMqdfuNx8DtZkA6jkOf2dM/UzPaHGQZfp7Vq9VRXof/Uhf7rtrOnhd9A5LHdD
+HZ/d7TGhiY2GU7ewG29Myg7fnwO/jG5H/7MR9BSl4TxDpjh3M13jU2MQjgBFd9Aj
+ywbJ1EhFIaPYolJIbZfTGYJiyFXoSVjdncnNk67QhQKBgQDJboeMaPmeCtZfmr5f
+Hyz9CiCsJQWonK2P3xigHO4Vp+Rm5BStZ8wYnNBk9H4YrZPZmY4TWkHoucdPAUw3
+LfjPc12ePQFmG6tLIJkajAxwdGHeagFuNNXMbBdPWEFT6CtehWerdbZKYZCP6bpQ
+1DTYJG8+XFasvSfijwZokBEt9wKBgQDA3n9A28r8G9PdA8p3PIQUSADBlsM5nUvk
+ayhoyfwAq+gDcyy71Te/IS0RvLcBQoHY/N01n8/OZw24z4IQGoVkiv/uDTStET45
+GGBjhKyDq4DfFtw/iCQyX+pDD9GvDPSFPKdK/2fqIlORRlW4TeMlbriJR7KclrQQ
+p+RHjSwpDQKBgAP5X0lA5PPeSN54AhuEVPHlGkHrNRJfjPkSsLyv9W6N8m6pP1Mw
+ghFWPrJPNJGuEwWvBuOQ204JJEqFvwgzqv4Ey6sMjxOBpj6ENSEV9ETftvKZas/O
+0Q0IcOlK13cdVIW34hS67M7I3/5G4TspBKXjCiLT1Y3w6XGJ2tmDRiN/AoGAUs0z
+BL1X3/RyeKhv+9DXQ33GFVaMaefF9UKsDpDox8EF0rVXtyxKypuLpdnHF5td87Jb
+pfH+XTaRBY7Q3+kC669hQOoae1Kzy/9TImaLSdwPb7d4xy3DnHzhLflUpDqDn8/y
+YphUHIiwJ+ZyVrXZlvB5+TX20JNCqwPpVW6eTuECgYBmu/hGiKgtRylNbNpfFLoi
+rNHBxTGNvNc/UI7o4JPf2mIXJcLNR5Ar79sNohkOP9cLhoIwfquS9YDirTsSMIoN
+YaTzHCGT8a4qPyKsyXb091k26uRcjGtZ2SAC1pLuDo1gESbsT/3g1lCi8KTbzFqQ
+Y3hByqtckZOgSUyaJIWvXw==
+-----END PRIVATE KEY-----
+"""
+/// Self-signed, for localhost and 127.0.0.1, good until 2126.
+priv const IMPOSTOR_CERTIFICATE: str = """
+MIIDJzCCAg+gAwIBAgIUeUzP0VucQ1g6TAfPBGs8R7zgw0owDQYJKoZIhvcNAQELBQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIyOD
+E2MTYxMVoYDzIxMjYxMjA0MTYxNjExWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCXwfej
+uFAPuAdfYXQbTDwn1OODLa4WUQbXbZby4QhkxMdOXK2W2MrcRpc/qSZgAQojyxeD/hebJOWj5U8xX/1VfZra2Ho0NKmdpTKrGpt3sYrO7nR9n3
+P8Qzbjwm9i73qebgraI4lTLJMWZ1Dgz7r2WK91AdIkG4uqZsPUzvkx5s8TsrY7YzG3YxYs7Ogidl+UlWyLS+wcE4vxBjwRonyN81ISF0zzP8pm
+/ujhllWqI8+wxuKY4/0HVrsXBHrzHoehHhtXaJMxGIJ3hIWklWePjIDiXeL28UwQRMyuvcwjNHEFQNZcqkS0dHN2R1VQ6OQL5ybal9K2e8hxBy
+gCr+SLAgMBAAGjbzBtMB0GA1UdDgQWBBTj5N67UDwXTjB0CPfaU5ScJsgq/jAfBgNVHSMEGDAWgBTj5N67UDwXTjB0CPfaU5ScJsgq/jAPBgNV
+HRMBAf8EBTADAQH/MBoGA1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATANBgkqhkiG9w0BAQsFAAOCAQEAcH63ixYDrrOwamyQAYNuQW0pGAkOkg
+rY/jv9FJyCOUK/Efxtku4I6n3DAIgF0OVlAyfFf02H9S59z4cuBnl8VytIBGtLpoivs1axk7gk0Hr9byyfYNumAiU0qcd33W89t7RtkaBOwD31
+VuTT835D+pyQxAAEAXqmtz1uT/OEHLZvlP4fRuzzdsk8zrUer/PVtAgM+oRn6FRSznrfANhL/kzBJ1WpQr6/FGAJKzVSQ29pF/MsO4zzzCNp5F
+6fu5c37iiMhWkiAE+3qPzi+94wkoCFoQFlnmp13w2GjXpG8eqVMMK9i8ByK1FN8NQXjerFpU5RFv439poswF01zPuvpQ==
+"""
+
+/// Longest wait for a client to come, to say hello, and to answer.
+priv const PATIENCE_MS: u64 = 10000
+
+/// One client, then the end.
+priv fn impostor(listener: std.os.Fd) needs { std.sys.Net, crypt.Crypt, std.sys.Random } {
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(_) { return }
+    for _ in 0..PATIENCE_MS / 10 {
+        match move try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(client) => {
+                std.sys.Net.set_nonblocking(client, true) ?? ()
+                receive(client)
+                std.sys.Net.close_quiet(move client)
+                return
+            }
+            .Err(_) => nap(10)
+        }
+    }
+}
+
+priv fn receive(client: std.os.Fd) needs { std.sys.Net, crypt.Crypt, std.sys.Random } {
+    let hello = std.bytes.Bytes.new()
+    // A record has a head of five bytes, with its length at the end.
+    let whole = listen_for(client, mut hello, 5) && listen_for(client, mut hello, 5 + two(hello, 3))
+    // Type 22, message 1: ClientHello. Its 32 random bytes follow its head and the version.
+    if !whole || hello.len() < 43 || hello.byte(0) != 22 || hello.byte(5) != 1 { return }
+    let random = std.sys.Random.bytes(32) ?? return
+    let flight = first_flight(hello.view_of()[11..43], random) ?? return
+    std.sys.Net.send(client, flight) ?? return
+    // An alert, more of the handshake, or the end.
+    let answer = std.bytes.Bytes.new()
+    let _ = listen_for(client, mut answer, 1)
+}
+/// False when the client goes, or lets us wait.
+priv fn listen_for(client: std.os.Fd, mut into: std.bytes.Bytes, most: u64) -> bool needs { std.sys.Net } {
+    for _ in 0..PATIENCE_MS / 5 {
+        if into.len() >= most { return true }
+        match move try std.sys.Net.recv_upto(client, mut into, most - into.len()) {
+            .Ok(0) => return false
+            .Ok(_) => {}
+            .Err(e) => { if !(e.kind is .WouldBlock) { return false }; nap(5) }
+        }
+    }
+    false
+}
+priv fn two(b: std.bytes.Bytes, at: u64) -> u64 { b.byte(at).to_u64() * 256 + b.byte(at + 1).to_u64() }
+
+/// ServerHello, Certificate, ServerKeyExchange and ServerHelloDone (RFC 5246, RFC 8422) in one record.
+priv fn first_flight(client_random: [u8], random: Vec<u8>) -> Option<Vec<u8>> needs { crypt.Crypt } {
+    let certificate = std.enc.base64_decode_vec(std.bytes.of_str(IMPOSTOR_CERTIFICATE.replace("\n", "")), .Standard) ?? return .None
+    // TLS 1.2, no session, ECDHE-RSA with AES-128-GCM and SHA-256, and "no renegotiation", which OpenSSL insists on.
+    let hello: Vec<u8> = [3, 3]
+    hello.append_cloned(random)
+    hello.append_cloned([0, 0xC0, 0x2F, 0, 0, 5, 0xFF, 1, 0, 1, 0])
+    // The curve P-256 and a point on it: the generator, the public half of the key 1.
+    let share: Vec<u8> = [3, 0, 23, 65, 4]
+    share.append_cloned(P256_X.to_vec())
+    share.append_cloned(P256_Y.to_vec())
+    let signed: Vec<u8> = client_random.to_vec()
+    signed.append_cloned(random)
+    signed.append_cloned(share)
+    let signature = crypt.Crypt.rs256(kit.trim(IMPOSTOR_KEY), signed) ?? return .None
+    // RSA with SHA-256
+    share.append_cloned([4, 1])
+    share.append_cloned(sized(signature, 2))
+    let all = message(2, hello)
+    all.append_cloned(message(11, sized(sized(certificate, 3), 3)))
+    all.append_cloned(message(12, share))
+    all.append_cloned(message(14, []))
+    let record: Vec<u8> = [22, 3, 3]
+    record.append_cloned(sized(all, 2))
+    .Some(move record)
+}
+priv fn message(kind: u8, body: Vec<u8>) -> Vec<u8> { let m: Vec<u8> = [kind]; m.append_cloned(sized(body, 3)); m }
+/// With the length in front, in so many bytes.
+priv fn sized(body: Vec<u8>, bytes: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..bytes { out.push((body.len() >> (8 * (bytes - 1 - i)) & 255).to_u8()) }
+    out.append_cloned(body)
+    out
+}
+priv const P256_X: [u8; 32] = [
+    0x6B, 0x17, 0xD1, 0xF2, 0xE1, 0x2C, 0x42, 0x47, 0xF8, 0xBC, 0xE6, 0xE5, 0x63, 0xA4, 0x40, 0xF2
+    0x77, 0x03, 0x7D, 0x81, 0x2D, 0xEB, 0x33, 0xA0, 0xF4, 0xA1, 0x39, 0x45, 0xD8, 0x98, 0xC2, 0x96
+]
+priv const P256_Y: [u8; 32] = [
+    0x4F, 0xE3, 0x42, 0xE2, 0xFE, 0x1A, 0x7F, 0x9B, 0x8E, 0xE7, 0xEB, 0x4A, 0x7C, 0x0F, 0x9E, 0x16
+    0x2B, 0xCE, 0x33, 0x57, 0x6B, 0x31, 0x5E, 0xCE, 0xCB, 0xB6, 0x40, 0x68, 0x37, 0xBF, 0x51, 0xF5
+]

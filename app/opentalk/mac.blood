@@ -1,0 +1,27 @@
+/// macOS: which layers serve the app.
+namespace opentalk
+
+pub bundle OnMac = { macsys.Mac, seal.Sys, macin.Os, mic.Hal, mic.HalCallbacks, mic.Ring }
+
+priv fn on_mac(args: Vec<str>, began_ns: u64) -> i32 needs { Libraries, OnMac, Posix, Crt } {
+    let run = asked(args) ?? return cmd.WRONG_USE
+    if plain(run) is .Some(code) { return code }
+    let s = settings(run)
+    let _ = seal.start()
+    provide { macsys.MacShell } {
+        let dir = folder() ?? return 1
+        provide { store.FileLog(dir, log_name(run, args)), macsys.MacHost(), macsys.MacGuard, macsys.MacSecrets(dir) } {
+            let launch = match move first(run, dir, s) { .Go(l) => l, .Over(code) => return code }
+            provide { macin.MacKeys(), macin.MacBoard(), macsys.MacOutput, macsys.MacPlayers(), macsys.MacLogin, macsys.MacApps, macsys.MacConsent, mic.Speaker.AudioQueue } {
+                // A recording from a file needs no permission for the microphone.
+                if !s.recording.is_empty() { provide { mic.Capture.Inject(s.recording.clone(), s.recording_ms), Heard } { return app(launch, dir, s, began_ns) } }
+                provide { mic.Capture.CoreAudio } { app(launch, dir, s, began_ns) }
+            }
+        }
+    }
+}
+
+priv layer Heard: plat.Consent needs { plat.Consent } {
+    fn now() -> plat.Permissions { plat.Permissions { microphone: .Granted, ..plat.Consent.now() } }
+    ..
+}
