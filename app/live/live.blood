@@ -16,6 +16,6 @@ pub fn wanted(c: conf.Config) -> bool { false } // STUB stt-live
 /// Runs one session: takes packets (16 kHz) from `next` until an empty one, then waits for the final
 /// text, at most 8 s.
 pub fn session(seq: u64, c: conf.Config, o: stt.Options, l: stt.Login, next: || -> Vec<i16>) -> stt.Transcript
-    needs { net.Http, api.Cancels, std.sys.Clock } fails { api.Fault } {
+    needs { net.Http, api.Cancels, std.sys.Clock, std.tasks.Tasks } fails { api.Fault } {
     fail api.Fault { code: .Other, message: "" }
 } // STUB stt-live
