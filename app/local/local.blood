@@ -2,8 +2,14 @@
 namespace local
 
 pub shareable service Engine {
+    /// Models that are complete, in the order of the catalog.
     fn installed() -> Vec<str>
-    /// Downloads and unpacking now, in the order they were asked for.
+    /// MB on the disk of each of [[installed]].
+    fn installed_mb() -> Vec<u32> { [] }
+    /// MB that the first download fetches besides its model; 0 once the engine is here.
+    fn engine_mb() -> u32 { 0 }
+    /// Downloads and unpacking now, in the order they were asked for. What is done or failed stays until it is asked
+    /// for again, cancelled or removed; so does a model that could not be deleted, as `Failed`.
     fn progress() -> Vec<catalog.Progress>
     fn install(model: str)
     fn cancel_install(model: str)
@@ -12,6 +18,8 @@ pub shareable service Engine {
     fn changed(wait_ms: u64) -> bool
     /// Start the server for this model, and close the one of another. "" closes any.
     fn warm(model: str)
+    /// [[warm]] for one language. Whisper is started for it, and started again for another.
+    fn warm_for(model: str, language: str) { Engine.warm(model) }
     fn transcribe(seq: u64, audio: mic.Audio, o: stt.Options) -> stt.Transcript fails { api.Fault }
     /// A streaming model: like `live.session`.
     fn stream(seq: u64, o: stt.Options, next: || -> Vec<i16>) -> stt.Transcript fails { api.Fault }
@@ -22,7 +30,7 @@ pub shareable service Engine {
 }
 
 /// `dir` is `local/` in the data folder, or `OPENTALK_LOCAL_DIR`.
-pub layer EngineLive(dir: str): Engine needs { net.Http, crypt.Crypt, api.Cancels, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub layer EngineLive(dir: str): Engine needs { Os, net.Http, crypt.Crypt, api.Cancels, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     fn installed() -> Vec<str> { [] }
     fn progress() -> Vec<catalog.Progress> { [] }
     fn install(model: str) {}
