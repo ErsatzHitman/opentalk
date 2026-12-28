@@ -136,12 +136,10 @@ priv fn launch_command(d: Shared<Mutex<State>>, shop: Shop, name: str, cmd: std.
     end_child(d.with_mutex() { mut s => seat(mut s, live, move child) })
     loop {
         let end = ended_start(d, id)
-        match judge(log_text(shop), wants_word(shop), end is .Some(_)) {
-            .Confined | .Ready => break
-            .Open { line } => { halt_start(d, id); fail insecure("not confined to loopback: $line") }
-            .Silent => {}
-        }
+        let says = judge(log_text(shop), wants_word(shop), end is .Some(_))
+        if says is .Open { line } { halt_start(d, id); fail insecure("not confined to loopback: $line") }
         if end is .Some(how) { fail broken(name, how, log_text(shop)) }
+        if says is .Confined | .Ready { break }
         if std.sys.Clock.now() - since > CONFINE_MS * 1_000_000 { halt_start(d, id); fail insecure("it does not say that it is confined") }
         std.sys.Clock.sleep(std.time.millis(5))
     }
@@ -173,19 +171,20 @@ priv fn ended_start(d: Shared<Mutex<State>>, id: u64) -> Option<str> needs { std
 @derive(Eq, Show)
 priv enum Next { Use { port: u16 }, Watch { live: Live }, Begin, Later, Leave }
 
-/// Decides, and takes what it decided: `Use` counts the caller among the users, `Begin` holds `starting`.
+/// Decides, and takes what it decided: `Use`, `Watch` and `Begin` count the caller among the users, so that nobody
+/// puts another model in the place of the one it waits for; `Begin` holds `starting` too.
 priv fn decide(mut s: State, key: Key) -> Next needs { std.sys.Process } {
     if s.leaving { return .Leave }
     if s.starting { return .Later }
     if s.live is .Some(l) && exited(mut s) is .None {
         if l.key == key {
-            if !l.ready { return .Watch { live: l.clone() } }
             s.users += 1
-            return .Use { port: l.port }
+            return if l.ready { .Use { port: l.port } } else { .Watch { live: l.clone() } }
         }
         // Another dictation still needs the other model
         if s.users > 0 { return .Later }
     }
+    s.users += 1
     s.starting = true
     .Begin
 }
@@ -194,17 +193,25 @@ priv fn decide(mut s: State, key: Key) -> Next needs { std.sys.Process } {
 /// [[done_with]].
 priv fn ensure(d: Shared<Mutex<State>>, shop: Shop, m: catalog.LocalModel, files: Manifest, language: str, seq: u64) -> u16 needs { Tools, api.Cancels } fails { api.Fault } {
     let key = Key { model: m.id.clone(), language: whisper_language(m, language) }
-    loop {
-        if api.Cancels.is_cancelled(seq) { fail api.live_cancelled() }
-        let next = d.with_mutex() { mut s => decide(mut s, key) }
-        match next {
+    while !api.Cancels.is_cancelled(seq) {
+        match (d.with_mutex() { mut s => decide(mut s, key) }) {
             .Use { port } => return port
-            .Leave => fail api.live_cancelled()
-            .Begin => { let _ = begin(d, shop, m, files, key, { || !api.Cancels.is_cancelled(seq) && !leaving(d) })? }
-            .Watch { live } => watch(d, shop, m.name, live)?
+            .Leave => break
+            .Begin => return loaded(d, shop, m.name, seq, try { begin(d, shop, m, files, key, { || !api.Cancels.is_cancelled(seq) && !leaving(d) })? })?
+            .Watch { live } => return loaded(d, shop, m.name, seq, .Ok(live))?
             .Later => std.sys.Clock.sleep(std.time.millis(20))
         }
     }
+    fail api.live_cancelled()
+}
+/// Waits until a server has loaded its model. The caller is counted as a user; without a port it is none any more.
+priv fn loaded(d: Shared<Mutex<State>>, shop: Shop, name: str, seq: u64, start: Result<Live, api.Fault>) -> u16 needs { Tools, api.Cancels } fails { api.Fault } {
+    let r = try {
+        let live = match start { .Ok(l) => l.clone(), .Err(f) => fail f.clone() }
+        while !watch(d, shop, name, live)? { if api.Cancels.is_cancelled(seq) || leaving(d) { fail api.live_cancelled() } }
+        live.port
+    }
+    match r { .Ok(port) => port, .Err(f) => { done_with(d); fail if leaving(d) { api.live_cancelled() } else { f } } }
 }
 priv fn done_with(d: Shared<Mutex<State>>) { d.with_mutex() { mut s => if s.users > 0 { s.users -= 1 } } }
 
@@ -216,19 +223,20 @@ priv fn begin(d: Shared<Mutex<State>>, shop: Shop, m: catalog.LocalModel, files:
     launch(d, shop, m, files, key, go)?
 }
 
-/// One look at a server whose model loads.
-priv fn watch(d: Shared<Mutex<State>>, shop: Shop, name: str, live: Live) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { api.Fault } {
+/// One look at a server whose model loads; true once it is ready.
+priv fn watch(d: Shared<Mutex<State>>, shop: Shop, name: str, live: Live) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { api.Fault } {
     let end = ended_start(d, live.id)
     if end is .Some(how) { fail broken(name, how, log_text(shop)) }
     if judge(log_text(shop), wants_word(shop), false) is .Ready {
         d.with_mutex() { mut s => if s.live is .Some(l) && l.id == live.id { s.live = .Some(Live { ready: true, ..l.clone() }) } }
-        return
+        return true
     }
     if std.sys.Clock.now() - live.since > START_MS * 1_000_000 {
         halt_start(d, live.id)
         fail fault(.Timeout, "$name took too long to load.", "no 'Listening on' within the start timeout")
     }
     std.sys.Clock.sleep(std.time.millis(10))
+    false
 }
 
 /// Remembers which model shall be ready; empty for none. The installing lane sees to it.
@@ -248,5 +256,6 @@ priv fn tend(d: Shared<Mutex<State>>, shop: Shop) needs { Tools } {
     let start = d.with_mutex() { mut s => !(s.live is .Some(l) && l.key == key && exited(mut s) is .None) && decide(mut s, key) is .Begin }
     if start {
         let _ = try begin(d, shop, m, files, key, { || !leaving(d) })
+        done_with(d)
     }
 }

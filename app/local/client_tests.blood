@@ -1,0 +1,151 @@
+/// The arguments of the servers, and the client against one on 127.0.0.1 that speaks like those of sherpa-onnx.
+namespace local
+
+priv fn known_model(id: str) -> catalog.LocalModel fails { std.NotFound } { catalog.local_model(id) ?? { fail std.NotFound {} } }
+
+/// The arguments for a model whose files are `/m/ROLE.bin`; the server's name comes first.
+priv fn line(id: str, roles: Vec<str>, language: str) -> Vec<str> fails { std.NotFound } {
+    let files: Map<str, str> = Map.new()
+    for r in roles { files.insert(r.clone(), "$r.bin") }
+    match command(known_model(id)?, Manifest { id: "m", files }, "/m", language, 7001, 2) {
+        .Ok(c) => { let out = c.1.clone(); out.insert(0, c.0.name()) ?? (); out }
+        .Err(why) => [why.clone()]
+    }
+}
+
+test "command lines per kind" {
+    let whisper: Vec<str> = ["encoder", "decoder", "tokens"]
+    let turbo = line("whisper-large-v3-turbo", whisper, "de-DE")?
+    assert turbo[0] == "sherpa-onnx-offline-websocket-server"
+    for a in ["--whisper-encoder=/m/encoder.bin", "--whisper-language=de", "--port=7001", "--max-utterance-length=900"] { assert turbo.contains(a) }
+    // Models for English only are not told a language
+    assert line("distil-whisper-small.en", whisper, "de")?.contains("--whisper-language=")
+
+    let transducer: Vec<str> = ["encoder", "decoder", "joiner", "tokens"]
+    assert line("parakeet-tdt-0.6b-v3", transducer, "auto")?.contains("--model-type=nemo_transducer")
+    assert line("qwen3-asr-0.6b", ["conv_frontend", "encoder", "decoder", "tokenizer"], "auto")?.contains("--qwen3-asr-tokenizer=/m/tokenizer.bin")
+    assert line("moonshine-tiny", ["preprocessor", "encoder", "uncached_decoder", "cached_decoder", "tokens"], "auto")?.contains("--moonshine-cached-decoder=/m/cached_decoder.bin")
+
+    let nemo = line("nemotron-3.5-asr-streaming-0.6b", transducer, "auto")?
+    assert nemo[0] == "sherpa-onnx-online-websocket-server" && nemo.contains("--end-tail-padding=0.6")
+    // That server takes no model type
+    assert !nemo.any({ a => a.starts_with("--model-type") })
+    assert line("parakeet-tdt-0.6b-v3", ["encoder"], "auto")? == ["the model has no decoder file"]
+}
+
+test "whisper language codes" {
+    let small = known_model("whisper-small")?
+    for p in [("auto", ""), ("", ""), ("pt-BR", "pt"), ("DE", "de"), ("zh_TW", "zh")] { assert whisper_language(small, p.0) == p.1 }
+    // Only Whisper takes a language
+    assert whisper_language(known_model("parakeet-tdt-0.6b-v3")?, "de") == ""
+    provide { Os } { assert threads() >= 1 && threads() <= 4 }
+}
+
+test "results of a stream keep the latest text of each segment" {
+    let s = Segments {}
+    for m in ["{\"text\": \"hel\", \"segment\": 0, \"is_final\": false}", "{\"text\": \"hello\", \"segment\": 0, \"is_final\": true}", "{\"text\": \"wor\", \"segment\": 1, \"is_final\": false}", "{\"text\": \"world\", \"segment\": 1, \"is_final\": false}", "not json"] { hear(mut s, m) }
+    assert heard(s) == "hello world"
+    assert result_text("{\"lang\": \"\", \"text\": \" hi there \", \"tokens\": []}") == "hi there"
+    assert result_text("plain") == "plain"
+}
+
+/// The bytes of all sound messages so far.
+priv fn sound() -> Vec<u8> needs { net.Mock } {
+    let all: Vec<u8> = []
+    for a in net.Mock.asked() { if a.what == .Binary { all.push_bytes(a.body) } }
+    all
+}
+priv fn offline_server(a: net.Asked) -> Vec<net.Act> needs { net.Mock } {
+    match a.what {
+        .Request => [.Accept { headers: [] }]
+        .Binary => { let d = sound(); if d.len() == 8 + std.bytes.load_u32_le(d, 4).to_u64() { [.Say { text: "{\"lang\": \"\", \"text\": \"hello world\", \"timestamps\": []}" }] } else { [] } }
+        .Text => if a.text() == "Done" { [.Bye { code: 1000, reason: "" }] } else { [] }
+        _ => []
+    }
+}
+priv fn online_server(a: net.Asked) -> Vec<net.Act> needs { net.Mock } {
+    match a.what {
+        .Request => [.Accept { headers: [] }]
+        .Binary => [.Say { text: "{\"text\": \"partial ${sound().len() / 4}\", \"segment\": 0, \"is_final\": false}" }]
+        .Text => if a.text() == "Done" { [.Say { text: "{\"text\": \"hello\", \"segment\": 0, \"is_final\": true}" }, .Say { text: "{\"text\": \"world\", \"segment\": 1, \"is_final\": true}" }, .Say { text: "Done!" }, .Bye { code: 1000, reason: "" }] } else { [] }
+        _ => []
+    }
+}
+priv fn mock_port() -> u16 needs { net.Mock } { let u = net.Mock.url(); number_of(u[17..]).to_u16() }
+
+test "a recording goes over in several messages and every sample arrives" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, api.Cancels.Live() } { provide { net.Http.Live(net.Config {}), net.Mock.Live(0) } {
+        // 40 s: more than one message of 1 MiB
+        let pcm = [((i % 200).to_i32() - 100).to_i16() * 100 for i in 0..640_000u64]
+        let said = scope {
+            let wires = fork { net.Http.run() }
+            let server = fork { net.serve({ a => offline_server(a) }) }
+            let r = try decode(1, mock_port(), pcm, 16_000)
+            net.Http.stop()
+            net.Mock.stop()
+            std.tasks.Task.join_ok(move wires)
+            std.tasks.Task.join_ok(move server)
+            r
+        }
+        assert said == .Ok("hello world")
+        let got = sound()
+        assert std.bytes.load_u32_le(got, 0) == 16_000 && got.len() == 8 + pcm.len() * 4
+        assert net.Mock.asked().count({ a => a.what == .Binary }) == 3
+        for i in [0u64, 1, 263_000, 639_999] { assert std.f32.from_bits(std.bytes.load_u32_le(got, 8 + i * 4)) == pcm[i].to_f32() / 32768.0f32 }
+    } }
+}
+
+/// A stream of `packets` packets of 20 ms against `answer`.
+priv fn streamed(packets: u64, cancel_at: u64, answer: |net.Asked| -> Vec<net.Act> from { answer }) -> Result<str, api.Fault>
+    needs { net.Http, net.Mock, api.Cancels, std.tasks.Tasks, std.sys.Net, std.sys.Clock } {
+    scope {
+        let wires = fork { net.Http.run() }
+        let server = fork { net.serve(answer) }
+        let sent: u64 = 0
+        let r = try online(7, mock_port(), { =>
+            if sent == cancel_at { api.Cancels.cancel(7) }
+            if sent == packets { return [] }
+            sent += 1
+            Vec.filled<i16>(320, 1000)
+        })
+        net.Http.stop()
+        net.Mock.stop()
+        std.tasks.Task.join_ok(move wires)
+        std.tasks.Task.join_ok(move server)
+        r
+    }
+}
+
+test "a stream sends all it has before the end and joins the final segments" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, api.Cancels.Live() } { provide { net.Http.Live(net.Config {}), net.Mock.Live(0) } {
+        let r = streamed(31, 99, { a => online_server(a) })
+        assert r == .Ok("hello world")
+        assert sound().len() == 31 * 320 * 4
+    } }
+}
+
+test "a stream notices a cancel, and a server that dies" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, api.Cancels.Live() } {
+        provide { net.Http.Live(net.Config {}), net.Mock.Live(0) } {
+            assert streamed(1000, 12, { a => online_server(a) }) == .Err(api.live_cancelled())
+        }
+        provide { api.Cancels.Live(), net.Http.Live(net.Config {}), net.Mock.Live(0) } {
+            // It hangs up at the first sound; the user goes on speaking
+            let r = streamed(100_000, 200_000, { a => if a.what == .Binary { [.Cut] } else { online_server(a) } })
+            assert match r { .Err(f) => f.message, .Ok(_) => "" } == "The local model stopped answering. Try again."
+        }
+    }
+}
+
+test "a dead port is unavailable" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, api.Cancels.Live() } { provide { net.Http.Live(net.Config {}) } {
+        let r = scope {
+            let wires = fork { net.Http.run() }
+            let r = try decode(1, free_port() ?? 9, Vec.filled<i16>(1600, 0), 16_000)
+            net.Http.stop()
+            std.tasks.Task.join_ok(move wires)
+            r
+        }
+        assert match r { .Err(f) => f.code == .Unavailable, .Ok(_) => false }
+    } }
+}
