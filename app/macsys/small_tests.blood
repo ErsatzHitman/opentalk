@@ -35,7 +35,7 @@ test "a normal folder is no place to pass through" {
     provide { std.sys.Host, autostart.X } {
         assert !autostart.passing_through(autostart.own_exe()?) && !autostart.passing_through("/no/such/file")
         // A read-only file system that every Linux container has.
-        if std.sys.Fs.read_text("/proc/self/mounts")?.contains(" /sys sysfs ro") { assert autostart.passing_through("/sys/kernel") }
+        if (std.sys.Fs.read_text("/proc/self/mounts") ?? "").contains(" /sys sysfs ro") { assert autostart.passing_through("/sys/kernel") }
     }
 }
 

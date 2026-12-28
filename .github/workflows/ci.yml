@@ -47,9 +47,12 @@ jobs:
         with: { tests: "true" }
       - name: Types, rules, tests, machine code for all systems
         run: xvfb-run -a dbus-run-session -- tools/dev/check.sh
+      # Also after a failure, because each run costs half an hour
       - name: Generated files
+        if: ${{ !cancelled() }}
         run: tools/ci/generated.sh
       - name: The library that confines the speech server
+        if: ${{ !cancelled() }}
         run: tools/loopback/test.sh build/native/loopback
         env: { NEED_IPV6: "1" }
 
@@ -101,13 +104,15 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - run: sudo tools/linux/build_packages.sh --bridge
       - run: tools/ci/install_rust.sh
       - run: rustup component add clippy
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: bridge }
       - run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: bridge
-      - run: cargo test --locked
+      - run: cargo test --locked --no-fail-fast
+        if: ${{ !cancelled() }}
         working-directory: bridge
 
   # On main the release workflow builds and starts the same packages
@@ -115,13 +120,16 @@ jobs:
     if: github.event_name != 'push'
     uses: ./.github/workflows/build.yml
 
+  # Also when one system could not be built: the packages of the others are still worth starting
   smoke:
     needs: build
+    if: ${{ !cancelled() && github.event_name != 'push' }}
     uses: ./.github/workflows/smoke.yml
 
   macos-signing:
     name: signed update ${{ matrix.runner }}
     needs: build
+    if: ${{ !cancelled() && github.event_name != 'push' }}
     strategy:
       fail-fast: false
       matrix: { runner: [macos-26, macos-26-intel] } # each runs its own half of the universal app
@@ -135,6 +143,7 @@ jobs:
         run: |
           # Once with Apple's openssl and once with OpenSSL 3, as on Linux.
           if [ "${{ matrix.runner }}" = macos-26-intel ]; then OPENSSL="$(brew --prefix openssl@3)/bin/openssl"; export OPENSSL; fi
+          mkdir "$RUNNER_TEMP/dmg"
           hdiutil attach -quiet -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg" dl/OpenTalk.dmg
           tools/ci/self_signed_mac.sh "$RUNNER_TEMP/dmg/OpenTalk.app"
 
