@@ -135,9 +135,28 @@ test "an app is found by id, window class and program, with the nearest picture"
                 ("script", "", 64, "Script 20 1600 20 false"), ("themed", "", 48, "Themed 32 4096 32 false")
                 ("", "/usr/bin/python3.12", 48, "none"), ("", "older", 48, "none"), ("bare", "", 48, "none"), ("../x", "", 48, "none"), ("", "", 48, "none")
             ] { assert "$class_name $path: ${seen(class_name, path, size)}" == "$class_name $path: $want" }
+            // Known apps are not looked up again.
+            std.sys.Fs.remove_tree("$dir/usr")?
+            assert seen("org.x.Edit", "", 48) == "Texte 48 9216 48 false" && seen("drawwin", "", 48) == "Draw 48 0 - true"
+            assert seen("org.x.Edit", "", 47) == "none"
         }
         assert apps.exe_of(std.sys.Process.pid()).starts_with("/") && apps.exe_of(0) == ""
     }
+}
+
+priv fn small_icon(n: u64) -> plat.Icon { plat.Icon { name: "App $n", size: 64, rgba: Vec.filled<u8>(16384, 9) } }
+test "the shelf keeps the apps of the last hours" {
+    let s = Shelf {}
+    for n in 0..48u64 { keep_icon(mut s, "$n", small_icon(n)); assert s.items.len() <= MOST_ICONS }
+    assert take_icon(mut s, "47") is .Some(_) && take_icon(mut s, "31") is .None && s.items.len() == 16
+    assert take_icon(mut s, "32") is .Some(_) // the oldest, and now the newest
+    keep_icon(mut s, "48", small_icon(48))
+    assert take_icon(mut s, "32") is .Some(_) && take_icon(mut s, "33") is .None
+    // One large picture pushes others out; one that is too large does not stay.
+    keep_icon(mut s, "big", plat.Icon { name: "", size: 256, rgba: Vec.filled<u8>(1_000_000, 0) })
+    assert s.items.len() == 3 && take_icon(mut s, "big") is .Some(_)
+    keep_icon(mut s, "huge", plat.Icon { name: "", size: 1000, rgba: Vec.filled<u8>(2_000_000, 0) })
+    assert take_icon(mut s, "huge") is .None
 }
 
 test "launch at login: the entry is made, read, repaired and taken away" {
@@ -155,6 +174,21 @@ test "launch at login: the entry is made, read, repaired and taken away" {
             plat.Login.sync()
             plat.Login.set(false)?
             assert !(std.sys.Fs.exists(file)?)
+            // From a terminal inside somebody else's AppImage, or in the Snap of an editor: their variables, our program.
+            let own = std.sys.Process.self_path()?
+            bench.set("APPIMAGE", "/opt/Editor.AppImage")
+            bench.set("APPDIR", "/tmp/.mount_Editor")
+            bench.set("SNAP_NAME", "code")
+            bench.set("SNAP", "/snap/code/1")
+            plat.Login.set(true)?
+            assert desktop.program(desktop.value(desktop.entry(std.sys.Fs.read_text(file)?), "Exec")) == own
+            plat.Login.sync()
+            assert std.sys.Fs.read_text(file)? == autostart.entry(own)
+            // In a Snap of our own the desktop does not read our folder.
+            bench.set("SNAP", std.path.parent(own) ?? "/")
+            assert plat.Login.state() == plat.LoginState.Unsupported
+            bench.set("SNAP", "")
+            bench.set("APPDIR", std.path.parent(own) ?? "/")
             bench.set("APPIMAGE", "/opt/my $$apps/Open\"Talk.AppImage")
             plat.Login.set(true)?
             assert plat.Login.state() == plat.LoginState.On
