@@ -1,0 +1,241 @@
+/// Home: the menu that a press on the tray icon opens. One row is marked, by the pointer or by the
+/// keys, whichever moved last.
+namespace popup
+
+/// What a row does.
+@derive(Copy, Eq, Show)
+pub enum Target { Dictation, Setup, History, Dictionary, Settings, Recent { index: u32 }, Pill, Retry, Quit }
+
+@derive(Eq, Show)
+priv enum Row {
+    Header { status: str }
+    Main { label: str, enabled: bool }
+    Go { to: Target, label: str, icon: assets.Icon }
+    Rule
+    Section { text: str }
+    /// One line of a dictation.
+    Text { index: u32, line: str }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Menu {
+    marked: Option<Target> = .None
+    /// The keys marked it: it has a ring, and stays marked when the pointer leaves.
+    by_keys: bool = false
+}
+
+/// Which node a row is, for `tree.focus` and for tests. The numbers follow those of the frame in `look`.
+pub fn home_key(t: Target) -> str { look.key(number(t), .Frame) }
+priv const FIRST_ROW: u32 = 20
+priv fn number(t: Target) -> u32 {
+    FIRST_ROW + match t { .Dictation => 0, .Setup => 1, .History => 2, .Dictionary => 3, .Settings => 4, .Recent { index } => 5 + std.num.min(index, 1), .Pill => 7, .Retry => 8, .Quit => 9 }
+}
+pub fn target(token: u64) -> Option<Target> {
+    let (id, part) = look.from_token(token)
+    if !(part is .Frame) || id < FIRST_ROW { return .None }
+    match id - FIRST_ROW {
+        0 => .Some(.Dictation), 1 => .Some(.Setup), 2 => .Some(.History), 3 => .Some(.Dictionary), 4 => .Some(.Settings)
+        5 => .Some(.Recent { index: 0 }), 6 => .Some(.Recent { index: 1 }), 7 => .Some(.Pill), 8 => .Some(.Retry), 9 => .Some(.Quit)
+        _ => .None
+    }
+}
+
+/// macOS: a permission is missing, so that some of the app does not work yet.
+pub fn Popup.needs_setup(p: Popup) -> bool {
+    p.d.os is .Mac && if p.d.permissions is .Some(have) { !(have.microphone is .Granted) || !(have.control is .Granted) } else { false }
+}
+
+pub fn Popup.home(p: Popup) -> Vec<Row> {
+    let recording = p.phase is .Recording { .. }
+    let thinking = p.phase is .Thinking
+    let v: Vec<Row> = [
+        .Header { status: if recording { "Recording" } else if thinking { "Transcribing" } else { "Ready" } }
+        .Main { label: if recording { "Stop dictation" } else if thinking { "Transcribing..." } else { "Start dictation" }, enabled: !thinking }
+    ]
+    if p.needs_setup() { v.push(.Go { to: .Setup, label: "Finish setup", icon: .Shield }) }
+    v.push(.Go { to: .History, label: "History", icon: .History })
+    v.push(.Go { to: .Dictionary, label: "Dictionary", icon: .Book })
+    v.push(.Go { to: .Settings, label: "Settings", icon: .Gear })
+    if !p.recent.is_empty() {
+        v.push(.Rule)
+        v.push(.Section { text: "Recent" })
+        for i in 0..p.recent.len() { v.push(.Text { index: i.to_u32(), line: kit.one_line(p.recent[i]) }) }
+    }
+    v.push(.Rule)
+    v.push(.Go { to: .Pill, label: if p.d.pill_hidden { "Show floating pill" } else { "Hide floating pill" }, icon: .Pill })
+    if p.d.can_retry { v.push(.Go { to: .Retry, label: "Retry last dictation", icon: .Retry }) }
+    v.push(.Go { to: .Quit, label: "Quit OpenTalk", icon: .Power })
+    v
+}
+priv fn Row.target(r: Row) -> Option<Target> {
+    match r { .Main { enabled, .. } => if enabled { .Some(.Dictation) } else { .None }, .Go { to, .. } => .Some(to), .Text { index, .. } => .Some(.Recent { index }), _ => .None }
+}
+/// The room a row takes, with the space below it.
+priv fn Row.height(r: Row) -> f32 { match r { .Header { .. } => 50.0, .Main { .. } => 44.0, .Go { .. } => 34.0, .Rule => 9.0, .Section { .. } => 26.0, .Text { .. } => 32.0 } }
+pub fn Popup.home_height(p: Popup) -> f32 { let h: f32 = 6.0; for r in p.home() { h += r.height() }; h }
+
+/// The rows that can be chosen, from top to bottom.
+priv fn Popup.choices(p: Popup) -> Vec<Target> {
+    let v: Vec<Target> = []
+    for r in p.home() { if r.target() is .Some(t) { v.push(t) } }
+    v
+}
+
+// --- input
+
+pub fn Popup.menu_event(mut p: Popup, mut t: Todo, e: tree.Event) {
+    match e {
+        .Press { token, .. } => if target(token) is .Some(to) { p.choose(mut t, to) }
+        .Hover { token, on, .. } => if target(token) is .Some(to) { p.hovered(mut t, to, on) }
+        // Asked for here, or by a screen reader
+        .Focus { token, on: true, .. } => if target(token) is .Some(to) && p.menu.marked != Option<Target>.Some(to) && p.choices().contains(to) {
+            p.menu = Menu { marked: .Some(to), by_keys: true }
+            t.draw = true
+        }
+        // The card passes Escape on as an event of its own; a row keeps it.
+        .Key { token, mods, name, .. } => if target(token) is .Some(_) || name != "Escape" { p.menu_key(mut t, name, mods) }
+        .Escape { .. } => p.close(mut t)
+        _ => ()
+    }
+}
+priv fn Popup.hovered(mut p: Popup, mut t: Todo, to: Target, on: bool) {
+    let before = p.menu
+    if on { if p.choices().contains(to) { p.menu = Menu { marked: .Some(to) } } }
+    else if !p.menu.by_keys && p.menu.marked == Option<Target>.Some(to) { p.menu = Menu {} }
+    if p.menu != before { t.draw = true }
+}
+pub fn Popup.menu_key(mut p: Popup, mut t: Todo, name: str, mods: u8) {
+    if p.window_key(mut t, name, mods) { return }
+    let all = p.choices()
+    let at: Option<u64> = if p.menu.marked is .Some(m) { all.find_index() { x => x == m } } else { .None }
+    let to: Option<u64> = match (name, mods) {
+        ("Escape", _) => { p.close(mut t); return }
+        ("Tab", SHIFT) => look.walk(all.len(), at, "Up")
+        ("Tab", 0) => look.walk(all.len(), at, "Down")
+        ("Enter", 0) | (" ", 0) => {
+            if at is .Some(i) { let chosen = all[i]; p.choose(mut t, chosen); return }
+            look.walk(all.len(), at, "Home")
+        }
+        (_, 0) => look.walk(all.len(), at, name)
+        _ => .None
+    }
+    if to is .Some(i) {
+        p.menu = Menu { marked: .Some(all[i]), by_keys: true }
+        t.focus = .Some(home_key(all[i]))
+        t.draw = true
+    }
+}
+
+/// Pages open in place; everything else closes first, so that a dictation goes to the app behind.
+priv fn Popup.choose(mut p: Popup, mut t: Todo, to: Target) {
+    if !p.choices().contains(to) { return }
+    let route: Option<nav.Route> = match to { .Setup => .Some(.Setup), .History => .Some(.History), .Dictionary => .Some(.Dictionary), .Settings => .Some(.SettingsIndex), _ => .None }
+    if route is .Some(r) { p.run(mut t, [.Go { route: r }]); return }
+    let recording = p.phase is .Recording { .. }
+    let text = if to is .Recent { index } && index.to_u64() < p.recent.len() { p.recent[index.to_u64()].clone() } else { "" }
+    p.close(mut t)
+    match to {
+        .Dictation => t.out.push(if recording { .StopDictation } else { .Dictate })
+        .Recent { .. } => t.effect(.CopyText { text })
+        .Pill => t.out.push(.ShowPill { on: p.d.pill_hidden })
+        .Retry => t.effect(.Retry)
+        .Quit => t.out.push(.Quit)
+        _ => ()
+    }
+}
+/// A row that is gone or cannot be chosen any more is not marked.
+pub fn Popup.menu_settles(mut p: Popup, mut t: Todo) {
+    if p.menu.marked is .Some(m) && !p.choices().contains(m) { p.menu = Menu {}; t.focus = .Some(p.keys_at()); t.draw = true }
+}
+
+// --- drawing
+
+priv const ROW: tree.Font = tree.Font { size: 13.0, line: 17.0 }
+
+pub fn Popup.draw_home(p: Popup, mut u: tree.Ui, c: look.Palette) {
+    look.card(mut u, c, "OpenTalk", look.HOME_W, 0.0, std.num.max(p.win.room, p.home_height())) { mut u =>
+        for r in p.home() {
+            match r {
+                .Header { status } => p.head_row(mut u, c, status)
+                .Main { label, enabled } => p.main_row(mut u, c, label, enabled)
+                .Go { to, label, icon } => p.row(mut u, c, to, label, 34.0) { mut u =>
+                    u.pad4(11.0, 0.0, 10.0, 0.0); u.gap(11.0)
+                    look.picture(mut u, icon, look.fade(c.text, 0.85))
+                    look.words(mut u, label, ROW, c.text)
+                }
+                .Rule => u.box { mut u => u.fill_w(); u.h(9.0); u.pad(6.0, 4.0); look.rule(mut u, c.divider) }
+                .Section { text } => u.box { mut u =>
+                    u.fill_w(); u.h(26.0); u.pad4(16.0, 6.5, 16.0, 0.0)
+                    u.text(text) { mut u => u.heading(); u.font_with(tree.Font { size: 11.5, weight: 600.0, line: 17.0 }); u.fg(c.muted) }
+                }
+                .Text { index, line } => p.row(mut u, c, .Recent { index }, "Copy: $line", 32.0) { mut u =>
+                    u.pad(10.0, 0.0); u.gap(8.0)
+                    u.box { mut u => u.grow(); u.w(0.0); look.words(mut u, line, look.VALUE, look.fade(c.text, 0.8)) }
+                    if p.menu.marked == Option<Target>.Some(.Recent { index }) { look.picture(mut u, .Copy, c.muted) }
+                }
+            }
+        }
+        u.box { mut u => u.h(6.0) }
+    }
+}
+priv fn Popup.head_row(p: Popup, mut u: tree.Ui, c: look.Palette, status: str) {
+    let dot = match p.phase { .Recording { .. } => c.err, .Thinking => c.accent, _ => c.ok }
+    u.row { mut u =>
+        u.fill_w(); u.h(44.0); u.margin(0.0, 0.0, 0.0, 6.0); u.pad4(15.0, 0.0, 16.0, 0.0); u.items(.Center)
+        u.icon(assets.Icon.Logo.number(), 22.0) { mut u => u.fg(c.text) }
+        u.text("OpenTalk") { mut u => u.heading(); u.margin(8.0, 0.0, 0.0, 0.0); u.font_with(tree.Font { size: 14.0, weight: 600.0, line: 20.0 }); u.fg(c.text) }
+        look.gap(mut u)
+        u.row { mut u =>
+            u.role("status"); u.label(status); u.read_changes(); u.items(.Center); u.gap(6.5)
+            u.box { mut u => u.size(7.0, 7.0); u.radius(3.5); u.bg(dot) }
+            look.words(mut u, status, tree.Font { size: 12.0, line: 17.0 }, c.muted)
+        }
+        u.box { mut u => u.pin(.Some(1.0), .None, .Some(1.0), .Some(-0.5)); u.h(1.0); u.bg(c.divider) }
+    }
+}
+/// What every row has: it keeps all keys, because the mark may be on another one than the focus.
+pub fn Popup.row(p: Popup, mut u: tree.Ui, c: look.Palette, to: Target, name: str, h: f32, f: |mut tree.Ui| -> ()) {
+    let t = look.token(number(to), .Frame)
+    let marked = p.menu.marked == Option<Target>.Some(to)
+    u.row { mut u =>
+        u.key(home_key(to)); u.role("button"); u.label(name); u.focusable(); u.focus_ring(0.0, 0.0, 0); u.pointer(.Hand)
+        u.on_press(t); u.on_hover(t); u.on_focus(t); u.on_key(t, true)
+        u.w(look.HOME_W - 12.0); u.margin(6.0, 0.0, 6.0, 0.0); u.h(h); u.radius(6.0); u.items(.Center); u.press_bg(c.press)
+        if marked { u.bg(c.hover) }
+        f(mut u)
+        if marked && p.menu.by_keys { look.ring(mut u, c, 5.0) }
+    }
+}
+priv fn Popup.main_row(p: Popup, mut u: tree.Ui, c: look.Palette, label: str, enabled: bool) {
+    let recording = p.phase is .Recording { .. }
+    let marked = p.menu.marked == Option<Target>.Some(.Dictation)
+    let face = if recording { c.err } else { c.accent }
+    let ink = if enabled { c.on_accent } else { look.fade(c.text, 0.5) }
+    let t = look.token(number(.Dictation), .Frame)
+    let caps = if enabled { look.caps_of(p.c.hotkey, p.d.os) } else { [] }
+    u.row { mut u =>
+        u.key(home_key(.Dictation)); u.role("button"); u.label(if caps.is_empty() { label.clone() } else { "$label: ${std.text.join(caps, " + ")}" })
+        u.w(look.HOME_W - 12.0); u.h(40.0); u.margin(6.0, 0.0, 6.0, 4.0); u.radius(8.0); u.items(.Center); u.pad4(11.0, 0.0, 10.0, 0.0)
+        if enabled {
+            u.focusable(); u.focus_ring(0.0, 0.0, 0); u.pointer(.Hand); u.on_press(t); u.on_hover(t); u.on_focus(t); u.on_key(t, true)
+            u.bg(if marked { look.over(face, 0x0000001A) } else { face }); u.press_bg(look.over(face, 0x00000033))
+        } else { u.disabled(true); u.bg(c.hover) }
+        look.picture(mut u, if recording { .Stop } else { .Mic }, ink)
+        u.box { mut u => u.w(11.0) }
+        look.words(mut u, label, look.BUTTON, ink)
+        look.gap(mut u)
+        u.row { mut u =>
+            u.gap(4.0)
+            for k in caps {
+                u.row { mut u =>
+                    u.h(20.0); u.pad(6.0, 0.0); u.items(.Center); u.radius(5.0); u.bg(look.fade(c.on_accent, 0.2))
+                    look.words(mut u, k, tree.Font { size: 11.0, weight: 600.0, line: 15.0 }, c.on_accent)
+                }
+            }
+        }
+        if marked && p.menu.by_keys {
+            let at: Option<f32> = .Some(2.0)
+            u.box { mut u => u.pin(at, at, at, at); u.inert(); u.radius(6.0); u.border(1.5, look.fade(0xFFFFFFFF, 0.95)) }
+        }
+    }
+}

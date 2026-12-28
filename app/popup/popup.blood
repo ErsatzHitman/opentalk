@@ -1,32 +1,238 @@
 /// The popup as a function of what it was told (08, section 4).
+///
+/// The runner hands over everything as an `In`, gives the answers to `Popup.send`, which writes the
+/// orders for the window, and carries out what `send` returns: effects of pages, the buttons of Home
+/// and `Wake`.
 namespace popup
 
 @derive(Eq, Show)
 pub enum Order {
     Toggle, Close
     Open { route: nav.Route }
+    /// `Toggle` from the keyboard: the first row of Home is chosen at once.
+    ToggleByKeys
 }
 pub enum In {
     Order { order: Order }
     /// New settings or data; `cfg` replaces the working copy unless a field is being edited.
     Data { cfg: conf.Config, data: page.Data, phase: core.Phase, dark: bool }
     Captured { accel: str, done: bool }
+    /// Every event of the popup's window, and `TrayActivate`, `Displays` and `Geometry` as they come.
+    /// A press on the tray icon is the `Toggle`; do not send that as well.
     Ui { event: tree.Event }
     Tick
+    /// The answer to `Out.Icon`: the number the bridge knows the picture by, 0 for none.
+    Icon { target: plat.Target, picture: u32 }
 }
 pub enum Out {
     /// The effects that leave the popup: everything except `Go`, `Back`, `Toast`, `Ask`, `Focus`.
     Effect { effect: page.Effect, cfg: Option<conf.Config> }
     /// The button of Home.
     Dictate, StopDictation, Quit, ShowPill { on: bool }
-    /// Window orders for the bridge; `Draw` sends the tree.
+    /// Window orders for the bridge; `Draw` sends the tree. `send` carries all of them out.
     Show { w: f32, h: f32 }, Hide, Resize { w: f32, h: f32 }, Draw, Focus { key: str }
     Wake { ms: u32 }
+    /// Bring a node into sight.
+    Scroll { key: str }
+    /// Rows of the list, `to` excluded, for `rows`.
+    Rows { from: u32, to: u32 }
+    /// The window has another height: put it beside the tray icon again.
+    Place
+    /// A row shows this app: answer with `In.Icon`.
+    Icon { target: plat.Target }
 }
-pub struct Popup { open: bool } // STUB popup
-pub fn Popup.new(c: conf.Config, move d: page.Data) -> Popup { Popup { open: false } } // STUB popup
-pub fn Popup.on(mut p: Popup, move i: In, now_ms: u64) -> Vec<Out> { [] } // STUB popup
-pub fn Popup.draw(p: Popup, mut u: tree.Ui) {} // STUB popup
-/// The rows the bridge asked for with `Visible`.
-pub fn Popup.rows(p: Popup, mut u: tree.Ui, from: u32, to: u32) {} // STUB popup
-pub fn Popup.is_open(p: Popup) -> bool { p.open }
+
+/// A click on the tray icon that comes this soon after the popup opened belongs to the one that opened it.
+priv const OPEN_GUARD_MS: u64 = 250
+/// The press on the icon takes the keys from the popup, which closes it; the click must not open it again.
+priv const REOPEN_GUARD_MS: u64 = 300
+pub const TOAST_MS: u64 = 2600
+/// Rune tells that a control lost the keys before it tells which one got them. Longer than that: none did.
+pub const LOST_MS: u64 = 40
+
+pub struct Popup {
+    /// The working copy: pages change it, `Saved` hands it out.
+    c: conf.Config
+    /// Settings that came while a field was being edited.
+    later: Option<conf.Config> = .None
+    d: page.Data
+    phase: core.Phase = .Idle
+    dark: bool = false
+    /// The last dictations, whole. `d.history` may be the answer to a search.
+    recent: Vec<str> = []
+    now: u64 = 0
+    opened: Option<u64> = .None
+    closed: Option<u64> = .None
+    menu: Menu = Menu {}
+    /// The pages, the one in sight last; empty on Home.
+    stack: Vec<Layer> = []
+    serial: u32 = 0
+    /// Grows with every text the bridge has to take over; see `Text.rev`.
+    revs: u32 = 0
+    /// The strip's text and when it goes.
+    toast: Option<(str, u64)> = .None
+    ask: Option<Question> = .None
+    /// The field that records a hotkey, and the keys so far.
+    capture: Option<(u32, str)> = .None
+    /// The control the popup gave the keys to and whose `Focus` has not come yet.
+    wanted: Option<str> = .None
+    /// The last key was Tab.
+    tabbed: bool = false
+    /// Nothing has the keys since then, as far as told.
+    lost: Option<u64> = .None
+    icons: Vec<(plat.Target, u32)> = []
+    win: Shown = Shown {}
+}
+
+/// What one input leads to, in the order in which it is said.
+pub struct Todo {
+    out: Vec<Out> = []
+    draw: bool = false
+    rows: Option<(u32, u32)> = .None
+    scroll: Option<str> = .None
+    focus: Option<str> = .None
+}
+pub fn Todo.effect(mut t: Todo, e: page.Effect) { t.out.push(.Effect { effect: e.clone(), cfg: .None }) }
+
+pub fn Popup.new(c: conf.Config, move d: page.Data) -> Popup {
+    let p = Popup { c: c.clone(), d: move d }
+    p.recall()
+    p
+}
+pub fn Popup.is_open(p: Popup) -> bool { p.opened is .Some(_) }
+
+pub fn Popup.on(mut p: Popup, move i: In, now_ms: u64) -> Vec<Out> {
+    let t = Todo {}
+    p.now = now_ms
+    let due = p.due()
+    let ticked = i is .Tick
+    match move i {
+        .Order { order } => p.obey(mut t, order)
+        .Data { cfg, data, phase, dark } => p.told(mut t, cfg, move data, phase, dark)
+        .Captured { accel, done } => p.captured(mut t, accel, done)
+        .Ui { event } => p.event(mut t, event)
+        .Tick => p.tick(mut t)
+        .Icon { target, picture } => p.pictured(mut t, target, picture)
+    }
+    if p.is_open() { p.settle_down(mut t) }
+    // One timer is enough for a runner: it is always set to what comes first.
+    let next = p.due()
+    let out = std.mem.take(mut t.out)
+    if t.draw && p.is_open() { out.push(.Draw) }
+    if t.rows is .Some((from, to)) { out.push(.Rows { from, to }) }
+    if t.scroll is .Some(key) { out.push(.Scroll { key: key.clone() }) }
+    if t.focus is .Some(key) { p.wanted = .Some(key.clone()); out.push(.Focus { key: key.clone() }) }
+    if next is .Some(at) && (ticked || next != due) { out.push(.Wake { ms: std.num.max(std.u64.saturating_sub(at, p.now), 1).to_u32() }) }
+    out
+}
+
+/// After every input, while the popup is open: texts of fields, the focus, pictures of apps.
+priv fn Popup.settle_down(mut p: Popup, mut t: Todo) {
+    if p.stack.is_empty() { p.menu_settles(mut t) } else { p.page_settles(mut t); p.ask_pictures(mut t) }
+}
+
+/// When the next `Tick` is needed.
+priv fn Popup.due(p: Popup) -> Option<u64> {
+    let first = p.lost
+    if p.toast is .Some((_, until)) && (first ?? until) >= until { first = .Some(until) }
+    first
+}
+priv fn Popup.tick(mut p: Popup, mut t: Todo) {
+    if p.toast is .Some((_, until)) && p.now >= until { p.toast = .None; t.draw = true }
+    if p.lost is .Some(at) && p.now >= at { p.lost = .None; if p.is_open() { t.focus = .Some(p.keys_at()) } }
+}
+
+priv fn Popup.obey(mut p: Popup, mut t: Todo, o: Order) {
+    match o {
+        .Close => if p.is_open() { p.close(mut t) }
+        .Toggle => p.toggle(mut t, false)
+        .ToggleByKeys => p.toggle(mut t, true)
+        // No guard: another program, a second start or the pill asks for it.
+        .Open { route } => {
+            if p.is_open() && p.route() == route { p.show(mut t); return }
+            let is_new = !p.is_open()
+            if is_new { p.begin() }
+            p.go_only(mut t, route)
+            if is_new { p.show(mut t) }
+        }
+    }
+}
+pub fn Popup.toggle(mut p: Popup, mut t: Todo, by_keys: bool) {
+    if p.opened is .Some(at) {
+        if p.now >= std.u64.saturating_add(at, OPEN_GUARD_MS) { p.close(mut t) }
+        return
+    }
+    if p.closed is .Some(at) && p.now < std.u64.saturating_add(at, REOPEN_GUARD_MS) { return }
+    p.begin()
+    p.show(mut t)
+    if by_keys { p.menu_key(mut t, "Home", 0) }
+}
+priv fn Popup.begin(mut p: Popup) {
+    p.opened = .Some(p.now)
+    p.menu = Menu {}
+}
+/// Also for a window that is open already: it comes to the front.
+pub fn Popup.show(mut p: Popup, mut t: Todo) {
+    let (w, h) = p.size()
+    p.win.w = w
+    t.out.push(.Show { w, h })
+    t.focus = .Some(p.keys_at())
+    t.draw = true
+}
+/// Home and the pages differ in width; the height follows the content by itself.
+pub fn Popup.resized(mut p: Popup, mut t: Todo) {
+    let (w, h) = p.size()
+    if p.win.w != w { p.win.w = w; t.out.push(.Resize { w, h }) }
+    t.draw = true
+}
+
+/// Commits what is being edited, on every page that is open, and forgets them.
+pub fn Popup.close(mut p: Popup, mut t: Todo) {
+    let fx = p.leave_all(mut t)
+    p.run(mut t, fx)
+    if p.later.take() is .Some(c) { p.c = c.clone() }
+    p.ask = .None; p.toast = .None; p.lost = .None; p.wanted = .None; p.tabbed = false
+    p.opened = .None
+    p.closed = .Some(p.now)
+    p.win.w = 0.0
+    t.out.push(.Hide)
+    t.focus = .None; t.scroll = .None; t.rows = .None
+}
+
+/// Shows `route` as the only page. Home, or a route that is no page here, clears them all.
+priv fn Popup.go_only(mut p: Popup, mut t: Todo, route: nav.Route) {
+    p.ask = .None
+    let fx = p.leave_all(mut t)
+    if !(route is .Home) { fx.append_move(p.push(mut t, route)) }
+    p.run(mut t, fx)
+    if p.win.w > 0.0 { p.resized(mut t) }
+}
+
+priv fn Popup.told(mut p: Popup, mut t: Todo, cfg: conf.Config, move data: page.Data, phase: core.Phase, dark: bool) {
+    let rows = p.home().len()
+    p.d = move data
+    p.phase = phase
+    p.dark = dark
+    p.later = .None
+    if cfg != p.c { if p.editing() { p.later = .Some(cfg.clone()) } else { p.c = cfg.clone() } }
+    p.recall()
+    let .Some(since) = p.opened else { return }
+    t.draw = true
+    if !p.stack.is_empty() {
+        let top = p.stack.len() - 1
+        let fx = p.stack[top].sheet.fresh(mut p.c, p.d)
+        p.run(mut t, fx)
+    } else if p.home().len() != rows {
+        // The menu would jump away under the pointer. What comes at once was only late.
+        if p.now >= std.u64.saturating_add(since, OPEN_GUARD_MS) { p.close(mut t) } else { p.resized(mut t) }
+    }
+}
+/// The dictations that Home offers for copying.
+priv fn Popup.recall(mut p: Popup) {
+    if !p.c.history_enabled { p.recent = []; return }
+    if !p.d.query.is_empty() { return }
+    p.recent = []
+    for e in p.d.history.entries {
+        if p.recent.len() < 2 && e.status is .Ok && !kit.one_line(e.text).is_empty() { p.recent.push(e.text.clone()) }
+    }
+}

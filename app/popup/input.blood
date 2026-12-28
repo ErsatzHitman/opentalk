@@ -1,0 +1,217 @@
+/// Pointer and keys. What Rune does by itself is not repeated here: Tab from control to control,
+/// Space as a press, Page Up and Page Down, everything inside a text. It only tells about it.
+namespace popup
+
+pub const SHIFT: u8 = 1
+priv const CTRL: u8 = 2
+priv const ALT: u8 = 4
+priv const CMD: u8 = 8
+
+pub fn Popup.event(mut p: Popup, mut t: Todo, e: tree.Event) {
+    if e is .Displays { json, .. } { p.win.displays(json) }
+    if e is .TrayActivate { x, y, w, h } { p.win.icon = .Some((x, y, w, h)); p.toggle(mut t, false); return }
+    if !p.is_open() || p.window_event(mut t, e) { return }
+    if e is .Key { name, .. } { p.tabbed = name == "Tab" } else if e is .Press { .. } { p.tabbed = false }
+    if e is .Focus { on, .. } { p.lost = if on { .None } else { .Some(std.u64.saturating_add(p.now, LOST_MS)) } }
+    if p.ask is .Some(_) { p.answer_event(mut t, e) } else if p.stack.is_empty() { p.menu_event(mut t, e) } else { p.page_event(mut t, e) }
+}
+
+/// Keys that mean the same everywhere.
+pub fn Popup.window_key(mut p: Popup, mut t: Todo, name: str, mods: u8) -> bool {
+    if !(p.d.os is .Mac) || mods & CMD == 0 { return false }
+    match name {
+        "cmd:w" | "w" | "cmd:." | "." => p.close(mut t)
+        "cmd:," | "," => if !(p.route() is .SettingsIndex) { p.run(mut t, [.Go { route: .SettingsIndex }]) }
+        _ => { return false }
+    }
+    true
+}
+
+priv fn Popup.page_event(mut p: Popup, mut t: Todo, e: tree.Event) {
+    match e {
+        .Focus { token, on, .. } => p.focus_moved(mut t, token, on)
+        .Hover { token, on, .. } => p.pointed(mut t, token, on)
+        .Visible { token, from, to, .. } => if token == look.token(look.ROWS, .Frame) {
+            p.stack[p.stack.len() - 1].rows = Span { from, to }
+            if from < to { t.rows = .Some((from, to)) }
+        }
+        .Edit { token, text, .. } => p.typed(mut t, look.from_token(token).0, text)
+        .Submit { token, text, .. } => p.entered(mut t, look.from_token(token).0, text)
+        // The hook of the system has the keyboard while a hotkey is recorded.
+        .Escape { .. } => if p.capture is .None { p.escaped(mut t) }
+        .Key { token, mods, name, .. } => if p.capture is .None {
+            if token == look.token(look.PAGE, .Frame) { p.page_key(mut t, name, mods) } else { p.pressed(mut t, e, look.from_token(token).0) }
+        }
+        .Press { token, .. } => {
+            let (id, part) = look.from_token(token)
+            if part is .Frame { if id == look.BACK { p.run(mut t, [.Back]) } } else { p.pressed(mut t, e, id) }
+        }
+        _ => ()
+    }
+}
+
+priv fn Popup.focus_moved(mut p: Popup, mut t: Todo, token: u64, on: bool) {
+    let (id, part) = look.from_token(token)
+    let spot: Spot = if !(part is .Frame) { .Item { id } } else if id == look.BACK { .Back } else { return }
+    let top = p.stack.len() - 1
+    if !on {
+        // One that left with Escape gave the keys away by itself and stays marked.
+        if p.spot() != spot || p.parked() { return }
+        let fx = p.end_edit()
+        p.stack[top].at = .None
+        p.run(mut t, fx)
+        return
+    }
+    if spot is .Item { id } && !p.exists(id) { return }
+    let asked = p.wanted == Option<str>.Some(spot.key())
+    if asked { p.wanted = .None }
+    let ring = asked || p.tabbed
+    if p.spot() != spot {
+        let fx = p.end_edit()
+        p.stack[top].at = spot
+        p.stack[top].ring = ring
+        p.run(mut t, fx)
+    }
+    if !p.stack.is_empty() && p.spot() == spot && spot is .Item { id } && p.text_field(id) is .Some(_) { p.begin_edit(id) }
+    t.draw = true
+}
+priv fn Popup.pointed(mut p: Popup, mut t: Todo, token: u64, on: bool) {
+    let (id, part) = look.from_token(token)
+    let top = p.stack.len() - 1
+    let new: Option<(u32, look.Part)> = if on { .Some((id, part)) } else if p.stack[top].hovered is .Some((old, _)) && old == id { .None } else { return }
+    p.stack[top].hovered = new
+    t.draw = true
+}
+
+/// A press, or a key that a control wants for itself.
+priv fn Popup.pressed(mut p: Popup, mut t: Todo, e: tree.Event, id: u32) {
+    // It ends a recording, and counts all the same.
+    if e is .Press { .. } && p.capture is .Some((at, _)) && at != id { p.end_capture(mut t) }
+    // Some presses leave the keys in a field. Its text is part of what the page answers with.
+    let top = p.stack.len() - 1
+    let depth = p.serial
+    if p.stack[top].edit is .Some(x) && x.id != id { let fx = p.commit(); p.run(mut t, fx) }
+    if p.stack.is_empty() || p.serial != depth || p.ask is .Some(_) { return }
+    if p.answer(id, e) is .Some((to, what)) { let fx = p.tell(to, what); p.run(mut t, fx) }
+}
+/// What `e` means to item or row `id` of the page.
+priv fn Popup.answer(p: Popup, id: u32, e: tree.Event) -> Option<(u32, page.Event)> {
+    if p.stops().row(id) is .Some(i) { return look.answer_row(p.stack[p.stack.len() - 1].sheet.row(i, p.c, p.d), e) }
+    let b = p.body()
+    for part in [b.head, b.tail] { for i in part { if look.answer(i, e) is .Some((to, what)) { return .Some((to, what.clone())) } } }
+    .None
+}
+
+/// Keys that no control wanted.
+priv fn Popup.page_key(mut p: Popup, mut t: Todo, name: str, mods: u8) {
+    if p.window_key(mut t, name, mods) { return }
+    let typing = p.editing()
+    let mac = p.d.os is .Mac
+    let jump = if mac { CMD } else { CTRL }
+    match (name, mods) {
+        ("Tab", 0) => if p.astray() { p.step(mut t, "Down") }
+        ("Tab", SHIFT) => if p.astray() { p.step(mut t, "Up") }
+        ("Up", 0) | ("Down", 0) => if !typing || p.one_line() { p.step(mut t, name) }
+        ("Home", 0) | ("End", 0) => if !typing { p.step(mut t, name) }
+        ("Home", CTRL) | ("Up", CMD) => if !typing && mods == (if name == "Up" { jump } else { CTRL }) { t.scroll = .Some(TOP) }
+        ("End", CTRL) | ("Down", CMD) => if !typing && mods == (if name == "Down" { jump } else { CTRL }) { t.scroll = .Some(END) }
+        ("Enter", 0) => if !typing { p.choose_spot(mut t) }
+        ("Backspace", 0) => if !typing { p.run(mut t, [.Back]) }
+        ("Left", ALT) => if !typing || !mac { p.run(mut t, [.Back]) }
+        ("Left", CMD) | ("[", CMD) | ("cmd:[", _) => if mac && !typing { p.run(mut t, [.Back]) }
+        _ => ()
+    }
+}
+/// Rune does not know where Tab should go on: nothing is chosen, or a field that was left with Escape.
+priv fn Popup.astray(p: Popup) -> bool { p.spot() is .None || p.parked() }
+pub fn Popup.one_line(p: Popup) -> bool { if p.spot() is .Item { id } && p.text_field(id) is .Some(k) { !(k is .Multiline { .. }) } else { true } }
+priv fn Popup.step(mut p: Popup, mut t: Todo, name: str) {
+    let s = p.stops()
+    let at: Option<u64> = if p.spot() is .Item { id } { s.place(id) } else { .None }
+    if look.walk(s.count(), at, name) is .Some(i) && s.at(i) is .Some(id) { let fx = p.go_to(mut t, .Item { id }); p.run(mut t, fx) }
+}
+/// Enter: Rune presses only with Space.
+priv fn Popup.choose_spot(mut p: Popup, mut t: Todo) {
+    match p.spot() {
+        .None => ()
+        .Back => p.run(mut t, [.Back])
+        .Item { id } => if p.parked() { let fx = p.go_to(mut t, .Item { id }); p.run(mut t, fx) }
+            else { p.pressed(mut t, .Press { win: 0, token: look.token(id, .Main), clicks: 1 }, id) }
+    }
+}
+
+// --- text
+
+priv fn Popup.typed(mut p: Popup, mut t: Todo, id: u32, text: str) {
+    if p.text_field(id) is .None { return }
+    let top = p.stack.len() - 1
+    if p.spot() != (Spot.Item { id }) { let fx = p.end_edit(); p.stack[top].at = .Item { id }; p.run(mut t, fx) }
+    p.begin_edit(id)
+    let base = if p.stack[top].edit is .Some(e) { e.base.clone() } else { text.clone() }
+    p.stack[top].edit = .Some(Edit { id, base, text: text.clone() })
+    if (p.stack[top].texts.find_index({ x => x.id == id })) is .Some(i) { p.stack[top].texts[i].text = text.clone() }
+    let fx = p.tell(id, .Edited { text: text.clone() })
+    p.run(mut t, fx)
+}
+/// Enter in a field of one line.
+priv fn Popup.entered(mut p: Popup, mut t: Todo, id: u32, text: str) {
+    let known = if p.stack[p.stack.len() - 1].edit is .Some(e) && e.id == id { e.text == text } else { false }
+    if !known { p.typed(mut t, id, text) }
+    let fx = p.commit()
+    p.run(mut t, fx)
+}
+/// First the old text comes back, then the field is left, then the page.
+priv fn Popup.escaped(mut p: Popup, mut t: Todo) {
+    let top = p.stack.len() - 1
+    let .Some(e) = p.stack[top].edit.clone() else { p.run(mut t, [.Back]); return }
+    if e.text == e.base {
+        let fx = p.end_edit()
+        p.stack[top].ring = true
+        t.focus = .Some(Spot.None.key())
+        p.run(mut t, fx)
+        return
+    }
+    p.revs += 1
+    if (p.stack[top].texts.find_index({ x => x.id == e.id })) is .Some(i) { p.stack[top].texts[i].text = e.base.clone(); p.stack[top].texts[i].rev = p.revs }
+    p.stack[top].edit = .Some(Edit { id: e.id, base: e.base.clone(), text: e.base.clone() })
+    let fx = p.tell(e.id, .Edited { text: e.base.clone() })
+    p.run(mut t, fx)
+}
+
+// --- the question
+
+priv fn Popup.answer_event(mut p: Popup, mut t: Todo, e: tree.Event) {
+    let .Some(q) = p.ask.clone() else { return }
+    let mine = look.token(look.DISMISS, .Frame)
+    match e {
+        .Press { token, .. } => if token == look.token(look.CANCEL, .Frame) { p.answered(mut t, false) } else if token == look.token(look.CONFIRM, .Frame) { p.answered(mut t, true) }
+        .Focus { token, on: true, .. } => {
+            let sure = token == look.token(look.CONFIRM, .Frame)
+            if (sure || token == look.token(look.CANCEL, .Frame)) && q.sure != sure { p.sure(mut t, sure) }
+        }
+        .Key { token, name, .. } => if token == mine {
+            match name {
+                "Left" | "Right" | "Up" | "Down" => { p.sure(mut t, !q.sure); t.focus = .Some(p.keys_at()) }
+                "Enter" => p.answered(mut t, q.sure)
+                _ => ()
+            }
+        }
+        .Dismiss { .. } | .Escape { .. } => p.answered(mut t, false)
+        // Rows still come into sight behind it.
+        .Visible { .. } => p.page_event(mut t, e)
+        _ => ()
+    }
+}
+priv fn Popup.sure(mut p: Popup, mut t: Todo, sure: bool) {
+    if p.ask is .Some(q) { let new = q.clone(); new.sure = sure; p.ask = .Some(new); t.draw = true }
+}
+priv fn Popup.answered(mut p: Popup, mut t: Todo, yes: bool) {
+    let .Some(q) = p.ask.take() else { return }
+    t.focus = .Some(p.keys_at())
+    t.draw = true
+    if !yes || p.stack.is_empty() { return }
+    let top = p.stack.len() - 1
+    let fx = p.commit()
+    fx.append_move(p.stack[top].sheet.confirmed(mut p.c, p.d, q.then))
+    p.run(mut t, fx)
+}

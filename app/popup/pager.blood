@@ -1,0 +1,296 @@
+/// The pages over Home: which are open, what they asked for, and the one field that is being edited.
+namespace popup
+
+/// The control that has the keys. There is always exactly one: `.None` is the page itself.
+@derive(Copy, Eq, Show)
+pub enum Spot { None, Back, Item { id: u32 } }
+pub fn Spot.key(s: Spot) -> str { match s { .None => look.key(look.PAGE, .Frame), .Back => look.key(look.BACK, .Frame), .Item { id } => look.key(id, .Main) } }
+
+/// The text of a field as the bridge has it. `rev` goes up when the bridge must take over `text`.
+pub struct Text { id: u32, text: str, rev: u32, seen: u32 }
+/// `base` is what was last committed: Escape restores it, and only a text that differs is committed.
+pub struct Edit { id: u32, base: str, text: str }
+
+@derive(Copy, Eq, Show)
+pub struct Span { from: u32 = 0, to: u32 = 0 }
+
+pub struct Layer {
+    route: nav.Route
+    sheet: Sheet
+    /// Names the place of its scrolling part, which has to survive while other pages cover it.
+    serial: u32
+    at: Spot = .None
+    /// The keys came there by the keys.
+    ring: bool = false
+    texts: Vec<Text> = []
+    edit: Option<Edit> = .None
+    hovered: Option<(u32, look.Part)> = .None
+    /// Rows the bridge has in sight; the end is excluded.
+    rows: Span = Span { to: 12 }
+}
+
+pub struct Question { title: str, body: str, action: str, destructive: bool, then: page.Confirm, sure: bool }
+
+pub fn Popup.route(p: Popup) -> nav.Route { if p.stack.is_empty() { .Home } else { p.stack[p.stack.len() - 1].route } }
+/// Of the page in sight.
+pub fn Popup.body(p: Popup) -> page.Body {
+    if p.stack.is_empty() { return page.Body { head: [] } }
+    p.stack[p.stack.len() - 1].sheet.body(p.c, p.d)
+}
+pub fn Popup.spot(p: Popup) -> Spot { if p.stack.is_empty() { .None } else { p.stack[p.stack.len() - 1].at } }
+pub fn Popup.editing(p: Popup) -> bool { !p.stack.is_empty() && p.stack[p.stack.len() - 1].edit is .Some(_) }
+
+/// The node that has the keys, or gets them with the next tree.
+pub fn Popup.keys_at(p: Popup) -> str {
+    if p.ask is .Some(q) { return look.key(if q.sure { look.CONFIRM } else { look.CANCEL }, .Frame) }
+    if p.stack.is_empty() { return if p.menu.marked is .Some(m) { home_key(m) } else { Spot.None.key() } }
+    // A field that was left with Escape is still the place where Tab goes on, but takes no keys.
+    if p.parked() { return Spot.None.key() }
+    p.spot().key()
+}
+pub fn Popup.parked(p: Popup) -> bool { p.spot() is .Item { id } && !p.editing() && p.text_field(id) is .Some(_) }
+
+// --- the stack
+
+/// What is worth keeping from a page that is being left: what it does, not where it leads.
+priv fn stays(e: page.Effect) -> bool { !(e is .Go { .. } | .Back | .Ask { .. } | .Focus { .. } | .BeginCapture { .. }) }
+
+/// Covers the page in sight, or Home.
+pub fn Popup.push(mut p: Popup, mut t: Todo, r: nav.Route) -> Vec<page.Effect> {
+    // What was typed counts for the new page too.
+    let fx = p.leave(mut t)
+    if open_sheet(r, p.c, p.d) is .Some((sheet, first)) {
+        p.serial += 1
+        p.stack.push(Layer { route: r, sheet: sheet.clone(), serial: p.serial })
+        fx.append_move(first.clone())
+        t.focus = .Some(Spot.None.key())
+    }
+    fx
+}
+/// Commits what is edited on the page in sight and lets go of keyboard and pointer.
+priv fn Popup.leave(mut p: Popup, mut t: Todo) -> Vec<page.Effect> {
+    p.end_capture(mut t)
+    if p.stack.is_empty() { return [] }
+    let fx = [e.clone() for e in p.commit() if stays(e)]
+    let top = p.stack.len() - 1
+    p.stack[top].edit = .None
+    p.stack[top].hovered = .None
+    p.stack[top].texts = []
+    fx
+}
+priv fn Popup.drop(mut p: Popup, mut t: Todo) -> Vec<page.Effect> {
+    let fx = p.leave(mut t)
+    // Home shows the newest dictations, not those that were searched for.
+    if p.route() is .History && !p.d.query.is_empty() { fx.push(.Fetch { need: .History { limit: 200, query: "" } }) }
+    let _ = try p.stack.pop()
+    fx
+}
+pub fn Popup.leave_all(mut p: Popup, mut t: Todo) -> Vec<page.Effect> {
+    let fx: Vec<page.Effect> = []
+    while !p.stack.is_empty() { fx.append_move(p.drop(mut t)) }
+    p.toast = .None
+    fx
+}
+/// One page back; the first one leads Home.
+priv fn Popup.back(mut p: Popup, mut t: Todo) -> Vec<page.Effect> {
+    if p.stack.is_empty() { return [] }
+    let fx = p.drop(mut t)
+    if p.stack.is_empty() { p.toast = .None; p.menu = Menu {} } else {
+        let top = p.stack.len() - 1
+        fx.append_move(p.stack[top].sheet.fresh(mut p.c, p.d))
+    }
+    t.focus = .Some(p.keys_at())
+    fx
+}
+
+// --- effects
+
+/// In their order; what an effect leads to comes before the next one. The limit ends pages that ask in circles.
+pub fn Popup.run(mut p: Popup, mut t: Todo, fx: Vec<page.Effect>) {
+    let line: Vec<page.Effect> = []
+    put_first(mut line, fx)
+    let steps: u32 = 0
+    while steps < 256 {
+        let .Ok(e) = try line.pop() else { break }
+        steps += 1
+        let more = p.carry_out(mut t, e)
+        put_first(mut line, more)
+    }
+    if p.is_open() { t.draw = true }
+}
+/// The next one is the last of `line`.
+priv fn put_first(mut line: Vec<page.Effect>, fx: Vec<page.Effect>) { for i in 0..fx.len() { line.push(fx[fx.len() - 1 - i].clone()) } }
+
+priv fn Popup.carry_out(mut p: Popup, mut t: Todo, e: page.Effect) -> Vec<page.Effect> {
+    match e {
+        .Go { route } => {
+            let fx = if route is .Home { p.leave_all(mut t) } else { p.push(mut t, route) }
+            if route is .Home { p.menu = Menu {}; t.focus = .Some(p.keys_at()) }
+            if p.win.w > 0.0 { p.resized(mut t) }
+            return fx
+        }
+        .Back => { let fx = p.back(mut t); if p.win.w > 0.0 { p.resized(mut t) }; return fx }
+        .Toast { text } => if !p.stack.is_empty() { p.toast = .Some((text.clone(), std.u64.saturating_add(p.now, TOAST_MS))) }
+        .Ask { title, body, action, destructive, then } => if !p.stack.is_empty() {
+            p.ask = .Some(Question { title: title.clone(), body: body.clone(), action: action.clone(), destructive, then, sure: !destructive })
+            t.focus = .Some(p.keys_at())
+        }
+        .BeginCapture { id } => if !p.stack.is_empty() { p.capture = .Some((id, "")); t.effect(e) }
+        .EndCapture => p.end_capture(mut t)
+        .Focus { id } => return p.go_to(mut t, .Item { id })
+        .Saved => {
+            // Several in a row are one: the newest settings hold all of them.
+            if !t.out.is_empty() && t.out[t.out.len() - 1] is .Effect { effect: .Saved, .. } { let _ = try t.out.pop() }
+            t.out.push(.Effect { effect: .Saved, cfg: .Some(p.c.clone()) })
+        }
+        _ => t.effect(e)
+    }
+    []
+}
+pub fn Popup.end_capture(mut p: Popup, mut t: Todo) { if p.capture.take() is .Some(_) { t.effect(.EndCapture); t.draw = true } }
+
+/// Keys that a hotkey field recorded.
+pub fn Popup.captured(mut p: Popup, mut t: Todo, accel: str, done: bool) {
+    let .Some((id, _)) = p.capture else { return }
+    if !done { p.capture = .Some((id, accel.clone())) } else {
+        p.capture = .None
+        t.draw = true
+        // Escape alone: nothing to check or to save
+        if accel.is_empty() { t.effect(.EndCapture); return }
+    }
+    let fx = p.tell(id, .Captured { accel: accel.clone(), done })
+    p.run(mut t, fx)
+    // A combination that does not work: the page may have begun again, and goes on recording.
+    if done && p.capture is .None { t.effect(.EndCapture) }
+}
+
+// --- the field
+
+/// Of the page in sight: text and `rev` of field `id`, unless it records hotkeys.
+pub fn Popup.text_field(p: Popup, id: u32) -> Option<page.FieldKind> {
+    let b = p.body()
+    for part in [b.head, b.tail] { for i in part { if i is .Field { id: mine, kind, .. } && mine == id { return if kind is .Hotkey { .None } else { .Some(kind) } } } }
+    .None
+}
+pub fn Popup.tell(mut p: Popup, id: u32, e: page.Event) -> Vec<page.Effect> {
+    if p.stack.is_empty() { return [] }
+    let top = p.stack.len() - 1
+    p.stack[top].sheet.on(mut p.c, p.d, id, e)
+}
+pub fn Popup.begin_edit(mut p: Popup, id: u32) {
+    let top = p.stack.len() - 1
+    if p.stack[top].edit is .Some(e) && e.id == id { return }
+    for x in p.stack[top].texts { if x.id == id { p.stack[top].edit = .Some(Edit { id, base: x.text.clone(), text: x.text.clone() }); return } }
+}
+/// Hands the edited text to the page if it changed since the last time, over the newest settings.
+/// The field stays open.
+pub fn Popup.commit(mut p: Popup) -> Vec<page.Effect> {
+    let fx: Vec<page.Effect> = []
+    if p.stack.is_empty() { return fx }
+    let top = p.stack.len() - 1
+    if p.later.take() is .Some(c) { p.c = c.clone(); fx.append_move(p.stack[top].sheet.fresh(mut p.c, p.d)) }
+    let changed: Option<(u32, str)> = if p.stack[top].edit is .Some(e) && e.text != e.base { .Some((e.id, e.text.clone())) } else { .None }
+    if changed is .Some((id, text)) {
+        p.stack[top].edit = .Some(Edit { id, base: text.clone(), text: text.clone() })
+        fx.append_move(p.tell(id, .Committed { text: text.clone() }))
+    }
+    fx
+}
+pub fn Popup.end_edit(mut p: Popup) -> Vec<page.Effect> {
+    let fx = p.commit()
+    if !p.stack.is_empty() { p.stack[p.stack.len() - 1].edit = .None }
+    fx
+}
+/// Gives the keys to a control, by the keys or because the page wants it.
+pub fn Popup.go_to(mut p: Popup, mut t: Todo, to: Spot) -> Vec<page.Effect> {
+    if p.stack.is_empty() { return [] }
+    let stops = p.stops()
+    if to is .Item { id } && stops.place(id) is .None { return [] }
+    let fx = if to == p.spot() { [] } else { p.end_edit() }
+    let top = p.stack.len() - 1
+    p.stack[top].at = to
+    p.stack[top].ring = true
+    if to is .Item { id } {
+        // A row out of sight may be unknown to the bridge, which then could not go there.
+        if stops.row(id) is .Some(i) { t.rows = .Some((i, i + 1)); t.scroll = .Some(to.key()) }
+        if p.text_field(id) is .Some(_) { p.begin_edit(id) }
+    }
+    t.focus = .Some(to.key())
+    t.draw = true
+    fx
+}
+
+/// After every input: a control that is gone loses the keys and its edit, and the bridge gets the
+/// texts that did not come from it.
+pub fn Popup.page_settles(mut p: Popup, mut t: Todo) {
+    let top = p.stack.len() - 1
+    if p.stack[top].at is .Item { id } && !p.exists(id) {
+        p.stack[top].at = .None
+        p.stack[top].edit = .None
+        if p.ask is .None { t.focus = .Some(p.keys_at()) }
+        t.draw = true
+    }
+    let b = p.body()
+    for part in [b.head, b.tail] { for i in part { if i is .Field { id, value, rev, kind, .. } && !(kind is .Hotkey) { p.text_settles(mut t, id, value, rev) } } }
+}
+priv fn Popup.text_settles(mut p: Popup, mut t: Todo, id: u32, value: str, seen: u32) {
+    let top = p.stack.len() - 1
+    let edited = p.stack[top].edit is .Some(e) && e.id == id
+    let at = p.stack[top].texts.find_index() { x => x.id == id }
+    if at is .Some(i) {
+        let x = p.stack[top].texts[i].clone()
+        // While it is edited the text is the user's, unless the page says otherwise.
+        if x.seen == seen && (edited || x.text == value) { return }
+    }
+    p.revs += 1
+    let new = Text { id, text: value.clone(), rev: p.revs, seen }
+    if at is .Some(i) { p.stack[top].texts[i] = new } else { p.stack[top].texts.push(new) }
+    if edited { p.stack[top].edit = .Some(Edit { id, base: value.clone(), text: value.clone() }) }
+    t.draw = true
+}
+
+// --- the order of the controls
+
+/// Lists count all their rows, also those nobody has drawn yet.
+pub struct Stops { head: Vec<u32>, rows: u32, first: u32, tail: Vec<u32> }
+
+pub fn Popup.stops(p: Popup) -> Stops {
+    let b = p.body()
+    let first = if b.rows > 0 { p.stack[p.stack.len() - 1].sheet.row(0, p.c, p.d).id } else { 0 }
+    Stops { head: controls(b.head, false), rows: b.rows, first, tail: controls(b.tail, false) }
+}
+/// `all`: also those that cannot be used right now.
+priv fn controls(items: Vec<page.Item>, all: bool) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for i in items {
+        match i {
+            .Toggle { id, .. } | .Segmented { id, .. } | .Choice { id, .. } | .Radio { id, .. } | .Field { id, .. } => v.push(id)
+            .Press { id, enabled, .. } => if enabled || all { v.push(id) }
+            .Tools { tools, .. } => for x in tools { if x.enabled || all { v.push(x.id) } }
+            .Line { row } => v.push(row.id)
+            _ => ()
+        }
+    }
+    v
+}
+pub fn Stops.count(s: Stops) -> u64 { s.head.len() + s.rows.to_u64() + s.tail.len() }
+pub fn Stops.at(s: Stops, i: u64) -> Option<u32> {
+    let rows = s.rows.to_u64()
+    if i < s.head.len() { .Some(s.head[i]) }
+    else if i - s.head.len() < rows { .Some(s.first + (i - s.head.len()).to_u32()) }
+    else { s.tail.get_cloned(i - s.head.len() - rows) }
+}
+/// The row of the list with this number.
+pub fn Stops.row(s: Stops, id: u32) -> Option<u32> { if id >= s.first && id - s.first < s.rows { .Some(id - s.first) } else { .None } }
+pub fn Stops.place(s: Stops, id: u32) -> Option<u64> {
+    if (s.head.find_index({ x => x == id })) is .Some(i) { return .Some(i) }
+    if s.row(id) is .Some(i) { return .Some(s.head.len() + i.to_u64()) }
+    if (s.tail.find_index({ x => x == id })) is .Some(i) { return .Some(s.head.len() + s.rows.to_u64() + i) }
+    .None
+}
+/// A button that is off for a moment, while a test runs, keeps its place.
+pub fn Popup.exists(p: Popup, id: u32) -> bool {
+    if p.stops().row(id) is .Some(_) { return true }
+    let b = p.body()
+    controls(b.head, true).contains(id) || controls(b.tail, true).contains(id)
+}
