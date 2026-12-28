@@ -34,6 +34,8 @@ priv struct House {
     // The app
     seq: u64 = 0
     rec: Option<Recording> = .None
+    /// The last recording that this program was told the end of.
+    ended: Option<u64> = .None
     closing: Option<u64> = .None
     closed: bool = false
     /// Changes to the world until the program dies, none when it is not going to.
@@ -228,7 +230,7 @@ priv fn House.offer(mut w: House, mut t: tearkit.host.Turn, until: u64) {
             for (cue, pause, mute) in [(true, true, true), (false, false, true), (true, false, true), (false, true, true), (true, true, false)] { out.add(5, "{\"op\":\"Begin\",\"cue\":$cue,\"pause\":$pause,\"mute\":$mute}") }
             out.op(1, "End alone")
         } else { out.op(8, "End"); out.op(1, "Unmute") }
-        out.op(1, "Begin late")
+        if w.ended is .Some(_) { out.op(1, "Begin late") }
         out.op(2, "Devices changed")
         out.op(1, "Open")
         out.op(1, "Close")
@@ -253,9 +255,9 @@ priv fn House.happens(mut w: House, a: tearkit.host.Action, until: u64) -> Optio
             return .Some(.Begin { seq: r.seq, cue: r.cue, pause: r.pause, mute: r.mute })
         }
         // It was stopped while the microphone was starting, and then became live all the same
-        "Begin late" => { w.labels.push("begin after its end"); return .Some(.Begin { seq: if w.bug == "late-begin" { w.seq + 1 } else if w.rec is .None { w.seq } else { w.seq - 1 }, cue: true, pause: true, mute: true }) }
-        "End" => { w.rec = .None; w.now += MILLI; return .Some(.End { seq: w.seq, cue: true }) }
-        "End alone" => { w.seq += 1; return .Some(.End { seq: w.seq, cue: true }) }
+        "Begin late" => { w.labels.push("begin after its end"); return .Some(.Begin { seq: if w.bug == "late-begin" { w.seq + 1 } else { w.ended ?? 0 }, cue: true, pause: true, mute: true }) }
+        "End" => { w.rec = .None; w.ended = .Some(w.seq); w.now += MILLI; return .Some(.End { seq: w.seq, cue: true }) }
+        "End alone" => { w.seq += 1; w.ended = .Some(w.seq); return .Some(.End { seq: w.seq, cue: true }) }
         "Unmute" => {
             if w.rec is .Some(r) { let quiet = r; quiet.mute = false; w.rec = .Some(quiet) }
             return .Some(.Unmute { seq: w.seq })
@@ -308,7 +310,7 @@ priv fn room_model(o: tearkit.host.Open) needs { tearkit.host.Stage, std.tasks.T
         provide { Batons() } {
             while !at_home(h, { mut w => w.over }) {
                 at_home(h) { mut w =>
-                    w.rec = .None; w.closing = .None; w.dies_in = .None; w.dead = false; w.starts = true
+                    w.rec = .None; w.ended = .None; w.closing = .None; w.dies_in = .None; w.dead = false; w.starts = true
                     // Nobody knows of the music that a dead program stopped
                     w.orders = []; w.running = false; w.stopped = false
                     w.forgive()

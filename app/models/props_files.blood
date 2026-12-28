@@ -1,0 +1,360 @@
+/// What the app keeps on disk: the settings and the history.
+namespace models
+
+/// Nobody else works on the files.
+priv layer Alone: store.Guard {
+    fn enter() -> bool { true }
+    fn leave() {}
+}
+priv const DIR: str = "/data"
+priv const CONFIG: str = "/data/config.json"
+priv const HISTORY: str = "/data/history.jsonl"
+
+priv fn disk(why: std.sys.IoError) -> tearkit.pbt.Stop { .Fail { name: "the disk refused", message: "$why" } }
+priv fn slurp(path: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? []) }
+
+// ---- Settings ---------------------------------------------------------------------------------
+
+/// A provider that this version does not have.
+priv const STRANGE: str = "of-another-version"
+
+priv fn models_of(mut d: tearkit.pbt.Draw, ids: Vec<str>) -> Map<str, str> needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let out: Map<str, str> = Map.new()
+    let items = d.items(0, 4)
+    while d.more(mut items)? {
+        let i = d.index(ids.len() + 1)?
+        let id = if i < ids.len() { ids[i].clone() } else { STRANGE.clone() }
+        out.insert(id, d.text(0, 3)?)
+    }
+    out
+}
+
+/// Settings of any kind, sensible or not.
+priv fn draw_config(mut d: tearkit.pbt.Draw) -> conf.Config needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let c = conf.Config {}
+    c.theme = pick(mut d, [conf.Theme.Auto, .Light, .Dark])?
+    c.audio_cues = d.bool()?
+    c.auto_paste = d.bool()?
+    c.panel_position = pick(mut d, [conf.PanelPosition.BottomRight, .BottomCenter, .BottomLeft])?
+    c.language = d.text(0, 3)?
+    if d.bool()? { c.mic_device_id = .Some(d.text(0, 3)?) }
+    c.mic_warm_hold_secs = d.int(0, 4294967295)?.to_u32()
+    c.hotkey = d.text(0, 3)?
+    c.activation_mode = pick(mut d, [conf.ActivationMode.Tap, .Hold])?
+    c.filler_mode = pick(mut d, [conf.FillerMode.Off, .Standard, .Aggressive])?
+    c.stt.engine = pick(mut d, [conf.SttEngine.Cloud, .Local])?
+    c.stt.provider = pick(mut d, conf.STT_PROVIDERS)?
+    c.stt.models = models_of(mut d, [p.id() for p in conf.STT_PROVIDERS])?
+    c.stt.timeout_ms = d.int(0, std.i64.MAX)?.to_u64()
+    c.ai_cleanup.provider = pick(mut d, conf.LLM_PROVIDERS)?
+    c.ai_cleanup.models = models_of(mut d, [p.id() for p in conf.LLM_PROVIDERS])?
+    c.ai_cleanup.rewrite_models = models_of(mut d, [p.id() for p in conf.LLM_PROVIDERS])?
+    c.ai_cleanup.custom_prompt = d.text(0, 8)?
+    c.ai_cleanup.azure_deployment = d.text(0, 2)?
+    c.ai_cleanup.rewrite_azure_deployment = d.text(0, 2)?
+    c.ai_cleanup.rewrite_timeout_ms = if d.bool()? { 10_000 } else { d.int(0, 100_000)?.to_u64() }
+    c.rewrite_trigger = d.text(0, 4)?
+    let words = d.items(0, 4)
+    while d.more(mut words)? { c.dictionary.push(d.text(0, 3)?) }
+    let snippets = d.items(0, 3)
+    while d.more(mut snippets)? { c.snippets.push(conf.Snippet { trigger: d.text(0, 3)?, replacement: d.text(0, 4)? }) }
+    c.history_retention_days = d.int(0, 400)?.to_u32()
+    c
+}
+
+priv fn settings_round(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let c = draw_config(mut d)?
+    d.note("settings", conf.write(c, ""))
+    provide { std.sys.MemFs, Alone } {
+        store.save_config(DIR, c) catch { e => fail disk(e) }
+        let (back, notes) = store.load_config(DIR)
+        if bug && back.mic_device_id == .Some("") { back.mic_device_id = .None }
+        d.same("the same settings", conf.write(c, ""), conf.write(back, ""))?
+        d.expect(back == c, "the same settings", "equal as text only")?
+        d.expect(notes.is_empty(), "nothing to complain about", "$notes")?
+    }
+}
+
+/// `v` without the members that `keep` does not want; and those members from `usual`.
+priv fn without(mut d: tearkit.pbt.Draw, v: std.json.Value, usual: std.json.Value, mut gone: Vec<str>) -> (std.json.Value, std.json.Value) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let .Object { keys, values } = v else { return (v.clone(), v.clone()) }
+    let less = std.json.object()
+    let full = std.json.object()
+    for i in 0..keys.len() {
+        let other = usual.get_view(keys[i]) ?? values[i]
+        if d.index(4)? == 1 { gone.push(keys[i].clone()); full.push(keys[i], other); continue }
+        let (a, b) = if keys[i] == "stt" || keys[i] == "ai_cleanup" { without(mut d, values[i], other, mut gone)? } else { (values[i].clone(), values[i].clone()) }
+        less.push(keys[i], a)
+        full.push(keys[i], b)
+    }
+    (less.finish(), full.finish())
+}
+
+/// A missing field means what the default says, whatever else is missing.
+priv fn settings_missing(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let c = draw_config(mut d)?
+    let doc = std.json.Value.parse(conf.write(c, "")) ?? std.json.object().finish()
+    let usual = std.json.Value.parse(conf.write(conf.Config {}, "")) ?? std.json.object().finish()
+    let gone: Vec<str> = []
+    let (less, full) = without(mut d, doc, usual, mut gone)?
+    if !gone.is_empty() { d.label("some are missing") }
+    d.note("missing", "$gone")
+    let text = less.encode()
+    if bug && gone.contains("history_enabled") { text = text.replace("\"history_enabled\":true,", "").replace("{\"", "{\"history_enabled\":false,\"") }
+    let (got, _) = conf.read(text) catch { e => fail .Fail { name: "readable", message: e.why } }
+    let (want, _) = conf.read(full.encode()) catch { e => fail .Fail { name: "readable", message: e.why } }
+    d.same("the default for what is missing", conf.write(want, ""), conf.write(got, ""))?
+}
+
+priv fn settings_migrate(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let c = draw_config(mut d)?
+    c.version = d.index(6)?.to_u32()
+    if c.ai_cleanup.rewrite_timeout_ms == 10_000 { d.label("ten seconds") }
+    if c.version < 2 { d.label("older than version 2") }
+    d.note("version, time limit", "${c.version}, ${c.ai_cleanup.rewrite_timeout_ms}")
+    let (once, _) = conf.read(conf.write(c, "")) catch { e => fail .Fail { name: "readable", message: e.why } }
+    let again = once.clone()
+    if bug { again.version = 2 }
+    let (twice, _) = conf.read(conf.write(again, "")) catch { e => fail .Fail { name: "readable", message: e.why } }
+    d.same("twice is once", conf.write(once, ""), conf.write(twice, ""))?
+    let want = c.clone()
+    want.version = std.num.max(c.version, conf.VERSION)
+    if c.version < 3 && c.ai_cleanup.rewrite_timeout_ms == 10_000 { want.ai_cleanup.rewrite_timeout_ms = 0 }
+    if c.version < 2 && c.ai_cleanup.rewrite_models.is_empty() { want.ai_cleanup.rewrite_models = c.ai_cleanup.models.clone() }
+    if c.version < 2 && c.ai_cleanup.rewrite_azure_deployment.is_empty() { want.ai_cleanup.rewrite_azure_deployment = c.ai_cleanup.azure_deployment.clone() }
+    d.same("the user's values stay", conf.write(want, ""), conf.write(once, ""))?
+}
+
+priv const TORN: [str; 14] = ["{", "}", "\"theme\"", ":", "\"dark\"", ",", "[", "]", "null", "1", "-", "\"stt\"", "1e999", "\"\\ud800\""]
+
+/// A file nobody can read is moved away byte by byte, and the app goes on with the defaults.
+priv fn settings_broken(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let bytes: Vec<u8> = match d.index(4)? {
+        0 => std.bytes.of_str(d.text_of(TORN, 0, 12)?)
+        1 => {
+            let whole = std.bytes.of_str(conf.write(draw_config(mut d)?, ""))
+            whole.truncate(d.index(whole.len())?)
+            whole
+        }
+        2 => {
+            let whole = std.bytes.of_str(conf.write(draw_config(mut d)?, ""))
+            let at = d.index(whole.len())?
+            whole[at] = d.int(0, 255)?.to_u8()
+            whole
+        }
+        _ => d.bytes(0, 20)?
+    }
+    d.note("file", std.json.encode(std.text.from_utf8_lossy(bytes)))
+    let text: Option<str> = try std.text.from_utf8(bytes)
+    let good = text is .Some(t) && (try conf.read(t)).is_ok()
+    d.label(if good { "readable" } else { "broken" })
+    provide { std.sys.MemFs, Alone } {
+        std.sys.Fs.make_dir_all(DIR) catch { e => fail disk(e) }
+        std.sys.Fs.write(CONFIG, bytes) catch { e => fail disk(e) }
+        let (c, notes) = store.load_config(DIR)
+        if bug { std.sys.Fs.write("$CONFIG.bad", bytes[..bytes.len() / 2].to_vec()) ?? () }
+        let bad = std.sys.Fs.read("$CONFIG.bad") ?? []
+        if good {
+            d.expect((std.sys.Fs.read(CONFIG) ?? []) == bytes, "a good file stays", "it was changed or moved")?
+        } else {
+            d.expect(bad == bytes, "kept as config.json.bad", "${bad.len()} of ${bytes.len()} bytes")?
+            d.expect(!(std.sys.Fs.exists(CONFIG) ?? false), "moved out of the way", "config.json is still there")?
+            d.expect(c == conf.Config {} && !notes.is_empty(), "the defaults, with a note", "$notes")?
+        }
+        store.save_config(DIR, c) catch { e => fail disk(e) }
+        let (back, _) = store.load_config(DIR)
+        d.expect(back == c, "goes on", "what is saved now does not come back")?
+    }
+}
+
+/// Adds members that this version does not know, and says where.
+priv fn strangers(mut d: tearkit.pbt.Draw, v: std.json.Value, path: str, mut added: Vec<(str, str, str)>) -> std.json.Value needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let .Object { keys, values } = v else { return v.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        if keys[i] == "stt" || keys[i] == "ai_cleanup" { out.push(keys[i], strangers(mut d, values[i], keys[i], mut added)?) } else { out.push(keys[i], values[i]) }
+    }
+    let more = d.items(0, 2)
+    let n: u64 = 0
+    while d.more(mut more)? {
+        let name = "new_$n"
+        let value = pick(mut d, ["1", "\"text\"", "{\"a\":[1,null]}", "[]", "null"])?
+        out.push(name, std.json.Value.parse(value) ?? .Null)
+        added.push((path.clone(), name, value))
+        n += 1
+    }
+    out.finish()
+}
+
+/// Without the models of providers that this version does not know: those in the file would stay as well.
+priv fn known_only(mut c: conf.Config) {
+    let _ = c.stt.models.remove(STRANGE)
+    let _ = c.ai_cleanup.models.remove(STRANGE)
+    let _ = c.ai_cleanup.rewrite_models.remove(STRANGE)
+}
+
+/// Settings of a newer version survive that this one changes others.
+priv fn settings_unknown(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let before = draw_config(mut d)?
+    known_only(mut before)
+    let doc = std.json.Value.parse(conf.write(before, "")) ?? std.json.object().finish()
+    let added: Vec<(str, str, str)> = []
+    let text = strangers(mut d, doc, "", mut added)?.encode()
+    if added.any({ a => a.0 != "" }) { d.label("a key deep inside") }
+    d.note("file", text)
+    let c = draw_config(mut d)?
+    known_only(mut c)
+    provide { std.sys.MemFs, Alone } {
+        std.sys.Fs.make_dir_all(DIR) catch { e => fail disk(e) }
+        std.sys.Fs.write(CONFIG, std.bytes.of_str(text)) catch { e => fail disk(e) }
+        store.save_config(DIR, c) catch { e => fail disk(e) }
+        let after = std.json.Value.parse(if bug { conf.write(c, "") } else { slurp(CONFIG) }) ?? .Null
+        for (path, name, value) in added {
+            let place = if path == "" { after.clone() } else { after.get(path) ?? .Null }
+            let there = if place.get_view(name) is .Some(x) { x.encode() } else { "missing" }
+            d.same("the new key stays", value, there)?
+        }
+        let (back, _) = store.load_config(DIR)
+        d.same("the settings are saved", conf.write(c, ""), conf.write(back, ""))?
+    }
+}
+
+// ---- History ----------------------------------------------------------------------------------
+
+/// A line of the file as it should be. `.None`: nothing that can be read as an entry.
+priv struct Row { line: str, entry: Option<hist.Entry> }
+
+priv const DAY: i64 = 86_400_000
+/// More than `store` reads at a time.
+priv const LONG: u64 = 70_000
+
+priv fn draw_entry(mut d: tearkit.pbt.Draw, now: i64) -> hist.Entry needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let long = d.index(20)? == 1
+    if long { d.label("long line") }
+    let text = if long { "x".repeat(LONG) } else { d.text(0, 4)? }
+    hist.Entry {
+        ts: now + d.int(-3, 1)?, text: text.clone(), raw: d.text(0, 3)?, status: pick(mut d, [hist.Status.Ok, .Failed, .Discarded])?
+        error: if d.bool()? { .Some(d.text(0, 2)?) } else { .None }, app_path: if d.bool()? { .Some("/bin/x") } else { .None }
+        original: if d.bool()? { .Some(d.text(0, 2)?) } else { .None }, duration_ms: d.int(0, 9_000_000)?.to_u64(), latency_ms: d.int(0, 9000)?.to_u64()
+    }
+}
+
+priv fn entries_of(rows: Vec<Row>) -> Vec<hist.Entry> {
+    let out: Vec<hist.Entry> = []
+    for r in rows { if r.entry is .Some(e) { out.push(e.clone()) } }
+    out
+}
+priv fn lines_json(es: Vec<hist.Entry>) -> str { std.text.join([hist.line(e) for e in es], "\n") }
+
+/// The file against the list, through every way to read it.
+priv fn compare_history(mut d: tearkit.pbt.Draw, rows: Vec<Row>) needs { std.sys.Stdio, std.sys.Fs, store.Guard } fails { tearkit.pbt.Stop } {
+    let lines = [l.clone() for l in std.text.split(slurp(HISTORY), "\n") if l != ""]
+    d.same("the lines of the file", std.json.encode([r.line.clone() for r in rows]), std.json.encode(lines))?
+    let all = entries_of(rows)
+    let n = d.index(all.len() + 2)?
+    let newest = all.clone()
+    if newest.len() > n { newest.drop_front(newest.len() - n) }
+    hist.newest_first(mut newest)
+    let got = store.recent(DIR, n)
+    d.same("the newest $n", lines_json(newest), lines_json(got.entries))?
+    d.expect(got.more == (all.len() > n), "says when there are more", "${got.more} with ${all.len()} entries and $n asked for")?
+    let good = [e.clone() for e in all if e.status == .Ok && !kit.trim(e.text).is_empty()]
+    hist.newest_first(mut good)
+    let ok = store.recent_ok(DIR, std.u64.MAX)
+    d.same("all good ones", lines_json(good), lines_json(ok))?
+    d.expect(store.totals(DIR) == hist.totals(all), "the totals", "${store.totals(DIR)}")?
+    let found = [e.clone() for e in all if hist.matches(e, "a")]
+    hist.newest_first(mut found)
+    d.same("the search", lines_json(found), lines_json(store.search(DIR, "a", std.u64.MAX).entries))?
+    // One that names no id has 0, and nobody asks for that
+    if all.any({ e => e.id != 0 }) {
+        let all = [e.clone() for e in all if e.id != 0]
+        let e = all[d.index(all.len())?].clone()
+        let same_id = [x.clone() for x in all if x.id == e.id]
+        d.expect(store.find(DIR, e.id) is .Some(x) && same_id.contains(x), "found by its id", "${e.id}")?
+    }
+}
+
+/// The app dies while it writes, or the disk is full: the file ends anywhere in its last line. `open`: that has no end.
+priv fn cut_history(mut d: tearkit.pbt.Draw, mut rows: Vec<Row>, mut open: bool) needs { std.sys.Stdio, std.sys.Fs, store.Guard } fails { tearkit.pbt.Stop } {
+    let bytes = std.sys.Fs.read(HISTORY) ?? []
+    if bytes.is_empty() { return }
+    d.label("cut")
+    let end = if open { bytes.len() } else { bytes.len() - 1 }
+    let start = end
+    while start > 0 && bytes[start - 1] != '\n' { start -= 1 }
+    let to = bytes.len() - d.index(bytes.len() - start + 1)?
+    bytes.truncate(to)
+    std.sys.Fs.write(HISTORY, bytes) catch { e => fail disk(e) }
+    if to == start { rows.truncate(rows.len() - 1); open = false; return }
+    if to > end { return }
+    open = true
+    if to < end { rows[rows.len() - 1] = Row { line: std.text.from_utf8_lossy(bytes[start..]), entry: .None } }
+}
+
+priv fn add_entry(mut d: tearkit.pbt.Draw, mut rows: Vec<Row>, now: i64, bug: bool) needs { std.sys.Stdio, std.sys.Fs, store.Guard } fails { tearkit.pbt.Stop } {
+    let e = draw_entry(mut d, now)?
+    let before = entries_of(rows)
+    let saved = if bug {
+        let id = e.ts
+        for x in before { id = std.num.max(id, x.id + 1) }
+        e.id = id
+        std.sys.Fs.make_dir_all(DIR) ?? ()
+        std.sys.Fs.write(HISTORY, std.bytes.of_str("${slurp(HISTORY)}${hist.line(e)}\n")) catch { e => fail disk(e) }
+        e.clone()
+    } else { store.append(DIR, e.clone()) catch { e => fail disk(e) } }
+    d.expect(saved.id >= e.ts && !(before.any() { x => x.id >= saved.id }), "a number above all others", "${saved.id}")?
+    d.same("saved as given", hist.line(hist.Entry { id: saved.id, ..e }), hist.line(saved))?
+    rows.push(Row { line: hist.line(saved), entry: .Some(saved) })
+}
+
+/// Something that is no entry, or one of another version.
+priv fn add_stranger(mut d: tearkit.pbt.Draw, mut rows: Vec<Row>, open: bool) needs { std.sys.Stdio, std.sys.Fs, store.Guard } fails { tearkit.pbt.Stop } {
+    let line = pick(mut d, ["no JSON", "{\"id\":\"x\"}", "{\"id\":12,\"status\":\"unheard-of\"}", "{\"id\":5,\"ts\":5,\"text\":\"a\",\"colour\":\"red\"}", "[]", "null"])?
+    let before = slurp(HISTORY)
+    std.sys.Fs.make_dir_all(DIR) ?? ()
+    std.sys.Fs.write(HISTORY, std.bytes.of_str("$before${if open { "\n" } else { "" }}$line\n")) catch { e => fail disk(e) }
+    rows.push(Row { line, entry: hist.parse_line(line) })
+}
+
+priv const DEEDS: [str; 8] = ["append", "append", "append", "delete", "prune", "cut", "stranger", "clear"]
+
+/// Drawn work on the file agrees with the same work on a list.
+priv fn history(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    provide { std.sys.MemFs, Alone } {
+        let rows: Vec<Row> = []
+        let open = false
+        let now = 1_700_000_000_000i64
+        let done: Vec<str> = []
+        let items = d.items(0, 12)
+        while d.more(mut items)? {
+            now += d.int(0, 3)? * DAY / 2
+            let deed = pick(mut d, DEEDS)?
+            done.push(deed.clone())
+            match deed {
+                "append" => { add_entry(mut d, mut rows, now, bug)?; open = false }
+                "stranger" => { add_stranger(mut d, mut rows, open)?; open = false }
+                "cut" => cut_history(mut d, mut rows, mut open)?
+                "clear" => { store.clear(DIR) catch { e => fail disk(e) }; rows = []; open = false }
+                "delete" => {
+                    let all = entries_of(rows)
+                    let id = if all.is_empty() || d.index(6)? == 5 { 77 } else { all[d.index(all.len())?].id }
+                    store.delete(DIR, id) catch { e => fail disk(e) }
+                    let before = rows.len()
+                    rows.retain { r => !(r.entry is .Some(e) && e.id == id) }
+                    if rows.len() < before { d.label("deleted"); open = false }
+                }
+                _ => {
+                    let days = d.index(4)?.to_u32()
+                    let n = store.prune(DIR, days, now) catch { e => fail disk(e) }
+                    let before = rows.len()
+                    rows.retain { r => !(days > 0 && r.entry is .Some(e) && e.ts < now - days.to_i64() * DAY) }
+                    d.expect(n == before - rows.len(), "says how many are gone", "$n, not ${before - rows.len()}")?
+                    if n > 0 { d.label("pruned"); open = false }
+                }
+            }
+            d.note("so far", std.text.join(done, ", "))
+            compare_history(mut d, rows)?
+        }
+    }
+}

@@ -1,0 +1,232 @@
+/// The words: cleaning, dictionary, hints, snippets, the rewrite phrase.
+namespace models
+
+/// What people say, what recognizers write, and signs in awkward places.
+priv const SAID: [str; 60] = [
+    "a", "hello", "world", " ", " ", " ", " ", ",", ".", "\n", "um", "uh", "uhm", "like", "you know", "I mean", "sort of", "äh", "ähm", "euh", "eh", "bir",
+    "the", "The", "THE", "I", "I", "so", "well", "new line", "new paragraph", "neue Zeile", "neuer Absatz", "yeni satır", "[music]", "(laughs)", "*sigh*", "♪",
+    "Thank you.", "thanks for watching", "thank you", "Untertitel", "open whisper", "OpenWhispr", "don't", "co-op", "3.5", "№", "?", "!", "...", "-", "—", "'", "\"",
+    "é", "İstanbul", "ı", "中文", "  ",
+]
+priv const LANGUAGES: [str; 9] = ["en", "auto", "de", "fr", "tr", "es", "en-US", "zh", "?"]
+priv const TERMS: [str; 14] = ["OpenWhispr", "Codex", "OpenAI", "Open AI Codex", "iPhone", "Straße", "İzmir", "GmbH", "Kubernetes", "é", "C++", " a b ", "", "co-op"]
+
+priv fn draw_words(mut d: tearkit.pbt.Draw, list: [str], max: u64) -> Vec<str> needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let out: Vec<str> = []
+    let items = d.items(0, max)
+    while d.more(mut items)? { out.push(if d.index(8)? == 7 { d.text(1, 3)? } else { pick(mut d, list)? }) }
+    out
+}
+/// Mostly speech, sometimes any text at all.
+priv fn draw_speech(mut d: tearkit.pbt.Draw) -> str needs { std.sys.Stdio } fails { tearkit.pbt.Stop } { if d.index(6)? == 5 { d.text(0, 20)? } else { d.text_of(SAID, 0, 24)? } }
+priv fn draw_context(mut d: tearkit.pbt.Draw) -> clean.Context needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    clean.Context {
+        filler_mode: pick(mut d, [conf.FillerMode.Standard, .Aggressive, .Off])?, fuzzy_dictionary: d.bool()?, spoken_line_breaks: d.bool()?
+        dictionary: draw_words(mut d, TERMS, 4)?, language: pick(mut d, LANGUAGES)?, speech_ms: if d.bool()? { std.u64.MAX } else { d.int(0, 1200)?.to_u64() }
+    }
+}
+priv fn note_context(mut d: tearkit.pbt.Draw, text: str, cx: clean.Context) needs { std.sys.Stdio } {
+    d.note("text", std.json.encode(text))
+    d.note("filler, fuzzy, breaks", "${cx.filler_mode}, ${cx.fuzzy_dictionary}, ${cx.spoken_line_breaks}")
+    d.note("dictionary, language, ms", "${std.json.encode(cx.dictionary)}, ${cx.language}, ${cx.speech_ms}")
+}
+priv fn any_word(s: str) -> bool { for c in s.chars() { if kit.is_alphanumeric(c) { return true } }; false }
+
+/// White space and the marks of sentences. Anything else, "\\" or a smiley, counts as a word: nobody can tell what it means.
+priv fn only_marks(s: str) -> bool { for c in s.chars() { if !(c is ' ' | '\t' | '\r' | '\n' | ',' | '.' | ';' | ':' | '!' | '?' | '…' | '。') { return false } }; true }
+
+priv fn clean_ends(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let text = draw_speech(mut d)?
+    let cx = draw_context(mut d)?
+    note_context(mut d, text, cx)
+    let out = clean.before_ai(text, cx)
+    if bug && out.ends_with(",") { out.push(" ") }
+    d.expect(!out.ends_with(" ") && !out.ends_with("\t"), "no blank at the end", std.json.encode(out))?
+    if only_marks(text) { d.label("no word"); d.same("nothing without a word", "", out)? }
+    else if any_word(out) { d.label("words") }
+}
+
+/// Only without fillers and line breaks: "a , a" loses more each time, and a spoken "new line" that is a line break the
+/// first time is white space the second.
+priv fn clean_twice(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let text = draw_speech(mut d)?
+    let cx = clean.Context { filler_mode: .Off, spoken_line_breaks: bug, speech_ms: std.u64.MAX, ..draw_context(mut d)? }
+    note_context(mut d, text, cx)
+    let once = clean.before_ai(text, cx)
+    if once != text { d.label("changed") }
+    d.same("twice is once", once, clean.before_ai(once, cx))?
+}
+
+priv fn dictionary_case(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let terms = draw_words(mut d, TERMS, 5)?
+    let pieces: Vec<str> = ["a", "open whisper", "openwhispr", "OPENAI", "codex", "open ai codex", "iphone", "STRASSE", "straße", "izmir", "İZMİR", "c++", "e\u{301}", ",", "."]
+    for t in terms { pieces.push(kit.lower(t)); pieces.push(t.clone()) }
+    let text = if d.index(6)? == 5 { d.text(0, 12)? } else { let said: Vec<str> = []; let items = d.items(0, 8); while d.more(mut items)? { said.push(pick(mut d, pieces.view_of())?) }; std.text.join(said, " ") }
+    d.note("text", std.json.encode(text))
+    d.note("dictionary", std.json.encode(terms))
+    let once = if bug { clean.fuzzy_fix(text, terms) } else { clean.case_fix(text, terms) }
+    if once != text { d.label("changed") }
+    d.same("only the case", plain_case(text), plain_case(once))?
+    d.same("twice is once", once, clean.case_fix(once, terms))?
+    d.same("nothing without a dictionary", text, clean.case_fix(text, []))?
+}
+/// Without what case is: a dotted capital I is an i, and the Turkish letters count as one.
+priv fn plain_case(s: str) -> str { kit.lower(kit.upper(s)).replace("i\u{307}", "i").replace("ı", "i") }
+
+/// Terms that were heard exactly stay, among words that are nothing like a term.
+priv fn dictionary_near(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let terms = [t.clone() for t in draw_words(mut d, TERMS, 5)? if any_word(t)]
+    let text = ""
+    let items = d.items(0, 6)
+    while d.more(mut items)? {
+        if !text.is_empty() { text.push(pick(mut d, [", ", ". ", " - "])?) }
+        if !terms.is_empty() && d.index(3)? > 0 { d.label("a term"); text.push(kit.trim(terms[d.index(terms.len())?])) } else { text.push(pick(mut d, ["and", "the", "of"])?) }
+    }
+    d.note("text", std.json.encode(text))
+    d.note("dictionary", std.json.encode(terms))
+    let heard = if bug { text.replace("e", "a") } else { text.clone() }
+    d.same("terms stay", heard, clean.fuzzy_fix(heard, terms))?
+    d.same("nothing without a dictionary", text, clean.fuzzy_fix(text, []))?
+}
+
+/// Bytes of the first character.
+priv fn first_len(s: str) -> u64 { if s.is_empty() { 0 } else { s.decode_char(0).len } }
+
+priv fn hints_fit(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let prompt = d.text_of(["a", "bc", ",", ", ", " ", "é", "中", "👍🏽", "e\u{301}"], 0, 20)?
+    let max = d.index(24)?
+    d.note("prompt, limit", "${std.json.encode(prompt)}, $max")
+    let out = clean.trim_prompt(prompt, if bug { max + 1 } else { max })
+    d.expect(prompt.starts_with(out), "a prefix", std.json.encode(out))?
+    d.expect(out.char_count() <= max, "within the limit", "${out.char_count()} characters")?
+    if prompt.char_count() <= max { d.same("whole when it fits", prompt, out)?; return }
+    d.label("cut")
+    d.expect(prompt[out.len()..].starts_with(",") || !out[first_len(out)..].contains(","), "ends with a word", std.json.encode(out))?
+}
+
+priv const TRIGGERS: [str; 9] = ["mail", "my mail", "my", "sign off", "sign", "mail sign", "best regards", "regards my mail", "adres"]
+priv const FILLED: [str; 6] = ["x", "me", "Kind regards", "my mail", "", "sign"]
+
+/// Snippets take the place of whole words, the longest trigger first and none twice.
+priv fn snippets_said(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let known: Vec<conf.Snippet> = []
+    let some = d.items(0, 5)
+    while d.more(mut some)? {
+        let trigger = pick(mut d, TRIGGERS)?
+        let s = conf.Snippet { trigger, replacement: pick(mut d, FILLED)? }
+        if !known.any({ k => k.trigger == s.trigger }) { known.push(s) }
+    }
+    let words: Vec<str> = []
+    let said = d.items(0, 9)
+    while d.more(mut said)? {
+        let w = pick(mut d, ["my", "mail", "sign", "off", "best", "regards", "mails", "a"])?
+        words.push(if d.index(4)? == 3 { std.text.ascii_upper_str(w) } else { w })
+    }
+    let text = std.text.join(words, " ")
+    d.note("text", text)
+    d.note("snippets", std.json.encode(known))
+    let want: Vec<str> = []
+    let hits: u64 = 0
+    let i: u64 = 0
+    while i < words.len() {
+        let best: Option<conf.Snippet> = .None
+        for s in known {
+            let n = std.text.split(s.trigger, " ").len()
+            if i + n > words.len() || std.text.ascii_lower_str(std.text.join(words[i..i + n].to_vec(), " ")) != s.trigger { continue }
+            if best is .Some(b) && b.trigger.len() >= s.trigger.len() { continue }
+            best = .Some(s.clone())
+        }
+        if best is .Some(s) { want.push(s.replacement.clone()); i += std.text.split(s.trigger, " ").len(); hits += 1 } else { want.push(words[i].clone()); i += 1 }
+    }
+    if hits > 0 { d.label("a trigger") }
+    if hits > 1 { d.label("two") }
+    let out = clean.expand_snippets(text, known)
+    if bug { out = clean.expand_snippets(out, known) }
+    d.same("each trigger once", std.text.join(want, " "), out)?
+}
+
+/// Triggers and texts of any kind.
+priv fn snippets_any(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let known: Vec<conf.Snippet> = []
+    let some = d.items(0, 4)
+    while d.more(mut some)? { known.push(conf.Snippet { trigger: d.text(0, 3)?, replacement: d.text(0, 3)? }) }
+    let text = d.text(0, 12)?
+    if !known.is_empty() && d.bool()? { text = "$text ${known[0].trigger} ${d.text(0, 3)?}" }
+    d.note("text", std.json.encode(text))
+    d.note("snippets", std.json.encode(known))
+    let _ = clean.expand_snippets(text, known)
+    let blank = [conf.Snippet { trigger: if kit.trim(s.trigger).is_empty() || !bug { " " } else { s.trigger.clone() }, replacement: "?" } for s in known]
+    d.same("nothing without a trigger", text, clean.expand_snippets(text, blank))?
+}
+
+priv fn compose_twice(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let marks = ["a", "e", "o", "A", "\u{301}", "\u{308}", "\u{323}", "\u{307}", "\u{327}", "é", "ệ", "\u{1100}", "\u{1161}", "\u{11a8}", "가", "\u{212b}", "ﬁ", " ", "\u{0}"]
+    let text = if d.bool()? { d.text(0, 10)? } else { d.text_of(marks, 0, 10)? }
+    d.note("text", std.json.encode(text))
+    let once = kit.nfc(text)
+    if once != text { d.label("composed") }
+    d.same("twice is once", if bug { text } else { once.clone() }, kit.nfc(once))?
+    // Composing never makes a text longer in characters
+    d.expect(once.char_count() <= text.char_count(), "not longer", std.json.encode(once))?
+}
+
+priv const PHRASES: [str; 5] = ["rewrite this concisely", "make it short", "kürzer machen bitte", "don't repeat yourself", "短く書き直して"]
+priv const OTHERS: [str; 9] = ["hello", "world", "milk", "we met at noon", "don't", "3 apples", "Ankara", "über", "天気"]
+
+/// The phrase in `s` as it may be heard: other case, other signs between its words.
+priv fn spoken(mut d: tearkit.pbt.Draw, phrase: str) -> str needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let gap = pick(mut d, [" ", ", ", "  ", " - ", "\n"])?
+    let s = phrase.replace(" ", gap)
+    if d.bool()? { s = kit.upper_first(s) }
+    if d.bool()? { s = s.replace("'", "\u{2019}") }
+    s
+}
+
+priv fn rewrite_phrase(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let cx = clean.Context { filler_mode: .Off, fuzzy_dictionary: false, spoken_line_breaks: false, dictionary: [], language: "en", speech_ms: std.u64.MAX }
+    let phrase = pick(mut d, PHRASES)?
+    let t = clean.Trigger.check(phrase, cx) catch { e => fail .Fail { name: "a good phrase", message: "$e" } }
+    let body: Vec<str> = []
+    let words = d.items(0, 5)
+    while d.more(mut words)? { body.push(pick(mut d, OTHERS)?) }
+    let text = std.text.join(body, pick(mut d, [" ", ", ", ". "])?)
+    d.expect(clean.detect(text, t) == clean.Detected.No, "none without the phrase", std.json.encode(text))?
+    if d.index(5)? == 4 { d.label("not said"); return }
+    let said = spoken(mut d, phrase)?
+    if bug { said = said.replace("t", "d") }
+    let after = pick(mut d, ["", ".", "!", " please", ", thank you.", " in German", ", and then as a list."])?
+    let whole = "$text${if text.is_empty() { "" } else { pick(mut d, [" ", ". ", ", ", " and then ", "\n"])? }}$said$after"
+    d.note("text", std.json.encode(whole))
+    match clean.detect(whole, t) {
+        .No => d.expect(false, "found where it was said", "not found")?
+        .OnlyPhrase => d.expect(body.is_empty(), "the text before it", "taken for nothing but the phrase")?
+        .Yes { body: before, instructions } => {
+            d.label("found")
+            d.expect(whole.starts_with(before) && !before.is_empty(), "the text is a prefix", std.json.encode(before))?
+            d.expect(text.starts_with(before) || before.starts_with(text), "ends where the phrase begins", std.json.encode(before))?
+            let more = after.contains("German") || after.contains("list")
+            if more { d.label("instructions") }
+            d.expect((instructions is .Some(_)) == more, "instructions when there are some", "$instructions")?
+        }
+    }
+}
+
+/// What the dictionary page writes into a file it also reads.
+priv fn words_round(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let typed = d.text_of(["a", "b", "A", "é", " ", ",", ";", "\n", "\r", "c d", "\"", "["], 0, 16)?
+    let words = clean.parse_words(typed)
+    d.note("typed", std.json.encode(typed))
+    for i in 0..words.len() {
+        d.expect(kit.trim(words[i]) == words[i] && !words[i].is_empty(), "whole words", std.json.encode(words[i]))?
+        for j in 0..i { d.expect(kit.lower(words[i]) != kit.lower(words[j]), "each once", std.json.encode(words[i]))? }
+    }
+    d.same("typed again", std.json.encode(words), std.json.encode(clean.parse_words(std.text.join(words, ", "))))?
+    let back = clean.parse_import(clean.export_words(words))
+    if bug && words.len() > 2 { back.words.truncate(1) }
+    d.same("the words of the file", std.json.encode(words), std.json.encode(back.words))?
+    let snippets: Vec<conf.Snippet> = []
+    for w in words { snippets.push(conf.Snippet { trigger: w.clone(), replacement: d.text(1, 4)? }) }
+    d.note("snippets", std.json.encode(snippets))
+    d.same("the snippets of the file", std.json.encode(snippets), std.json.encode(clean.parse_import(clean.export_snippets(snippets)).snippets))?
+    let _ = clean.parse_import(d.text(0, 12)?)
+}

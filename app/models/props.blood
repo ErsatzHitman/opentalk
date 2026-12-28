@@ -1,0 +1,88 @@
+/// The properties: one rule each over drawn input, for everything that is no state machine.
+///
+/// `PLANT_BUG` in the environment breaks each of them on purpose, which shows that it can fail.
+namespace models
+
+priv fn prop(name: str) -> tearkit.pbt.Prop { tearkit.pbt.Prop { name: name.clone() } }
+priv fn covering(name: str, cover: [(str, u64)]) -> tearkit.pbt.Prop {
+    tearkit.pbt.Prop { name: name.clone(), cover: [tearkit.pbt.Cover { label: c.0.clone(), min_percent: c.1 } for c in cover] }
+}
+
+/// `bus`: there is a session bus to send values through.
+layer Props(bug: bool, bus: bool): tearkit.pbt.Suite needs { std.sys.Stdio, std.sys.Net, std.tasks.Tasks, std.sys.Random, net.Curl, dbus.Sys } {
+    fn props() -> Vec<tearkit.pbt.Prop> {
+        let all = [
+            prop("settings read back as written")
+            covering("settings without some fields", [("some are missing", 60)])
+            covering("settings move up once", [("ten seconds", 5), ("older than version 2", 10)])
+            covering("a broken settings file is kept", [("broken", 40), ("readable", 2)])
+            covering("settings of a newer version stay", [("a key deep inside", 20)])
+            covering("a cleaned text ends clean", [("no word", 5), ("words", 40)])
+            covering("cleaning twice is cleaning once", [("changed", 20)])
+            covering("the dictionary changes only case", [("changed", 20)])
+            covering("near words leave terms alone", [("a term", 40)])
+            covering("hints fit the limit", [("cut", 20)])
+            covering("snippets where they are said", [("a trigger", 20), ("two", 5)])
+            prop("snippets take any text")
+            covering("composing twice is composing once", [("composed", 10)])
+            covering("the rewrite phrase", [("found", 30), ("not said", 10), ("instructions", 10)])
+            prop("words go out and come in")
+            covering("history agrees with a list", [("cut", 10), ("long line", 5), ("deleted", 10), ("pruned", 5)])
+            covering("events survive any split", [("several reads", 30)])
+            covering("live texts keep their order", [("two texts", 20), ("noise", 20)])
+            covering("live protocols take anything", [("an error", 5)])
+            covering("socket messages survive any split", [("several reads", 30), ("fragments", 10)])
+            prop("socket noise ends the connection")
+            covering("sound through a file", [("two channels", 10)])
+            prop("a broken sound file")
+            covering("resampling in pieces", [("another rate", 40)])
+            prop("trimmed sound is a part")
+            covering("orders read back as sent", [("a page", 10)])
+            covering("a random order", [("understood", 5)])
+            prop("tokens read back as made")
+            covering("the tree reads back as written", [("children", 10)])
+            prop("events of the bridge")
+        ]
+        if bus { all.push(covering("values cross the bus", [("nested", 10)])) }
+        all
+    }
+
+    fn trial(name: str, mut d: tearkit.pbt.Draw) fails { tearkit.pbt.Stop } {
+        match name {
+            "settings read back as written" => settings_round(mut d, bug)?
+            "settings without some fields" => settings_missing(mut d, bug)?
+            "settings move up once" => settings_migrate(mut d, bug)?
+            "a broken settings file is kept" => settings_broken(mut d, bug)?
+            "settings of a newer version stay" => settings_unknown(mut d, bug)?
+            "a cleaned text ends clean" => clean_ends(mut d, bug)?
+            "cleaning twice is cleaning once" => clean_twice(mut d, bug)?
+            "the dictionary changes only case" => dictionary_case(mut d, bug)?
+            "near words leave terms alone" => dictionary_near(mut d, bug)?
+            "hints fit the limit" => hints_fit(mut d, bug)?
+            "snippets where they are said" => snippets_said(mut d, bug)?
+            "snippets take any text" => snippets_any(mut d, bug)?
+            "composing twice is composing once" => compose_twice(mut d, bug)?
+            "the rewrite phrase" => rewrite_phrase(mut d, bug)?
+            "words go out and come in" => words_round(mut d, bug)?
+            "history agrees with a list" => history(mut d, bug)?
+            "events survive any split" => sse_split(mut d, bug)?
+            "live texts keep their order" => live_order(mut d, bug)?
+            "live protocols take anything" => live_noise(mut d, bug)?
+            "socket messages survive any split" => socket_split(mut d, bug)?
+            "socket noise ends the connection" => socket_noise(mut d, bug)?
+            "sound through a file" => wav_round(mut d, bug)?
+            "a broken sound file" => wav_noise(mut d, bug)?
+            "resampling in pieces" => resample_pieces(mut d, bug)?
+            "trimmed sound is a part" => trim_part(mut d, bug)?
+            "orders read back as sent" => orders_round(mut d, bug)?
+            "a random order" => orders_noise(mut d, bug)?
+            "tokens read back as made" => tokens_round(mut d, bug)?
+            "the tree reads back as written" => tree_round(mut d, bug)?
+            "events of the bridge" => bridge_events(mut d, bug)?
+            _ => bus_values(mut d, bug)?
+        }
+    }
+}
+
+/// One of a list.
+priv fn pick<T: Clone>(mut d: tearkit.pbt.Draw, xs: [T]) -> T needs { std.sys.Stdio } fails { tearkit.pbt.Stop } { xs[d.index(xs.len())?].clone() }
