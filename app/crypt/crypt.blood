@@ -92,6 +92,8 @@ priv fn apple_add(mut ctx: [u64; 13], data: [u8]) needs { Apple } {
 }
 
 priv fn openssl_rs256(pem: str, data: [u8]) -> Option<Vec<u8>> needs { OpenSsl } {
+    // OpenSSL would take other kinds too, and ask for the password of a locked one on the terminal.
+    let _ = pkcs1(pem)?
     let bio = OpenSsl.bio_new(pem, pem.len().to_i32())
     if bio == 0 { return .None }
     let key = OpenSsl.pem_key(bio, 0, 0, 0)

@@ -67,3 +67,18 @@ test "bedrock request with a session token" {
         assert r.signature == "57d7cbfbdde32ba30d4436096b202b8798dc50470fc573ecc03564d5b04047ed"
     }
 }
+
+/// 512 bits, made for this test, under the password "x".
+priv const LOCKED_KEY: str = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIBvTBXBgkqhkiG9w0BBQ0wSjApBgkqhkiG9w0BBQwwHAQIwUBDXf8H15UCAggA\nMAwGCCqGSIb3DQIJBQAwHQYJYIZIAWUDBAEqBBAFE7yMISdbHehWZUrAZP/NBIIB\nYHNz2eEUqz9azF7QkcNHdC5isWNVvcLGTaJRm763hgWf7Z5WRRrosQaMbN8/fPAC\n1KZnRFOxgaICY2sIkYogyhRzq2nw/sV5CvoIUQnTwY20UELHG836Uq74w3IsC2b1\n/bRRFa2ckCGHTiUyFhjXmamunpO+zzKY6ADpnRAhUrOkYYM/Qwz4vwNZFG3DSPmC\nmesOdEdbRPxNViujguXugSl6TT2LsL4wsURwqGl02+VCWn/8fILm4cVmxkk3EB7l\nv8tl1NK6oAsLlYoiZO2x1uOyQWh14HEgB7r2/XCNZiuxHVlxdw6Xb70x37/0Bq4s\nhUpGqMPV4oj78K5ZJ3EbOatCmM8lcwAR3VsLR1CwJENohfBPUSjjqgSOGgtL1Sme\n15CzKUuGQUdW6o4EniDFMrTFjcaOO6zKycHWF+gM8LUNqyn8+FZYBvWtgVN5Yv7O\nLjv2QhQVkI2xhf5Au52MX6I=\n-----END ENCRYPTED PRIVATE KEY-----"
+
+/// Only the form Google hands out, on every system and as in the Rust app. OpenSSL would take more,
+/// and would ask for a password on the terminal.
+test "other forms of a key" {
+    provide { Crypt.Os, Crypt.Live } {
+        let old = std.enc.base64_str(pkcs1(TEST_KEY) ?? [], .Standard)
+        let lines = ""
+        for i in 0..old.len() { if i > 0 && i % 64 == 0 { lines.push("\n") }; lines.push(old[i..i + 1]) }
+        assert Crypt.rs256("-----BEGIN RSA PRIVATE KEY-----\n$lines\n-----END RSA PRIVATE KEY-----\n", "x") is .None
+        assert Crypt.rs256(LOCKED_KEY, "x") is .None
+    }
+}
