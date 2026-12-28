@@ -1,7 +1,7 @@
 /// A program for trying the layers on a Mac: they are driven by lines on standard input, with one line
 /// on standard output for everything that happens. The main thread runs its loop, as in the app.
 ///
-/// macOS gives the permission to whoever is responsible for the process: the terminal, or the agent
+/// macOS gives the permission to whoever is responsible for the process: the terminal, or the CI runner
 /// that runs the tests.
 namespace macin.main
 

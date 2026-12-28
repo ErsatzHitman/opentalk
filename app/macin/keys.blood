@@ -62,8 +62,12 @@ pub layer MacKeys(): plat.Keys needs { std.sys.Threads, store.Log, Os } {
     fn next(wait_ms: u64) -> Option<plat.KeyEvent> {
         let end = std.perf.now_ns() + wait_ms * 1000000
         loop {
-            // After the end the answer would come at once; the caller's loop must not spin meanwhile.
-            if (over.with() { a => a.load(.Acquire) }) { let _ = Os.usleep(std.num.min(wait_ms, 50).to_u32() * 1000); return .None }
+            // Only the log is of interest after the end. The caller's loop must not spin meanwhile.
+            if (over.with() { a => a.load(.Acquire) }) {
+                let _ = Os.usleep(std.num.min(wait_ms, 50).to_u32() * 1000)
+                while out.try_recv() is .Ok(n) { if n is .Log { note } { note.write() } }
+                return .None
+            }
             let now = std.perf.now_ns()
             match out.recv_timeout(if end > now { end - now } else { 0 }) {
                 .Ok(n) => match n { .Event { e } => return .Some(e), .Log { note } => note.write() }
