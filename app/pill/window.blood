@@ -2,7 +2,7 @@
 namespace pill
 
 priv const HEIGHT: f32 = 120.0
-/// An opaque window without toast or tooltip, and one with nothing but the circle in it.
+/// An opaque overlay without toast or tooltip, and one with nothing but the circle in it.
 priv const LOW_HEIGHT: f32 = 64.0
 priv const NARROW: f32 = 64.0
 /// `Placed` comes this soon after a move.
@@ -18,7 +18,7 @@ pub struct Win {
     first: bool = false
     /// No overlay: an ordinary window, placed by the desktop or the user.
     plain: bool = false
-    /// Nothing shows through it, so it has a ground of its own and is no bigger than what is in it.
+    /// Nothing shows through it, so it has a ground of its own, and an overlay is no bigger than what is in it.
     opaque: bool = false
     /// The system has no glass for it.
     solid: bool = false
@@ -47,12 +47,14 @@ priv struct Home { display: u32, x: f32, y: f32 }
 /// Wide enough for bubble, capsule and cancel button. It grows away from the screen's edge.
 priv fn Pill.width(p: Pill) -> f32 { match p.cfg.panel_position { .BottomRight => 208.0, .BottomLeft => 212.0, .BottomCenter => 264.0 } }
 pub fn Pill.size(p: Pill) -> (f32, f32) {
-    if !p.win.opaque { return (p.width(), HEIGHT) }
-    let tall = p.toast is .Some(_) || p.now < p.tuck_until || p.tip() is .Some(_)
-    let wide = tall || is_wide(p.mode) || p.bubble() || p.cancel_since is .Some(_)
+    // An ordinary window keeps its size: on X11 one that is placed at an edge does not grow.
+    if !p.win.opaque || p.win.plain { return (p.width(), HEIGHT) }
+    // Never by what the pointer does: a window that changes under it loses it.
+    let tall = p.toast is .Some(_) || p.now < p.tuck_until
+    let wide = tall || p.busy()
     (if wide { p.width() } else { NARROW }, if tall { HEIGHT } else { LOW_HEIGHT })
 }
-/// An opaque window has got another size: the pill in it shall stay where it is on the screen.
+/// An opaque overlay has got another size: the pill in it shall stay where it is on the screen.
 priv fn Pill.keep_place(mut p: Pill, size: (f32, f32)) {
     let same: Option<u32> = if p.win.home is .Some(at) { .Some(at.display) } else { p.win.on }
     let there: tree.Display = if p.win.go is .Some((_, d)) { d } else if same is .Some(n) && n <= 200 { .Nth { n: n.to_u8() } } else { .Pointer }
@@ -170,7 +172,7 @@ priv fn Pill.place_window(mut p: Pill, mut u: tree.Ui) {
         if p.win.displays == 0 { u.displays(ASKS_DISPLAYS) }
         p.win.open = true
         p.win.go = .None
-    } else if size != (p.win.w, p.win.h) { if p.win.opaque { p.keep_place(size) }; u.resize(WINDOW, size.0, size.1) }
+    } else if size != (p.win.w, p.win.h) { if p.win.opaque && !p.win.plain { p.keep_place(size) }; u.resize(WINDOW, size.0, size.1) }
     p.win.w = size.0; p.win.h = size.1
     if p.win.go is .Some((place, display)) { u.move_on(WINDOW, if place is .Center { p.edge() } else { place }, display) }
     p.win.go = .None

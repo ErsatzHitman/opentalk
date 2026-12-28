@@ -105,7 +105,7 @@ test "where no transparent window can be made it is one with a ground" {
     let h = ready()
     let failed = tree.Event.OverlayFailed { win: WINDOW, why: "no composition" }
     h.ui(failed); h.after(500); h.ui(failed)
-    assert h.out == [Out.Draw] && h.p.win.plain && h.p.win.opaque && h.p.win.shown && h.p.scene(false).opaque
+    assert h.out == [Out.Draw] && h.p.win.plain && h.p.win.opaque && h.p.win.shown && h.p.win.h == 120.0 && h.p.scene(false).opaque
     h.ui(failed)
     assert h.out == ANSWERS
 }
@@ -118,6 +118,10 @@ test "where nothing shows through it, it is only as big as what is in it and sta
     assert s.opaque && s.x == 12.0 && s.y == 12.0
     h.ui(opaque)
     assert h.out == ANSWERS
+    // Under the pointer it keeps its size, or it would lose it.
+    h.over(ON_PILL, true)
+    assert (h.p.win.w, h.p.win.h) == (64.0, 64.0) && h.p.scene(false).tip is .None
+    h.over(ON_PILL, false); h.after(2000)
     // At the edge the desktop holds the corner.
     h.mode(.Recording)
     assert (h.p.win.w, h.p.win.h) == (208.0, 64.0)

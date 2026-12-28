@@ -144,7 +144,11 @@ fn state(win: u32, state: u8) {
 fn seen(overlay: u8, see_through: bool) -> u8 {
     match overlay {
         system::YES | system::OPAQUE => {
-            if see_through { system::YES } else { system::OPAQUE }
+            if see_through {
+                system::YES
+            } else {
+                system::OPAQUE
+            }
         }
         other => other,
     }

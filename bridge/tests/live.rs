@@ -208,7 +208,8 @@ mod linux {
             let atom: unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_long =
                 std::mem::transmute(call(c"XInternAtom"));
             let root: unsafe extern "C" fn(*mut c_void) -> c_long = std::mem::transmute(call(c"XDefaultRootWindow"));
-            type Create = unsafe extern "C" fn(*mut c_void, c_long, c_int, c_int, u32, u32, u32, c_long, c_long) -> c_long;
+            type Create =
+                unsafe extern "C" fn(*mut c_void, c_long, c_int, c_int, u32, u32, u32, c_long, c_long) -> c_long;
             let create: Create = std::mem::transmute(call(c"XCreateSimpleWindow"));
             let own: unsafe extern "C" fn(*mut c_void, c_long, c_long, c_long) -> c_int =
                 std::mem::transmute(call(c"XSetSelectionOwner"));

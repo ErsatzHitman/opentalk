@@ -76,8 +76,9 @@ priv fn Pill.left(p: Pill, ms: u64) -> f32 {
     if at > p.now { (at - p.now).to_f32() / 1000.0 } else { 0.0 }
 }
 /// The words over the pill or the bubble, while the pointer is on one of them and no toast has the place.
+/// None where the window would have to grow for them.
 pub fn Pill.tip(p: Pill) -> Option<str> {
-    if p.toast is .Some(_) || p.now < p.tuck_until { return .None }
+    if (p.win.opaque && !p.win.plain) || p.toast is .Some(_) || p.now < p.tuck_until { return .None }
     let words = if p.over.pill { p.status() } else if p.over.bubble && p.bubble() && p.app is .Some(a) { a.name.clone() } else { "" }
     if words.is_empty() { .None } else { .Some(words) }
 }
