@@ -1,0 +1,86 @@
+# Builds the packages for every system. Called by ci.yml and release.yml, so both test the same files.
+name: build
+
+on:
+  workflow_call:
+    inputs:
+      sign:
+        description: Sign the Mac app with the repository's certificates
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native
+      - name: Build and pack
+        shell: pwsh
+        run: tools\windows\package.ps1
+      - uses: actions/upload-artifact@v4
+        with: { name: opentalk-windows, path: dist/*, compression-level: 0, if-no-files-found: error }
+
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native
+      - name: Import the signing certificate
+        if: inputs.sign
+        env:
+          MACOS_DEVELOPER_ID_P12: ${{ secrets.MACOS_DEVELOPER_ID_P12 }}
+          MACOS_DEVELOPER_ID_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD }}
+          MACOS_SELF_SIGNED_P12: ${{ secrets.MACOS_SELF_SIGNED_P12 }}
+          MACOS_SELF_SIGNED_PASSWORD: ${{ secrets.MACOS_SELF_SIGNED_PASSWORD }}
+        run: tools/macos/import_cert.sh
+      - name: Build, sign and pack
+        env:
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: tools/macos/bundle.sh
+      - name: Check
+        run: tools/macos/check.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opentalk-macos
+          path: |
+            build/macos/OpenTalk.dmg
+            build/macos/OpenTalk.dmg.sha256
+          compression-level: 0
+          if-no-files-found: error
+
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    # A program made on the runner itself would need its newer glibc. RHEL 9's is 2.34, older than Ubuntu 22.04's.
+    container: almalinux:9@sha256:02df05719ef287ebd0df0a1eedb9172a00bd70703aed7b25660e426b8e0d6047
+    continue-on-error: ${{ matrix.arch == 'aarch64' }} # nobody has run it yet; publish.sh takes it when it is there
+    timeout-minutes: 90
+    defaults:
+      run: { shell: bash }
+    steps:
+      - name: What checkout needs
+        run: dnf install -y -q git-core tar gzip
+      - uses: actions/checkout@v4
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Compilers and libraries
+        run: tools/linux/build_packages.sh
+      - uses: ./.github/actions/native
+        with: { flavour: release }
+      - name: Build and pack
+        run: tools/linux/package.sh dist
+      - uses: actions/upload-artifact@v4
+        with: { name: "opentalk-linux-${{ matrix.arch }}", path: dist/*, compression-level: 0, if-no-files-found: error }
