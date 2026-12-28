@@ -1,0 +1,45 @@
+namespace net
+
+test "a script answers in order and remembers" {
+    provide { Http.Scripted([answer(401, "no"), answer(200, "models").at("/v1/models"), answer_in_parts(200, ["a", "b"]), no_answer(.Timeout), silence()]) } {
+        assert said_by(Request.get("https://x.test/v1/models")) == "401 no"
+        assert said_by(Request.post("https://x.test/v1/audio", "text/plain", b"pcm".to_vec()).with("Authorization", "k")) == "200 ab"
+        assert said_by(Request.get("https://x.test/v1/models")) == "200 models"
+        assert said_by(Request.get("https://x.test/")) == "request timed out"
+        assert Script.unused() == 1
+        let c = Http.start(Request.get("https://x.test/slow"))
+        assert Http.next(c, 5) is .None
+        Script.push(5, .Done)
+        assert Http.next(c, 1_000) is .Some(.Done)
+        Http.close(move c)
+        assert said_by(Request.get("https://x.test/more")) == "network error: the script has no reply for this"
+        let all = Script.sent()
+        assert all[0].what == .Request && all[0].request.url == "https://x.test/v1/models"
+        let post = [ s.clone() for s in all if s.what == .Request && s.call == 2 ][0].clone()
+        assert post.request.method == "POST" && post.request.body == b"pcm" && find_header(post.request.headers, "authorization") == .Some("k")
+    }
+}
+
+test "a scripted socket waits for the client" {
+    provide { Http.Scripted([socket([cue(0, "ready"), cue(2, "two came"), cue(2, "last")]), socket([cue_closed(1, 1008, "bad key")])]) } {
+        let c = Http.connect(Request.get("wss://x.test/live"))
+        assert next_word(c) == "open " && next_word(c) == "ready"
+        Http.say(c, .Binary { bytes: [1, 2] })
+        assert Http.next(c, 5) is .None
+        Http.say(c, .Text { text: "x" })
+        assert next_word(c) == "two came"
+        Http.bye(c, 1000, "done")
+        assert next_word(c) == "last" && next_word(c) == "closed 1000 done" && next_word(c) == "cancelled"
+        Http.close(move c)
+        let d = Http.connect(Request.get("wss://x.test/live"))
+        Http.say(d, .Text { text: "x" })
+        assert next_word(d) == "open " && next_word(d) == "closed 1008 bad key"
+        Http.close(move d)
+        assert [ s.what for s in Script.sent() if s.call == 1 ] == [.Socket, .Binary, .Text, .Bye, .Close]
+        Http.stop()
+        let e = Http.start(Request.get("https://x.test/"))
+        assert next_word(e) == "cancelled"
+        Http.close(move e)
+        Http.run()
+    }
+}

@@ -1,0 +1,537 @@
+/// The real client against a server on 127.0.0.1.
+namespace net
+
+priv const HELLO: str = "HTTP/1.1 200 OK\r\n"
+
+priv fn raw(s: str) -> Act { .Raw { bytes: std.bytes.of_str(s) } }
+priv fn with_header(status: u32, name: str, value: str) -> Act { .Reply { status, headers: [Header { name: name.clone(), value: value.clone() }], body: b"moved".to_vec() } }
+
+/// 6 MB that differ everywhere.
+priv fn file() -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(6_000_000)
+    for i in 0..6_000_000u64 { v.push(((i * 7 + (i >> 8) * 13 + (i >> 16)) & 255).to_u8()) }
+    v
+}
+
+/// The whole file or the rest of it. `cut`: hang up after 4 MB of the whole one.
+priv fn file_answer(a: Asked, cut: bool) -> Vec<Act> {
+    let all = file()
+    let range = a.header("Range")
+    let from = if range == "" { 0u64 } else { number(range[6..range.len() - 1]) ?? 0 }
+    if from > 0 && a.header("If-Range") != "\"v1\"" { from = 0 }
+    if from > all.len() { return [reply(416, "")] }
+    let status = if from > 0 { "206 Partial\r\nContent-Range: bytes $from-${all.len() - 1}/${all.len()}" } else { "200 OK" }
+    let head = raw("HTTP/1.1 $status\r\nETag: \"v1\"\r\nContent-Length: ${all.len() - from}\r\n\r\n")
+    let to = if cut && from == 0 { 4_000_000u64 } else { all.len() }
+    let acts: Vec<Act> = [head, .Raw { bytes: all[from..to].to_vec() }]
+    if cut && from == 0 { acts.push(.Cut) }
+    acts
+}
+
+priv fn answers(a: Asked) -> Vec<Act> {
+    if a.what != .Request { return talk(a) }
+    match a.target {
+        "/echo" => [.Reply { status: 200, headers: a.headers.clone(), body: a.body.clone() }]
+        "/conn" => [reply(200, "${a.conn}")]
+        "/429" => [with_header(429, "Retry-After", "2")]
+        "/later" => [.Wait { ms: 500 }, reply(200, "late")]
+        "/never" => []
+        "/moved" => [with_header(302, "Location", "/conn")]
+        "/away" => [with_header(302, "Location", "http://localhost:${a.header("Host")[10..]}/echo")]
+        "/round" => [with_header(302, "Location", "/round")]
+        "/down" => [with_header(302, "Location", "ftp://127.0.0.1/x")]
+        "/chunks" => [raw("${HELLO}Transfer-Encoding: chunked\r\n\r\n4\r\none,\r\n"), .Wait { ms: 20 }, raw("4\r\ntwo,\r\n5\r\nthree\r\n0\r\n\r\n")]
+        // Lines after the last chunk are not the start of another answer.
+        "/trailers" => [raw("${HELLO}X-Real: yes\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Sum: 418 no\r\n\r\n")]
+        "/moved-trailers" => [raw("HTTP/1.1 302 Found\r\nLocation: /conn\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Sum: 1\r\n\r\n")]
+        "/hang-up-on-post" => if a.method == "POST" { [.Cut] } else { [reply(200, "${a.conn}")] }
+        "/ws-odd" => [raw("HTTP/1.1 20\u{20ac}\r\n\r\n"), .Cut]
+        "/short" => [raw("${HELLO}Content-Length: 1000\r\n\r\nabc"), .Cut]
+        "/stall" => [raw("${HELLO}Content-Length: 1000\r\n\r\nabc")]
+        "/dead" => [.Cut]
+        "/file" => file_answer(a, false)
+        // Knows nothing of ranges.
+        "/whole" => file_answer(Asked { headers: [], ..a.clone() }, false)
+        "/cut" => file_answer(a, true)
+        "/other-part" => if a.header("Range") == "" { file_answer(a, false) } else { [raw("HTTP/1.1 206 Partial\r\nContent-Range: bytes 5-9/10\r\nContent-Length: 5\r\n\r\nabcde")] }
+        // Not HTTP at all, see `next_request`.
+        "" => [reply(400, "speak plainly"), .Cut]
+        "/gone" => [reply(404, "no")]
+        "/ws" => if a.header("Authorization") == "Token k" { [.Accept { headers: [Header { name: "Sec-WebSocket-Protocol", value: "realtime" }] }, .Say { text: "hello" }] }
+            else { [raw("HTTP/1.1 401 No\r\nContent-Length: 13\r\n\r\n"), .Wait { ms: 30 }, raw("wrong api key")] }
+        "/script.pac" => [.Reply { status: 200, headers: [Header { name: "Content-Type", value: "application/x-ns-proxy-autoconfig" }], body: std.bytes.of_str("function FindProxyForURL(url, host) { return host == 'api.example.test' ? 'PROXY ${a.header("Host")}' : 'DIRECT'; }") }]
+        "/ws-liar" => [raw("HTTP/1.1 101 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: AAAA\r\n\r\n")]
+        "/ws-drop" => [.Accept { headers: [] }, .Say { text: "hello" }, .Cut]
+        _ => [reply(404, "?")]
+    }
+}
+
+/// What the server does with messages on a socket.
+priv fn talk(a: Asked) -> Vec<Act> {
+    let han = std.bytes.of_str("H\u{e4}lften")
+    match a.what {
+        .Binary => [.Frame { op: 2, last: true, body: a.body.clone() }]
+        .Pong => [.Say { text: "got pong ${a.text()}" }]
+        .Text => match a.text() {
+            "ping" => [.Frame { op: 9, last: true, body: b"xy".to_vec() }]
+            // Cut in the middle of a letter, with a ping between.
+            "pieces" => [.Frame { op: 1, last: false, body: han[..2].to_vec() }, .Frame { op: 9, last: true, body: b"mid".to_vec() }, .Frame { op: 0, last: false, body: [] }, .Frame { op: 0, last: true, body: han[2..].to_vec() }]
+            "bye" => [.Bye { code: 1008, reason: "API key not valid" }, .Say { text: "too late" }]
+            "bye without a code" => [.Frame { op: 8, last: true, body: [] }]
+            "bad code" => [.Bye { code: 1005, reason: "" }]
+            "half a code" => [.Frame { op: 8, last: true, body: [3] }]
+            "not text" => [.Frame { op: 1, last: true, body: [0xff, 0xfe] }]
+            "unknown frame" => [.Frame { op: 5, last: true, body: [] }]
+            "loose piece" => [.Frame { op: 0, last: true, body: [1] }]
+            "flood" => [.Frame { op: 2, last: true, body: Vec.filled<u8>(1_000_000, 1) } for _ in 0..12u64]
+            s => [.Say { text: s.clone() }]
+        }
+        .Bye => []
+        _ => []
+    }
+}
+
+priv fn get(path: str) -> Request needs { Mock } { Request.get("${Mock.url()}$path").timeout(5_000) }
+/// `200 body` or the error.
+priv fn said_by(move r: Request) -> str needs { Http } {
+    match try send(move r) { .Ok(x) => "${x.status} ${x.text()}", .Err(e) => e.text() }
+}
+/// An answer that must come.
+priv fn got(move r: Request) -> Response needs { Http } {
+    match try send(move r) { .Ok(x) => x, .Err(e) => { assert e.text() == ""; Response { status: 0, headers: [], body: [] } } }
+}
+priv fn pause(ms: i64) needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis(ms)) ?? () }
+priv fn ms(t0: u64) -> u64 { (std.perf.now_ns() - t0) / 1_000_000 }
+priv fn count_of(what: What, target: str) -> u64 needs { Mock } {
+    let n = 0u64
+    for a in Mock.asked() { if a.what == what && a.target == target { n += 1 } }
+    n
+}
+/// The answers arrive on another task.
+priv fn soon(what: What, target: str, n: u64) -> bool needs { Mock, std.tasks.Tasks } {
+    for _ in 0..500u64 { if count_of(what, target) >= n { return true }; std.tasks.sleep(std.time.millis(4)) ?? return false }
+    false
+}
+
+test "requests and answers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl, Http.Live(Config { user_agent: "OpenTalk/2 (test)" }), Mock.Live(0) } {
+        scope {
+            let engine = fork { Http.run() }
+            let server = fork { serve(answers) }
+
+            let r = got(Request.post("${Mock.url()}/echo", "application/json", b"{\"x\":1}".to_vec()).with("Authorization", "Bearer k").with("x-empty", "").timeout(5_000))
+            assert r.ok() && r.text() == "{\"x\":1}"
+            assert r.header("content-type") == .Some("application/json") && r.header("authorization") == .Some("Bearer k")
+            assert r.header("x-empty") == .Some("") && r.header("user-agent") == .Some("OpenTalk/2 (test)")
+            let a = Mock.asked()[0].clone()
+            assert a.method == "POST" && a.target == "/echo" && a.header("Expect") == ""
+
+            let big = Vec.filled<u8>(3_000_000, 0x5a)
+            let t0 = std.perf.now_ns()
+            let up = got(Request { method: "PUT", url: "${Mock.url()}/echo", body: big.clone(), timeout_ms: 5_000 })
+            assert up.body == big && ms(t0) < 2_000
+
+            let limited = got(get("/429"))
+            assert limited.status == 429 && limited.header("retry-after") == .Some("2")
+            assert said_by(get("/chunks")) == "200 one,two,three"
+            assert said_by(Request { method: "HEAD", ..get("/conn") }).starts_with("200 ")
+            assert said_by(get("/a/../b?x=%2F")) == "404 ?"
+            assert count_of(.Request, "/a/../b?x=%2F") == 1
+
+            let t = got(get("/trailers"))
+            assert t.status == 200 && t.text() == "ok" && t.header("x-real") == .Some("yes")
+
+            assert said_by(get("/short")).starts_with("network error") && said_by(get("/dead")).starts_with("network error")
+            assert said_by(Request { max_body: 1_000, ..get("/file") }) == "the answer is too large"
+            assert said_by(get("/conn").with("a", "b\r\nc: d")).starts_with("unusable request")
+            assert said_by(get("/a b")).starts_with("unusable request") && said_by(Request.get("file:///etc/passwd")).starts_with("unusable request")
+            assert said_by(Request.get("http://127.0.0.1:1/")).starts_with("network error")
+
+            Http.stop()
+            Mock.stop()
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "time limits and cancelling" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl, Http.Live(Config {}), Mock.Live(0) } {
+        scope {
+            let engine = fork { Http.run() }
+            let server = fork { serve(answers) }
+
+            let t0 = std.perf.now_ns()
+            assert said_by(get("/never").timeout(300)) == "request timed out"
+            assert ms(t0) >= 290 && ms(t0) < 800
+            let t1 = std.perf.now_ns()
+            assert said_by(Request { stall_ms: 1_000, ..get("/stall").timeout(0) }) == "request timed out"
+            assert ms(t1) < 5_000
+
+            // The server sees the hang-up at once.
+            let c = Http.start(get("/never"))
+            assert soon(.Request, "/never", 2)
+            let gone = count_of(.Left, "")
+            let t2 = std.perf.now_ns()
+            Http.close(move c)
+            assert soon(.Left, "", gone + 1)
+            assert ms(t2) < 150
+
+            // A limit beyond all measure, as a hand-written config may have it.
+            assert said_by(get("/conn").timeout(std.u64.MAX)).starts_with("200 ")
+            assert said_by(Request { connect_ms: std.u64.MAX, stall_ms: std.u64.MAX, ..get("/conn") }).starts_with("200 ")
+            let endless = Http.connect(get("/ws").with("Authorization", "Token k").timeout(std.u64.MAX))
+            assert Http.next(endless, std.u64.MAX) is .Some(.Open { .. })
+            Http.close(move endless)
+
+            // A task that waits without a limit ends with its scope.
+            let t3 = std.perf.now_ns()
+            let r = try { with_timeout(std.time.millis(200)) { said_by(get("/never").timeout(0)) } } catch { std.tasks.Timeout { .. } => "cut" }
+            assert r == "cut" && ms(t3) < 350
+
+            Http.stop()
+            Mock.stop()
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+/// A name server that does not answer holds up only those who ask it. `testdata/slow_dns.sh` runs
+/// this test with one; elsewhere the name is unknown at once, and little is proven.
+test "a name server that is silent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl, Http.Live(Config { proxy: .Some("") }), Mock.Live(0) } {
+        scope {
+            let engine = fork { Http.run() }
+            let server = fork { serve(answers) }
+            let host = Request.get("http://slow.example.test/")
+            let limited = Http.start(host.clone().timeout(300))
+            let cancelled = Http.start(host.clone().timeout(20_000))
+            pause(100)
+            let t0 = std.perf.now_ns()
+            Http.close(move cancelled)
+            assert said_by(get("/conn")).starts_with("200 ") && ms(t0) < 150
+            // The one that ran out of time does not stop the others either.
+            assert Http.next(limited, 2_000) is .Some(.Failed { .. })
+            let t1 = std.perf.now_ns()
+            assert said_by(get("/conn")).starts_with("200 ") && ms(t1) < 150
+            Http.close(move limited)
+            let open_ = Http.start(move host)
+            pause(50)
+            let t2 = std.perf.now_ns()
+            Http.stop()
+            std.tasks.Task.join_ok(move engine)
+            assert ms(t2) < 300
+            Http.close(move open_)
+            Mock.stop()
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "stopping with open calls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl, Http.Live(Config {}), Mock.Live(0) } {
+        scope {
+            let engine = fork { Http.run() }
+            let server = fork { serve(answers) }
+            let a = Http.start(get("/never").timeout(0))
+            let b = Http.connect(get("/ws").with("Authorization", "Token k"))
+            assert soon(.Request, "/never", 1) && soon(.Request, "/ws", 1)
+            let waiting = fork { said_by(get("/never").timeout(0)) }
+            assert soon(.Request, "/never", 2)
+
+            let t0 = std.perf.now_ns()
+            Http.stop()
+            std.tasks.Task.join_ok(move engine)
+            assert std.tasks.Task.join_ok(move waiting) == "cancelled"
+            assert ends_cancelled(a) && ends_cancelled(b)
+            // Asking the engine after its end does not hang either.
+            assert said_by(get("/conn").timeout(0)) == "cancelled"
+            let late = Http.connect(get("/ws"))
+            Http.say(late, .Text { text: "x" })
+            Http.bye(late, 1000, "")
+            assert ends_cancelled(late)
+            Http.prewarm(Mock.url())
+            assert ms(t0) < 1_000
+            Http.close(move a)
+            Http.close(move b)
+            Http.close(move late)
+
+            Mock.stop()
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+priv fn ends_cancelled(c: Call) -> bool needs { Http } {
+    loop {
+        match Http.next(c, 1_000) { .None => return false, .Some(.Failed { why }) => return why == .Cancelled, .Some(_) => {} }
+    }
+}
+
+test "redirects" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl, Http.Live(Config {}), Mock.Live(0) } {
+        scope {
+            let engine = fork { Http.run() }
+            let server = fork { serve(answers) }
+
+            assert said_by(get("/moved")) == "302 moved"
+            assert said_by(Request { redirects: 3, ..get("/moved") }).starts_with("200 ")
+            assert said_by(Request { redirects: 3, ..get("/moved-trailers") }).starts_with("200 ")
+            assert said_by(Request { method: "POST", redirects: 3, ..get("/moved") }) == "302 moved"
+            assert said_by(Request { redirects: 3, ..get("/round") }) == "network error: too many redirects"
+            assert count_of(.Request, "/round") == 4
+            assert said_by(Request { redirects: 3, ..get("/down") }).starts_with("network error: a redirect")
+
+            // To another host (`localhost` instead of `127.0.0.1`) no key goes along, wherever it is.
+            let r = got(Request { redirects: 3, resume_from: 5, ..get("/away") }.with("Authorization", "Bearer secret").with("x-api-key", "secret").with("Cookie", "secret").with("If-Range", "tag"))
+            assert r.status == 200 && r.header("host") is .Some(h) && h.starts_with("localhost:")
+            for h in r.headers { assert !h.value.contains("secret") }
+            assert r.header("if-range") == .Some("tag") && r.header("range") == .Some("bytes=5-")
+            // Within the host it does.
+            let same = Request { redirects: 1, ..get("/moved") }.with("x-api-key", "k")
+            let _ = got(move same)
+            let last = Mock.asked()[Mock.asked().len() - 1].clone()
+            assert last.target == "/conn" && last.header("x-api-key") == "k"
+
+            Http.stop()
+            Mock.stop()
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "connections are kept, warmed and dropped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl, Http.Live(Config { idle_s: 1 }), Mock.Live(0) } {
+        scope {
+            let engine = fork { Http.run() }
+            let server = fork { serve(answers) }
+
+            Http.prewarm("${Mock.url()}/any/path?x")
+            assert soon(.Request, "/", 1)
+            pause(50)
+            assert said_by(get("/conn")) == "200 1" && said_by(get("/conn")) == "200 1"
+            // An idle one is not trusted any more: a dropped one would swallow a request.
+            pause(2_200)
+            assert said_by(get("/conn")) == "200 2" && said_by(get("/conn")) == "200 2"
+
+            // A POST that a kept connection swallowed is not sent again: it may have arrived, and cost money.
+            assert said_by(get("/hang-up-on-post")).starts_with("200 ")
+            let first = Request.post("${Mock.url()}/hang-up-on-post", "text/plain", b"pcm".to_vec()).timeout(5_000)
+            assert said_by(move first).starts_with("network error")
+            pause(50)
+            let posts = [ a.conn for a in Mock.asked() if a.what == .Request && a.method == "POST" ]
+            assert posts.len() == 1
+
+            // Twenty at a time, more than the pool has threads.
+            let t0 = std.perf.now_ns()
+            let good = std.sync.Atomic.new<u64>(0)
+            scope {
+                let all = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _ in 0..20u64 { all.push_linear(fork { if said_by(get("/later")) == "200 late" { let _ = good.fetch_add(1, .Relaxed) } }) }
+                all.drain_with { move t => std.tasks.Task.join_ok(move t) }
+            }
+            assert good.load(.Relaxed) == 20 && ms(t0) < 3_000
+
+            Http.stop()
+            Mock.stop()
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+/// Only where the environment names no proxy, which comes first.
+test "a script that names the proxy" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl, Mock.Live(0) } {
+        let system = Proxies { script: "${Mock.url()}/script.pac" }
+        provide { Http.Live(Config { system }) } {
+            scope {
+                let engine = fork { Http.run() }
+                let server = fork { serve(answers) }
+                let first = in_environment()
+                let a = if first { "by the environment" } else { said_by(Request.get("http://api.example.test/one").timeout(9_000)) }
+                let b = if first { "by the environment" } else { said_by(Request.get("http://api.example.test/two").timeout(9_000)) }
+                // Linux has nothing that could run it, and neither does Wine.
+                let scripted = !first && !(std.os.target() is .Linux) && std.sys.Env.var("OPENTALK_WINE") is .None
+                assert (a == "404 ?" && b == "404 ?") == scripted
+                assert (count_of(.Request, "http://api.example.test/two") == 1) == scripted
+                assert (count_of(.Request, "/script.pac") > 0) == scripted
+                Http.stop()
+                Mock.stop()
+                std.tasks.Task.join_ok(move engine)
+                std.tasks.Task.join_ok(move server)
+            }
+        }
+    }
+}
+
+priv fn next_word(c: Call) -> str needs { Http } {
+    match Http.next(c, 5_000) ?? return "nothing" {
+        .Open { headers } => "open ${find_header(headers, "Sec-WebSocket-Protocol") ?? ""}"
+        .Text { text } => text
+        .Binary { bytes } => "binary ${bytes.len()}"
+        .Closed { code, reason } => "closed $code $reason"
+        .Refused { status, body } => "refused $status $body"
+        .Failed { why } => why.text()
+        _ => "?"
+    }
+}
+
+priv fn dial(path: str) -> Call needs { Http, Mock } {
+    Http.connect(Request.get("ws${Mock.url()[4..]}$path").with("Authorization", "Token k").with("Sec-WebSocket-Protocol", "realtime").timeout(3_000))
+}
+
+/// What the client answers when the server says `text`-wise something wrong.
+priv fn provoke(text: str) -> str needs { Http, Mock } {
+    let c = dial("/ws")
+    Http.say(c, .Text { text: text.clone() })
+    let _ = next_word(c)
+    let _ = next_word(c)
+    let end = next_word(c)
+    Http.close(move c)
+    end
+}
+
+test "websocket messages" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl, Http.Live(Config {}), Mock.Live(0) } {
+        scope {
+            let engine = fork { Http.run() }
+            let server = fork { serve(answers) }
+
+            let c = dial("/ws")
+            Http.say(c, .Text { text: "said before it was open" })
+            assert next_word(c) == "open realtime" && next_word(c) == "hello" && next_word(c) == "said before it was open"
+            Http.say(c, .Text { text: "ping" })
+            assert next_word(c) == "got pong xy"
+            Http.say(c, .Text { text: "pieces" })
+            assert next_word(c) == "H\u{e4}lften" && next_word(c) == "got pong mid"
+            for i in 0..100u64 { Http.say(c, .Binary { bytes: Vec.filled<u8>(1_600, i.to_u8()) }) }
+            for _ in 0..100u64 { assert next_word(c) == "binary 1600" }
+            Http.say(c, .Binary { bytes: Vec.filled<u8>(5_000_000, 7) })
+            assert next_word(c) == "binary 5000000"
+            // More than the caller may leave unread: the engine stops reading and goes on later.
+            Http.say(c, .Text { text: "flood" })
+            pause(300)
+            assert c.queued.with { q => q.load(.Acquire) } < 8_000_000
+            for _ in 0..12u64 { assert next_word(c) == "binary 1000000" }
+            Http.close(move c)
+
+            Http.stop()
+            Mock.stop()
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "websocket endings" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl, Http.Live(Config {}), Mock.Live(0) } {
+        scope {
+            let engine = fork { Http.run() }
+            let server = fork { serve(answers) }
+
+            assert provoke("bye") == "closed 1008 API key not valid"
+            assert soon(.Bye, "", 1)
+            assert provoke("bye without a code") == "closed 1005 "
+            for bad in ["bad code", "half a code", "unknown frame", "loose piece"] { assert provoke(bad) == "network error: WebSocket: protocol error" }
+            assert provoke("not text") == "network error: WebSocket: text that is not UTF-8"
+            assert soon(.Bye, "", 7)
+            let codes = [ a.body[0].to_u16() << 8 | a.body[1].to_u16() for a in Mock.asked() if a.what == .Bye && a.body.len() >= 2 ]
+            assert codes == [1008, 1002, 1002, 1002, 1002, 1007]
+
+            // Our own goodbye: what the server still says arrives before its answer.
+            let c = dial("/ws")
+            Http.say(c, .Text { text: "last words" })
+            Http.bye(c, 1000, "done")
+            assert next_word(c) == "open realtime" && next_word(c) == "hello" && next_word(c) == "last words" && next_word(c) == "closed 1000 done"
+            Http.close(move c)
+
+            let d = dial("/ws-drop")
+            assert next_word(d) == "open " && next_word(d) == "hello" && next_word(d) == "closed 1006 "
+            Http.close(move d)
+            let e = Http.connect(get("/ws"))
+            assert next_word(e) == "refused 401 wrong api key"
+            Http.close(move e)
+            let f = dial("/ws-liar")
+            assert next_word(f) == "network error: bad WebSocket handshake"
+            Http.close(move f)
+            let odd = dial("/ws-odd")
+            assert next_word(odd).starts_with("refused 0")
+            Http.close(move odd)
+            let g = Http.connect(get("/never").timeout(300))
+            assert next_word(g) == "request timed out"
+            Http.close(move g)
+
+            Http.stop()
+            Mock.stop()
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? true }
+
+priv fn leave(dest: str, part: Vec<u8>) needs { std.sys.Fs } {
+    std.sys.Fs.write("$dest.part", part) ?? ()
+    std.sys.Fs.write("$dest.part.tag", b"\"v1\"") ?? ()
+}
+
+priv fn load(path: str, dest: str, sha: str) -> Result<u64, DownloadError> needs { Http, Mock, crypt.Crypt, std.sys.Fs } {
+    try download("${Mock.url()}$path", dest, if sha == "" { Option<str>.None } else { .Some(sha.clone()) }) { _, _ => true }
+}
+
+priv fn load_sized(path: str, dest: str, size: Option<u64>, max: u64) -> Result<u64, DownloadError> needs { Http, Mock, crypt.Crypt, std.sys.Fs } {
+    try fetch(Fetch { url: "${Mock.url()}$path", dest: dest.clone(), size, max }) { _, _ => true }
+}
+
+test "downloads" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl, crypt.Crypt.Os, crypt.Crypt.Live, Http.Live(Config {}), Mock.Live(0) } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let dest = dir.join("model.bin")?
+        scope {
+            let engine = fork { Http.run() }
+            let server = fork { serve(answers) }
+            let all = file()
+            let sha = crypt.hex(crypt.Crypt.sha256(all))
+            let done: Result<u64, DownloadError> = .Ok(6_000_000)
+
+            assert load("/cut", dest, sha) is .Err(.Net { .. }) && !exists(dest)
+            let part = std.sys.Fs.read("$dest.part") ?? []
+            assert part.len() > 0 && part.len() <= 4_000_000
+            assert load("/cut", dest, sha) == done
+            assert [ a.header("Range") for a in Mock.asked() if a.what == .Request ] == ["", "bytes=${part.len()}-"]
+            assert (std.sys.Fs.read(dest) ?? []) == all && !exists("$dest.part") && !exists("$dest.part.tag")
+
+            // The file is there completely, only the last call did not get to its end.
+            leave(dest, all)
+            let before = Mock.asked().len()
+            assert load_sized("/file", dest, .Some(6_000_000), 0) == done && Mock.asked().len() == before
+            // What is here cannot be continued: start over.
+            leave(dest, Vec.filled<u8>(7_000_000, 1))
+            assert load("/file", dest, sha) == done
+            leave(dest, Vec.filled<u8>(1_000, 1))
+            assert load("/other-part", dest, sha) == done
+            leave(dest, Vec.filled<u8>(1_000, 1))
+            assert load("/whole", dest, sha) == done
+
+            assert load("/file", dest, "00") == .Err(.BadHash) && !exists("$dest.part")
+            assert load("/gone", dest, "") == .Err(.Status { status: 404 })
+            let stopped = try download("${Mock.url()}/file", dest, .None) { _, _ => false }
+            assert stopped == .Err(.Cancelled) && !exists("$dest.part")
+            assert load_sized("/file", dest, .None, 1_000) == .Err(.WrongSize { size: 6_000_000 })
+            assert load_sized("/file", dest, .Some(7), 0) == .Err(.WrongSize { size: 6_000_000 })
+            assert load_sized("/chunks", dest, .None, 10) is .Err(.WrongSize { .. })
+            assert load("/file", "$dest/no/such/folder", "") is .Err(.Disk { .. })
+            assert !exists("$dest.part") && !exists("$dest.part.tag")
+
+            Http.stop()
+            Mock.stop()
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}

@@ -1,0 +1,114 @@
+/// The Rust app's own results for errors, their words and what is hidden in them.
+namespace api
+
+@derive(std.Json) priv struct Status { status: u32, text: str, self_hosted: bool }
+@derive(std.Json) priv struct Words { code: str, provider: str, model: Option<str> = .None, self_hosted: bool }
+@derive(std.Json) priv struct Refusal { provider: str, model: Option<str> = .None, self_hosted: bool, status: u32, body: str, secrets: Vec<str> }
+@derive(std.Json) priv struct Odd { provider: str, self_hosted: bool, what: str, body: str, secrets: Vec<str> }
+@derive(std.Json) priv struct Text { text: str, secrets: Vec<str> = [] }
+@derive(std.Json) priv struct Body { body: str, secrets: Vec<str> = [], key: str = "" }
+@derive(std.Json) priv struct Broken { provider: str, self_hosted: bool, secrets: Vec<str> }
+@derive(std.Json) priv struct WantFault { code: str, message: str, detail: str, status: Option<u32> = .None }
+@derive(std.Json) priv struct Host { h: str = "", url: str = "" }
+@derive(std.Json) priv struct KeyText { key: str, text: str }
+@derive(std.Json) priv struct Http { detail: str, status: u32 }
+@derive(std.Json) priv struct WantHttp { Http: Http }
+
+priv const CODES: [Code; 15] = [
+    .AuthFailed, .QuotaExhausted, .AccessDenied, .RateLimited, .ModelNotFound, .PayloadTooLarge, .BadRequest, .Timeout,
+    .Unavailable, .Unreachable, .NoSpeech, .StreamingOnly, .NotConfigured, .Cancelled, .Other,
+]
+priv fn name(c: Code) -> str { "$c"["Code.".len()..].clone() }
+priv fn code(s: str) -> Code {
+    for c in CODES { if name(c) == s { return c } }
+    assert s == "a code"
+    .Other
+}
+priv fn same(f: Fault, w: WantFault) {
+    assert name(f.code) == w.code
+    assert f.message == w.message
+    assert f.detail == w.detail
+    assert f.status == w.status
+}
+
+test "codes and words as in rust" {
+    provide { std.sys.Host } {
+        for c in golden.cases("stt/stt.errors.code_for_status.json")? {
+            let i = std.json.decode<Status>(c.given)?
+            assert name(code_for_status(i.status, i.text, i.self_hosted)) == std.json.decode<str>(c.want)?
+        }
+        for c in golden.cases("stt/stt.errors.message_for.json")? {
+            let i = std.json.decode<Words>(c.given)?
+            assert message_for(code(i.code), Peer { name: i.provider, model: i.model, self_hosted: i.self_hosted }) == std.json.decode<str>(c.want)?
+        }
+    }
+}
+
+test "faults as in rust" {
+    provide { std.sys.Host } {
+        for c in golden.cases("stt/stt.errors.classify_with.json")? {
+            let i = std.json.decode<Refusal>(c.given)?
+            let p = Peer { name: i.provider, model: i.model, self_hosted: i.self_hosted }
+            same(classify(p, i.status, i.body, i.secrets), std.json.decode<WantFault>(c.want)?)
+        }
+        for c in golden.cases("stt/stt.errors.bad_response_with.json")? {
+            let i = std.json.decode<Odd>(c.given)?
+            same(bad_response(Peer { name: i.provider, self_hosted: i.self_hosted }, i.what, i.body, i.secrets), std.json.decode<WantFault>(c.want)?)
+        }
+        for c in golden.cases("stt/stt.errors.from_transport_with.json")? {
+            let i = std.json.decode<Broken>(c.given)?
+            let e = std.json.Cursor.new(std.bytes.of_str(c.given)).field("e")?
+            let why: net.NetError = if e.kind()? is .Str { .Timeout } else { .Network { msg: e.field("Network")?.as_str()? } }
+            same(from_transport(Peer { name: i.provider, self_hosted: i.self_hosted }, why, i.secrets), std.json.decode<WantFault>(c.want)?)
+        }
+    }
+}
+
+test "hiding keys as in rust" {
+    provide { std.sys.Host } {
+        for c in golden.cases("stt/stt.errors.redact_patterns.json")? { assert hide_patterns(std.json.decode<Text>(c.given)?.text) == std.json.decode<str>(c.want)? }
+        for c in golden.cases("stt/stt.errors.redact_with.json")? {
+            let i = std.json.decode<Text>(c.given)?
+            assert redact(i.text, i.secrets) == std.json.decode<str>(c.want)?
+        }
+        for c in golden.cases("stt/stt.errors.sanitize_detail.json")? {
+            let i = std.json.decode<Body>(c.given)?
+            assert tidy(i.body, i.secrets) == std.json.decode<str>(c.want)?
+        }
+    }
+}
+
+/// The Rust app hid only the key it was given in what an AI provider said; here everything that looks
+/// like a key goes too.
+test "what ai providers say as in rust" {
+    provide { std.sys.Host } {
+        for c in golden.cases("llm/llm.providers.redact.json")? {
+            let i = std.json.decode<KeyText>(c.given)?
+            assert redact(i.text, [i.key.clone()]) == redact(std.json.decode<str>(c.want)?, [i.key])
+        }
+        for c in golden.cases("llm/llm.providers.error_detail.json")? {
+            let i = std.json.decode<Body>(c.given)?
+            assert ai_detail(i.body, [i.key.clone()]) == redact(std.json.decode<str>(c.want)?, [i.key])
+        }
+        for c in golden.cases("llm/llm.enterprise.http_error.json")? {
+            let i = std.json.decode<Body>(c.given)?
+            assert ai_login_detail(i.body, []) == redact(std.json.decode<WantHttp>(c.want)?.Http.detail, [])
+        }
+        for c in golden.cases("llm/llm.providers.embedded_error.json")? {
+            let v = std.text.from_utf8_lossy(std.json.Cursor.new(std.bytes.of_str(c.given)).field("v")?.raw()?)
+            let key = std.json.Cursor.new(std.bytes.of_str(c.given)).field("key")?.as_str()?
+            let got = ai_embedded(v, [key.clone()])
+            if c.want == "null" { assert got is .None } else {
+                let w = std.json.decode<WantHttp>(c.want)?.Http
+                assert got is .Some(f) && f.status == .Some(w.status) && f.detail == redact(w.detail, [key])
+            }
+        }
+    }
+}
+
+test "safe addresses as in rust" {
+    provide { std.sys.Host } {
+        for c in golden.cases("stt/stt.providers.custom.is_private_host.json")? { assert private_host(std.json.decode<Host>(c.given)?.h) == std.json.decode<bool>(c.want)? }
+        for c in golden.cases("stt/stt.providers.custom.is_secure_endpoint.json")? { assert secure(std.json.decode<Host>(c.given)?.url) == std.json.decode<bool>(c.want)? }
+    }
+}
