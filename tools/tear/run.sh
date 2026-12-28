@@ -40,7 +40,9 @@ if [ -z "$models" ]; then
   models="$repo/build/tear/models"
   (cd app && blood build models.main -o "$models") || exit 3
 fi
-mapfile -t known < <("$models" list)
+# Not mapfile and not `wait -n`: the bash of macOS has neither
+known=()
+while IFS= read -r line; do known+=("$line"); done < <("$models" list)
 [ ${#known[@]} -gt 0 ] || { echo "$models says nothing of its models" >&2; exit 3; }
 
 names=("$@")
@@ -61,7 +63,7 @@ props() {
   fi
   # A planted bug is no failure to remember
   [ -z "${1:-}" ] || env+=(PLANT_BUG=1 PBT_FAILURE_DIR="$out/planted")
-  env "${env[@]}" "${bus[@]}" "$models" props
+  env "${env[@]}" ${bus[@]+"${bus[@]}"} "$models" props
 }
 
 # Whether the output $1 of a run with a bug names a broken rule; labels that were not reached are none.
@@ -90,7 +92,7 @@ done
 echo "$mode: ${#tests[@]} tests, $runs runs each, seed $seed"
 state=$(mktemp -d); trap 'rm -rf "$state"' EXIT
 for t in "${tests[@]}"; do
-  while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do wait -n; done
+  while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.2; done
   (
     start=$SECONDS
     # shellcheck disable=SC2086 # a name and perhaps a bug
