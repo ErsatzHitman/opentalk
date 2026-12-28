@@ -1,0 +1,119 @@
+/// Pictures: PNG files, and what the arguments do with a finished one.
+namespace visual
+
+/// Red, green, blue and alpha of every pixel, not premultiplied.
+pub struct Picture { pub w: u64, pub h: u64, pub rgba: Vec<u8> }
+
+/// The largest side that is read or written: a file cannot ask for more memory than that takes.
+priv const MOST: u64 = 16384
+
+/// Reads 8 bit pictures with or without alpha that are not interlaced, which is what the bridge writes.
+pub fn read_png(file: [u8]) -> Picture fails { Failed } {
+    if file.len() < 33 || file[..4] != b"\x89PNG" { fail Failed { why: "not a PNG file" } }
+    let (w, h) = (std.bytes.load_u32_be(file, 16).to_u64(), std.bytes.load_u32_be(file, 20).to_u64())
+    let step: u64 = if file[25] == 6 { 4 } else if file[25] == 2 { 3 } else { 0 }
+    if step == 0 || file[24] != 8 || file[28] != 0 || w == 0 || h == 0 || w > MOST || h > MOST { fail Failed { why: "a kind of PNG that is not supported" } }
+    let packed: Vec<u8> = []
+    let r = std.bytes.Reader.new(file[8..])
+    while r.u32_be() is .Some(n) {
+        let kind = r.take(4) ?? b""
+        let body = r.take(n.to_u64()) ?? b""
+        let _ = r.u32_be()
+        if kind == b"IDAT" { packed.push_bytes(body) }
+    }
+    let line = w * step
+    let raw = std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: h * (line + 1) }) catch { _ => fail Failed { why: "a damaged PNG file" } }
+    if raw.len() != h * (line + 1) { fail Failed { why: "a damaged PNG file" } }
+    for y in 0..h { unfilter(mut raw, y * (line + 1), line, step, y == 0) }
+    let rgba: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        let row = raw[y * (line + 1) + 1..(y + 1) * (line + 1)]
+        if step == 4 { rgba.push_bytes(row); continue }
+        for x in 0..w { rgba.push_bytes(row[x * 3..x * 3 + 3]); rgba.push(255) }
+    }
+    Picture { w, h, rgba }
+}
+/// The line at `at`, whose first byte says how it was packed, from what is left of it and above it.
+priv fn unfilter(mut raw: Vec<u8>, at: u64, line: u64, step: u64, top: bool) {
+    let kind = raw[at]
+    if kind == 0 { return }
+    for i in 0..line {
+        let p = at + 1 + i
+        let a: i32 = if i >= step { raw[p - step].to_i32() } else { 0 }
+        let b: i32 = if top { 0 } else { raw[p - line - 1].to_i32() }
+        let c: i32 = if top || i < step { 0 } else { raw[p - line - 1 - step].to_i32() }
+        let add: i32 = match kind { 1 => a, 2 => b, 3 => (a + b) / 2, _ => nearest(a, b, c) }
+        raw[p] = ((raw[p].to_i32() + add) & 255).to_u8()
+    }
+}
+priv fn nearest(a: i32, b: i32, c: i32) -> i32 {
+    let (pa, pb, pc) = (std.i32.abs(b - c), std.i32.abs(a - c), std.i32.abs(a + b - 2 * c))
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+pub fn write_png(p: Picture) -> Vec<u8> {
+    let raw: Vec<u8> = Vec.with_capacity(p.h * (p.w * 4 + 1))
+    for y in 0..p.h { raw.push(0); raw.push_bytes(p.rgba[y * p.w * 4..(y + 1) * p.w * 4]) }
+    let out: Vec<u8> = b"\x89PNG\r\n\x1a\n".to_vec()
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(p.w.to_u32()); head.push_u32_be(p.h.to_u32())
+    head.push_bytes([8u8, 6, 0, 0, 0])
+    chunk(mut out, b"IHDR", head.view_of())
+    chunk(mut out, b"IDAT", std.compress.deflate.deflate_zlib_level(raw, 1))
+    chunk(mut out, b"IEND", b"")
+    out
+}
+priv fn chunk(mut out: Vec<u8>, kind: [u8], body: [u8]) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(body.len().to_u32()); b.push_bytes(kind); b.push_bytes(body)
+    b.push_u32_be(std.hash.crc32_from(std.hash.crc32(kind), body))
+    out.push_bytes(b.view_of())
+}
+
+/// What was drawn over black in one and over white in the other: how much of each comes through says how clear it is.
+pub fn between(black: Picture, white: Picture) -> Picture fails { Failed } {
+    if (black.w, black.h) != (white.w, white.h) { fail Failed { why: "two pictures of one thing differ in size" } }
+    let out = Picture { w: black.w, h: black.h, rgba: Vec.with_capacity(black.rgba.len()) }
+    for i in 0..black.w * black.h {
+        let through: u32 = 0
+        for c in 0u64..3 { through = std.num.max(through, std.u32.saturating_sub(white.rgba[i * 4 + c].to_u32(), black.rgba[i * 4 + c].to_u32())) }
+        let a = 255 - through
+        for c in 0u64..3 { out.rgba.push(if a == 0 { 0 } else { std.num.min((black.rgba[i * 4 + c].to_u32() * 255 + a / 2) / a, 255).to_u8() }) }
+        out.rgba.push(a.to_u8())
+    }
+    out
+}
+
+/// Puts one colour, 0xRRGGBB, behind it.
+pub fn Picture.on_color(mut p: Picture, rgb: u32) {
+    let under = [(rgb >> 16 & 255).to_u8(), (rgb >> 8 & 255).to_u8(), (rgb & 255).to_u8()]
+    for i in 0..p.w * p.h { p.behind(i, under) }
+}
+/// Puts `wall` behind it, whose pixels are `scale` large and whose corner is at `x, y`. Beyond its edges the wall goes on.
+pub fn Picture.on_wall(mut p: Picture, wall: Picture, x: i64, y: i64, scale: f32) {
+    for j in 0..p.h { for i in 0..p.w {
+        let at = (place(j, y, scale, wall.h) * wall.w + place(i, x, scale, wall.w)) * 4
+        p.behind(j * p.w + i, [wall.rgba[at], wall.rgba[at + 1], wall.rgba[at + 2]])
+    } }
+}
+priv fn place(i: u64, from: i64, scale: f32, size: u64) -> u64 { std.num.clamp((((i.to_i64() - from).to_f32() / scale).to_i64()), 0, size.to_i64() - 1).to_u64() }
+priv fn Picture.behind(mut p: Picture, i: u64, rgb: [u8; 3]) {
+    let a = p.rgba[i * 4 + 3].to_u32()
+    if a == 255 { return }
+    for c in 0u64..3 { p.rgba[i * 4 + c] = ((p.rgba[i * 4 + c].to_u32() * a + rgb[c].to_u32() * (255 - a) + 127) / 255).to_u8() }
+    p.rgba[i * 4 + 3] = 255
+}
+/// The part from `x, y` on, as large as asked for or as there is.
+pub fn Picture.part(p: Picture, x: u64, y: u64, w: u64, h: u64) -> Picture {
+    let (x, y) = (std.num.min(x, p.w), std.num.min(y, p.h))
+    let (w, h) = (std.num.min(w, p.w - x), std.num.min(h, p.h - y))
+    let out = Picture { w, h, rgba: Vec.with_capacity(w * h * 4) }
+    for j in y..y + h { out.rgba.push_bytes(p.rgba[(j * p.w + x) * 4..(j * p.w + x + w) * 4]) }
+    out
+}
+/// Every pixel `n` times as wide and high.
+pub fn Picture.larger(p: Picture, n: u64) -> Picture {
+    let out = Picture { w: p.w * n, h: p.h * n, rgba: Vec.with_capacity(p.rgba.len() * n * n) }
+    for y in 0..out.h { for x in 0..out.w { let at = (y / n * p.w + x / n) * 4; out.rgba.push_bytes(p.rgba[at..at + 4]) } }
+    out
+}

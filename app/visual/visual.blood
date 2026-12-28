@@ -1,6 +1,55 @@
-/// `--render-pill` and `--render-tray-popup`, with the arguments of the Rust app (08, section 6).
+/// `--render-pill` and `--render-tray-popup`: one state of the app as a PNG, drawn by the code and the
+/// Rune that the app runs with. The arguments are those of the Rust app (08, section 6) and these:
+///
+///   --os windows|mac|linux   the look and the words of that system
+///   --now <ms>               pages: the time that "Yesterday" counts from, in ms since 1970; the clock's otherwise
+///   --font <CSS list>        in place of Rune's own font
+///
+/// `--backdrop` counts only with `--composite`, because the pill does not bend the light of what is behind it.
+/// `--app-icon` takes PNG files. Not taken: `--no-text`, `--dump-icon` and the state `bench`.
 namespace visual
 
-/// Writes one PNG; the exit code. Runs Rune itself, so call it on the main thread.
-pub fn render_pill(args: Vec<str>) -> i32 needs { ui.Raw, std.sys.Fs, std.sys.Stdio } { 1 } // STUB visual
-pub fn render_popup(args: Vec<str>) -> i32 needs { ui.Raw, std.sys.Fs, std.sys.Stdio } { 1 } // STUB visual
+priv const PILL_USAGE: str = """
+usage: --render-pill <state> <t_ms> <out.png> [--dark] [--scale s] [--level 0..1] [--app-icon png]
+         [--position bottom-right|bottom-left|center] [--backdrop white|black|gradient|busy-text|file --composite]
+         [--upscale n] [--bg RRGGBB] [--crop x,y,w,h] [--os windows|mac|linux] [--font name]
+"""
+priv const POPUP_USAGE: str = """
+usage: --render-tray-popup <out.png> [--dark] [--scale s] [--recording|--transcribing] [--recent] [--retry] [--pill-hidden] [--setup] [--hover label] [--focus]
+       --render-tray-popup <out.png> --page <route|entry:id|picker:name|snippet:new|snippet:i|gallery|gallery-list> [--height h] [--scroll points]
+         [--hover id|row:n] [--focus id] [--edit id] [--type text] [--select-all] [--toast text] [--confirm] [--dark] [--scale s]
+  both: [--transparent] [--os windows|mac|linux] [--now ms] [--font name]; OPENTALK_HOME is the data folder of the pages
+"""
+
+/// Scenes are played frame by frame, so the time has an end: ten minutes.
+priv const LONGEST_MS: f32 = 600000.0
+
+/// `args`: what follows `--render-pill`. Writes one PNG; the exit code: 1 when Rune or a file fails, 2 for wrong
+/// arguments. Runs Rune itself, so call it on the main thread, once.
+pub fn render_pill(args: Vec<str>) -> i32 needs { ui.Raw, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let a = Args { list: args.clone() }
+    let wrong = pill_trouble(a)
+    if wrong != "" { std.sys.Stdio.eprintln(wrong); return 2 }
+    ended(with_rune(a.value("--font") ?? "") { try { pill_of(a)?; "" } catch { Failed { why } => why.clone() } })
+}
+priv fn pill_trouble(a: Args) -> str {
+    if a.list.len() < 3 { return "$PILL_USAGE\nstates: ${std.text.join(states(), ", ")}" }
+    if !states().contains(a.list[0]) { return "unknown state '${a.list[0]}' (expected one of: ${std.text.join(states(), ", ")})" }
+    if number(a.list[1]) is .Some(t) && t >= 0.0 && t <= LONGEST_MS { "" } else { "invalid t_ms '${a.list[1]}' (expected 0..=600000)" }
+}
+priv fn pill_of(a: Args) needs { ui.Raw, std.sys.Fs } fails { Failed } {
+    draw_pill(a.list[0], (number(a.list[1]) ?? 0.0).to_u64(), a.list[2], Args { list: a.list[3..].to_vec() })?
+}
+
+/// `args`: what follows `--render-tray-popup`; as `render_pill`. `version` is for the page About.
+pub fn render_popup(args: Vec<str>, version: str = "") -> i32 needs { ui.Raw, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let a = Args { list: args.clone() }
+    if a.list.is_empty() || a.list[0].starts_with("--") { std.sys.Stdio.eprintln(POPUP_USAGE); return 2 }
+    let home = read_home(std.sys.Env.var("OPENTALK_HOME") ?? "")
+    ended(with_rune(a.value("--font") ?? "") { try { draw_popup(a.list[0], a, home, version)?; "" } catch { Failed { why } => why.clone() } })
+}
+priv fn ended(trouble: str) -> i32 needs { std.sys.Stdio } {
+    if trouble == "" { return 0 }
+    std.sys.Stdio.eprintln(trouble)
+    1
+}
