@@ -24,8 +24,8 @@ for f in "$dir/opentalk" "$dir/lib/librunebridge.so" "$dir/ot-net.so"; do
   if other=$(readelf -W --version-info "$f" | grep -oE 'CURL_[A-Z0-9_]+|OPENSSL_3\.[1-9][0-9.]*'); then fail "$(basename "$f") needs $(sort -u <<< "$other" | tr '\n' ' '): it was linked against another system's library"; fi
   if grep -q DT_RELR <<< "$versions"; then fail "$(basename "$f") needs GLIBC_ABI_DT_RELR (glibc 2.36): build with BLOOD_NO_RELR=1"; fi
 done
-readelf -d "$dir/opentalk" | grep -q 'RUNPATH.*\[\$ORIGIN/lib\]' || fail "opentalk does not look for its library in lib/"
-nm -D --defined-only "$dir/ot-net.so" | grep -q ' T bind$' || fail "ot-net.so does not replace bind()"
+readelf -d "$dir/opentalk" | grep 'RUNPATH.*\[\$ORIGIN/lib\]' >/dev/null || fail "opentalk does not look for its library in lib/"
+nm -D --defined-only "$dir/ot-net.so" | grep ' T bind$' >/dev/null || fail "ot-net.so does not replace bind()"
 if [ "$(uname -m)" = x86_64 ] && [ "$(objdump -d --no-show-raw-insn "$dir/opentalk" | grep -c '%ymm')" != 0 ]; then
   fail "opentalk uses AVX: build with BLOOD_CPU=x86-64"
 fi

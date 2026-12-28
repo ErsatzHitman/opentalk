@@ -9,6 +9,7 @@ here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 lib=$HOME/.local/lib/opentalk bin=$HOME/.local/bin
 entry=$data/applications/$id.desktop
+PATH=$PATH:/usr/sbin:/sbin # where Debian has ldconfig, which it leaves out of a user's PATH
 
 refresh() {
   if command -v update-desktop-database >/dev/null; then update-desktop-database -q "$data/applications" || true; fi
@@ -20,7 +21,7 @@ if [ "${1:-}" = --uninstall ]; then
   if [ "$(readlink "$bin/opentalk" 2>/dev/null || true)" = "$lib/opentalk" ]; then rm -f "$bin/opentalk"; fi
   rm -f "$entry" "$data"/icons/hicolor/*/apps/"$id.png" "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/opentalk.desktop"
   refresh
-  echo "OpenTalk is removed. Your settings and history are still in $data/opentalk."
+  printf 'OpenTalk is removed. Your settings and history are still in %s.\n' "$data/opentalk"
   exit 0
 fi
 
@@ -54,7 +55,13 @@ packages() {
 
 # A library that is missing would stop the program before it can show anything
 if command -v ldd >/dev/null; then
-  missing=$(ldd "$here/opentalk" "$here/lib/librunebridge.so" 2>/dev/null | sed -n 's/^[[:space:]]*\(.*\) => not found.*/\1/p' | sort -u)
+  linked=$(ldd "$here/opentalk" "$here/lib/librunebridge.so" 2>&1 || true)
+  # Of the libraries here only the system's own C library can be older than the program needs
+  if printf '%s\n' "$linked" | grep -q 'version .GLIBC_[0-9.]*. not found'; then
+    echo "This Linux is too old for OpenTalk, which needs glibc 2.34 or newer: Ubuntu 22.04, Debian 12, RHEL 9 or later." >&2
+    exit 1
+  fi
+  missing=$(printf '%s\n' "$linked" | sed -n 's/^[[:space:]]*\(.*\) => not found.*/\1/p' | sort -u)
   if [ -n "$missing" ]; then
     echo "OpenTalk needs libraries that are not installed:" >&2; echo "$missing" | sed 's/^/    /' >&2
     echo "Install them and run this again:" >&2; packages libraries >&2
@@ -86,4 +93,4 @@ sed_path=$(printf '%s' "$exec_path" | sed 's/[\\|&]/\\&/g')
 sed "s|^Exec=.*|Exec=\"$sed_path\"|" "$here/share/applications/$id.desktop" > "$entry.new"
 mv "$entry.new" "$entry"
 refresh
-echo "OpenTalk is installed. Start it from the application menu, or run: $bin/opentalk"
+printf 'OpenTalk is installed. Start it from the application menu, or run: %s\n' "$bin/opentalk"
