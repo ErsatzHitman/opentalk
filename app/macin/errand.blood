@@ -1,0 +1,140 @@
+/// What only the main thread may do. Keyboard layouts end the process elsewhere, and AppKit asks for
+/// promised text on the run loop of the thread that wrote the promise.
+namespace macin
+
+/// Waits for the main thread end after this (ns). The UI answers within a frame; when it does not, the
+/// text is worth more than the wait.
+priv const MAIN_LIMIT: u64 = 1000000000
+/// The user's own clipboard is worth a longer one.
+priv const PATIENT_LIMIT: u64 = 10000000000
+
+pub enum Errand {
+    ReadLayout
+    AskSecureInput
+    /// `old`: the promise before this one, which goes once the new one is there.
+    PutPromise { text: str, old: Option<Promise> }
+    /// The text of `p` stays as plain data.
+    Keep { p: Promise, text: str }
+    /// Over `p`, which goes when that worked.
+    Restore { snap: Snapshot, p: Promise }
+    Forget { p: Promise }
+    Copy { text: str }
+    ReadText
+    CanBackUp
+    HidePanel
+    YieldTo { pid: i32 }
+}
+
+priv enum Report {
+    Layout { l: Layout }
+    SecureInput { owner: Option<str> }
+    Promised { p: Option<Promise> }
+    Text { t: Option<str> }
+    Done { ok: bool }
+}
+
+/// Wakes the run loop of whoever waits for the report. Both are kept alive by this struct.
+@derive(Copy) priv struct Ring { source: u64 = 0, run_loop: u64 = 0 }
+pub fn Ring.of(source: u64, run_loop: u64) -> Ring needs { Os } { Ring { source: Os.cf_retain(source), run_loop: Os.cf_retain(run_loop) } }
+priv fn Ring.pull(r: Ring) needs { Os } {
+    if r.source == 0 { return }
+    Os.signal(r.source)
+    Os.wake_loop(r.run_loop)
+    Os.cf_release(r.source)
+    Os.cf_release(r.run_loop)
+}
+
+priv const WAITING: u32 = 0
+priv const STARTED: u32 = 1
+/// Whoever sent it has given up: it must not happen any more.
+priv const TOO_LATE: u32 = 2
+
+priv linear struct Parcel { what: Errand, to: std.sync.Sink<Report>, stage: Shared<Atomic<u32>>, ring: Ring }
+pub fn Parcel.close(move p: Parcel) needs { Os } {
+    let Parcel { to, stage, ring, .. } = move p
+    std.sync.Sink.release(move to)
+    Shared.release_atomic(move stage)
+    ring.pull()
+}
+
+/// One step from [[WAITING]]; false when the other side was faster.
+priv fn step_stage(stage: Shared<Atomic<u32>>, to: u32) -> bool { stage.with() { a => a.compare_exchange(WAITING, to, .AcqRel, .Acquire).1 } }
+
+@target(os: "macos") @c_fn("otk_main")
+pub fn main_turn(ctx: u64) needs { Os } {
+    let .Some(p) = move std.hot.try_box_into_inner<Parcel>(ctx) else { return }
+    if step_stage(p.stage, STARTED) { let r = pooled(|| { p.what.run() }); let _ = p.to.send(move r) }
+    p.close()
+}
+
+priv fn post(move p: Parcel) needs { Os } {
+    match move std.hot.try_box_new_shared<Parcel>(move p) {
+        .Ok(h) => Os.async_f(Os.main_queue(), h, Os.main_proc())
+        .Err(p) => p.close()
+    }
+}
+
+/// Runs it and waits up to `limit_ns`. `.None`: the main thread had no time, and nothing was or will
+/// be done, except when it hangs in the middle of it.
+priv fn on_main(move what: Errand, limit_ns: u64) -> Option<Report> needs { Os } {
+    if Os.is_main() != 0 { return .Some(pooled(|| { what.run() })) }
+    let back: std.sync.Channel<Report> = std.sync.Channel.new(1)
+    let stage = Shared.new_atomic<u32>(WAITING)
+    post(Parcel { what: move what, to: back.sink(), stage: stage.share(), ring: Ring {} })
+    let answer = match move back.recv_timeout(limit_ns) {
+        .Ok(r) => Option<Report>.Some(move r)
+        // It has just begun: it takes milliseconds, so wait for it.
+        .Err(_) => if step_stage(stage, TOO_LATE) { Option<Report>.None } else { match move back.recv_timeout(std.num.max(limit_ns, MAIN_LIMIT)) { .Ok(r) => Option<Report>.Some(move r), .Err(_) => Option<Report>.None } }
+    }
+    std.sync.Channel.release(move back)
+    Shared.release_atomic(move stage)
+    move answer
+}
+priv fn done_on_main(move what: Errand, limit_ns: u64) -> bool needs { Os } { match on_main(move what, limit_ns) { .Some(.Done { ok }) => ok, _ => false } }
+
+/// Without waiting: the report goes to `to`, and then `ring` is pulled.
+priv fn send_to_main(move what: Errand, to: std.sync.Sink<Report>, ring: Ring) needs { Os } {
+    post(Parcel { what: move what, to: to.share(), stage: Shared.new_atomic<u32>(WAITING), ring })
+}
+
+priv fn Errand.run(e: Errand) -> Report needs { Os } {
+    match e {
+        .ReadLayout => .Layout { l: Layout.read() }
+        .AskSecureInput => .SecureInput { owner: secure_input_owner() }
+        .PutPromise { text, old } => {
+            let p = promise_text(text)
+            if p is .Some(_) { if old is .Some(o) { o.release() } }
+            .Promised { p }
+        }
+        .Keep { p, text } => {
+            // Something else was copied since: then there is nothing to keep.
+            let ok = sequence() != p.seq || write_plain(text)
+            if ok { p.release() }
+            .Done { ok }
+        }
+        .Restore { snap, p } => {
+            let ok = restore(snap, p.seq)
+            if ok { p.release() }
+            .Done { ok }
+        }
+        .Forget { p } => { p.release(); .Done { ok: true } }
+        .Copy { text } => .Done { ok: write_plain(text) }
+        .ReadText => .Text { t: read_plain() }
+        .CanBackUp => .Done { ok: readable(Os.general(Os.ns_pasteboard())) }
+        .HidePanel => .Done { ok: hide_panel() }
+        .YieldTo { pid } => {
+            if Os.app_with_pid(Os.ns_app(), pid) is .Some(app) { Os.yield_to(Os.application(Os.ns_application()), app) }
+            .Done { ok: true }
+        }
+    }
+}
+
+/// A panel of ours that has the keyboard while another app is in front goes away. When we are the
+/// active app, bringing the target to the front is enough and our windows stay.
+priv fn hide_panel() -> bool needs { Os } {
+    let us = Os.application(Os.ns_application())
+    if Os.is_active(us) { return false }
+    let .Some(w) = Os.key_window(us) else { return false }
+    Os.order_out(w, 0)
+    true
+}

@@ -1,0 +1,100 @@
+/// Is there somewhere to paste? The element with the focus is asked what it is, before the keystroke.
+///
+/// Its answer is only a veto. A button or a menu surely takes no text. Everything else is `.None` and
+/// the paste goes ahead: many apps say nothing useful (a browser shows no page to Accessibility unless
+/// a screen reader runs, the Finder reports no focus), and whether anybody reads the clipboard then
+/// tells if the text arrived.
+///
+/// Never on the main thread: a hanging app is waited for.
+namespace macin
+
+/// How long an app may take to answer one question, in seconds (macOS would wait 6).
+priv const ANSWER_LIMIT: f32 = 0.2
+/// kAXErrorCannotComplete: the app did not answer.
+priv const NO_ANSWER: i32 = -25204
+
+priv const TEXT_ROLES: [str; 5] = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXSecureTextField"]
+/// Controls that never take text. Containers (a group, a web page, a table, a window) are absent on
+/// purpose: what has the focus inside them is often not reported.
+priv const OTHER_ROLES: [str; 20] = [
+    "AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXMenuItem", "AXMenu", "AXMenuBar", "AXMenuBarItem",
+    "AXStaticText", "AXImage", "AXLink", "AXDisclosureTriangle", "AXScrollBar", "AXSlider", "AXIncrementor", "AXTabGroup", "AXToolbar",
+    "AXSplitter", "AXDockItem",
+]
+
+/// `editable` is what web content says about itself.
+priv fn role_takes_text(role: str, editable: bool) -> Option<bool> {
+    if editable { return .Some(true) }
+    for r in TEXT_ROLES { if r == role { return .Some(true) } }
+    for r in OTHER_ROLES { if r == role { return .Some(false) } }
+    .None
+}
+
+/// Owned by the caller. An element for any pid is valid; a dead one answers with errors.
+priv fn app_element(pid: i32) -> u64 needs { Os } {
+    let el = Os.element(pid)
+    if el != 0 { let _ = Os.element_timeout(el, ANSWER_LIMIT) }
+    el
+}
+
+/// The error and the value, which is owned by the caller and 0 after an error.
+priv fn attribute(el: u64, name: str) -> (i32, u64) needs { Os } {
+    if el == 0 { return (NO_ANSWER, 0) }
+    pooled(|| {
+        let value: u64 = 0
+        let e = Os.element_get(el, ns(name), mut value)
+        (e, if e == 0 { value } else { 0 })
+    })
+}
+
+priv fn string_attribute(el: u64, name: str) -> Option<str> needs { Os } {
+    let (_, v) = attribute(el, name)
+    if v == 0 { return .None }
+    defer Os.cf_release(v)
+    if Os.cf_type(v) != Os.string_type() { return .None }
+    .Some(pooled(|| { text_of(Obj { raw: v }) }))
+}
+priv fn true_attribute(el: u64, name: str) -> bool needs { Os } {
+    let (_, v) = attribute(el, name)
+    if v == 0 { return false }
+    defer Os.cf_release(v)
+    Os.cf_type(v) == Os.boolean_type() && Os.boolean(v) != 0
+}
+
+/// Whether the focused element of the front app takes text. A few ms, about a second for an app that
+/// does not answer.
+priv fn takes_text(front: Option<plat.Target>) -> Option<bool> needs { Os } {
+    let .Some(app) = front else { return .None }
+    if is_terminal(app.class_name) { return .Some(true) }
+    let whole = app_element(app.pid.to_i32())
+    if whole == 0 { return .None }
+    defer Os.cf_release(whole)
+    // Asked of the app, not of the system: that question fails under macOS 27.3's "Choose Apps".
+    let (_, el) = attribute(whole, "AXFocusedUIElement")
+    if el == 0 { return .None }
+    defer Os.cf_release(el)
+    if Os.cf_type(el) != Os.element_type() { return .None }
+    let _ = Os.element_timeout(el, ANSWER_LIMIT)
+    let .Some(role) = string_attribute(el, "AXRole") else { return .None }
+    role_takes_text(role, true_attribute(el, "AXEditable"))
+}
+
+/// Does the app answer at all, i.e. is it not hanging or busy?
+priv fn answers(pid: i32) -> bool needs { Os } {
+    let el = app_element(pid)
+    if el == 0 { return true }
+    defer Os.cf_release(el)
+    let (e, v) = attribute(el, "AXRole")
+    if v != 0 { Os.cf_release(v) }
+    e != NO_ANSWER
+}
+
+/// Unlike `activate` this is not subject to macOS 14's rule that only the active app may hand the
+/// front over.
+priv fn set_frontmost(pid: i32) needs { Os } {
+    let el = app_element(pid)
+    if el == 0 { return }
+    defer Os.cf_release(el)
+    let yes = constant(c"kCFBooleanTrue")
+    if yes != 0 { pooled(|| { let _ = Os.element_set(el, ns("AXFrontmost"), yes) }) }
+}
