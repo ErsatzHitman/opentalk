@@ -176,7 +176,7 @@ work.run: silence check -> Speech.finish -> clean -> AI -> snippets -> Board.pas
   -> JobDone -> [AddEntry, ForgetClipboard, Pill(Idle), Toast?]
 ```
 
-Commands are carried out in order, and none may block the loop for more than a few ms. `RunJob` can come before the sound: the runner keeps the job in `waiting` until `Mic.event(Done)`, and after 2 s takes `Mic.salvage()`.
+Commands are carried out in order, and none may block the loop for more than a few ms. `RunJob` can come before the sound: the runner keeps the job in `waiting` until `Mic.event(Done)`, and after 2 s takes `Mic.salvage()`. A start that the microphone answers neither with a sound nor with a failure is refused after 5 s, with the card of a failed start.
 
 **Live sessions.** Two services in `work` connect the sides: `Sessions` holds the queues, `SpeechLive` is the `stt.Speech` that uses them. The rules:
 
@@ -193,6 +193,10 @@ Order, cancel, late packets and the way back to the whole recording are tested [
 
 The runner gives the popup one input at a time: what it asks for can lead to the next input, which waits. A `Quit` from the popup itself is carried out when it has said everything.
 
+One provider test runs at a time. It has the fixed number `work.TEST_SEQ` at `api.Cancels`; a newer test, or leaving, cancels the one before it. Whoever cancels it calls `forget` when the test has answered, or the next one would end at once.
+
+`Reset` removes files in lane Files. Settings or history entries that were written behind it, while it was still at work, are taken back when it has answered: the default settings are saved again and the history is emptied.
+
 ### 5.4 Quit
 
 Every way out goes through `App.quit`: tray, pill menu, `--quit`, SIGTERM, log-off, Cmd+Q, and a Rune that ended by itself.
@@ -208,7 +212,7 @@ Every way out goes through `App.quit`: tray, pill menu, `--quit`, SIGTERM, log-o
 | lane Files writes what is queued | 2.5 s |
 | `Engine.shutdown` in a lane | 2.7 s |
 | cancelled jobs, when the clipboard and the engine have answered | 2.8 s |
-| `Mic.quit`, `Speech.stop`, `Keys.stop`, pumps end, log is flushed, `Host.release` | none needed |
+| `Mic.quit`, `Speech.stop`, cancel of a provider test, `Keys.stop`, pumps end, log is flushed, `Host.release` | none needed |
 | tree command `quit`, then `Queues.finish(code)` | none needed |
 
 `main` waits for `Queues.wait_finish(6000)` after `run_ui` has returned, stops `Http`, and calls `std.sys.Process.exit` with the code. The exit is needed: threads that wait for ever do not end by themselves.
