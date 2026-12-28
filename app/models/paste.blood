@@ -1,0 +1,238 @@
+/// The paste against a desktop where the user goes on working: keys are held, something else is copied, Esc is
+/// pressed, windows change, and that also in the middle of a paste.
+namespace models
+
+/// Who wrote what is on the clipboard.
+@derive(Copy, Eq, Show)
+priv enum Writer { User, Us }
+
+priv struct Table {
+    bug: str
+    clip: str = "user 0"
+    by: Writer = .User
+    /// Bytes on the clipboard.
+    size: u64 = 1
+    sequence: u64 = 1
+    /// The backup the layer keeps, and whether there is one.
+    saved: str = ""
+    has_saved: bool = false
+    now_ns: u64 = 1
+    /// What the user may expect on the clipboard when nothing is owed.
+    rightful: str = "user 0"
+    copies: u64 = 0
+    // The paste that goes on
+    busy: bool = false
+    held: bool = false
+    cancelled: bool = false
+    in_front: bool = true
+    sent: Vec<str> = []
+    /// Waits end at once until then, without a question.
+    asleep_until: u64 = 0
+    broken: Vec<(str, str)> = []
+    labels: Vec<str> = []
+    // What does not work on this desktop
+    denied: bool = false
+    blocked: bool = false
+    types: bool = false
+    no_field: bool = false
+    nobody: bool = false
+    no_put: bool = false
+    no_send: bool = false
+    slow: bool = false
+}
+
+priv fn Table.wants(mut w: Table, ok: bool, name: str, why: str) { if !ok { w.broken.push((name.clone(), why.clone())) } }
+
+priv fn Table.write(mut w: Table, text: str, by: Writer, size: u64) {
+    w.clip = text.clone()
+    w.by = by
+    w.size = size
+    w.sequence += 1
+}
+
+priv fn Table.copies_something(mut w: Table, size: u64) {
+    w.copies += 1
+    w.write("user ${w.copies}", .User, size)
+    w.rightful = w.clip.clone()
+    if w.busy { w.labels.push("copied during a paste") }
+    // The planted bug: the layer does not notice what others copy.
+    if w.bug == "blind-to-copies" { w.sequence -= 1 }
+}
+
+/// The program that reads the text, or the keyboard that types it.
+priv fn Table.receives(mut w: Table, text: str) {
+    w.wants(!w.cancelled, "cancelled-never-pastes", "'$text' was sent after the cancel")
+    w.wants(!w.held, "keys-are-up", "'$text' was sent while keys were held")
+    w.wants(w.in_front, "right-window", "'$text' was sent to another window")
+    w.sent.push(text.clone())
+}
+
+priv fn look<T>(h: u64, f: |Table| -> T from { f }) -> T { std.hot.with_box<Table, T>(h, f) }
+priv fn touch(h: u64, f: |mut Table| -> () from { f }) { std.hot.with_box_mut<Table, ()>(h, f) }
+
+/// What may happen while a paste waits.
+priv fn meanwhile(h: u64, ns: u64) needs { tearkit.host.Stage } {
+    let t = tearkit.host.Turn {}
+    t.choices.op(6, "Goes on")
+    let (held, cancelled) = look(h) { w => (w.held, w.cancelled) }
+    if held { t.choices.op(4, "Lets go"); t.choices.op(2, "Holds for long") }
+    if !cancelled { t.choices.op(2, "Cancel") }
+    t.choices.op(2, "Copies")
+    let a = turn_on(h, move t)
+    touch(h) { mut w =>
+        w.now_ns += ns
+        match a {
+            "Lets go" => w.held = false
+            "Holds for long" => w.asleep_until = w.now_ns + 2_000_000_000
+            "Cancel" => { w.cancelled = true; w.labels.push("cancelled in the middle") }
+            "Copies" => w.copies_something(1)
+            _ => ()
+        }
+    }
+}
+
+/// One question to tear with the state as it is; `op` of the answer, "" when the trial is over.
+priv fn turn_on(h: u64, move t: tearkit.host.Turn) -> str needs { tearkit.host.Stage } {
+    look(h) { w =>
+        for (name, why) in w.broken { t.check.that(false, name, why) }
+        for l in w.labels { t.check.label(l) }
+        t.seen = "{\"clipboard\":${std.json.encode(w.clip)},\"owner\":\"${w.by}\",\"saved\":${std.json.encode(w.saved)},\"held\":${w.held},\"pasting\":${w.busy}}"
+    }
+    if tearkit.host.Stage.turn(move t) is .Some(a) { a.op() } else { "" }
+}
+
+priv layer Desktop(h: u64): flow.Desk needs { tearkit.host.Stage } {
+    fn wait(ms: u32) {
+        let ns = ms.to_u64() * 1_000_000
+        if look(h, { w => w.now_ns < w.asleep_until || !w.busy }) { touch(h) { mut w => w.now_ns += ns } } else { meanwhile(h, ns) }
+    }
+    fn now_ns() -> u64 { look(h, { w => w.now_ns }) }
+    fn cancelled() -> bool { look(h, { w => w.cancelled && w.bug != "deaf-to-cancel" }) }
+    fn blocked() -> Option<str> { if look(h, { w => w.blocked }) { .Some("admin") } else { .None } }
+    fn types_instead(_text: str, _restore: bool) -> bool { look(h, { w => w.types }) }
+    fn sequence() -> u64 { look(h, { w => w.sequence }) }
+    fn save(cap: u64) -> flow.Saved {
+        let (denied, size) = look(h, { w => (w.denied, w.size) })
+        if denied { return .Denied }
+        if size > flow.CAP { return .Huge }
+        if size > cap { return .TooBig }
+        touch(h) { mut w => { w.wants(w.by is .User || w.clip == w.rightful, "backup-is-the-users", "kept '${w.clip}', which is our own"); w.saved = w.clip.clone(); w.has_saved = true } }
+        .Kept
+    }
+    fn forget() { touch(h) { mut w => { w.saved = ""; w.has_saved = false } } }
+    fn restore() -> bool {
+        touch(h) { mut w =>
+            w.wants(w.by is .Us, "newer-copy-stays", "'${w.saved}' was put back over '${w.clip}'")
+            w.wants(w.has_saved && w.saved == w.rightful, "first-backup-comes-back", "'${w.saved}' came back, not '${w.rightful}'")
+            let text = w.saved.clone()
+            w.write(text, .User, 1)
+            w.labels.push("put back")
+        }
+        true
+    }
+    fn put_text(text: str) -> bool {
+        if look(h, { w => w.no_put }) { return false }
+        touch(h) { mut w => w.write(text, .Us, 1) }
+        true
+    }
+    fn keep_text() {}
+    fn modifiers_held() -> bool { look(h, { w => w.held }) }
+    fn to_front() -> bool { meanwhile(h, 1_000_000); look(h, { w => w.in_front }) }
+    fn takes_text() -> Option<bool> { if look(h, { w => w.no_field }) { .Some(false) } else { .None } }
+    fn send_paste() -> bool {
+        if look(h, { w => w.no_send }) { return false }
+        touch(h) { mut w => let text = w.clip.clone(); w.receives(text) }
+        true
+    }
+    fn type_text(text: str) -> bool {
+        if look(h, { w => w.no_send }) { return false }
+        touch(h) { mut w => w.receives(text) }
+        true
+    }
+    fn delivered() -> flow.Delivery {
+        let (nobody, now, slow) = look(h) { w => (w.nobody, w.now_ns, w.slow) }
+        if nobody { .Nowhere } else { .At { ns: now + (if slow { 3_000_000_000u64 } else { 500_000_000 }) } }
+    }
+}
+
+priv fn paste_info() -> tearkit.host.Info {
+    tearkit.host.Info {
+        id: "paste", description: "The paste and the clipboard under it", max_steps: 40, bug: "blind-to-copies"
+        cover: [cover("put back", 20), cover("copied during a paste", 20), cover("cancelled in the middle", 10), cover("two in a row", 10), cover("too big", 3), cover("quit", 3)]
+    }
+}
+
+priv fn paste(o: tearkit.host.Open) needs { tearkit.host.Stage } {
+    let h = std.hot.box_new_shared<Table>(Table { bug: o.bug.clone() })
+    provide { Desktop(h) } { pastes(h) }
+    std.hot.box_drop<Table>(h)
+}
+
+const FAULTS: [str; 9] = ["denied", "blocked", "types", "no field", "nobody", "no put", "no send", "slow", "in front"]
+priv fn Table.flip(mut w: Table, name: str) {
+    match name {
+        "denied" => w.denied = !w.denied, "blocked" => w.blocked = !w.blocked, "types" => w.types = !w.types, "no field" => w.no_field = !w.no_field
+        "nobody" => w.nobody = !w.nobody, "no put" => w.no_put = !w.no_put, "no send" => w.no_send = !w.no_send, "slow" => w.slow = !w.slow
+        _ => w.in_front = !w.in_front
+    }
+}
+
+priv fn pastes(h: u64) needs { tearkit.host.Stage, flow.Desk } {
+    let p = flow.Paster {}
+    let n = 0u64
+    loop {
+        let t = tearkit.host.Turn {}
+        t.choices.op(6, "Paste")
+        t.choices.op(3, "Paste with a key held")
+        t.choices.op(1, "Paste for good")
+        t.choices.op(4, "Record")
+        t.choices.op(1, "Forget")
+        t.choices.op(4, "Half a second")
+        t.choices.op(3, "Copies")
+        t.choices.op(1, "Copies 10 MB")
+        t.choices.op(1, "Copies 100 MB")
+        t.choices.op(1, "Quit")
+        for f in FAULTS { t.choices.op(1, f) }
+        look(h) { w =>
+            if p.due() == 0 { t.check.that(w.clip == w.rightful, "clipboard-is-the-users", "it holds '${w.clip}', not '${w.rightful}'") }
+            else { t.check.that(w.has_saved, "owed-is-kept", "nothing to put back") }
+        }
+        let op = turn_on(h, move t)
+        match op {
+            "" => return
+            "Paste" | "Paste with a key held" | "Paste for good" => {
+                n += 1
+                if p.due() != 0 { touch(h) { mut w => w.labels.push("two in a row") } }
+                if look(h, { w => w.bug == "own-text-saved" }) { touch(h) { mut w => w.sequence += 1 } }
+                one_paste(h, mut p, "text $n", op != "Paste for good", op == "Paste with a key held")
+            }
+            "Record" => p.prepare()
+            "Forget" => p.discard()
+            "Half a second" => { flow.Desk.wait(500); p.tick() }
+            "Copies" => touch(h) { mut w => w.copies_something(1) }
+            "Copies 10 MB" => touch(h) { mut w => w.copies_something(10_000_000) }
+            "Copies 100 MB" => touch(h) { mut w => w.copies_something(100_000_000) }
+            "Quit" => {
+                let too_late = p.due() > flow.Desk.now_ns() + flow.FINISH_NS
+                p.finish()
+                touch(h) { mut w => { w.labels.push("quit"); w.wants(p.due() == 0, "nothing-owed-after-quit", ""); if too_late && w.by is .Us { w.rightful = w.clip.clone() } } }
+            }
+            _ => touch(h) { mut w => w.flip(op) }
+        }
+    }
+}
+
+priv fn one_paste(h: u64, mut p: flow.Paster, text: str, restore: bool, held: bool) needs { tearkit.host.Stage, flow.Desk } {
+    touch(h) { mut w => { w.busy = true; w.held = held; w.cancelled = false; w.sent = []; w.asleep_until = 0 } }
+    let (before, size) = look(h) { w => (w.sequence, w.size) }
+    let o = p.paste(text, false, restore)
+    touch(h) { mut w =>
+        let untouched = w.sequence == before
+        w.busy = false
+        w.wants(w.sent.len() == (if o is .Pasted | .NoTextField && !w.sent.is_empty() || o is .Pasted { 1u64 } else { 0 }), "sent-once", "$o, but sent ${w.sent}")
+        w.wants(!(o is .Cancelled) || w.cancelled, "cancelled-by-the-user", "")
+        if o is .ClipboardPreserved { w.labels.push("too big"); w.wants(untouched, "too-big-is-left-alone", "now '${w.clip}'"); w.wants(size > flow.CAP, "only-too-big-is-refused", "$size bytes") }
+        // It lies there for the user to paste, or was meant to stay
+        if p.due() == 0 && w.by is .Us && !(o is .Cancelled && restore) { w.rightful = w.clip.clone() }
+    }
+}
