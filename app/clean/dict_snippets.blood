@@ -1,0 +1,162 @@
+/// Snippets: what the user says for a longer text. Matching ignores case and knows the Turkish i.
+namespace clean
+
+priv struct Spoken {
+    /// Folded; `i` stands for i, I and dotted capital I, dotless i for itself, I and i.
+    pattern: Vec<std.text.Char>
+    /// In UTF-16, by which the longest comes first.
+    units: u64
+}
+
+priv struct Snippets {
+    all: Vec<Spoken>
+    /// Places in `all` by the first character, the three kinds of i as one.
+    by_first: Map<u32, Vec<u64>>
+    /// Replacements by the trigger in lower case.
+    texts: Map<str, str>
+}
+
+/// A trigger in a text, as byte offsets, and what takes its place.
+@derive(Eq, Show)
+priv struct Said { start: u64, end: u64, text: str }
+
+/// Replaces spoken snippet triggers. Always the last step.
+pub fn expand_snippets(text: str, snippets: Vec<conf.Snippet>) -> str {
+    if text.is_empty() || snippets.is_empty() { return text.clone() }
+    let known = known_snippets(snippets)
+    if known.all.is_empty() { return text.clone() }
+    // A decomposed character of the transcript must meet the composed one of a trigger
+    let whole = kit.nfc(text)
+    let out = ""
+    let done: u64 = 0
+    for s in triggers_in(whole, known) {
+        // The mark left out behind a trigger can be the start of the next one
+        out.push(whole[std.num.min(done, s.start)..s.start])
+        out.push(s.text)
+        done = s.end + surplus_mark(s.text, whole[s.end..])
+    }
+    out.push(whole[done..])
+    out
+}
+
+priv fn known_snippets(snippets: Vec<conf.Snippet>) -> Snippets {
+    let order: Vec<str> = []
+    let texts: Map<str, str> = Map.new()
+    for s in snippets {
+        let trigger = plain_i(kit.nfc(kit.trim(s.trigger).clone()))
+        if trigger.is_empty() { continue }
+        let key = kit.lower(trigger)
+        if !texts.contains(key) { order.push(key.clone()) }
+        texts.insert(move key, s.replacement.clone())
+        // A capital I may be the Turkish dotless one; a trigger that is spelled so goes first
+        let turkish = dotless(trigger)
+        if !texts.contains(turkish) {
+            order.push(turkish.clone())
+            texts.insert(move turkish, s.replacement.clone())
+        }
+    }
+    let all = [Spoken { pattern: [fold_spoken(c) for c in key.chars()], units: utf16_len(key) } for key in order]
+    all.sort_by_key() { s => std.u64.MAX - s.units }
+    let by_first: Map<u32, Vec<u64>> = Map.new()
+    for i in 0..all.len() { by_first.push_entry(first_kind(all[i].pattern[0]), i) }
+    Snippets { all, by_first, texts }
+}
+
+/// Dotted capital I has no lower case of one character; as `i` it gives keys one form.
+priv fn plain_i(s: str) -> str { s.replace("İ", "i") }
+priv fn dotless(s: str) -> str { kit.lower(s.replace("I", "ı")) }
+priv fn first_kind(c: std.text.Char) -> u32 { if c == 'ı' || c == 'İ' { 'i' } else { c } }
+
+priv fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += if c > 0xFFFF { 2 } else { 1 } }
+    n
+}
+
+/// Simple case folding. Characters whose capital is several stay as they are, and so do the Turkish ones.
+priv fn fold_spoken(c: std.text.Char) -> std.text.Char {
+    if c < 0x80 { return std.text.lower_char(c) }
+    if c == 'ı' || c == 'İ' || kit.upper(std.text.from_scalar(c)).char_count() > 1 { return c }
+    std.text.lower_char(std.text.upper_char(c))
+}
+
+priv fn sounds_like(pattern: std.text.Char, folded: std.text.Char) -> bool {
+    match pattern {
+        'i' => folded == 'i' || folded == 'İ'
+        'ı' => folded == 'ı' || folded == 'i'
+        _ => folded == pattern
+    }
+}
+
+/// White space, punctuation and symbols end a word. Marks and invisible format characters do not.
+priv fn ends_trigger(c: std.text.Char) -> bool {
+    kit.is_whitespace(c) || c == 0xFEFF || !(kit.is_alphanumeric(c) || kit.is_control(c) || is_mark_or_format(c))
+}
+
+priv fn is_mark_or_format(c: std.text.Char) -> bool {
+    (c >= 0x300 && c <= 0x36F) || (c >= 0x1AB0 && c <= 0x1AFF) || (c >= 0x1DC0 && c <= 0x1DFF) || (c >= 0x20D0 && c <= 0x20FF)
+        || (c >= 0xFE00 && c <= 0xFE0F) || (c >= 0xFE20 && c <= 0xFE2F) || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x2064)
+}
+
+/// Where triggers stand in `text`, from left to right; none over another.
+priv fn triggers_in(text: str, known: Snippets) -> Vec<Said> {
+    let chars: Vec<std.text.Char> = []
+    let at: Vec<u64> = []
+    for (i, c) in text.char_indices() {
+        chars.push(c)
+        at.push(i)
+    }
+    at.push(text.len())
+    let folded = [fold_spoken(c) for c in chars]
+    let out: Vec<Said> = []
+    let p: u64 = 0
+    while p < chars.len() {
+        if p > 0 && !ends_trigger(chars[p - 1]) { p += 1; continue }
+        let .Some(end) = trigger_end(chars, folded, p, known) else { p += 1; continue }
+        // Folding is wider than the keys: a dotless trigger fits "imza", which is no key and stays
+        let said = plain_i(text[at[p]..at[end]].clone())
+        if known.texts.get_cloned(kit.lower(said)) is .Some(r) { out.push(Said { start: at[p], end: at[end], text: move r }) }
+        else if known.texts.get_cloned(dotless(said)) is .Some(r) { out.push(Said { start: at[p], end: at[end], text: move r }) }
+        p = end
+    }
+    out
+}
+
+priv fn trigger_end(chars: Vec<std.text.Char>, folded: Vec<std.text.Char>, p: u64, known: Snippets) -> Option<u64> {
+    let .Some(places) = known.by_first.get_view(first_kind(folded[p])) else { return .None }
+    for i in places {
+        let pattern = known.all[i].pattern.view_of()
+        let end = p + pattern.len()
+        if end > chars.len() || (end < chars.len() && !ends_trigger(chars[end])) { continue }
+        let fits = true
+        for k in 0..pattern.len() { if !sounds_like(pattern[k], folded[p + k]) { fits = false; break } }
+        if fits { return .Some(end) }
+    }
+    .None
+}
+
+/// Bytes at the start of `after` to leave out: the punctuation that speech recognition put behind the trigger and
+/// that would double the replacement's own, or spoil an address or a signature. Runs such as "..." stay.
+priv fn surplus_mark(text: str, after: str) -> u64 {
+    if after.is_empty() { return 0 }
+    let next = after.decode_char(0)
+    if next.len < after.len() && is_any(after.decode_char(next.len).c, ".,;:!?…") { return 0 }
+    let trimmed = kit.trim_end(text)
+    let last: std.text.Char = if trimmed.is_empty() { ' ' } else { trimmed.decode_char(trimmed.char_start_before(trimmed.len())).c }
+    let doubled = (is_any(last, ".!?…") && is_any(next.c, ".,;")) || (is_any(last, ",;:") && is_any(next.c, ".,;:"))
+    if doubled || (next.c == '.' && (text.contains("\n") || is_address_like(kit.trim(text)))) { next.len } else { 0 }
+}
+
+priv fn is_any(c: std.text.Char, of: str) -> bool {
+    for x in of.chars() { if x == c { return true } }
+    false
+}
+
+/// A URL, an e-mail address or a path.
+priv fn is_address_like(s: str) -> bool {
+    for c in s.chars() { if kit.is_whitespace(c) { return false } }
+    if s.contains("@") || s.contains("/") { return true }
+    let chars = [c for c in s.chars()]
+    for i in 1..chars.len() { if chars[i] == '.' && i + 1 < chars.len() && kit.is_alphanumeric(chars[i - 1]) && kit.is_alphanumeric(chars[i + 1]) { return true } }
+    false
+}

@@ -1,0 +1,32 @@
+/// The rewrite phrase and the dictionary behind the real cleanup, with the texts of the Rust tests. // after clean
+namespace clean
+
+priv fn cleaned_by(mode: conf.FillerMode) -> Context {
+    Context { filler_mode: mode, fuzzy_dictionary: true, spoken_line_breaks: true, dictionary: ["um"], language: "en", speech_ms: 100 }
+}
+priv fn spoken(text: str) -> str { before_ai(text, Context { filler_mode: .Standard, fuzzy_dictionary: false, spoken_line_breaks: false, dictionary: [], language: "en", speech_ms: 9000 }) }
+
+test "a phrase goes through the filler rules of the text, and nothing else of the context counts" { // after clean
+    let cx = cleaned_by(.Standard)
+    assert Trigger.check("rewrite, um, this concisely", cx)? == Trigger { words: ["rewrite", "this", "concisely"] }
+    assert (try Trigger.check("um, uh", cx)) == .Err(.Fillers)
+    assert (try Trigger.check("um rewrite", cx)) == .Err(.FillersLeaveTooLittle)
+    assert (try Trigger.check("", cx)) == .Err(.Empty)
+    assert (try Trigger.check("?!", cx)) == .Err(.Empty)
+    assert (try Trigger.check("hello", cx)) == .Err(.TooShort)
+    assert (try Trigger.check("x ".repeat(50), cx)) == .Err(.TooLong)
+    assert Trigger.check("um rewrite", cleaned_by(.Off))?.words.len() == 2
+    // An invented sentence, had it come out of a short sound
+    assert Trigger.check("thank you for watching", cx)?.words.len() == 4
+}
+
+test "the phrase is found in a cleaned dictation" { // after clean
+    let t = Trigger.check("rewrite this concisely", cleaned_by(.Standard))?
+    assert detect(spoken("Ship it Friday. Rewrite, um, this concisely."), t) == .Yes { body: "Ship it Friday.", instructions: .None }
+    assert detect(spoken("Um, so I think, uh, we should ship on Friday, you know, because the the client is waiting. Rewrite, um, this concisely."), t)
+        == .Yes { body: "So I think we should ship on Friday because the client is waiting.", instructions: .None }
+    assert detect(spoken("rewrite this this concisely"), t) == .OnlyPhrase
+    assert detect(spoken("Send it Friday and then, um, rewrite this concisely, please."), t) == .Yes { body: "Send it Friday", instructions: .None }
+    let like = Trigger.check("rewrite this like a pro", cleaned_by(.Standard))?
+    assert detect(spoken("Ship it Friday. Rewrite this like a pro."), like) == .Yes { body: "Ship it Friday.", instructions: .None }
+}
