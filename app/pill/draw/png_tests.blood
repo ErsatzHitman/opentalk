@@ -66,6 +66,9 @@ pub struct Gap {
     /// How far the worst is from them, and where it is.
     pub most: i32, pub at: (u64, u64)
 }
+/// Every renderer rounds in its own way: WARP, which draws where Windows has no graphics driver, once missed a single pixel
+/// of a whole picture by 7. A fault that anybody can see is of more pixels, or of a pixel that is farther off.
+pub fn Gap.is_rounding(g: Gap) -> bool { g.wrong <= 2 && g.most <= 8 }
 /// A part of a picture, from `x0, y0` up to but not `x1, y1`, in its pixels.
 @derive(Copy, Eq, Show)
 pub struct Part { pub x0: u64, pub y0: u64, pub x1: u64, pub y1: u64 }
@@ -109,4 +112,26 @@ priv fn away(all: [u32], w: u64, h: u64, x: u64, y: u64, reach: u64, is: u32) ->
         far = std.num.max(far, std.num.max(lo - c, c - hi))
     }
     far
+}
+
+/// Whether a comparison finds a block of `w` times `h` pixels in the ground of the pill that is brighter by `by`.
+priv fn finds(w: u64, h: u64, by: u8) -> bool {
+    let (want, got): (Picture, Picture) = (ground(0, 0, 0), ground(w, h, by))
+    let g = compare(want, got, 0, 2, [])
+    assert g.wrong > 0 && g.most == by.to_i32()
+    !g.is_rounding()
+}
+priv fn ground(w: u64, h: u64, by: u8) -> Picture {
+    let p = Picture { w: 40, h: 40, rgba: [] }
+    for y in 0u64..40 { for x in 0u64..40 {
+        let more = if x >= 10 && x < 10 + w && y >= 10 && y < 10 + h { by } else { 0 }
+        for c in [37u8, 38, 43] { p.rgba.push(c + more) }
+        p.rgba.push(255)
+    } }
+    p
+}
+test "a pixel or two may be off by a rounding error, and every fault that can be seen is found" {
+    assert !finds(1, 1, 7) && !finds(2, 1, 8)
+    // One pixel that is far off, a short line, a speck, and a surface in a colour that is slightly wrong.
+    assert finds(1, 1, 9) && finds(3, 1, 7) && finds(1, 3, 7) && finds(2, 2, 7) && finds(8, 8, 5)
 }
