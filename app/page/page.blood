@@ -157,6 +157,8 @@ pub struct Data {
     pub clipboard_count: u32 = 0
     /// The desktop shows our tray icon. Some Linux desktops have no place for it.
     pub tray: bool = true
+    /// The user hid the floating pill until the next start, or until Home shows it again.
+    pub pill_hidden: bool = false
 }
 /// A microphone.
 @derive(Eq, Show)
