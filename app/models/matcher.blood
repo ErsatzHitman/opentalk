@@ -98,6 +98,8 @@ priv fn Board.held(b: Board) -> hotkey.Held {
 }
 
 priv fn Board.offer(b: Board, mut out: tearkit.host.Choices) {
+    // Another key soon after a hotkey of modifiers alone interrupts it: often enough to be seen
+    let tapped = b.pressed && !b.interrupted && b.m.spec.vk == 0
     for (vk, _) in BOARD {
         if vk == hotkey.VK_FN && !(b.m.os is .Mac) { continue }
         let wanted = vk == b.m.spec.vk || hotkey.mod_bit(vk) & hotkey.CTRL_MASK != 0 && b.m.spec.ctrl || vk == hotkey.VK_LWIN && b.m.spec.win
@@ -105,7 +107,7 @@ priv fn Board.offer(b: Board, mut out: tearkit.host.Choices) {
         if b.is_down(vk) {
             out.with(5, "Release", "vk", vk.to_u64())
             out.with(1, "Release unseen", "vk", vk.to_u64())
-        } else { out.with(if wanted { 6 } else { 2 }, "Press", "vk", vk.to_u64()) }
+        } else { out.with(if wanted || tapped { 6 } else { 2 }, "Press", "vk", vk.to_u64()) }
         out.with(1, "Foreign press", "vk", vk.to_u64())
         out.with(1, "Foreign release", "vk", vk.to_u64())
     }

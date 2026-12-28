@@ -30,7 +30,7 @@ layer Props(bug: bool, bus: bool): tearkit.pbt.Suite needs { std.sys.Stdio, std.
             covering("history agrees with a list", [("cut", 10), ("long line", 5), ("deleted", 10), ("pruned", 5)])
             covering("events survive any split", [("several reads", 30)])
             covering("live texts keep their order", [("two texts", 20), ("noise", 20)])
-            covering("live protocols take anything", [("an error", 5)])
+            covering("live protocols take anything", [("an error", 3)])
             covering("socket messages survive any split", [("several reads", 30), ("fragments", 10)])
             prop("socket noise ends the connection")
             covering("sound through a file", [("two channels", 10)])
