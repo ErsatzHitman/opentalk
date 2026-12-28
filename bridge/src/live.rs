@@ -50,6 +50,8 @@ struct Slot {
     /// As it was opened, and the last tree: for an overlay that is made a second time.
     flags: u32,
     tree: Option<(u32, Arc<Node>)>,
+    /// What the app wanted the keys to go to last.
+    focus: Option<String>,
     outside: bool,
     /// What was told last, so that it is told once.
     able: Able,
@@ -103,6 +105,10 @@ struct Hub {
     asked: Option<Instant>,
 }
 
+/// Whether an overlay that fails is made again, drawn by the processor. Rune can do that on Windows only; the tests here
+/// look at who is made again, not at the picture.
+const MADE_AGAIN: bool = cfg!(any(windows, test));
+
 /// A compositor may start after the app, or end: with the commands it is asked for again this often.
 const ASK_AGAIN: Duration = Duration::from_secs(2);
 
@@ -122,10 +128,12 @@ fn placed(w: &mut Win, at: ResolvedPlacement, _: &mut Tx) {
     let origin = place::corner_of(&place::areas(), w.display);
     w.moved_to((at.origin.0 + origin.0, at.origin.1 + origin.1), Some(at.size))
 }
+/// Rune hides an overlay whose picture fails, which takes the keys from it, and says only then that it failed. An app
+/// that closes a window without the keys would close it before it could be made again. So the hub tells it: its turn
+/// comes when Rune is done and the reason is known.
 fn focus(w: &mut Win, on: bool, _: &mut Tx) {
-    if !w.is_gone() {
-        state(w.id, if on { 3 } else { 4 })
-    }
+    let (win, nr) = (w.id, w.nr);
+    hub(move |hub, _| hub.focused(win, nr, on))
 }
 /// The user or the window system has closed it. The hub forgets it before the app hears of it, so
 /// that it can be opened again.
@@ -187,8 +195,8 @@ fn hub(f: impl FnOnce(&mut Hub, &mut Tx) + Send + 'static) {
     }
 }
 fn available(w: &mut Win, a: Availability, _: &mut Tx) {
-    let (win, up) = (w.id, a == Availability::Available);
-    hub(move |hub, _| hub.report(win, up))
+    let (win, nr, up) = (w.id, w.nr, a == Availability::Available);
+    hub(move |hub, _| hub.report(win, nr, up))
 }
 
 pub fn run(o: Options) -> Result<(), String> {
@@ -316,15 +324,30 @@ impl Hub {
         let (width, height) = s.size_now();
         h.set_placement(Some(OverlayPlacement::Rect { x, y, width, height }));
     }
+    fn focused(&self, win: u32, nr: u64, on: bool) {
+        let Some(s) = self.wins.get(&win).filter(|s| s.nr == nr) else { return };
+        if let (false, Host::Overlay(h)) = (on, &s.host)
+            && h.failure().is_some()
+        {
+            return crate::say(format_args!("overlay {win}: it lost the keys because it failed; the app is not told"));
+        }
+        state(win, if on { 3 } else { 4 })
+    }
     /// What an overlay turned out to be able to do. The first one also settles what was unknown
     /// about the system.
-    fn report(&mut self, win: u32, up: bool) {
+    fn report(&mut self, win: u32, nr: u64, up: bool) {
         let (tray, see_through) = (self.able.tray, self.see_through);
-        let Some(s) = self.wins.get_mut(&win) else { return };
+        // An earlier one with this number may still speak: it says nothing about the one that took its place.
+        let Some(s) = self.wins.get_mut(&win).filter(|s| s.nr == nr) else {
+            if !up {
+                crate::say(format_args!("overlay {win}: it failed, but is closed or made again already"))
+            }
+            return;
+        };
         let Host::Overlay(h) = &s.host else { return };
         if !up {
             let why = h.failure().unwrap_or_else(|| "the system cannot show it".into());
-            if cfg!(windows) && !std::mem::replace(&mut s.painted, true) {
+            if MADE_AGAIN && !std::mem::replace(&mut s.painted, true) {
                 crate::say(format_args!("overlay {win}: {why}; the processor draws it from now on"));
                 self.by_processor = Some(true);
                 return self.open_again(win);
@@ -377,6 +400,9 @@ impl Hub {
         if let Some((serial, root)) = s.tree {
             self.set_tree(win, serial, true, root)
         }
+        if let Some(key) = s.focus {
+            self.focus(win, key)
+        }
         if let (true, Some(new)) = (s.shown, self.wins.get_mut(&win)) {
             new.shown = true;
             if let Host::Overlay(h) = &new.host {
@@ -389,6 +415,12 @@ impl Hub {
             s.tree = Some((serial, root.clone()))
         }
         self.with(win, move |w, tx| w.set_tree(serial, instant, root, tx))
+    }
+    fn focus(&mut self, win: u32, key: String) {
+        if let Some(s) = self.wins.get_mut(&win) {
+            s.focus = Some(key.clone())
+        }
+        self.with(win, move |_, tx| tx.focus_when_shown(key, false))
     }
     fn now_able(&mut self, able: Able) {
         if std::mem::replace(&mut self.able, able) != able {
@@ -418,6 +450,7 @@ impl Hub {
             painted,
             flags: w.flags,
             tree: None,
+            focus: None,
             outside,
             able: Able::default(),
             told: false,
@@ -606,7 +639,7 @@ impl Hub {
             }
             Cmd::Resize { win, size } => self.resize(win, size),
             Cmd::Input { win, mode } => self.take_pointer(win, mode),
-            Cmd::Focus { win, key } => self.with(win, move |_, tx| tx.focus_when_shown(key, false)),
+            Cmd::Focus { win, key } => self.focus(win, key),
             Cmd::ScrollTo { win, key } => self.with(win, move |_, tx| tx.scroll_into_view(key)),
             Cmd::Title { win, title } => self.with(win, move |_, tx| tx.set_title(title)),
             Cmd::Announce { win, text } => self.with(win, move |_, tx| tx.announce(text, LiveRegion::Polite)),
@@ -680,6 +713,13 @@ impl Hub {
         }
     }
     fn show(&mut self, win: u32, focus: bool) {
+        // Another one has shown since it was opened that the graphics card is no good.
+        if self.by_processor == Some(true)
+            && self.wins.get(&win).is_some_and(|s| matches!(s.host, Host::Overlay(_)) && !s.painted && !s.shown)
+        {
+            crate::say(format_args!("overlay {win}: the processor draws it from now on, as the others"));
+            self.open_again(win)
+        }
         self.replace_if_hidden(win);
         let Some(s) = self.wins.get_mut(&win) else { return };
         s.shown = true;
@@ -906,5 +946,115 @@ fn identity(id: &str, name: &str) {
 fn notify(id: String, title: String, body: String, sound: bool) {
     if !rune_notify::post(&rune_notify::Notification::new(id, title).body(body).sound(sound)) {
         push(Ev::Refused { at: 0, why: "notification refused".into() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn a_hub() -> Hub {
+        let hub = || Hub {
+            me: None,
+            wins: HashMap::new(),
+            tray: None,
+            app_id: "test".into(),
+            fonts: Default::default(),
+            x11_overlays: false,
+            scheme: ColorScheme::System,
+            shortcuts: HashMap::new(),
+            nr: 0,
+            able: Able::default(),
+            by_processor: Some(false),
+            see_through: true,
+            asked: None,
+        };
+        let app = App::new(AppSpec::new("", (1.0, 1.0), || unreachable!("state is given"), hub_view)).with_state(hub());
+        Hub { me: Some(app.handle()), ..hub() }
+    }
+    fn open(hub: &mut Hub, win: u32, flags: u32) {
+        let (size, place) = ((200.0, 100.0), Place::At { x: 0.0, y: 0.0 });
+        let title = String::new();
+        hub.open(Want { win, overlay: true, title, size, min: (0.0, 0.0), flags, place, display: 0 })
+    }
+    /// The numbers and first bytes of what the app is told of these windows.
+    fn told(wins: &[u32]) -> Vec<(u8, u32, u8)> {
+        let mut all = lock(&crate::bridge().events);
+        let (ours, rest) = std::mem::take(&mut all.queue)
+            .into_iter()
+            .partition::<std::collections::VecDeque<_>, _>(|e| wins.iter().any(|w| e[1..5] == w.to_le_bytes()));
+        all.queue = rest;
+        ours.iter().map(|e| (e[0], u32::from_le_bytes(e[1..5].try_into().unwrap()), e[crate::wire::HEAD])).collect()
+    }
+    /// What Rune does when an overlay's surface is refused (`OverlayCore::surface_refused`): it hides it, which takes the
+    /// keys, notes the reason, says that it is unavailable. All of it before the hub has its turn.
+    fn fails(hub: &mut Hub, win: u32) {
+        let s = &hub.wins[&win];
+        let (nr, keys) = (s.nr, s.keys);
+        let Host::Overlay(h) = &s.host else { panic!("not an overlay") };
+        *lock(&h.shared.core.failure) = Some("its GPU surface refused a new configuration".into());
+        if keys {
+            hub.focused(win, nr, false)
+        }
+        hub.report(win, nr, false)
+    }
+    fn is_painted(hub: &Hub, win: u32, shown: bool) -> bool {
+        let s = &hub.wins[&win];
+        let Host::Overlay(h) = &s.host else { return false };
+        s.painted && s.shown == shown && h.failure().is_none()
+    }
+
+    /// 71 is like the pill, 73 like the popup, which its app closes when it loses the keys.
+    #[test]
+    fn every_overlay_that_loses_its_card_comes_back_in_either_order() {
+        for order in [[73, 71], [71, 73]] {
+            let hub = &mut a_hub();
+            open(hub, 71, flag::HIDDEN);
+            open(hub, 73, flag::HIDDEN | flag::KEYS | flag::OUTSIDE | flag::FIT_HEIGHT);
+            open(hub, 72, flag::HIDDEN);
+            for win in [71, 73] {
+                hub.show(win, true)
+            }
+            hub.focus(73, "f7".into());
+            hub.focused(73, hub.wins[&73].nr, true);
+            assert_eq!(told(&[71, 72, 73]), [(20, 71, 1), (20, 73, 1), (20, 73, 3)]);
+            let before = order.map(|win| hub.wins[&win].nr);
+            for win in order {
+                assert!(!hub.wins[&win].painted);
+                fails(hub, win);
+                assert!(is_painted(hub, win, true), "{win} of {order:?}");
+            }
+            assert_eq!(told(&[71, 72, 73]), [], "the app does not notice ({order:?})");
+            assert_eq!(hub.wins[&73].focus.as_deref(), Some("f7"));
+            // What the two before them still say does not count.
+            for (win, nr) in order.into_iter().zip(before) {
+                hub.focused(win, nr, false);
+                hub.report(win, nr, false);
+                assert!(is_painted(hub, win, true), "{win} of {order:?}");
+            }
+            // Opened before the loss and hidden until now; opened after it.
+            hub.show(72, false);
+            open(hub, 74, 0);
+            assert!(is_painted(hub, 72, true) && is_painted(hub, 74, true));
+            assert_eq!(told(&[71, 72, 73, 74]), [(20, 72, 1), (20, 74, 1)]);
+            // Keys that go elsewhere are told as ever, and so is a failure that nothing helps against.
+            hub.focused(73, hub.wins[&73].nr, false);
+            fails(hub, 71);
+            assert_eq!(told(&[71, 72, 73, 74]).iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), [(20, 73), (23, 71)]);
+        }
+    }
+
+    #[test]
+    fn an_overlay_on_a_healthy_card_stays_as_it_is() {
+        let hub = &mut a_hub();
+        open(hub, 81, flag::HIDDEN | flag::KEYS);
+        let nr = hub.wins[&81].nr;
+        hub.show(81, true);
+        hub.focused(81, nr, true);
+        hub.focused(81, nr, false);
+        hub.hide(81);
+        hub.show(81, true);
+        assert!(hub.wins[&81].nr == nr && !hub.wins[&81].painted && hub.by_processor == Some(false));
+        assert_eq!(told(&[81]).iter().map(|t| t.2).collect::<Vec<_>>(), [1, 3, 4, 2, 1]);
     }
 }
