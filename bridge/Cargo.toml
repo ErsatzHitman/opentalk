@@ -43,6 +43,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "f4321f4f8fc8134970ad6
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+rune-x11 = { git = "https://github.com/anomalyco/rune", rev = "f4321f4f8fc8134970ad66fc1e69e94c995770d0" }
 
 [profile.release]
 opt-level = 3

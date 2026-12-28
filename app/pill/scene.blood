@@ -38,8 +38,8 @@ pub struct Scene {
     tip: Option<str>
     position: conf.PanelPosition
     status: str
-    /// Toast and tooltip are below the pill: an ordinary window grows downwards.
-    below: bool
+    /// The window has a ground of its own.
+    opaque: bool
 }
 
 pub fn Pill.scene(p: Pill, rest: bool) -> Scene {
@@ -48,7 +48,7 @@ pub fn Pill.scene(p: Pill, rest: bool) -> Scene {
     let (wide, tall) = if open { CAPSULE } else { (CIRCLE, CIRCLE) }
     let bubble = p.bubble() && !rest
     let slot = if bubble { tall + APART } else { 0.0 }
-    let w = p.width()
+    let (w, high) = p.size()
     let x: f32 = match p.cfg.panel_position {
         .BottomRight => w - DOCK - wide
         .BottomLeft => DOCK + slot
@@ -60,13 +60,13 @@ pub fn Pill.scene(p: Pill, rest: bool) -> Scene {
     let circle: f32 = match p.cfg.panel_position { .BottomRight => w - DOCK - CIRCLE, .BottomLeft => DOCK, .BottomCenter => (w - CIRCLE) / 2.0 }
     let start = if opening { circle } else if p.cfg.panel_position is .BottomLeft { DOCK } else { x }
     Scene {
-        c: skin(p.dark, p.os is .Mac && !p.win.solid), dark: p.dark, still: p.still, mode, w, x, y: if p.win.plain { DOCK } else { HEIGHT - DOCK - tall }, wide, tall
+        c: skin(p.dark, p.os is .Mac && !p.win.solid), dark: p.dark, still: p.still || p.win.opaque, mode, w, x, y: high - DOCK - tall, wide, tall
         push: if cancel && p.cfg.panel_position is .BottomRight { APART + tall } else { 0.0 }
         hold: p.left(HOLD_MS), bars: p.left(BARS_MS)
         bubble: if bubble { p.app.clone() } else { .None }, from: start - (x - slot), swapped: p.swapped
         cancel, hot: mode is .Idle && p.over.group && !rest, over: if rest { Over {} } else { p.over }
         toast: if rest { .None } else if p.toast is .Some(_) { p.toast.clone() } else { p.last.clone() }, told: p.toast is .Some(_), tip: if rest { .None } else { p.tip() }
-        position: p.cfg.panel_position, status: p.status(), below: p.win.plain
+        position: p.cfg.panel_position, status: p.status(), opaque: p.win.opaque
     }
 }
 /// Seconds until `ms` after the recording began.
@@ -115,6 +115,7 @@ pub fn Scene.on(s: Scene, mut u: tree.Ui, c: tree.Curve) { if !s.still { u.curve
 pub fn Scene.draw(s: Scene, mut u: tree.Ui) {
     u.box { mut u =>
         u.fill_w(); u.fill_h()
+        if s.opaque { u.bg(s.c.desk) }
         s.button(mut u)
         u.box { mut u =>
             u.key("stage"); u.pin(.Some(0.0), .Some(0.0), .None, .None); u.size(s.w, HEIGHT)

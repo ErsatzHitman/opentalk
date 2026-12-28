@@ -82,22 +82,17 @@ test "a panel that comes or goes moves the pill at the edge, and not one that wa
     // Not what a bridge writes, and no reason to stop.
     for odd in ["", "\"work\":[", "]\"work\":[]\"work\":["] { h.ui(.Displays { req: 0, json: odd.clone() }); assert h.out == [Out.Draw] }
 }
-test "without overlays it is a small ordinary window that grows for words" {
+test "without overlays it is an ordinary window with room for words above the pill" {
     for failed in [tree.Event.Able { win: WINDOW, tray: .Yes, overlay: .No, position: .No, blur: .No }, .OverlayFailed { win: WINDOW, why: "no layer shell" }] {
         let h = ready()
         h.ui(failed)
-        assert h.out == [Out.Draw] && h.p.win.plain && h.p.win.shown && h.p.win.h == 64.0
-        h.after(500)
-        h.ui(failed)
-        assert h.out == ANSWERS
-        h.over(ON_PILL, true)
-        assert h.p.win.h == 120.0 && h.p.scene(false).below && h.p.scene(false).y == 12.0
-        h.over(ON_PILL, false)
-        assert h.p.win.h == 64.0
+        assert h.out == [Out.Draw] && h.p.win.plain && h.p.win.shown && !h.p.win.opaque
+        // As high as an overlay: nobody but the user can move it, so it must not grow over the edge of the screen.
+        let at = h.p.scene(false).y
+        assert h.p.win.h == 120.0 && at == 68.0
         h.error(false)
-        assert h.p.win.h == 120.0
-        h.after(4000 + 319); assert h.p.win.h == 120.0
-        h.after(1); assert h.p.win.h == 64.0
+        assert h.p.win.h == 120.0 && h.p.scene(false).y == at
+        h.after(5000)
         h.press(ON_PILL)
         assert h.out == [Out.Clicked]
     }
@@ -105,6 +100,37 @@ test "without overlays it is a small ordinary window that grows for words" {
     let h = ready()
     h.ui(.Able { win: 5, tray: .No, overlay: .No, position: .No, blur: .No }); h.ui(.Able { win: WINDOW, tray: .No, overlay: .Yes, position: .No, blur: .No })
     assert !h.p.win.plain && h.out == ANSWERS
+}
+test "where no transparent window can be made it is one with a ground" {
+    let h = ready()
+    let failed = tree.Event.OverlayFailed { win: WINDOW, why: "no composition" }
+    h.ui(failed); h.after(500); h.ui(failed)
+    assert h.out == [Out.Draw] && h.p.win.plain && h.p.win.opaque && h.p.win.shown && h.p.scene(false).opaque
+    h.ui(failed)
+    assert h.out == ANSWERS
+}
+test "where nothing shows through it, it is only as big as what is in it and stays in its place" {
+    let h = ready()
+    let opaque = tree.Event.Able { win: WINDOW, tray: .Yes, overlay: .Opaque, position: .Yes, blur: .No }
+    h.ui(opaque)
+    assert h.out == [Out.Draw] && !h.p.win.plain && (h.p.win.w, h.p.win.h) == (64.0, 64.0)
+    let s = h.p.scene(false)
+    assert s.opaque && s.x == 12.0 && s.y == 12.0
+    h.ui(opaque)
+    assert h.out == ANSWERS
+    // At the edge the desktop holds the corner.
+    h.mode(.Recording)
+    assert (h.p.win.w, h.p.win.h) == (208.0, 64.0)
+    h.mode(.Idle); h.after(2000)
+    // Dragged, the pill in it stays where it is, however big the window is.
+    h.ui(.Placed { win: WINDOW, display: 0, x: 500.0, y: 300.0, dragged: true })
+    h.error(false)
+    assert (h.p.win.w, h.p.win.h) == (208.0, 120.0) && h.p.win.home == .Some(Home { display: 0, x: 356.0, y: 244.0 })
+    h.after(4000 + 400)
+    assert (h.p.win.w, h.p.win.h) == (64.0, 64.0) && h.p.win.home == .Some(Home { display: 0, x: 500.0, y: 300.0 })
+    // A compositor has come.
+    h.ui(.Able { win: WINDOW, tray: .Yes, overlay: .Yes, position: .Yes, blur: .No })
+    assert h.out == [Out.Draw] && !h.p.win.opaque && (h.p.win.w, h.p.win.h) == (208.0, 120.0)
 }
 test "only macOS has glass, and only where the system has some" {
     for os in [hotkey.Os.Linux, .Windows, .Mac] {

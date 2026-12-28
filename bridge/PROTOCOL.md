@@ -287,8 +287,8 @@ The clipboard is one of its own, which fields copy to and paste from as well.
 | 12 | a modal should go | |
 | 20 | window: 0 closed, by command 5 or by the user, after which its number is free 1 shown 2 hidden 3 got keys 4 lost keys 5 pressed outside | `u8 state, str note` |
 | 21 | size, scale, corner on the desktop in pixels | `f32 width, f32 height, f32 scale, i32 x, i32 y` |
-| 22 | what is possible: 0 no 1 yes 2 not known yet. Window 0: here, at the start and when more is known. Else: for this overlay, once it was shown. `overlay`: stays on top and lets clicks through | `u8 tray, u8 overlay, u8 position, u8 blur` |
-| 23 | an overlay cannot be shown | `str why` |
+| 22 | what is possible: 0 no 1 yes 2 not known yet 3 yes, but nothing shows through (X11 without a compositor; `overlay` of an overlay only). Window 0: here, at the start and when more is known. Else: for this overlay, once it was shown. `overlay`: stays on top and lets clicks through | `u8 tray, u8 overlay, u8 position, u8 blur` |
+| 23 | an overlay cannot be shown, or a window cannot be made | `str why` |
 | 24 | where it is: number in the `displays` list, points from that display's top left; `dragged`: by the user | `u32 display, f32 x, f32 y, u8 dragged` |
 | 30 | press on the tray icon; its place in pixels, zeros if nobody says | `i32*4 x y width height` |
 | 31 | menu item; the token is its id, window 0 is the tray, id 0 nothing | |

@@ -5,6 +5,8 @@ use crate::wire::Able;
 pub const NO: u8 = 0;
 pub const YES: u8 = 1;
 pub const UNKNOWN: u8 = 2;
+/// An overlay works, but nothing shows through it.
+pub const OPAQUE: u8 = 3;
 
 /// Rune takes Wayland when there is a compositor, else X11.
 #[cfg(target_os = "linux")]
@@ -33,6 +35,23 @@ pub fn layer_shell() -> bool {
 pub fn beside_wayland(x11_overlays: bool) -> bool {
     let server = || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
     on_wayland() && !layer_shell() && x11_overlays && server()
+}
+
+/// Whether what is behind an overlay shows through it. An X server alone paints black there: it takes
+/// a compositor, which holds this selection. Under Wayland the X server beside it always has one.
+#[cfg(target_os = "linux")]
+pub fn see_through() -> bool {
+    let composited = || {
+        let (x, screen) = rune_x11::connect(None).ok()?;
+        let name = format!("_NET_WM_CM_S{screen}");
+        let atom = x.intern_atom(false, name.as_bytes()).ok()?.reply().ok()?.atom;
+        Some(x.get_selection_owner(atom).ok()?.reply().ok()?.owner != 0)
+    };
+    on_wayland() || composited().unwrap_or(true)
+}
+#[cfg(not(target_os = "linux"))]
+pub fn see_through() -> bool {
+    true
 }
 
 /// Whether the pointer that drags an overlay is told relative to where the overlay is now. KWin and

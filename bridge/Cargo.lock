@@ -833,6 +833,7 @@ dependencies = [
  "rune-notify",
  "rune-objc",
  "rune-window",
+ "rune-x11",
 ]
 
 [[package]]
