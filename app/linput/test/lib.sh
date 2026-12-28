@@ -47,6 +47,7 @@ drive() {
   "$DRIVE" <"$tmp/orders" >"$tmp/out" 2>"$tmp/err" & driver=$!
   kids+=($driver)
   exec 3>"$tmp/orders"
+  until_ok 12 said '^desktop ' || { echo "the driver does not start"; exit 1; }
 }
 tell() { mark=$(wc -l <"$tmp/out"); echo "$*" >&3; }
 now() { mark=$(wc -l <"$tmp/out"); }
