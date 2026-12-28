@@ -1,0 +1,184 @@
+/// Two pages that no route leads to: every kind of item once, and a long list. For looking at the design.
+namespace visual
+
+priv const LIST: u32 = 7001
+priv const HOTKEY: u32 = 14
+
+priv fn field(id: u32, label: str, hint: str, value: str, kind: page.FieldKind, error: Option<str>) -> page.Item {
+    .Field { id, label: label.clone(), hint: hint.clone(), value: value.clone(), rev: 1, kind, error: error.clone(), max: 4000 }
+}
+priv fn toggle(id: u32, label: str, desc: str, on: bool) -> page.Item { .Toggle { id, label: label.clone(), desc: desc.clone(), on } }
+priv fn press(id: u32, label: str, style: page.Button, enabled: bool = true) -> page.Item { .Press { id, label: label.clone(), style, enabled } }
+priv fn row(id: u32, primary: str, height: f32, trailing: page.Trailing) -> page.Item { .Line { row: page.Row { id, primary: primary.clone(), height, trailing: trailing.clone() } } }
+
+/// Of the page `gallery`.
+pub fn all_kinds() -> Vec<page.Item> {
+    [
+        .Group { text: "Toggles" }
+        toggle(1, "Dictation sounds", "Play a short cue when recording starts and stops.", true)
+        toggle(2, "Pause media while recording", "", false)
+        toggle(3, "Automatic pasting", "Paste the transcript into the app you were using as soon as it is ready, instead of only copying it to the clipboard.", true)
+        .Divider
+        .Group { text: "Choices" }
+        .Segmented { id: 4, label: "Theme", options: ["Light", "Dark", "Auto"], selected: 2 }
+        .Segmented { id: 5, label: "", options: ["Tap to talk", "Push to talk"], selected: 1 }
+        .Choice { id: 6, label: "Language", value: "English" }
+        .Choice { id: 7, label: "Input device", value: "Microphone (USB Audio Device) with a rather long name" }
+        .Radio { id: 8, label: "whisper-large-v3-turbo", desc: "Fast and accurate. Streams while you speak.", on: true }
+        .Radio { id: 9, label: "whisper-large-v3", desc: "", on: false }
+        .Group { text: "Fields" }
+        field(10, "Trigger phrase", "rewrite this concisely", "rewrite this concisely", .Text, .None)
+        field(11, "API key", "Paste your key", "sk-or-v1-0123456789abcdef", .Secret, .None)
+        field(12, "Base URL", "https://api.example.com/v1", "", .Text, .Some("Enter a URL that starts with https://"))
+        field(13, "Custom prompt", "Leave empty to use the built-in prompt", "You clean up dictated text. Remove filler words, fix punctuation and capitalisation, and keep the meaning.\nNever add commentary.", .Multiline { rows: 4 }, .None)
+        field(14, "Dictation hotkey", "", "Control+Super", .Hotkey, .None)
+        .Group { text: "Buttons" }
+        press(15, "Test transcription", .Primary)
+        press(16, "Open data folder", .Outline)
+        press(17, "Clear history", .Destructive)
+        press(18, "Reset to default", .Link)
+        press(19, "Not available", .Outline, false)
+        .Result { ok: true, badge: "Transcribed in 840 ms", text: "The quick brown fox jumps over the lazy dog." }
+        .Result { ok: false, badge: "Error", text: "The provider rejected the key (401). Check that it is correct and has not expired." }
+        .Group { text: "Rows" }
+        row(20, "Preferences", 44.0, .Chevron)
+        row(21, "Speech-to-Text", 44.0, .Value { text: "OpenRouter" })
+        row(22, "AI cleanup", 44.0, .Badge { text: "On", tone: .Ok })
+        row(23, "kubernetes", 32.0, .Delete)
+        .Line { row: page.Row { id: 24, primary: "brb", secondary: "be right back, give me a minute", height: 44.0, trailing: .Chevron } }
+        .Line { row: dictation(25, 0) }
+        .Group { text: "Notices" }
+        .Banner { tone: .Info, text: "History is stored on this computer only." }
+        .Banner { tone: .Warn, text: "No AI key is set, so cleanup and rewrite are off until you add one." }
+        .Banner { tone: .Ok, text: "Key saved." }
+        .Banner { tone: .Err, text: "The hotkey is already used by another app. Pick a different combination." }
+        .Note { text: "Say the trigger phrase at the end of a dictation. The text before it is rewritten concisely by the AI provider." }
+        .Space { h: 8.0 }
+    ]
+}
+/// Row `i` of the page `gallery-list`.
+priv fn dictation(id: u32, i: u32) -> page.Row {
+    let minute = i * 7 % 60
+    let (text, chips): (str, Vec<(str, page.Tone)>) = match i % 4 {
+        0 => ("Send the revised budget to Priya before the Thursday review and remind her about the vendor contract.", [("AI", .Info)])
+        1 => ("Remind me to renew the domain and check the DNS records.", [("Failed", .Err)])
+        2 => ("Okay.", [("Discarded", .Warn)])
+        _ => ("The meeting moved to three o'clock, so please move the deadline for the draft accordingly and tell the team.", [("Rewritten", .Ok), ("AI", .Info)])
+    }
+    page.Row { id, primary: "${9 + i % 12}:${if minute < 10 { "0" } else { "" }}$minute \u{b7} Notepad", secondary: text, meta: "OpenRouter \u{b7} 640 ms", chips, trailing: .Copy, height: 58.0 }
+}
+priv fn long_list() -> page.Body {
+    page.Body {
+        head: [field(1, "", "Search dictations", "", .Text, .None), .Note { text: "500 dictations \u{b7} 12,480 words" }]
+        rows: 500, row_h: 58.0, tail: [press(2, "Load older", .Outline)]
+    }
+}
+
+priv struct Gallery { s: Stage, b: page.Body, title: str, p: look.Palette, most: f32, now: look.Now = look.Now {}, a: Args, serial: u32 = 0, from: u32 = 0, to: u32 = 12 }
+
+/// Takes the arguments of a page; `--edit` works on fields only.
+pub fn draw_gallery(path: str, a: Args, list: bool) -> Picture needs { ui.Raw, std.sys.Fs } fails { Failed } {
+    let g = Gallery {
+        s: Stage.new(), b: if list { long_list() } else { page.Body { head: all_kinds() } }, title: if list { "History" } else { "Gallery" }
+        p: look.palette(a.has("--dark"), a.os()), most: height_of(a), a: Args { list: a.list.clone() }
+    }
+    if a.id("--edit") is .Some(id) && !g.is_field(id) { fail Failed { why: "no field '$id'", wrong: true } }
+    let over = if a.value("--hover") is .Some(what) { g.item_of(what)? } else { 0 }
+    g.s.set_env(a.has("--dark"), a.scale())?
+    // Whatever happens, the next one finds no window.
+    let p = try { g.shoot(path, over)? } catch { e => { g.close()?; fail e.clone() } }
+    g.close()?
+    p
+}
+priv fn Gallery.close(mut g: Gallery) needs { ui.Raw } fails { Failed } { g.s.u.close(WIN); g.s.step(0.0)?; let _ = g.s.take() }
+/// `over`: the item under the pointer, 0 for none.
+priv fn Gallery.shoot(mut g: Gallery, path: str, over: u32) -> Picture needs { ui.Raw, std.sys.Fs } fails { Failed } {
+    let a = Args { list: g.a.list.clone() }
+    let margin = 2.0 * look.margin(g.p)
+    let w = look.PAGE_W + margin
+    g.s.u.open_window(WIN, "OpenTalk", w, g.most + margin, tree.TRANSPARENT | tree.BORDERLESS, .Center)
+    if g.b.rows > 0 { g.s.u.rows_reset(LIST, g.b.rows); g.rows(0, 12) }
+    if a.id("--focus") is .Some(id) { g.now.focused = .Some(id); g.now.ring = true }
+    if a.has("--confirm") { g.now.frame = .Some(look.CANCEL); g.now.ring = true }
+    g.show()?
+    if a.number("--scroll") is .Some(dy) && dy > 0.0 {
+        let n = g.s.next()
+        g.s.u.t_wheel(n, WIN, look.key(look.BODY, .Frame), -dy)
+        let _ = g.s.wait()?
+        g.s.step(1.0)?
+        g.fill()?
+    }
+    if over > 0 {
+        let n = g.s.next()
+        g.s.u.t_hover(n, WIN, look.key(over, .Main))
+        // A row that is out of sight is not there.
+        let _ = try g.s.wait()
+        g.now.hovered = .Some((over, .Main))
+        g.rows(g.from, g.to)
+        g.show()?
+    }
+    if a.id("--edit") is .Some(id) {
+        let n = g.s.next()
+        g.s.u.t_press(n, WIN, look.key(id, .Main))
+        let _ = g.s.wait()?
+        g.now.focused = .Some(id)
+        if id == HOTKEY { g.now.hotkey = .Some((id, "")) }
+        g.show()?
+        if a.value("--type") is .Some(text) { let n = g.s.next(); g.s.u.t_text(n, WIN, text); let _ = g.s.wait()? }
+        if a.has("--select-all") { let n = g.s.next(); g.s.u.t_key(n, WIN, "a", 2); let _ = g.s.wait()? }
+    }
+    let u = tree.Ui.new()
+    lay_out(mut u, w, g.most + margin) { mut u => g.draw(mut u) }
+    let h = g.s.height(mut u)?
+    g.s.u.resize(WIN, w, h)
+    g.s.step(0.5)?
+    // As in `Screen.picture`.
+    let shown = g.s.picture(WIN, path)?
+    let black = g.before(0x000000FF, path)?
+    between(shown, black, g.before(0xFFFFFFFF, path)?)?
+}
+priv fn Gallery.is_field(g: Gallery, id: u32) -> bool { g.b.head.any({ i => i is .Field { id: x, .. } && x == id }) }
+/// The number of an item, or of `row:<n>` in the list.
+priv fn Gallery.item_of(g: Gallery, what: str) -> u32 fails { Failed } {
+    if after(what, "row:") is .Some(i) { if natural(i) is .Some(n) && n < g.b.rows.to_u64() { return 100 + n.to_u32() } }
+    else if natural(what) is .Some(n) { for i in g.b.head { if number_of(i) == .Some(n.to_u32()) { return n.to_u32() } } }
+    fail Failed { why: "no item '$what' to hover", wrong: true }
+}
+priv fn number_of(i: page.Item) -> Option<u32> {
+    match i {
+        .Toggle { id, .. } | .Segmented { id, .. } | .Choice { id, .. } | .Radio { id, .. } | .Field { id, .. } | .Press { id, .. } => .Some(id)
+        .Line { row } => .Some(row.id)
+        _ => .None
+    }
+}
+priv fn Gallery.draw(g: Gallery, mut u: tree.Ui) {
+    look.card(mut u, g.p, g.title, look.PAGE_W, look.PAGE_LEAST, g.most) { mut u =>
+        look.header(mut u, g.p, g.now, g.title)
+        look.body(mut u, g.p, g.b, g.now, LIST)
+        if g.a.value("--toast") is .Some(text) { look.strip(mut u, g.p, text) }
+        if g.a.has("--confirm") { look.dialog(mut u, g.p, g.now, "Delete this entry?", "It is removed from this computer and cannot be recovered.", "Delete", true) }
+    }
+}
+priv fn Gallery.before(mut g: Gallery, wall: u32, path: str) -> Picture needs { ui.Raw, std.sys.Fs } fails { Failed } {
+    g.serial += 1
+    let u = tree.Ui.new()
+    u.tree_at_once(WIN, g.serial) { mut u => u.box { mut u => u.fill_w(); u.fill_h(); u.bg(wall); g.draw(mut u) } }
+    ui.send(mut u)
+    g.s.picture(WIN, path)?
+}
+priv fn Gallery.show(mut g: Gallery) needs { ui.Raw } fails { Failed } {
+    g.serial += 1
+    // The buffer may hold the window and its rows, which come first.
+    let u = tree.Ui.new()
+    u.tree_at_once(WIN, g.serial) { mut u => g.draw(mut u) }
+    ui.send(mut g.s.u)
+    ui.send(mut u)
+    g.s.step(0.5)?
+    g.fill()?
+}
+priv fn Gallery.rows(mut g: Gallery, from: u32, to: u32) { for i in from..std.num.min(to, g.b.rows) { look.put_row(mut g.s.u, g.p, LIST, i, dictation(100 + i, i), g.now) } }
+/// Sends the rows that the bridge asked for.
+priv fn Gallery.fill(mut g: Gallery) needs { ui.Raw } fails { Failed } {
+    for e in g.s.take() { if e is .Visible { from, to, .. } { g.from = from; g.to = to; g.rows(from, to) } }
+    g.s.step(0.5)?
+}

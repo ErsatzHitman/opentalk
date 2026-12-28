@@ -1,0 +1,226 @@
+/// `--render-pill`: the pill in a state, a time after it began.
+namespace visual
+
+pub fn states() -> Vec<str> { STATES.to_vec() }
+priv const STATES: [str; 18] = [
+    "idle", "hover", "tooltip", "preparing", "recording", "recording-tooltip", "thinking", "unavailable", "cancel", "cancel-hot", "cancel-out", "copied"
+    "error", "error-noretry", "error-long", "rewrite-nothing", "rewrite-failed", "rewrite-nokey"
+]
+priv const APP: u32 = 40
+priv const BLACK: u32 = 31
+priv const WHITE: u32 = 32
+
+/// The pill beside its Rune, on a clock of 60 frames a second.
+priv struct Desk {
+    s: Stage
+    p: pill.Pill
+    bars: pill.Bars = pill.Bars.new()
+    live: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Of the microphone; `.None`: somebody talks, as in the pictures of the Rust app.
+    level: Option<f32>
+    frames: u64 = 6000
+    now: u64 = 100000
+    wake: Option<u64> = .None
+    recording: bool = false
+    /// Whether the two windows with a wall are open, and how large they are.
+    walls: bool = false, w: f32 = 0.0, h: f32 = 0.0, serial: u32 = 0
+    /// The time the talking counts from.
+    zero: u64 = 100000
+}
+
+/// Draws one picture into `path`, and says how large it is; what is wrong with the arguments, or with Rune.
+pub fn draw_pill(state: str, ms: u64, path: str, a: Args) -> (u64, u64) needs { ui.Raw, std.sys.Fs } fails { Failed } {
+    if !states().contains(state) { fail Failed { why: "unknown state '$state' (expected one of: ${std.text.join(states(), ", ")})", wrong: true } }
+    // The files come first: once the pill has its window, whoever draws the next picture must find it closed.
+    let icon: Option<Picture> = if a.value("--app-icon") is .Some(file) { .Some(icon_of(file, a)?) } else { .None }
+    let wall: Option<Picture> = if a.value("--backdrop") is .Some(name) { .Some(wall_of(name)?) } else { .None }
+    let dark = a.has("--dark")
+    let at: conf.PanelPosition = match a.value("--position") ?? "" { "bottom-left" => .BottomLeft, "center" | "bottom-center" => .BottomCenter, _ => .BottomRight }
+    let cfg = conf.Config { panel_position: at }
+    let d = Desk { s: Stage.new(), p: pill.Pill.new(cfg, a.os()), level: if a.number("--level") is .Some(l) { .Some(std.num.clamp(l, 0.0, 1.0)) } else { .None } }
+    d.s.set_env(dark, a.scale())?
+    d.tell(.Settings { cfg: cfg.clone(), dark, still: false })
+    d.tell(.Mode { mode: .Idle })
+    if a.value("--app-icon") is .Some(file) && icon is .Some(i) {
+        d.s.u.picture(APP, i.w.to_u32(), i.h.to_u32(), i.rgba)
+        d.tell(.App { name: stem(file), icon: APP })
+    }
+    d.go(100)?
+    d.bring(state)?
+    d.go(ms)?
+    let p = d.picture(path)?
+    for w in [pill.WINDOW, BLACK, WHITE] { d.s.u.close(w) }
+    d.s.step(0.0)?
+    let done = finished(move p, at, wall, a)
+    save(path, done)?
+    (done.w, done.h)
+}
+/// The icon must be square, as those of the system are.
+priv fn icon_of(file: str, a: Args) -> Picture needs { std.sys.Fs } fails { Failed } {
+    let i = read_picture(file) catch { _ => fail Failed { why: "could not load icon '$file'" } }
+    if i.w != i.h { fail Failed { why: "could not load icon '$file'" } }
+    if a.value("--dump-icon") is .Some(to) { save(to, i)? }
+    i
+}
+/// A name is one of the pictures of the tests.
+priv fn wall_of(name: str) -> Picture needs { std.sys.Fs } fails { Failed } {
+    let file = if name.contains("/") || name.contains("\\") || name.contains(".") { name.clone() } else { "tests/fixtures/pill_backdrops/$name.png" }
+    read_picture(file) catch { Failed { why, .. } => fail Failed { why: "cannot read backdrop $file: $why", wrong: true } }
+}
+/// "Explorer" of "icons/Explorer.png".
+priv fn stem(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/")
+    let name = parts[parts.len() - 1].clone()
+    let dot = name.rfind(".") ?? 0
+    if dot > 0 { name[..dot].clone() } else { name }
+}
+/// What the other arguments make of the window's picture.
+priv fn finished(move p: Picture, at: conf.PanelPosition, wall: Option<Picture>, a: Args) -> Picture {
+    let s = a.scale()
+    if a.has("--composite") && wall is .Some(wall) {
+        let (x, y) = wall_at(p, wall, at, s)
+        p.on_wall(wall, x, y, s)
+    }
+    if a.value("--crop") is .Some(text) {
+        let v: Vec<u64> = []
+        for n in text.split(",") { if number(kit.trim(n)) is .Some(x) { v.push((std.num.clamp(x, 0.0, 1000000.0) * s).to_u64()) } }
+        // A part that is outside counts as none.
+        if v.len() == 4 && v[2] > 0 && v[3] > 0 && v[0] < p.w && v[1] < p.h { p = p.part(v[0], v[1], v[2], v[3]) }
+    }
+    if a.value("--bg") is .Some(hex) && rgb(hex) is .Some(c) { p.on_color(c) }
+    let n = std.num.clamp(a.id("--upscale") ?? 1, 1, 16).to_u64()
+    if n > 1 { p.larger(n) } else { p }
+}
+priv fn rgb(hex: str) -> Option<u32> {
+    let digits = hex.strip_prefix("#") ?? hex.clone()
+    let out: u32 = 0
+    if digits.is_empty() || digits.len() > 6 { return .None }
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        let v = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { return .None }
+        out = out << 4 | v.to_u32()
+    }
+    .Some(out)
+}
+/// The wall is the lower right corner of a desktop of 1920 x 1080 points with a panel of 40, and the
+/// pill is 4 above that panel: where the wall begins, seen from the window, in pixels.
+priv fn wall_at(p: Picture, wall: Picture, at: conf.PanelPosition, s: f32) -> (i64, i64) {
+    let edge = pixels(4.0, s)
+    let (w, h) = (p.w.to_i64(), p.h.to_i64())
+    let x = match at { .BottomRight => pixels(1920.0, s) - edge - w, .BottomLeft => edge, .BottomCenter => (pixels(1920.0, s) - w) / 2 }
+    (pixels(1920.0 - wall.w.to_f32(), s) - x, pixels(1080.0 - wall.h.to_f32(), s) - (pixels(1040.0, s) - edge - h))
+}
+
+priv fn pixels(points: f32, s: f32) -> i64 { std.f32.round(points * s).to_i64() }
+
+/// Tells the pill, and does what it answers.
+priv fn Desk.tell(mut d: Desk, i: pill.In) needs { ui.Raw } {
+    if i is .Mode { mode } { d.recording = mode is .Recording }
+    let outs = d.p.on(i, d.now)
+    d.wake = .None
+    for o in outs { if o is .Draw { d.draw() } else if o is .Wake { ms } { d.wake = .Some(d.now + ms.to_u64()) } }
+    ui.send(mut d.s.u)
+    if i is .Mode { .. } { d.hear() }
+}
+/// Rune and the pill go on, a frame at a time, to the frame that is nearest to `ms` from now.
+priv fn Desk.go(mut d: Desk, ms: u64) needs { ui.Raw } fails { Failed } {
+    let end = d.now + ms
+    while (d.frames + 1) * 1000 / 60 <= end + 8 {
+        d.skip(1)
+        d.hear()
+        d.s.step(0.016)?
+        for e in d.s.take() { d.tell(.Ui { event: e.clone() }) }
+    }
+}
+/// The pill's clock goes on by so many frames, and Rune's does not.
+priv fn Desk.skip(mut d: Desk, frames: u64) needs { ui.Raw } {
+    d.frames += frames
+    d.now = d.frames * 1000 / 60
+    if d.wake is .Some(t) && t <= d.now { d.tell(.Tick) }
+}
+/// Besides its own window two more are drawn the same way at the same time, with a wall behind the pill: a picture
+/// of its own has no ground, and what turns or slides cannot be drawn a second time.
+priv fn Desk.draw(mut d: Desk) {
+    d.p.draw(mut d.s.u)
+    if !d.p.visible() { return }
+    let (w, h) = d.p.size()
+    let first = !d.walls || d.p.win.first
+    let s = d.p.scene(first)
+    d.serial += 1
+    for (win, wall) in [(BLACK, 0x000000FFu32), (WHITE, 0xFFFFFFFF)] {
+        if !d.walls { d.s.u.open_window(win, "Pill", w, h, tree.BORDERLESS, .Center) } else if w != d.w || h != d.h { d.s.u.resize(win, w, h) }
+        if first { d.s.u.tree_at_once(win, d.serial) { mut u => before(mut u, wall, s) } } else { d.s.u.tree(win, d.serial) { mut u => before(mut u, wall, s) } }
+    }
+    d.walls = true
+    d.w = w; d.h = h
+}
+priv fn before(mut u: tree.Ui, wall: u32, s: pill.Scene) { u.box { mut u => u.fill_w(); u.fill_h(); u.bg(wall); s.draw(mut u) } }
+priv fn Desk.picture(mut d: Desk, path: str) -> Picture needs { ui.Raw, std.sys.Fs } fails { Failed } {
+    let black = d.s.picture(BLACK, path)?
+    between(black, black, d.s.picture(WHITE, path)?)?
+}
+priv fn Desk.hear(mut d: Desk) needs { ui.Raw } {
+    let (values, _, _, _) = d.bars.step(d.level ?? speech(d.now.to_i64() - d.zero.to_i64()), d.recording, d.now)
+    ui.set_live(mut d.live, values)
+}
+/// The pointer comes to a part of the pill, or goes from it.
+priv fn Desk.over(mut d: Desk, token: u64, on: bool) needs { ui.Raw } { d.tell(.Ui { event: .Hover { win: pill.WINDOW, token, on } }) }
+// The parts of the pill's window as `pill` numbers them.
+priv const GAP: u64 = 1
+priv const PILL: u64 = 2
+priv const CANCEL: u64 = 4
+
+/// Brings a fresh pill into a state, whose time then begins.
+priv fn Desk.bring(mut d: Desk, state: str) needs { ui.Raw } fails { Failed } {
+    match state {
+        "idle" => d.zero = d.now
+        // As in the Rust app the pointer came a second before.
+        "hover" => { d.over(GAP, true); d.go(1000)? }
+        "tooltip" => { d.over(GAP, true); d.over(PILL, true); d.go(1000)? }
+        "preparing" => d.tell(.Mode { mode: .Preparing })
+        "recording" => { d.zero = d.now; d.tell(.Mode { mode: .Recording }) }
+        "recording-tooltip" | "thinking" | "unavailable" | "cancel" | "cancel-hot" | "cancel-out" => d.after_recording(state)?
+        _ => {
+            d.tell(.Mode { mode: .Thinking })
+            d.go(1000)?
+            d.tell(.Mode { mode: .Idle })
+            d.tell(match state {
+                "copied" => .Copied
+                "error" => mishap("Transcription failed", true)
+                "error-noretry" => mishap("Microphone unavailable", false)
+                "error-long" => mishap("Couldn't paste the transcript into the target app", true)
+                "rewrite-nothing" => mishap("Nothing to rewrite", false)
+                "rewrite-failed" => mishap("Rewrite timed out", false)
+                _ => mishap("Add an AI key to rewrite", false)
+            })
+        }
+    }
+}
+priv fn mishap(title: str, retry: bool) -> pill.In { .Toast { card: core.Card { title: title.clone() }, retry } }
+/// States that five seconds of recording come before.
+priv fn Desk.after_recording(mut d: Desk, state: str) needs { ui.Raw } fails { Failed } {
+    d.zero = d.now + 5000
+    d.tell(.Mode { mode: .Recording })
+    if state == "cancel-out" { d.go(4000)?; d.over(GAP, true); d.go(1000)? } else { d.go(5000)? }
+    match state {
+        "thinking" => d.tell(.Mode { mode: .Thinking })
+        "unavailable" => d.tell(.Mode { mode: .Unavailable })
+        // The pill waits a moment before it takes the pointer for gone, the pictures begin after it.
+        "cancel-out" => { d.over(GAP, false); d.skip(3) }
+        _ => d.over(GAP, true)
+    }
+    if state == "recording-tooltip" { d.over(PILL, true) } else { d.recording = false }
+    if state == "cancel-hot" { d.over(CANCEL, true) }
+}
+
+/// Levels as of somebody who talks, the same numbers that the Rust app makes its pictures with:
+/// phrases of 1.1 seconds, with pauses and syllables in them.
+priv fn speech(t: i64) -> f32 {
+    let into = ((t % 1100 + 1100) % 1100).to_f32() / 1100.0
+    if into >= 0.82 { return 0.0 }
+    let slot = if t >= 0 { (t / 80).to_u64() } else { std.u64.wrapping_neg(((79 - t) / 80).to_u64()) }
+    let h = std.u64.wrapping_mul(slot, 0x9E3779B97F4A7C15)
+    h = std.u64.wrapping_mul(h ^ h >> 29, 0xBF58476D1CE4E5B9)
+    let part = ((h ^ h >> 32) & 0xFFFF).to_f32() / 65535.0
+    if part < 0.12 { 0.0 } else { std.f32.clamp(std.f32.pow(std.f32.sin(std.f32.PI * into / 0.82), 0.6) * (0.2 + 0.8 * part), 0.0, 1.0) }
+}
