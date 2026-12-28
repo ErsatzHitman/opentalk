@@ -51,9 +51,13 @@ priv fn ask_cloud(e: Errand, move r: net.Request) -> net.Response needs { net.Ht
 /// The JSON of a 2xx answer; `what` names it when it is none.
 priv fn cloud_json(e: Errand, r: net.Response, what: str) -> std.json.Value fails { api.Fault } {
     let body = r.text()
-    if !r.ok() { fail api.ai_refused(r.status, api.ai_login_detail(without_escapes(body), e.hidden)) }
+    if !r.ok() { fail api.ai_refused(r.status, api.ai_login_detail(beginning(without_escapes(body)), e.hidden)) }
     match move try std.json.decode<std.json.Value>(body) { .Ok(v) => v, .Err(why) => fail api.ai_invalid("bad $what: ${where_json_ends(why, body)}") }
 }
+
+/// The search for keys takes seconds in an answer of many megabytes, and 300 characters are all that is shown.
+priv const SEARCHED_BYTES: u64 = 65_536
+priv fn beginning(body: str) -> str { body[..body.floor_char_boundary(std.num.min(body.len(), SEARCHED_BYTES))].clone() }
 
 /// The same JSON without needless escapes: in `ab\/cd` or `ab\u002fcd` nobody finds the key `ab/cd`.
 priv fn without_escapes(body: str) -> str {

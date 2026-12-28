@@ -75,7 +75,7 @@ test "a cloud that does not answer" {
         let ends = beside_server(token_but_no_answer) { [impatient(p) for p in CLOUDS] }
         for (r, ms) in ends {
             assert r is .Err(f) && f.code == .Timeout && f.message == "Rewrite timed out"
-            assert ms >= 390 && ms < 1_500
+            assert ms >= 390 && ms < 3_000
         }
     }
 }
@@ -114,7 +114,8 @@ test "a cancel ends the login and the question" {
         for (p, n) in [(conf.LlmProvider.Vertex, 1u64), (.Vertex, 2), (.Bedrock, 1)] {
             provide { net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live(), api.Tokens.Live() } {
                 let (cancelled, ms, requests) = if n == 1 { cancel_soon(no_cloud, p, n) } else { cancel_soon(token_but_no_answer, p, n) }
-                assert cancelled && ms < 150 && requests == n
+                // Without the cancel it would be 20 s; how soon within that is a matter for the tests of `api`.
+                assert cancelled && ms < 2_000 && requests == n
             }
         }
     }

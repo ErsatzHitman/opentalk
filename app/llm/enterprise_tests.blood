@@ -233,6 +233,24 @@ test "another key gets another token" {
             let _ = ask_enterprise(1, cloud_ask(), c, .Cleanup)?
             assert logins() == ["login", "Bearer one", "login", "Bearer two"]
         }
+        // The same account with a new key, after the old one was withdrawn
+        let (old, new) = (service_account(an_account("one"))?, service_account(an_account("two"))?)
+        assert token_name(old, GOOGLE_TOKENS) != token_name(new, GOOGLE_TOKENS) && !token_name(old, GOOGLE_TOKENS).contains("one")
+    }
+}
+
+/// `Host` is without the usual port, and the server signs the whole path that it sees.
+test "a signature for an address with a port and a path" {
+    let l = AwsLogin { access: "AKIDEXAMPLE", secret: "hunter2hunter2" }
+    provide { std.sys.Host, crypt.Crypt.Os, crypt.Crypt.Live } {
+        for (base, host) in [("https://aws.test:443", "aws.test"), ("https://aws.test:80", "aws.test:80"), ("http://10.0.0.1:80", "10.0.0.1"), ("http://127.0.0.1:443", "127.0.0.1:443"), ("https://[fd00::1]", "[fd00::1]")] {
+            for before in ["", "/aws/bedrock"] {
+                let r = bedrock_request("$base$before", "us-east-1", "m:0", l, "20231114T221320Z", "{}")
+                let signed: Vec<(str, str)> = [("content-type", "application/json"), ("host", host.clone()), ("x-amz-date", "20231114T221320Z")]
+                let want = crypt.sigv4("POST", "$before/model/m%3A0/converse", "", signed, "{}", "us-east-1", "bedrock", "20231114T221320Z", l.access, l.secret)
+                assert r.url == "$base$before/model/m%3A0/converse" && net.find_header(r.headers, "authorization") == .Some(want.authorization)
+            }
+        }
     }
 }
 
@@ -327,6 +345,41 @@ test "no secret is left in any error" {
         }
     }
     assert n == (1 + 3 + 4 + 3) * 13
+}
+
+/// The assertion is good for an hour, for whoever has it.
+test "a login that comes back is not shown" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypt.Crypt.Os, crypt.Crypt.Live, fake.Secrets(), api.Cancels.Live(), api.Tokens.Live() } { provide { std.sys.Clock.Test } {
+        cloud_keys()?
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let account = service_account(an_account(a_private_key()?))?
+        let jwt = google_jwt(account, GOOGLE_TOKENS, 1_700_000_000) ?? ""
+        // The first 300 characters are what an error can show of it.
+        let pieces: Vec<str> = [jwt[i * 50..i * 50 + 50].clone() for i in 0..6u64]
+        for (status, body) in echoes(jwt) {
+            provide { net.Http.Scripted([net.answer(status, body)]) } {
+                let r = try ask_enterprise(1, cloud_ask(), cloud_config(.Vertex), .Cleanup)
+                assert body_sent(0).ends_with("&assertion=$jwt")
+                assert r is .Err(f) && found_in(f, pieces) == ""
+            }
+        }
+    } }
+}
+
+/// The limit of the call is over by then, and the dictation waits.
+test "a huge error answer is not read for long" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypt.Crypt.Os, crypt.Crypt.Live, fake.Secrets(), api.Cancels.Live(), api.Tokens.Live() } {
+        cloud_keys()?
+        let words = "every token of a page ".repeat(400_000)
+        for (before, body) in [("", words.clone()), ("{\"error\":{\"message\":\"", "$words\\n\"}}")] {
+            provide { net.Http.Scripted([a_token(PLANTED_TOKEN, ""), net.answer(500, "$before$PLANTED_TOKEN $body").at("/v1/")]) } {
+                let t0 = std.perf.now_ns()
+                assert (try ask_enterprise(1, cloud_ask(), cloud_config(.Vertex), .Cleanup)) is .Err(f) && f.status == .Some(500) && f.detail.starts_with("$before[redacted] every token") && f.detail.char_count() == 300
+                assert cloud_ms(t0) < 2_000
+                api.Tokens.forget(token_name(service_account(an_account(a_private_key()?))?, GOOGLE_TOKENS))
+            }
+        }
+    }
 }
 
 /// AWS repeats the whole request when a signature is wrong, the session token and all.
