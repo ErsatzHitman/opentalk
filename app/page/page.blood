@@ -147,6 +147,8 @@ pub struct Data {
     pub testing: Option<core.TestKind> = .None
     /// Of the last test; `.None` as soon as another one starts.
     pub result: Option<core.TestResult> = .None
+    /// How many tests have answered since the app started: tells the same words again from no answer yet.
+    pub answers: u32 = 0
     pub can_retry: bool = false
     pub clipboard: Option<str> = .None
     /// The desktop shows our tray icon. Some Linux desktops have no place for it.
