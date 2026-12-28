@@ -1,0 +1,125 @@
+/// Renames an imported DLL in a Windows program, in place.
+///
+/// Windows 11 has an older `onnxruntime.dll` in System32, and on some machines the loader takes that one instead of
+/// the one beside the program. The engine is therefore installed under a name of its own, and the import tables of its
+/// programs are changed to it. The new name must not be longer than the old one: it is written where the old one is.
+namespace local.pe
+
+/// Why a program cannot be read or changed.
+@derive(Eq, Show)
+pub struct Bad { pub why: str }
+
+priv struct Section { va: u64, span: u64, raw: u64 }
+
+priv const IMPORTS: u64 = 1
+priv const DELAY_IMPORTS: u64 = 13
+/// More module names than any program has: a table that never ends is refused.
+priv const NAMES_MAX: u64 = 4096
+
+priv fn bad(why: str) -> Bad { Bad { why: why.clone() } }
+
+priv fn u16_at(b: [u8], at: u64) -> Option<u64> {
+    if at > b.len() || b.len() - at < 2 { return .None }
+    .Some(b[at].to_u64() | b[at + 1].to_u64() << 8)
+}
+priv fn u32_at(b: [u8], at: u64) -> Option<u64> { .Some(u16_at(b, at)? | u16_at(b, at + 2)? << 16) }
+
+priv fn is_at(b: [u8], at: u64, what: [u8]) -> bool {
+    at <= b.len() && b.len() - at >= what.len() && std.bytes.eq(b[at..at + what.len()], what)
+}
+
+priv fn offset(rva: u64, all: Vec<Section>) -> Option<u64> {
+    for s in all { if rva >= s.va && rva - s.va < s.span { return .Some(rva - s.va + s.raw) } }
+    .None
+}
+
+priv fn section(b: [u8], at: u64) -> Option<Section> {
+    let raw_size = u32_at(b, at + 16)?
+    .Some(Section { va: u32_at(b, at + 12)?, span: std.num.max(u32_at(b, at + 8)?, raw_size), raw: u32_at(b, at + 20)? })
+}
+
+/// Where in the file the names of all modules are that the import and the delay-load table name.
+priv fn name_offsets(b: [u8]) -> Vec<u64> fails { Bad } {
+    if !is_at(b, 0, b"MZ") { fail bad("not a PE image (no MZ header)") }
+    let pe = u32_at(b, 0x3c) ?? { fail bad("truncated header") }
+    if !is_at(b, pe, b"PE\0\0") { fail bad("not a PE image (no PE signature)") }
+    let count = u16_at(b, pe + 6) ?? { fail bad("truncated header") }
+    let opt_size = u16_at(b, pe + 20) ?? { fail bad("truncated header") }
+    let opt = pe + 24
+    let magic = u16_at(b, opt) ?? { fail bad("truncated header") }
+    let (n_at, dirs) = match magic { 0x10b => (opt + 92, opt + 96), 0x20b => (opt + 108, opt + 112), _ => { fail bad("unknown optional header 0x${std.text.fmt_hex_u64(magic, 0)}") } }
+    let n_dirs = u32_at(b, n_at) ?? { fail bad("truncated header") }
+    let all: Vec<Section> = []
+    for i in 0..count { all.push(section(b, opt + opt_size + i * 40) ?? { fail bad("truncated section table") }) }
+    let out: Vec<u64> = []
+    if directory(b, dirs, n_dirs, IMPORTS) is .Some(va) { imported(b, va, all, mut out)? }
+    if directory(b, dirs, n_dirs, DELAY_IMPORTS) is .Some(va) { delayed(b, va, all, mut out)? }
+    out
+}
+
+priv fn directory(b: [u8], dirs: u64, count: u64, i: u64) -> Option<u64> {
+    if i >= count { return .None }
+    let va = u32_at(b, dirs + i * 8)?
+    if va == 0 { .None } else { .Some(va) }
+}
+
+priv fn imported(b: [u8], va: u64, all: Vec<Section>, mut out: Vec<u64>) fails { Bad } {
+    let at = offset(va, all) ?? { fail bad("import directory outside the sections") }
+    while out.len() < NAMES_MAX {
+        let first = u32_at(b, at) ?? { fail bad("truncated imports") }
+        let name = u32_at(b, at + 12) ?? { fail bad("truncated imports") }
+        let thunk = u32_at(b, at + 16) ?? { fail bad("truncated imports") }
+        if first == 0 && name == 0 && thunk == 0 { return }
+        out.push(offset(name, all) ?? { fail bad("import name outside the sections") })
+        at += 20
+    }
+    fail bad("truncated imports")
+}
+
+priv fn delayed(b: [u8], va: u64, all: Vec<Section>, mut out: Vec<u64>) fails { Bad } {
+    let at = offset(va, all) ?? { fail bad("delay-import directory outside the sections") }
+    while out.len() < NAMES_MAX {
+        let attrs = u32_at(b, at) ?? { fail bad("truncated delay imports") }
+        let name = u32_at(b, at + 4) ?? { fail bad("truncated delay imports") }
+        if attrs == 0 && name == 0 { return }
+        if attrs & 1 == 0 { fail bad("old-style delay-import descriptor") }
+        out.push(offset(name, all) ?? { fail bad("delay-import name outside the sections") })
+        at += 32
+    }
+    fail bad("truncated delay imports")
+}
+
+/// Length of the name at `at`; `.None` when it does not end within 256 bytes.
+priv fn name_len(b: [u8], at: u64) -> Option<u64> {
+    for n in 0..256u64 {
+        if at + n >= b.len() { return .None }
+        if b[at + n] == 0 { return .Some(n) }
+    }
+    .None
+}
+
+/// The modules a program names, in the order of its tables.
+pub fn imports(image: [u8]) -> Vec<str> fails { Bad } {
+    let out: Vec<str> = []
+    for at in name_offsets(image)? { if name_len(image, at) is .Some(n) { out.push(std.text.from_utf8_lossy(image[at..at + n])) } }
+    out
+}
+
+/// Points every import of `from` (in any case) at `to`; says how many there were.
+pub fn rename(mut image: Vec<u8>, from: str, to: str) -> u64 fails { Bad } {
+    let new = std.bytes.of_str(to)
+    let plain = true
+    for x in new { if x >= 0x80 { plain = false } }
+    if to.len() > from.len() || !plain { fail bad("$to cannot replace $from in place") }
+    let count: u64 = 0
+    for at in name_offsets(image)? {
+        let n = name_len(image, at) ?? { continue }
+        if !net.eq_ignore_case(std.text.from_utf8_lossy(image[at..at + n]), from) { continue }
+        for i in 0..n { image[at + i] = if i < new.len() { new[i] } else { 0 } }
+        count += 1
+    }
+    count
+}
+
+/// Whether it names this module.
+pub fn has(image: [u8], module: str) -> bool fails { Bad } { imports(image)?.any() { m => net.eq_ignore_case(m, module) } }

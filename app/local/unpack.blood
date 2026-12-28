@@ -1,0 +1,14 @@
+namespace local
+/// A path of an archive that stays below the folder it is unpacked into, cleaned of `./`; `.None` for any other.
+priv fn safe_path(rel: str) -> Option<str> {
+    if rel.contains("\\") || rel.contains(":") || rel.contains("\0") || rel.starts_with("/") { return .None }
+    let out: Vec<str> = []
+    for part in rel.split("/") {
+        if part == "" || part == "." { continue }
+        if part == ".." { return .None }
+        // Windows drops these, and two names would become one
+        if part.ends_with(".") || part.ends_with(" ") { return .None }
+        out.push(part.clone())
+    }
+    if out.is_empty() { .None } else { .Some(std.text.join(out, "/")) }
+}

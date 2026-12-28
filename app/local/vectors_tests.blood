@@ -1,0 +1,92 @@
+/// The same results as the Rust app, from `tests/vectors/local`.
+namespace local
+
+priv const VECTORS: str = "../tests/vectors/"
+
+@derive(std.Json)
+priv struct Renamed { file: str, from: str, to: str }
+@derive(std.Json)
+priv struct Sound { max_s: f64, rate: u32, samples: Vec<i16> }
+
+priv fn list(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    loop { out.push(v.at(out.len()) ?? { return out }) }
+}
+/// `s` as JSON.
+priv fn j(s: str) -> str { std.json.encode(s) }
+
+test "vectors: pe_imports" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("local/local.pe_imports.json", { v =>
+            let image: Vec<u8> = match v {
+                .Str { value } => std.sys.Fs.read("$VECTORS$value")?
+                _ => [(b.as_i64() ?? 0).to_u8() for b in list(v.get("bytes")?)]
+            }
+            match try pe.imports(image) {
+                .Ok(names) => "{\"ok\":[${std.text.join([j(n) for n in names], ",")}]}"
+                .Err(e) => "{\"err\":${j(e.why)}}"
+            }
+        })? == ""
+    }
+}
+
+test "vectors: pe_rename" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("local/local.pe_rename.json", { v =>
+            let q = std.json.decode<Renamed>(std.json.encode(v))?
+            let old = std.sys.Fs.read("$VECTORS${q.file}")?
+            let new = old.clone()
+            let result = match try pe.rename(mut new, q.from, q.to) { .Ok(n) => "{\"ok\":$n}", .Err(e) => "{\"err\":${j(e.why)}}" }
+            assert new.len() == old.len()
+            let changed = ["[$i,${new[i]}]" for i in 0..old.len() if new[i] != old[i]]
+            "{\"changed_bytes\":[${std.text.join(changed, ",")}],\"result\":$result}"
+        })? == ""
+    }
+}
+
+test "vectors: segment_split" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("local/local.segment_split.json", { v =>
+            let q = std.json.decode<Sound>(std.json.encode(v))?
+            let parts = segment.split(q.samples, q.rate, .Some(q.max_s))
+            "[${std.text.join(["[${p.0},${p.1}]" for p in parts], ",")}]"
+        })? == ""
+    }
+}
+
+priv fn kind_of(s: str) -> catalog.LocalKind {
+    match s { "Whisper" => .Whisper, "Moonshine" => .Moonshine, "NemoTransducer" => .NemoTransducer, "Qwen3Asr" => .Qwen3Asr, _ => .StreamingTransducer }
+}
+
+test "vectors: server_command" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("local/local.server_command.json", { v =>
+            let m = catalog.local_model(golden.text(v, "model")?) ?? { fail std.NotFound {} }
+            assert m.kind == kind_of(golden.text(v, "kind")?)
+            let files = Manifest { id: m.id.clone(), files: std.json.decode<Map<str, str>>(std.json.encode(v.get("roles")?))? }
+            match command(m, files, golden.text(v, "dir")?, golden.text(v, "language")?, golden.uint(v, "port")?.to_u16(), golden.uint(v, "threads")?) {
+                .Ok(c) => "{\"ok\":[${j(c.0.name())},[${std.text.join([j(a) for a in c.1], ",")}]]}"
+                .Err(e) => "{\"err\":${j(e)}}"
+            }
+        })? == ""
+    }
+}
+
+test "vectors: online_segments" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("local/local.online_segments.json", { v =>
+            let s = Segments {}
+            let out: Vec<str> = []
+            for m in list(v) { hear(mut s, m.as_str() ?? ""); out.push(j(heard(s))) }
+            "[${std.text.join(out, ",")}]"
+        })? == ""
+    }
+}
+
+test "vectors: to_f32" {
+    provide { std.sys.Host } {
+        let all = golden.cases("local/local.to_f32.json")?
+        assert all.len() == 1
+        assert [to_f32(s) for s in std.json.decode<Vec<i16>>(all[0].given)?] == std.json.decode<Vec<f32>>(all[0].want)?
+    }
+}

@@ -1,0 +1,84 @@
+/// What only C offers: room on the disk, the environment, and facts about a Mac.
+namespace local
+
+pub shareable extern service Os {
+    @target(os: "linux", os: "macos") priv fn getenv(name: std.ffi.CStr) -> Option<std.ffi.CStr> = "getenv"
+    @target(os: "windows") priv fn getenv_w(@ptr name: [u16], @ptr mut to: [u16], room: u32) -> u32 = "GetEnvironmentVariableW"
+    @target(os: "linux", os: "macos") priv fn statvfs(path: std.ffi.CStr, @ptr mut out: [u8]) -> i32 = "statvfs"
+    @target(os: "windows") priv fn free_space(@ptr path: [u16], mut mine: u64, all: u64, unused: u64) -> i32 = "GetDiskFreeSpaceExW"
+    @target(os: "macos") priv fn sysctl(name: std.ffi.CStr, mut out: i32, mut len: u64, set: u64, set_len: u64) -> i32 = "sysctlbyname"
+    @target(os: "macos") priv fn cf_url(alloc: u64, @ptr path: [u8], len: i64, folder: u8) -> u64 = "CFURLCreateFromFileSystemRepresentation"
+    @target(os: "macos") priv fn cf_url_set(url: u64, key: u64, value: u64, error: u64) -> u8 = "CFURLSetResourcePropertyForKey"
+    @target(os: "macos") priv fn cf_release(o: u64) = "CFRelease"
+    @target(os: "macos") priv fn peek(mut out: u64, from: std.ffi.Ptr<u8>, n: std.ffi.CSize) -> u64 = "memcpy"
+    @target(os: "macos") @c_symbol("kCFURLIsExcludedFromBackupKey") priv fn no_backup_key() -> std.ffi.Ptr<u8>
+    @target(os: "macos") @c_symbol("kCFBooleanTrue") priv fn cf_true() -> std.ffi.Ptr<u8>
+}
+
+/// What [[EngineLive]] asks of the system beside the services of `std`.
+pub bundle EngineOs = { Os, std.os.Libc }
+
+priv fn wide(s: str) -> Vec<u16> { let w = std.utf16.utf8_to_utf16(s); w.push(0); w }
+
+/// An environment variable; empty when unset. `std.sys.Env` cannot be shared between tasks.
+priv fn env(name: str) -> str needs { Os } {
+    if std.os.target() is .Windows {
+        let to = Vec.filled<u16>(32_768, 0)
+        let n = Os.getenv_w(wide(name), mut to, 32_768).to_u64()
+        return std.utf16.utf16_to_utf8_lossy(to[..std.num.min(n, 32_767)])
+    }
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(name) ?? { return "" }
+        if Os.getenv(c) is .Some(v) { v.to_str() ?? "" } else { "" }
+    }
+}
+
+/// Bytes this user may still write to the disk of an existing folder; `.None` when the system does not say.
+priv fn free_space(folder: str) -> Option<u64> needs { Os } {
+    if std.os.target() is .Windows {
+        let mine: u64 = 0
+        return if Os.free_space(wide(folder), mut mine, 0, 0) == 0 { .None } else { .Some(mine) }
+    }
+    let raw = Vec.filled<u8>(256, 0)
+    let rc = provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(folder) ?? { return .None }
+        Os.statvfs(c, mut raw)
+    }
+    if rc != 0 { return .None }
+    // f_frsize, then f_bavail: 32 bits on a Mac, 64 on Linux
+    let unit = std.bytes.load_u64_le(raw, 8)
+    let left = if std.os.target() is .MacOs { std.bytes.load_u32_le(raw, 24).to_u64() } else { std.bytes.load_u64_le(raw, 32) }
+    .Some(std.u64.saturating_mul(unit, left))
+}
+
+/// A whole number of `sysctl`; `.None` when this Mac does not have it.
+priv fn mac_fact(name: std.ffi.CStr) -> Option<i32> needs { Os } {
+    let out: i32 = 0
+    let len: u64 = 4
+    if Os.sysctl(name, mut out, mut len, 0, 0) == 0 && len == 4 { .Some(out) } else { .None }
+}
+
+/// The physical cores of the fastest kind; every core on an Intel Mac.
+priv fn fast_cores() -> u64 needs { Os } {
+    let n = mac_fact(c"hw.perflevel0.physicalcpu") ?? mac_fact(c"hw.physicalcpu") ?? 2
+    std.num.max(n, 1).to_u64()
+}
+
+/// The Mac's own processor, also when this process is the Intel half of the app under Rosetta.
+priv fn apple_silicon() -> bool needs { Os } {
+    std.os.host_cpu() is .Aarch64 || mac_fact(c"sysctl.proc_translated") == .Some(1)
+}
+
+priv fn cf_constant(at: std.ffi.Ptr<u8>) -> u64 needs { Os } {
+    let out: u64 = 0
+    let _ = Os.peek(mut out, at, std.ffi.CSize.from_u64(8))
+    out
+}
+
+/// Keeps a folder out of Time Machine: gigabytes that can be downloaded again.
+priv fn exclude_from_backup(folder: str) needs { Os } {
+    let url = Os.cf_url(0, std.bytes.of_str(folder), folder.len().to_i64(), 1)
+    if url == 0 { return }
+    let _ = Os.cf_url_set(url, cf_constant(Os.no_backup_key()), cf_constant(Os.cf_true()), 0)
+    Os.cf_release(url)
+}
