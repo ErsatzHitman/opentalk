@@ -1,0 +1,52 @@
+/// Everyday words, which a dictionary term must not swallow. All functions take a word in lower case.
+namespace clean
+
+/// Each word stands between blanks.
+priv const COMMON_WORDS: [str; 34] = [
+    " able about above accept access across action active actual added after again against agree ahead allow almost "
+    " alone along already also always among amount and another answer anyone anything anyway appear apply april area "
+    " around aside asked august available away back ball bank base basic because become been before began begin "
+    " behind being believe below best better between beyond bigger bill bird bit black blue board boat body book both "
+    " bother bring brother brought build built business bust butter call came care carrot carry case cast cause "
+    " center certain chance change check child children choose city class clean clear close cloud code cold colonel "
+    " color come common company complete consider contact content control cost could country course cover create "
+    " current data date daughter days deal dear december decide deep design detail did different direct does dollar "
+    " done door down draw drive drop during dust each early earth easy edge effect either else email enough entire "
+    " even event ever every exact example expect eyes face fact fall family fast father feather february feel feet "
+    " felt few field figure file fill final find fine finish fire first fish five follow food foot force form forward "
+    " found four free friday friend from front full game gather gave general gets getting girl give given goes going "
+    " gold gone good great green ground group grow guess gust hand happen happy hard have having head hear heard "
+    " heart heavy help here high higher hold home hope hour house however human hundred idea important include info "
+    " inside instead into issue item its january job join july june just keep kept kernel kind knew know known land "
+    " language large last later lead learn least leave left less letter level life light lighter like line list "
+    " listen listens little live local long longer look lost love lust made main make many march mark mast matter "
+    " maybe mean meet meeting member mention message might mind mine minute miss monday money month more morning most "
+    " mother move much music must name near need never next nice night nine none normal north note nothing notice "
+    " november number object october office often okay once only open order other our out over own page paper parrot "
+    " part party past pay people perfect perhaps person phone pick picture piece place plan plant play please point "
+    " possible power present press pretty price problem product project provide public pull put question quick quite "
+    " rain rather reach read ready real really reason receive record red remember report rest result return right "
+    " river road room round rule run rust said same saturday save says school screen second see seem sell send sense "
+    " sent september seven several shall shape share she should show side simple since sister sit six size sleep slow "
+    " slower small smaller some someone something sometimes soon sorry sound south speak special speed spend spot "
+    " stand start state stay step still stop store story street strong student study such summer sunday sure system "
+    " table take talk team tell ten than thank thanks that their them then there these they thing things think third "
+    " this those though thought three through thursday time today together told tomorrow tonight took top toward town "
+    " travel tree tried true try tuesday turn two type under understand until upon use used user using usually value "
+    " vast very video view visit voice wait walk want warm was watch water way weather wednesday week weekend well "
+    " went were what when where whether which while whisper whispers white who whole whose why wide will window "
+    " winter wish with within without woman women wonder wooden word work world would write writer wrong year yes "
+    " yesterday yet young your yours yourself "
+]
+
+/// Words of one to three letters that never belong to a term that was heard in pieces: "rust is" is no "Rusts".
+priv const FUNCTION_WORDS: str = " a i am an as at be by do go he if in is it me my no of on or so to up us we the and for are was but not you all any can had her his him how its our out she who why yes has did get got let may now off one two too use way "
+
+priv fn is_function_word(word: str) -> bool { word.len() <= 3 && FUNCTION_WORDS.contains(" $word ") }
+
+/// Whether a word is common English of four or more letters, and so meant as it was said.
+priv fn is_common_english(word: str) -> bool {
+    let whole = " $word "
+    for line in COMMON_WORDS { if line.contains(whole) { return true } }
+    false
+}
