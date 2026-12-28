@@ -1,0 +1,53 @@
+/// Settings > Privacy & Data.
+namespace setpages.privacy
+
+pub const HISTORY: u32 = 1
+pub const RETENTION: u32 = 2
+pub const KEEP_FAILED: u32 = 3
+pub const KEEP_DISCARDED: u32 = 4
+pub const FOLDER: u32 = 10
+pub const CLEAR: u32 = 11
+
+pub fn items(c: conf.Config, d: page.Data) -> Vec<page.Item> {
+    let kept = setpages.pickers.retention_index(c.history_retention_days)
+    let v: Vec<page.Item> = [
+        setpages.build.group("History")
+        setpages.build.note("Stored only on ${setpages.build.computer(d.os)}")
+        setpages.build.toggle(HISTORY, "Save history", "Keep a list of your dictations", c.history_enabled)
+        setpages.build.choice(RETENTION, "Keep transcripts for", setpages.pickers.RETENTION[kept].0)
+    ]
+    if setpages.pickers.RETENTION[kept].1 != 0 { v.push(setpages.build.note("Older entries are deleted automatically.")) }
+    v.push(setpages.build.group("Recordings"))
+    v.push(setpages.build.note("Audio is never kept on disk."))
+    v.push(setpages.build.toggle(KEEP_FAILED, "Keep the last failed recording", "In memory only, to retry after an error", c.keep_failed_audio))
+    v.push(setpages.build.toggle(KEEP_DISCARDED, "Save discarded dictations", "Cancelled or silent ones too", c.save_discarded))
+    v.push(setpages.build.group("Your data"))
+    v.push(setpages.build.action("Data folder", d.paths.data, page.Tool { id: FOLDER, icon: .Link, tip: "Open data folder" }))
+    v.push(setpages.build.action("Clear history", "", page.Tool { id: CLEAR, icon: .Trash, tip: "Clear history", tone: .Danger }))
+    v
+}
+
+pub fn on(mut c: conf.Config, d: page.Data, id: u32, e: page.Event) -> Vec<page.Effect> {
+    match e {
+        .Toggled { on } => {
+            match id {
+                HISTORY => c.history_enabled = on
+                KEEP_FAILED => c.keep_failed_audio = on
+                KEEP_DISCARDED => c.save_discarded = on
+                _ => { return [] }
+            }
+            [.Saved]
+        }
+        .Pressed => match id {
+            RETENTION => setpages.build.go(.Pick { picker: .Retention })
+            FOLDER => [.Open { target: d.paths.data.clone() }]
+            CLEAR => [.Ask { title: "Clear all history?", body: "Every saved dictation will be deleted. This cannot be undone.", action: "Clear all", destructive: true, then: .ClearHistory }]
+            _ => []
+        }
+        _ => []
+    }
+}
+
+pub fn confirmed(what: page.Confirm) -> Vec<page.Effect> {
+    if what is .ClearHistory { [.ClearHistory, .Toast { text: "History cleared" }] } else { [] }
+}
