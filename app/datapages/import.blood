@@ -13,6 +13,7 @@ pub fn line(import: u32, copy: u32, clear: u32, has: bool) -> page.Item {
 }
 
 /// An import that waits for the clipboard.
+@derive(Copy)
 pub struct Import {
     /// `Data.clipboard_count` when it was asked for.
     since: Option<u32> = .None

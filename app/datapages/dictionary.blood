@@ -130,9 +130,9 @@ priv fn State.on_row(mut s: State, mut c: conf.Config, index: u64, e: page.Event
         }
         .Deleted => {
             let _ = try c.dictionary.remove(index)
-            if s.editing is .Some(e) {
-                if e.index == index { s.stop_editing() }
-                else if e.index > index { s.editing = .Some(Editing { index: e.index - 1, word: e.word.clone() }) }
+            if s.editing is .Some(now) {
+                if now.index == index { s.stop_editing() }
+                else if now.index > index { s.editing = .Some(Editing { index: now.index - 1, word: now.word.clone() }) }
             }
             [.Saved]
         }
