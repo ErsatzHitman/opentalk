@@ -23,7 +23,7 @@ priv shareable service Scene {
 }
 priv struct SceneState { plot: Plot = Plot {}, calls: Vec<str> = [], keys: u64 = 0 }
 
-priv layer Scene.Live(): Scene needs { api.Cancels, plat.Board } {
+priv layer OnStage(): Scene needs { api.Cancels, plat.Board } {
     let state: std.sync.Mutex<SceneState> = std.sync.Mutex.new(SceneState {})
     fn play(p: Plot) { state.with { mut s => s.plot = p.clone(); s.calls = []; s.keys = 0 } }
     fn calls() -> Vec<str> { state.with { mut s => s.calls.clone() } }
@@ -111,8 +111,8 @@ priv fn question(r: net.Request) -> str {
 
 priv fn play(p: Play) -> Seen needs { std.sys.Host, crypt.Crypt } {
     let replies: Vec<net.Reply> = [answer_of(r) for r in p.replies]
-    provide { std.sys.Clock.Test, net.Http.Scripted(replies), api.Cancels.Live(), api.Tokens.Live(), fake.Board(), Lines(), Servers.At("", "") } {
-        provide { Scene.Live() } {
+    provide { std.sys.Clock.Test, net.Http.Scripted(replies), api.Cancels.Live(), api.Tokens.Live(), fake.Board(), Lines(), Servers.At("", "", "") } {
+        provide { OnStage() } {
             provide { PlotSpeech, PlotKeys, PlotApps, PlotSecrets } {
                 std.sys.Clock.sleep(std.time.millis(5_000))
                 fake.BoardCtl.user_copies("mine")
@@ -388,8 +388,8 @@ test "a cancel between any two steps" {
 }
 
 test "a cancel before the job began, and one during the paste" {
-    provide { std.sys.Host, std.tasks.PoolTasks, net.Http.Scripted([]), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live, fake.Board(), Lines(), Servers.At("", "") } {
-        provide { Scene.Live() } { provide { PlotSpeech, PlotKeys, PlotApps, PlotSecrets } {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Http.Scripted([]), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live, fake.Board(), Lines(), Servers.At("", "", "") } {
+        provide { OnStage() } { provide { PlotSpeech, PlotKeys, PlotApps, PlotSecrets } {
             api.Cancels.cancel(1)
             assert run(job_of(conf.Config {}, tone(1000))) == Done { outcome: .Cancelled }
             assert Scene.calls() == ["drop 1"]
@@ -397,8 +397,8 @@ test "a cancel before the job began, and one during the paste" {
             fake.BoardCtl.takes_ms(5_000)
             let done = scope {
                 let job = fork { run(Job { seq: 2, ..job_of(conf.Config {}, tone(1000)) }) }
-                for _ in 0..2_000u64 { if Scene.calls().contains("front") { break }; std.sys.Clock.sleep(std.time.millis(1)) }
-                std.sys.Clock.sleep(std.time.millis(20))
+                assert soon({ || Scene.calls().contains("front") })
+                nap(20)
                 api.Cancels.cancel(2)
                 plat.Board.cancel(2)
                 std.tasks.Task.join_ok(move job)

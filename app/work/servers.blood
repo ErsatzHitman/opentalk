@@ -1,13 +1,18 @@
 /// Another address for every provider, for tests and mock servers.
 namespace work
 
-/// The values of `OPENTALK_STT_BASE_URL` and `OPENTALK_LLM_BASE_URL`; "" leaves the requests with the providers.
+/// "" leaves the requests with the providers.
 pub shareable service Servers {
+    /// `OPENTALK_STT_BASE_URL`: whole recordings.
     fn speech() -> str
+    /// `OPENTALK_STT_WS_BASE_URL`: live sessions, `wss://`, or `ws://` to this computer. Anything else counts as "".
+    fn live() -> str
+    /// `OPENTALK_LLM_BASE_URL`: cleanup and rewrite.
     fn ai() -> str
 }
 
-pub layer Servers.At(speech_url: str, ai_url: str): Servers {
+pub layer Servers.At(speech_url: str, live_url: str, ai_url: str): Servers {
     fn speech() -> str { speech_url.clone() }
+    fn live() -> str { live_url.clone() }
     fn ai() -> str { ai_url.clone() }
 }

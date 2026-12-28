@@ -20,15 +20,15 @@ pub layer SpeechLive(): stt.Speech needs { Net, local.Engine, Sessions, std.task
     fn begin(seq: u64, c: conf.Config) -> bool {
         connect_ahead(c)
         if !(live.wanted(c) || local_streams(c)) { return false }
-        let before = Sessions.open(seq, c)
-        if before != 0 { api.Cancels.cancel(before | LIVE) }
+        end_session(Sessions.live())
+        let _ = Sessions.open(seq, c)
         true
     }
     fn feed(seq: u64, move pcm: Vec<i16>) { Sessions.feed(seq, move pcm) }
     fn finish(seq: u64, c: conf.Config, audio: mic.Audio) -> (stt.Transcript, bool) fails { api.Fault } {
         let heard = Sessions.wait(seq, if is_local(c) { LOCAL_ANSWER_MS } else { ANSWER_MS })
         // The lane has to be free for the next recording
-        if heard is .Nothing { end_session(seq) } else { let _ = Sessions.drop(seq) }
+        if heard is .Nothing { end_session(seq) } else { Sessions.drop(seq) }
         let why = api.no_speech()
         match move heard {
             .Text { t } => if kit.trim(t.text) != "" { return (t, true) }
@@ -55,12 +55,14 @@ pub layer SpeechLive(): stt.Speech needs { Net, local.Engine, Sessions, std.task
             api.Cancels.forget(seq | LIVE)
         }
     }
-    fn stop() { Sessions.stop() }
+    fn stop() { end_session(Sessions.live()); Sessions.stop() }
 }
 
-/// First the packets end, then the call: so the lane never sees a cancel of a session that still counts.
+/// The cancel comes before the end of the packets, which alone would ask the provider for the text.
 priv fn end_session(seq: u64) needs { Sessions, api.Cancels } {
-    if Sessions.drop(seq) { api.Cancels.cancel(seq | LIVE) }
+    if seq == 0 || Sessions.live() != seq { return }
+    api.Cancels.cancel(seq | LIVE)
+    Sessions.drop(seq)
 }
 
 /// Loads the local model, or connects to the provider and lets the local engine go.
@@ -73,14 +75,9 @@ priv fn connect_ahead(c: conf.Config) needs { Net, local.Engine } {
 /// One live session, on the session lane.
 priv fn hear(seq: u64, c: conf.Config) -> stt.Transcript needs { Net, local.Engine, Sessions, std.tasks.Tasks } fails { api.Fault } {
     if is_local(c) { return local.Engine.stream(seq | LIVE, local.options(c), { || Sessions.packet(seq) })? }
-    let l = stt.login(c, live_address(Servers.speech()))?
+    // The address for whole recordings is one for sessions only when it says so
+    let l = stt.login(c, if kit.trim(Servers.speech()).starts_with("ws") { Servers.speech() } else { Servers.live() })?
     live.session(seq | LIVE, c, stt.options(c), l, { || Sessions.packet(seq) })?
-}
-
-/// A mock server hears both on one port: `ws://` where the requests go to `http://`.
-priv fn live_address(server: str) -> str {
-    let s = kit.trim(server)
-    if s.starts_with("http://") || s.starts_with("https://") { "ws${s[4..]}" } else { s.clone() }
 }
 
 /// The recording in one piece.

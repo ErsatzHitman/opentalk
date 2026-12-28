@@ -126,9 +126,11 @@ pub fn ai_reason(f: api.Fault) -> str {
         .Timeout => "Timeout"
         .Cancelled => "Cancelled"
         .Other => "InvalidOutput(${std.json.encode(f.detail)})"
-        _ => "Network(${std.json.encode(f.detail)})"
+        _ => "Network(${std.json.encode(connection_words(f))})"
     }
 }
+/// The detail of a connection that failed, where "network error" is said already.
+priv fn connection_words(f: api.Fault) -> str { (f.detail.strip_prefix("network error: ") ?? f.detail).clone() }
 
 /// The address of the user's own AI server cannot be used. Then the words about a missing key would be wrong.
 priv fn bad_address(c: conf.Config, f: api.Fault) -> bool {

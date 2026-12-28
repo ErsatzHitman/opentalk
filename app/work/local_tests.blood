@@ -1,0 +1,24 @@
+/// The whole way with the real engine, where one is installed: `OPENTALK_LOCAL_DIR` names its folder, with
+/// `moonshine-tiny` in it, and `OPENTALK_LOOPBACK` the library that confines it (see `local/testdata/real.sh`).
+namespace work
+
+test "a real model on this computer hears a recording" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, crypt.Crypt.Live, local.Os, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live(), api.Tokens.Live(), Sessions.Live(), Keyring
+        Lines(), fake.Board(), fake.Apps(), fake.Keys(), Beside, local.EngineLive("/nowhere"), SpeechLive() } {
+        if local.Engine.installed().contains("moonshine-tiny") {
+            let sound = mic.Audio.from_wav(std.sys.Fs.read("../tests/fixtures/tts_clean.wav")?) ?? mic.Audio.empty()
+            scope {
+                let wire = fork { on_wire({ _ => [] }) }
+                let c = offline("moonshine-tiny")
+                assert !stt.Speech.begin(1, c)
+                let done = run(Job { audio: sound, ..whole_way(c) })
+                let text = done.entry.map({ move e => e.text }) ?? ""
+                assert text.contains("quarterly report") && fake.BoardCtl.pasted().len() == 1 && net.Mock.asked().is_empty()
+                assert done.latency.contains(" streamed=0 provider=local model=moonshine-tiny")
+                local.Engine.shutdown()
+                stt.Speech.stop()
+                std.tasks.Task.join_ok(move wire)
+            }
+        }
+    }
+}

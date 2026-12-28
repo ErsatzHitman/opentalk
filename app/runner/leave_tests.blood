@@ -90,7 +90,7 @@ priv fn idle_app() needs { System, Inside, ui.Raw } {
 }
 
 test "a Rune that cannot start ends the app in order, with exit code 1" {
-    provide { ui.Raw, Diary.Live(), SlowSecrets(), fake.NoLogin, fake.Granted, Shell0, Apps0, Speech0, work.Servers.At("", ""), QuietLog, std.tasks.PoolTasks, std.sys.Clock.Live,
+    provide { ui.Raw, Diary.Live(), SlowSecrets(), fake.NoLogin, fake.Granted, Shell0, Apps0, Speech0, work.Servers.At("", "", ""), QuietLog, std.tasks.PoolTasks, std.sys.Clock.Live,
         Queues.Live(), mic.Mic.Live(), mic.Cues.Live(), room.Room.Live(), api.Cancels.Live() } {
         provide { Keys0, Board0, Host0, Engine0 } {
             scope {

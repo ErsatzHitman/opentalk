@@ -79,6 +79,6 @@ priv fn ai_test_words(c: conf.Config, f: api.Fault) -> str {
         .NotConfigured => if bad_address(c, f) { f.detail.clone() } else { "Not configured: add an API key and a model." }
         .Timeout => "The model did not answer in time."
         .Other => "The reply was rejected: ${f.detail}"
-        _ => "Network error: ${f.detail}"
+        _ => "Network error: ${connection_words(f)}"
     }
 }
