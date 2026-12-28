@@ -1,0 +1,200 @@
+/// The way of the sound to a provider and of the text back. Two tasks: one waits for packets, the
+/// other holds the socket and owns all state.
+namespace live
+
+/// 50 ms at 16 kHz.
+priv const FRAME: u64 = 800
+/// What may gather before the provider takes sound: 3 s. More, and the session gives up: a recording
+/// with a hole must not become a text.
+priv const HELD: u64 = 48_000
+/// How long the session waits for anything at a time; then it looks for a cancel.
+priv const LOOK_MS: u64 = 50
+/// Messages read in one go, so that a server that never stops does not hold up the sound.
+priv const AT_ONCE: u64 = 64
+
+/// Sound that was heard and not sent yet.
+priv struct Sound { held: Vec<i16> = [], heard: u64 = 0, ended_at: Option<u64> = .None }
+
+@derive(Copy) priv struct Line {
+    open: bool = false
+    /// The server is gone; nothing more is said.
+    lost: bool = false
+    asked: bool = false
+    /// When the step at hand must be over, 0 for no limit, and what is wrong then.
+    until: u64 = 0
+    /// Of the last sound or sign of life.
+    said_at: u64 = 0
+}
+
+priv fn listen(next: || -> Vec<i16>, to: std.sync.Channel<Vec<i16>>) {
+    loop {
+        let pcm = next()
+        let over = pcm.is_empty()
+        if to.send(move pcm) is .Err || over { return }
+    }
+}
+
+priv fn run<P: Protocol>(lim: Limits, seq: u64, move p: P, next: || -> Vec<i16>) -> stt.Transcript
+    needs { net.Http, api.Cancels, std.sys.Clock, std.tasks.Tasks } fails { api.Fault } {
+    let sound: std.sync.Channel<Vec<i16>> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move sound)
+    let r = scope {
+        let ears = fork { listen(next, sound) }
+        let r = try converse(lim, seq, mut p, sound)
+        sound.close()
+        std.tasks.Task.join_ok(move ears)
+        r
+    }
+    r?
+}
+
+priv fn converse<P: Protocol>(lim: Limits, seq: u64, mut p: P, sound: std.sync.Channel<Vec<i16>>) -> stt.Transcript
+    needs { net.Http, api.Cancels, std.sys.Clock } fails { api.Fault } {
+    if Protocol.token_request(p) is .Some(req) { Protocol.take_token(mut p, token(seq, Protocol.name(p), req.clone())?)? }
+    let req = Protocol.request(p).timeout(lim.open_ms)
+    req.connect_ms = lim.connect_ms
+    let c = net.Http.connect(move req)
+    let line = Line {}
+    let r = try follow(lim, seq, mut p, mut line, c, sound)
+    if line.open && !line.lost && !api.Cancels.is_cancelled(seq) { part(c, Protocol.goodbye(p), lim.goodbye_ms) }
+    net.Http.close(move c)
+    // It may have come while the last words did.
+    if api.Cancels.is_cancelled(seq) { fail api.live_cancelled() }
+    r?
+}
+
+priv fn token(seq: u64, name: str, move req: net.Request) -> net.Response needs { net.Http, api.Cancels } fails { api.Fault } {
+    match try api.call(seq, name, move req) {
+        .Ok(r) => r
+        .Err(f) => {
+            if f.code is .Cancelled { fail api.live_cancelled() }
+            let message = match f.code { .Timeout => "$name did not answer the token request.", .Unreachable => "Could not reach $name.", _ => f.message.clone() }
+            fail api.Fault { message, ..f }
+        }
+    }
+}
+
+/// Until the text or a failure.
+priv fn follow<P: Protocol>(lim: Limits, seq: u64, mut p: P, mut line: Line, c: net.Call, sound: std.sync.Channel<Vec<i16>>) -> stt.Transcript
+    needs { net.Http, api.Cancels, std.sys.Clock } fails { api.Fault } {
+    let s = Sound {}
+    loop {
+        // While someone speaks the sound sets the pace, otherwise the server does.
+        let speaking = line.open && Protocol.ready(p) && s.ended_at is .None
+        take(mut s, sound, if speaking { LOOK_MS } else { 0 })
+        if api.Cancels.is_cancelled(seq) { fail api.live_cancelled() }
+        if s.ended_at is .Some && s.heard == 0 { return stt.Transcript { text: "" } }
+
+        let wait = if speaking { 1u64 } else { LOOK_MS }
+        for _ in 0..AT_ONCE {
+            let .Some(e) = net.Http.next(c, wait) else { break }
+            wait = 1
+            if happened(lim, mut p, mut line, c, e)? is .Some(t) { return t }
+        }
+
+        if line.open && Protocol.ready(p) {
+            if !line.asked && speak(lim, mut p, mut line, c, mut s)? is .Some(t) { return t }
+        } else if s.heard > HELD {
+            fail api.Fault { code: .Timeout, message: "The streaming connection opened too slowly. Try again.", detail: "audio exceeded the pre-open buffer; transcript is incomplete" }
+        }
+        let now = std.sys.Clock.now()
+        let late = s.ended_at is .Some(end) && now >= end + lim.finish_ms * 1_000_000
+        if late || (line.until != 0 && now >= line.until) { fail too_late(Protocol.name(p), line) }
+    }
+}
+
+priv fn too_late(name: str, line: Line) -> api.Fault {
+    if line.asked { api.Fault { code: .Timeout, message: "$name did not confirm the final transcript in time.", detail: "finalization deadline; transcript may be incomplete" } }
+    else if line.open { api.Fault { code: .Timeout, message: "$name did not become ready in time.", detail: "ready timeout" } }
+    else { api.Fault { code: .Timeout, message: "$name did not answer the connection request.", detail: "not connected when the sound was over" } }
+}
+
+/// All the packets that are there; waits up to `ms` for the first.
+priv fn take(mut s: Sound, from: std.sync.Channel<Vec<i16>>, ms: u64) needs { std.sys.Clock } {
+    let wait = ms * 1_000_000
+    while s.ended_at is .None {
+        let .Ok(pcm) = move from.recv_timeout(wait) else { return }
+        wait = 0
+        if pcm.is_empty() { s.ended_at = .Some(std.sys.Clock.now()) }
+        s.heard += pcm.len()
+        for x in pcm { s.held.push(x) }
+    }
+}
+
+/// One event of the socket. The text, if that was the last one.
+priv fn happened<P: Protocol>(lim: Limits, mut p: P, mut line: Line, c: net.Call, e: net.Event) -> Option<stt.Transcript>
+    needs { net.Http, std.sys.Clock } fails { api.Fault } {
+    let name = Protocol.name(p)
+    match e {
+        .Open { .. } => {
+            line.open = true
+            line.said_at = std.sys.Clock.now()
+            line.until = line.said_at + lim.ready_ms * 1_000_000
+            if Protocol.opening(p) is .Some(a) { say(c, a) }
+            .None
+        }
+        .Text { text } => carry_out(c, hear(mut p, text))?
+        // Gemini answers in these too.
+        .Binary { bytes } => match try std.text.from_utf8(bytes) { .Ok(text) => carry_out(c, hear(mut p, text))?, .Err(_) => .None }
+        .Closed { code, reason } => { line.lost = true; carry_out(c, [hung_up(mut p, code, reason)])? }
+        .Refused { status, body } => { line.lost = true; fail api.live_refused(name, status, body, Protocol.secrets(p)) }
+        .Failed { why } => { line.lost = true; fail api.live_broken(name, why, Protocol.secrets(p)) }
+        .Head { .. } | .Data { .. } | .Done => .None
+    }
+}
+
+priv fn say(c: net.Call, a: Act) needs { net.Http } {
+    match a {
+        .Send { text } => net.Http.say(c, .Text { text: text.clone() })
+        .SendBytes { bytes } => net.Http.say(c, .Binary { bytes: bytes.clone() })
+        .Final { .. } | .Broken { .. } => {}
+    }
+}
+
+priv fn carry_out(c: net.Call, all: Vec<Act>) -> Option<stt.Transcript> needs { net.Http } fails { api.Fault } {
+    for a in all {
+        match a {
+            .Final { t } => return .Some(t.clone())
+            .Broken { fault } => fail fault.clone()
+            _ => say(c, a)
+        }
+    }
+    .None
+}
+
+/// Sends what was heard, and at its end asks for the rest of the text.
+priv fn speak<P: Protocol>(lim: Limits, mut p: P, mut line: Line, c: net.Call, mut s: Sound) -> Option<stt.Transcript>
+    needs { net.Http, std.sys.Clock } fails { api.Fault } {
+    line.until = 0
+    let now = std.sys.Clock.now()
+    let at = 0u64
+    while s.held.len() - at >= FRAME { say(c, Protocol.frame(mut p, s.held[at..at + FRAME])); at += FRAME }
+    if at > 0 { s.held = s.held[at..].to_vec(); line.said_at = now }
+    if s.ended_at is .None {
+        if Protocol.keep_alive(p) is .Some((after, text)) && now - line.said_at >= after * 1_000_000 {
+            line.said_at = now
+            net.Http.say(c, .Text { text })
+        }
+        return .None
+    }
+    if !s.held.is_empty() {
+        if Protocol.pads(p) { let short = FRAME - s.held.len(); s.held.reserve(short); for _ in 0..short { s.held.push(0) } }
+        say(c, Protocol.frame(mut p, s.held.view_of()))
+        s.held = []
+    }
+    line.asked = true
+    line.until = now + Protocol.patience_ms(p) * 1_000_000
+    carry_out(c, finish(mut p))?
+}
+
+/// A provider that is told keeps no session open and counts no more time.
+priv fn part(c: net.Call, goodbye: Option<str>, ms: u64) needs { net.Http, std.sys.Clock } {
+    if goodbye is .Some(text) { net.Http.say(c, .Text { text: text.clone() }) }
+    net.Http.bye(c, 1000, "")
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= end { return }
+        if net.Http.next(c, (end - now) / 1_000_000 + 1) is .Some(.Closed { .. } | .Failed { .. } | .Refused { .. }) { return }
+    }
+}
