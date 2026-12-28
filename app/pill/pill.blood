@@ -122,16 +122,21 @@ pub fn Pill.on(mut p: Pill, i: In, now_ms: u64) -> Vec<Out> {
     out
 }
 
-pub fn Pill.busy(p: Pill) -> bool { p.mode is .Preparing || p.mode is .Recording || p.mode is .Thinking }
+pub fn Pill.busy(p: Pill) -> bool { !(p.mode is .Hidden) && !(p.mode is .Idle) }
+/// A capsule with bars, and else a circle.
+priv fn is_wide(m: core.PillMode) -> bool { m is .Recording || m is .Unavailable }
 pub fn Pill.moving(mut p: Pill, ms: u64) { if !p.still { p.busy_until = std.num.max(p.busy_until, p.now + ms) } }
 
 priv fn Pill.set_mode(mut p: Pill, mode: core.PillMode) -> bool {
     if mode == p.mode { return false }
+    // A microphone that comes back finds the capsule open.
+    if !(is_wide(p.mode) && is_wide(mode)) { p.began = if mode is .Recording { .Some(p.now) } else { .None } }
     p.mode = mode
-    p.began = if mode is .Recording { .Some(p.now) } else { .None }
     // A new dictation puts away what was said about the last one.
     if mode is .Preparing || mode is .Recording { p.tuck() }
-    if mode is .Recording || mode is .Thinking { p.says.push(p.status()) }
+    // Nor is the next text for the app of the last one.
+    if mode is .Preparing || !p.busy() { p.app = .None }
+    if is_wide(mode) || mode is .Thinking { p.says.push(p.status()) }
     p.moving(SETTLE_MS)
     p.cancel()
     true
@@ -146,7 +151,7 @@ priv fn Pill.set_app(mut p: Pill, move app: Option<App>) -> bool {
     true
 }
 /// The app's circle beside the pill.
-pub fn Pill.bubble(p: Pill) -> bool { p.app is .Some(_) && p.cfg.show_app_bubble && (p.mode is .Recording || p.mode is .Thinking) }
+pub fn Pill.bubble(p: Pill) -> bool { p.app is .Some(_) && p.cfg.show_app_bubble && (is_wide(p.mode) || p.mode is .Thinking) }
 
 pub fn Pill.show(mut p: Pill, move t: Toast) -> bool {
     // One that is out takes the new words and stays where it is.
@@ -206,6 +211,7 @@ pub fn Pill.visible(p: Pill) -> bool {
 pub fn Pill.status(p: Pill) -> str {
     match p.mode {
         .Recording => "Recording..."
+        .Unavailable => "Waiting for microphone…"
         .Preparing | .Thinking => "Processing..."
         .Idle | .Hidden => hotkey.label(p.cfg.hotkey, p.os)
     }

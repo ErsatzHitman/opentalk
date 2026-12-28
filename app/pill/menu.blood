@@ -24,7 +24,7 @@ priv const MENU_RIM: f32 = 16.0
 pub fn Pill.items(p: Pill) -> Vec<tree.Item> {
     let busy = p.mode is .Thinking
     [
-        tree.Item { id: LISTEN, label: if p.mode is .Recording { "Stop listening" } else { "Start listening" }, disabled: busy }
+        tree.Item { id: LISTEN, label: if is_wide(p.mode) { "Stop listening" } else { "Start listening" }, disabled: busy }
         tree.Item { id: HIDE, label: "Hide for now" }
         tree.Item { id: HOME, label: "Open OpenTalk" }
         tree.line()

@@ -2,7 +2,9 @@
 namespace pill
 
 /// The pill with a clock; what it answered last is `out`, and `wake` when it wants to be told of the time.
-pub struct Hand { pub p: Pill, pub now: u64 = 1000, pub out: Vec<Out> = [], pub wake: Option<u64> = .None, pub u: tree.Ui }
+pub struct Hand { pub p: Pill, pub now: u64 = 1000, pub out: Vec<Out> = [], pub wake: Option<u64> = .None, pub u: tree.Ui
+    /// Where the last picture sent the window.
+    pub went: str = "" }
 priv fn hand(cfg: conf.Config, os: hotkey.Os) -> Hand {
     let h = Hand { p: Pill.new(cfg, os), u: tree.Ui.new() }
     h.tell(.Settings { cfg: cfg.clone(), dark: false, still: false })
@@ -10,9 +12,14 @@ priv fn hand(cfg: conf.Config, os: hotkey.Os) -> Hand {
 }
 /// It is over: at rest and seen.
 priv fn ready() -> Hand { let h = hand(conf.Config {}, .Linux); h.tell(.Mode { mode: .Idle }); h.after(2000); h }
+priv fn where_to(go: Option<(tree.Place, tree.Display)>) -> str {
+    let .Some((place, display)) = go else { return "" }
+    let at = if place is .Point { x, y } { "$x,$y" } else { "edge" }
+    match display { .Pointer => "$at at the pointer", .Nth { n } => "$at on $n", .Primary => "$at on the first" }
+}
 pub fn Hand.tell(mut h: Hand, i: In) {
     h.out = []; h.wake = .None
-    for o in h.p.on(i, h.now) { match o { .Wake { ms } => h.wake = .Some(h.now + ms.to_u64()), .Draw => { h.out.push(.Draw); h.p.draw(mut h.u) }, _ => h.out.push(o.clone()) } }
+    for o in h.p.on(i, h.now) { match o { .Wake { ms } => h.wake = .Some(h.now + ms.to_u64()), .Draw => { h.out.push(.Draw); h.went = where_to(h.p.win.go); h.p.draw(mut h.u) }, _ => h.out.push(o.clone()) } }
 }
 /// Time passes, with a tick whenever the pill asked for one.
 pub fn Hand.after(mut h: Hand, ms: u64) {
@@ -26,7 +33,7 @@ pub fn Hand.mode(mut h: Hand, mode: core.PillMode) { h.tell(.Mode { mode }) }
 pub fn Hand.over(mut h: Hand, token: u64, on: bool) { h.tell(.Ui { event: .Hover { win: WINDOW, token, on } }) }
 pub fn Hand.press(mut h: Hand, token: u64) { h.tell(.Ui { event: .Press { win: WINDOW, token, clicks: 1 } }) }
 pub fn Hand.error(mut h: Hand, retry: bool) { h.tell(.Toast { card: core.Card { title: "Transcription failed", body: "No answer." }, retry }) }
-priv const MODES: [core.PillMode; 5] = [.Hidden, .Idle, .Preparing, .Recording, .Thinking]
+priv const MODES: [core.PillMode; 6] = [.Hidden, .Idle, .Preparing, .Recording, .Thinking, .Unavailable]
 priv const ANSWERS: Vec<Out> = []
 
 test "hidden shows nothing, every other state does, and the same again changes nothing" {
@@ -58,7 +65,7 @@ test "the cancel button comes under the pointer of a dictation, and can be press
         let h = ready()
         h.mode(mode); h.after(2000)
         h.over(ON_PILL, true)
-        let busy = mode is .Preparing || mode is .Recording || mode is .Thinking
+        let busy = !(mode is .Hidden) && !(mode is .Idle)
         assert h.p.scene(false).cancel == busy
         h.after(121); h.press(ON_CANCEL)
         assert h.out == ANSWERS
@@ -133,6 +140,16 @@ test "a recording holds the circle for 260 ms and shows its bars after 660" {
     h.mode(.Thinking)
     assert h.p.scene(false).hold == 0.0
 }
+test "a microphone that goes away and comes back leaves the capsule open" {
+    let h = ready()
+    h.mode(.Recording); h.after(100); h.mode(.Unavailable)
+    let s = h.p.scene(false)
+    assert s.wide == 98.0 && s.tall == 36.0 && std.f32.abs(s.hold - 0.16) < 0.0001
+    h.after(3000); h.mode(.Recording)
+    assert h.p.scene(false).hold == 0.0 && h.p.scene(false).bars == 0.0
+    h.mode(.Thinking)
+    assert h.p.scene(false).wide == 40.0
+}
 priv fn tip(h: Hand) -> str { h.p.tip() ?? "" }
 test "the tooltip says the shortcut, the state or the app" {
     let h = hand(conf.Config { hotkey: "Control+Super" }, .Windows)
@@ -146,6 +163,7 @@ test "the tooltip says the shortcut, the state or the app" {
     h.mode(.Preparing); assert tip(h) == "Processing..."
     h.mode(.Recording); assert tip(h) == "Recording..."
     h.mode(.Thinking); assert tip(h) == "Processing..."
+    h.mode(.Unavailable); assert tip(h) == "Waiting for microphone…"
     h.over(ON_PILL, false); h.over(ON_BUBBLE, true)
     assert tip(h) == ""
     h.tell(.App { name: "Code Editor", icon: 0 })
@@ -156,9 +174,9 @@ test "the tooltip says the shortcut, the state or the app" {
 test "the app is beside the pill while it records and works, unless the settings say no" {
     for mode in MODES {
         let h = ready()
-        h.tell(.App { name: "Editor", icon: 7 })
         h.mode(mode)
-        assert (h.p.scene(false).bubble is .Some(_)) == (mode is .Recording || mode is .Thinking)
+        h.tell(.App { name: "Editor", icon: 7 })
+        assert (h.p.scene(false).bubble is .Some(_)) == (mode is .Recording || mode is .Thinking || mode is .Unavailable)
         h.tell(.App { name: "Editor", icon: 7 })
         assert h.out == ANSWERS
         h.tell(.NoApp)
@@ -181,6 +199,16 @@ test "an app that takes the place of another fades over, the first one does not"
     assert h.p.scene(false).swapped
     h.tell(.NoApp); h.tell(.App { name: "F", icon: 6 })
     assert !h.p.scene(false).swapped
+}
+test "the app of one dictation is not shown in the next" {
+    let h = ready()
+    h.mode(.Preparing); h.tell(.App { name: "A", icon: 1 }); h.mode(.Recording); h.after(1000)
+    assert h.p.scene(false).bubble is .Some(_)
+    h.mode(.Idle); h.after(1000); h.mode(.Thinking)
+    assert h.p.scene(false).bubble is .None
+    // An answer that came too late for the last one.
+    h.mode(.Idle); h.tell(.App { name: "B", icon: 2 }); h.after(1000); h.mode(.Preparing); h.mode(.Recording)
+    assert h.p.scene(false).bubble is .None
 }
 test "without a picture a letter stands for the app" {
     for (name, want) in [("editor", "E"), ("  7-Zip", "7"), ("(über)", "Ü"), ("\u{200B}\n", "?"), ("", "?"), ("Почта", "П")] { assert initial(name) == want }

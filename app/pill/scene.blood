@@ -44,7 +44,7 @@ pub struct Scene {
 
 pub fn Pill.scene(p: Pill, rest: bool) -> Scene {
     let mode = if rest { core.PillMode.Idle } else { p.mode }
-    let open = mode is .Recording
+    let open = is_wide(mode)
     let (wide, tall) = if open { CAPSULE } else { (CIRCLE, CIRCLE) }
     let bubble = p.bubble() && !rest
     let slot = if bubble { tall + APART } else { 0.0 }
@@ -133,7 +133,7 @@ pub fn Scene.surface(s: Scene, mut u: tree.Ui, radius: f32) {
     let c = s.c
     let face = if s.hot { c.face_hot } else { c.face }
     let shade = if s.hot { c.shade_hot } else { c.shade }
-    let dim = s.mode is .Preparing || s.mode is .Thinking
+    let dim = s.mode is .Preparing || s.mode is .Thinking || s.mode is .Unavailable
     u.radius(radius)
     if c.glass { u.material(0) }
     u.gradient(face.0, face.1)
@@ -151,24 +151,41 @@ pub fn Scene.rim(s: Scene, mut u: tree.Ui, radius: f32) {
 }
 
 priv fn Scene.body(s: Scene, mut u: tree.Ui) {
-    let open = s.mode is .Recording
+    let lost = s.mode is .Unavailable
+    let open = is_wide(s.mode)
     u.box { mut u =>
-        u.key("pill"); u.hit(); u.role("button"); u.label(match s.mode { .Recording => "Stop listening", .Preparing | .Thinking => s.status.clone(), _ => "Start listening, ${s.status}" })
+        u.key("pill"); u.hit(); u.role("button"); u.label(match s.mode { .Recording | .Unavailable => "Stop listening", .Preparing | .Thinking => s.status.clone(), _ => "Start listening, ${s.status}" })
         u.on_press(ON_PILL); u.on_secondary(ON_PILL); u.on_hover(ON_PILL); u.window_drag()
         u.pointer(if s.mode is .Thinking { .NotAllowed } else { .Hand })
         u.pin(.Some(s.x), .Some(s.y), .None, .None); u.size(s.wide, s.tall)
         s.surface(mut u, CIRCLE / 2.0); s.on(mut u, house(s.hold))
         s.rim(mut u, CIRCLE / 2.0)
         s.wash(mut u)
-        let (logo, lane): (f32, f32) = if open { (6.0, 34.0) } else { (9.0, 31.0) }
+        let (logo, lane): (f32, f32) = if lost { (4.5, 35.5) } else if open { (6.0, 34.0) } else { (9.0, 31.0) }
         u.box { mut u =>
             u.key("logo"); u.inert(); u.pin(.Some(logo), .Some(s.tall / 2.0 - LOGO / 2.0), .None, .None); u.size(LOGO, LOGO)
             s.on(mut u, house(s.hold))
-            if s.mode is .Preparing && !s.still { u.swing(tree.Curve { dur: 1.0, x1: 0.4, y1: 0.0, x2: 0.6, y2: 1.0 }, tree.Seen {}, tree.Seen { opacity: 0.5 }) }
-            u.icon(assets.Icon.Logo.number(), LOGO) { mut u => u.fg(if s.mode is .Preparing { fade(s.c.text, 0.7) } else { s.c.text }); s.on(mut u, ease(0.22)) }
+            if s.mode is .Preparing || lost { s.pulse(mut u) }
+            u.icon(assets.Icon.Logo.number(), LOGO) { mut u => u.fg(if lost { s.c.muted } else if s.mode is .Preparing { fade(s.c.text, 0.7) } else { s.c.text }); s.on(mut u, ease(0.22)) }
+        }
+        if lost {
+            u.box { mut u =>
+                u.key("line"); u.inert(); u.pin(.Some(30.5), .Some(s.tall / 2.0 - 8.0), .None, .None); u.size(1.0, 16.0); u.bg(fade(s.c.divider, 0.6))
+                if !s.still { u.comes_on(tree.Away {}, house(s.hold), house(0.0)) }
+            }
         }
         s.lane(mut u, lane, open)
+        if lost {
+            u.box { mut u =>
+                u.key("ring"); u.inert(); u.pin(.Some(1.0), .Some(1.0), .Some(1.0), .Some(1.0)); u.radius(CIRCLE / 2.0 - 1.0); u.border(2.0, fade(s.c.text, 0.3))
+                s.pulse(mut u)
+            }
+        }
     }
+}
+/// It waits: half gone and back in two seconds.
+priv fn Scene.pulse(s: Scene, mut u: tree.Ui) {
+    if !s.still { u.swing(tree.Curve { dur: 1.0, x1: 0.4, y1: 0.0, x2: 0.6, y2: 1.0 }, tree.Seen {}, tree.Seen { opacity: 0.5 }) }
 }
 /// A light from the top left under the pointer.
 priv fn Scene.wash(s: Scene, mut u: tree.Ui) {
@@ -190,14 +207,23 @@ priv fn Scene.lane(s: Scene, mut u: tree.Ui, x: f32, open: bool) {
             s.on(mut u, house(s.hold))
             u.row { mut u =>
                 u.key("wave"); u.size(LANE.0, LANE.1); u.items(.Center); u.gap(3.0)
-                u.opacity(if open { 1.0 } else { 0.0 }); s.on(mut u, quick(0.2, s.bars))
+                u.opacity(if s.mode is .Recording { 1.0 } else { 0.0 }); s.on(mut u, quick(0.2, s.bars))
                 for i in 0u32..BARS.to_u32() {
                     u.box { mut u => u.size(2.0, LOW); u.radius(1.0); u.bg(s.c.text); u.bind_on(.Height, WAVE + i, tree.Curve { dur: 0.034, x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }) }
+                }
+            }
+            if s.mode is .Unavailable {
+                u.row { mut u =>
+                    u.key("rest"); u.pin(.Some(0.0), .Some(0.0), .None, .None); u.size(LANE.0, LANE.1); u.items(.Center); u.gap(3.0)
+                    if !s.still { u.comes_on(tree.Away {}, quick(0.2, s.bars), quick(0.2, 0.0)) }
+                    for h in RESTING { u.box { mut u => u.size(2.0, h); u.radius(1.0); u.bg(s.c.text) } }
                 }
             }
         }
     }
 }
+/// The bars of a microphone that is not there.
+priv const RESTING: [f32; 11] = [6.0, 12.0, 5.0, 9.0, 7.0, 22.0, 18.0, 5.0, 20.0, 12.0, 17.0]
 
 /// The app that gets the text.
 priv fn Scene.app(s: Scene, mut u: tree.Ui, a: App) {

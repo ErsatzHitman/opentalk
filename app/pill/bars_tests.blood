@@ -20,6 +20,38 @@ test "a sample every 80 ms scrolls left and eases in" {
     h = at(mut b, 0.9, 1235)
     assert near(h[9], high(0.9)) && near(h[8], 13.0)
 }
+/// How many samples ten seconds of recording take at so many frames a second.
+priv fn samples(frames: u64) -> u64 {
+    let b = Bars.new()
+    let n: u64 = 0
+    for i in 0u64..10 * frames {
+        let before = b.to
+        let _ = b.step((i % 97).to_f32() / 100.0 + 0.01, true, i * 1000 / frames)
+        if before != b.to { n += 1 }
+    }
+    n
+}
+test "the bars scroll as fast at 30 frames a second as in the Rust app at 60" {
+    assert samples(60) == 120 && samples(30) == 120
+    // After a gap the next one is 80 ms away, and none is made up for.
+    let b = Bars.new()
+    let _ = b.step(0.5, true, 0)
+    let _ = b.step(0.6, true, 1000)
+    let _ = b.step(0.7, true, 1079)
+    assert b.to[10] == 0.6 && b.to[9] == 0.5
+    let _ = b.step(0.7, true, 1080)
+    assert b.to[10] == 0.7
+}
+test "what is sent is never further from the picture than anybody sees" {
+    let b = Bars.new()
+    let sent: [f32; 11] = [0.0; 11]
+    for i in 0u64..4000 {
+        let (values, _, _, _) = b.step(0.0, true, i)
+        for (id, h, _) in values { sent[(id - WAVE).to_u64()] = h }
+        let is = b.heights(i)
+        for k in 0..BARS { assert std.f32.abs(sent[k] - is[k]) < 0.0041 }
+    }
+}
 test "silence breathes gently from the centre" {
     let b = Bars.new()
     let most: [f32; 11] = [4.0; 11]

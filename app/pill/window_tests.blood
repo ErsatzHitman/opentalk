@@ -42,13 +42,21 @@ test "a dragged pill stays on its display" {
     // With another one it looks where the pointer is, and goes back to its place when that is here.
     h.ui(.Displays { req: ASKS_DISPLAYS, json: named(2) }); h.tell(.Here)
     assert h.out == [Out.Draw]
-    h.ui(.Placed { win: WINDOW, display: 1, x: 900.0, y: 700.0, dragged: false })
-    assert h.out == [Out.Draw] && h.p.win.home is .Some(_)
+    // It is asked for the place where it is, so on its own display it does not move at all.
+    assert h.went == "300.0,200.0 at the pointer"
     h.ui(.Placed { win: WINDOW, display: 1, x: 300.0, y: 200.0, dragged: false })
     assert h.out == ANSWERS && h.p.win.home is .Some(_)
     // On the other display it has no place of its own.
-    h.tell(.Here); h.ui(.Placed { win: WINDOW, display: 0, x: 900.0, y: 700.0, dragged: false })
-    assert h.out == ANSWERS && h.p.win.home is .None
+    h.tell(.Here); h.ui(.Placed { win: WINDOW, display: 0, x: 300.0, y: 200.0, dragged: false })
+    assert h.out == [Out.Draw] && h.p.win.home is .None && h.went == "edge at the pointer"
+    // No answer comes when it did not have to move, and what is told in a later drag is none.
+    h.ui(drag); h.tell(.Here); h.after(600)
+    h.ui(.Placed { win: WINDOW, display: 0, x: 700.0, y: 200.0, dragged: false })
+    assert h.out == ANSWERS && h.p.win.home is .Some(_)
+    // Dragged before the answer came: that place counts.
+    h.ui(drag); h.tell(.Here); h.ui(.Placed { win: WINDOW, display: 0, x: 5.0, y: 6.0, dragged: true })
+    h.ui(.Placed { win: WINDOW, display: 1, x: 5.0, y: 6.0, dragged: false })
+    assert h.p.win.home == .Some(Home { display: 0, x: 5.0, y: 6.0 })
 }
 test "other displays put it back at the edge" {
     let h = ready()
@@ -58,6 +66,21 @@ test "other displays put it back at the edge" {
     // Somebody else's question.
     h.ui(.Displays { req: 12, json: named(5) })
     assert h.out == ANSWERS && h.p.win.displays == 2
+}
+priv fn desk(w: u32, work: str) -> str { "[{\"name\":\"\",\"x\":0,\"y\":0,\"w\":$w,\"h\":900,\"scale\":1,\"primary\":true,\"work\":[$work]}]" }
+test "a panel that comes or goes moves the pill at the edge, and not one that was dragged" {
+    let h = ready()
+    h.ui(.Displays { req: ASKS_DISPLAYS, json: desk(1440, "0,0,1440,820") })
+    h.ui(.Placed { win: WINDOW, display: 0, x: 1200.0, y: 700.0, dragged: false })
+    h.ui(.Displays { req: 0, json: desk(1440, "0,0,1440,900") })
+    assert h.out == [Out.Draw] && h.went == "edge on 0"
+    h.ui(.Placed { win: WINDOW, display: 0, x: 300.0, y: 200.0, dragged: true })
+    h.ui(.Displays { req: 0, json: desk(1440, "0,0,1440,820") })
+    assert h.out == ANSWERS && h.p.win.home is .Some(_)
+    h.ui(.Displays { req: 0, json: desk(1920, "0,0,1440,820") })
+    assert h.out == [Out.Draw] && h.p.win.home is .None && h.went == "edge at the pointer"
+    // Not what a bridge writes, and no reason to stop.
+    for odd in ["", "\"work\":[", "]\"work\":[]\"work\":["] { h.ui(.Displays { req: 0, json: odd.clone() }); assert h.out == [Out.Draw] }
 }
 test "without overlays it is a small ordinary window that grows for words" {
     for failed in [tree.Event.Able { win: WINDOW, tray: .Yes, overlay: .No, position: .No, blur: .No }, .OverlayFailed { win: WINDOW, why: "no layer shell" }] {
@@ -118,7 +141,7 @@ test "the menu has the items of the Rust app, and none that would do nothing" {
         let items = h.p.items()
         let names: Vec<str> = []
         for i in items { names.push(i.label.clone()) }
-        assert names == [if mode is .Recording { "Stop listening" } else { "Start listening" }, "Hide for now", "Open OpenTalk", "", "Quit OpenTalk"]
+        assert names == [if mode is .Recording || mode is .Unavailable { "Stop listening" } else { "Start listening" }, "Hide for now", "Open OpenTalk", "", "Quit OpenTalk"]
         assert items[0].disabled == (mode is .Thinking) && !items[1].disabled && !items[2].disabled && !items[4].disabled
     }
 }

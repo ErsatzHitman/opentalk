@@ -13,6 +13,8 @@ priv fn light(p: Picture) -> Part {
     } }
     b
 }
+/// Of the pixel right of the pill, on its middle.
+priv fn blue(p: Picture) -> i32 { channel(p.on(176 * p.w + 393, 0), 0) }
 /// What the farthest of the two sides, or of top and bottom, is away.
 priv fn apart(a: u64, b: u64, c: u64, d: u64) -> u64 { std.num.max(std.num.max(a, b) - std.num.min(a, b), std.num.max(c, d) - std.num.min(c, d)) }
 
@@ -28,12 +30,15 @@ priv fn follows(dir: str, state: str, reach: u64) needs { ui.Raw, std.sys.Fs, st
         d.until(begun + t)
         d.save(pill.WINDOW, "$dir/drawn.png")
         let n = "000$t"
-        let (want, got) = (light(read("../tests/ref/pill-timeline/${state}_t${n[n.len() - 4..n.len()]}.png")), light(read("$dir/drawn.png")))
+        let (then, now) = (read("../tests/ref/pill-timeline/${state}_t${n[n.len() - 4..n.len()]}.png"), read("$dir/drawn.png"))
+        let (want, got) = (light(then), light(now))
         let (across, down) = (apart(want.x0, got.x0, want.x1, got.x1), apart(want.y0, got.y0, want.y1, got.y1))
         // A long toast is narrow at first in the Rust app, as part of the drop it grows from.
         let most = if state == "error" && t < 160 { 44 } else { reach }
         if across > most || down > 4 { std.sys.Stdio.eprintln("$state at $t ms: $want, but $got") }
         assert across <= most && down <= 4
+        // The glow comes up behind the right side, which does not move. Later it depends on how far it has turned.
+        assert state != "thinking" || std.i32.abs(blue(then) - blue(now)) <= 8
     }
     d.leave()
 }

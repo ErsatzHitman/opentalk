@@ -4,6 +4,8 @@ namespace pill
 
 pub const BARS: u64 = 11
 priv const SAMPLE_MS: u64 = 80
+/// What 80 ms come to on a display with 60 frames a second, the pace for slower callers too.
+priv const PACE_MS: u64 = 84
 priv const EASE_MS: f32 = 75.0
 priv const LOW: f32 = 4.0
 priv const HIGH: f32 = 22.0
@@ -41,19 +43,21 @@ pub fn Bars.step(mut b: Bars, level: f32, recording: bool, now_ms: u64) -> (Vec<
     b.sample(clean, now)
     let heights = b.heights(now)
     let out: Vec<(u32, f32, f32)> = []
-    for i in 0..BARS { if b.told is .Some(last) && std.f32.abs(last[i] - heights[i]) < STILL { () } else { out.push((WAVE + i.to_u32(), heights[i], 0.0)) } }
-    b.told = .Some(heights)
+    let told = heights
+    for i in 0..BARS { if b.told is .Some(last) && std.f32.abs(last[i] - heights[i]) < STILL { told[i] = last[i] } else { out.push((WAVE + i.to_u32(), heights[i], 0.0)) } }
+    b.told = .Some(told)
     let quiet = clean >= SPEECH && b.is_flat(clean)
     (out, !quiet, clean - 0.005, clean + 0.005)
 }
 
-/// Every bar goes on from where it is now. A late sample does not owe the ones that were missed.
+/// Every bar goes on from where it is now. One that is a frame late counts from when it was due; a
+/// later one does not owe those that were missed.
 priv fn Bars.sample(mut b: Bars, level: f32, now: u64) {
     if b.sampled is .Some(t) && now - t < SAMPLE_MS { return }
     b.from = b.levels(now)
     for i in 1..BARS { b.to[i - 1] = b.to[i] }
     b.to[BARS - 1] = level
-    b.sampled = .Some(now)
+    b.sampled = .Some(if b.sampled is .Some(t) && now - t < 2 * SAMPLE_MS { std.num.min(now, t + PACE_MS) } else { now })
 }
 priv fn Bars.levels(b: Bars, now: u64) -> [f32; 11] {
     let .Some(t) = b.sampled else { return b.to }
@@ -62,8 +66,8 @@ priv fn Bars.levels(b: Bars, now: u64) -> [f32; 11] {
     for i in 0..BARS { out[i] = std.f32.lerp(b.from[i], b.to[i], k) }
     out
 }
-/// Heights in points.
-priv fn Bars.heights(b: Bars, now: u64) -> [f32; 11] {
+/// Heights in points at `now`, which is not before the last sample.
+pub fn Bars.heights(b: Bars, now: u64) -> [f32; 11] {
     let out = b.levels(now)
     let since = now - (b.began ?? now)
     for i in 0..BARS {

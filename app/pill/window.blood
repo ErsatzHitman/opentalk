@@ -4,6 +4,8 @@ namespace pill
 priv const HEIGHT: f32 = 120.0
 /// Without toast or tooltip, for a window that takes every press in it.
 priv const LOW_HEIGHT: f32 = 64.0
+/// `Placed` comes this soon after a move.
+priv const ANSWER_MS: u64 = 500
 /// From the edges of the display's free area to the window, whose own rim is 12 points.
 priv const EDGE: f32 = 4.0
 
@@ -29,8 +31,12 @@ pub struct Win {
     home: Option<Home> = .None
     /// How many displays there are, 0 before the bridge has said.
     displays: u64 = 0
-    /// It went to the pointer's display, and goes back when that is the display of `home`.
-    asks: bool = false
+    /// The displays as the bridge listed them, without what panels take of them.
+    desk: str = ""
+    /// The display it is on.
+    on: Option<u32> = .None
+    /// It went to its place on the pointer's display then, and stays there when that is the display of `home`.
+    asks: Option<u64> = .None
 }
 @derive(Copy, Eq, Show)
 priv struct Home { display: u32, x: f32, y: f32 }
@@ -47,32 +53,51 @@ priv fn Pill.edge(p: Pill) -> tree.Place {
 }
 
 /// The position in the settings counts again.
-pub fn Win.at_edge(mut w: Win) { w.home = .None; w.asks = false; w.go = .Some((.Center, .Pointer)) }
+pub fn Win.at_edge(mut w: Win) { w.home = .None; w.asks = .None; w.go = .Some((.Center, .Pointer)) }
 
 /// A dictation begins: to the display of the pointer. There a dragged pill is at the edge again,
-/// unless it was on that display already; which one that is comes with `Placed`.
+/// unless it was on that display already, and then it must not move at all. Nobody says which
+/// display that is, so it goes to the same place there, and `Placed` tells whether that is another.
 pub fn Pill.follow(mut p: Pill) -> bool {
     if !p.win.open || (p.win.home is .Some(_) && p.win.displays == 1) { return false }
-    p.win.asks = p.win.home is .Some(_)
-    p.win.go = .Some((.Center, .Pointer))
+    p.win.asks = if p.win.home is .Some(_) { .Some(p.now) } else { .None }
+    p.win.go = .Some((if p.win.home is .Some(at) { .Point { x: at.x, y: at.y } } else { .Center }, .Pointer))
     true
 }
 pub fn Pill.placed(mut p: Pill, display: u32, x: f32, y: f32, dragged: bool) -> bool {
-    if dragged { p.win.home = .Some(Home { display, x, y }); return false }
-    if !p.win.asks { return false }
-    p.win.asks = false
+    p.win.on = .Some(display)
+    if dragged { p.win.home = .Some(Home { display, x, y }); p.win.asks = .None; return false }
+    let .Some(asked) = p.win.asks else { return false }
+    p.win.asks = .None
+    // Nothing answers when it did not have to move: this comes from something else.
+    if p.now > asked + ANSWER_MS { return false }
     let .Some(home) = p.win.home else { return false }
-    if home.display != display || display > 200 { p.win.home = .None; return false }
-    p.win.go = .Some((.Point { x: home.x, y: home.y }, .Nth { n: display.to_u8() }))
+    if home.display == display { return false }
+    p.win.at_edge()
     true
 }
 pub fn Pill.displays(mut p: Pill, req: u32, json: str) -> bool {
     if req != 0 && req != ASKS_DISPLAYS { return false }
     // Quotes in a name are escaped, so this is once in each.
     p.win.displays = json.split("\"primary\":").len() - 1
+    let desk = without_work(json)
+    let same = desk == p.win.desk
+    p.win.desk = desk
     if req != 0 || !p.win.open { return false }
-    p.win.at_edge()
+    if !same { p.win.at_edge(); return true }
+    // Only a panel came, went or moved: the pill stays on its display, and where it was dragged to.
+    if p.win.home is .Some(_) { return false }
+    p.win.go = .Some((.Center, if p.win.on is .Some(n) && n <= 200 { .Nth { n: n.to_u8() } } else { .Pointer }))
     true
+}
+priv fn without_work(json: str) -> str {
+    let out: Vec<str> = []
+    // What follows the bracket at the end of each.
+    for part in json.split("\"work\":[") {
+        let end = if out.is_empty() { 0 } else { (part.find("]") ?? part.len()) }
+        out.push(part[end..part.len()].clone())
+    }
+    std.text.join(out, "")
 }
 
 /// What works for the window: the bridge has opened an ordinary one where there are no overlays.
@@ -101,7 +126,7 @@ pub fn Pill.replace_overlay(mut p: Pill) -> bool {
 pub fn Pill.window(mut p: Pill, state: u8, mut out: Vec<Out>) -> bool {
     if state != 0 { return false }
     if p.win.closing > 0 { p.win.closing -= 1; return false }
-    p.win = Win { plain: p.win.plain, solid: p.win.solid, displays: p.win.displays, serial: p.win.serial }
+    p.win = Win { plain: p.win.plain, solid: p.win.solid, displays: p.win.displays, desk: p.win.desk.clone(), serial: p.win.serial }
     // Not to be opened again before the app has taken the wish.
     p.mode = .Hidden
     p.toast = .None
