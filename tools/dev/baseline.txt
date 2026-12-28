@@ -14,12 +14,8 @@ lint silent_catch	mic.Capture.Pulse
 lint silent_catch	mic.Capture.Wasapi
 lint silent_catch	mic.Cues.Live
 lint silent_catch	mic.Speaker.Pulse
-lint silent_catch	portal.Portal.handle
-lint silent_catch	portal.Portal.handle
 lint silent_catch	portal.Portal.next
 lint silent_catch	portal.Portal.read
-lint silent_catch	portal.Portal.register
-lint silent_catch	portal.Portal.version
 lint silent_catch	winsys.icon.of_file
 lint silent_catch	winsys.media.pause_playing
 lint silent_catch	winsys.media.pause_playing
