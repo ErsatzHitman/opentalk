@@ -1,0 +1,285 @@
+/// The stand-ins themselves: a test of the app is worth no more than they are.
+namespace fake
+
+priv fn heard() -> Vec<plat.KeyEvent> needs { plat.Keys } {
+    let out: Vec<plat.KeyEvent> = []
+    while plat.Keys.next(0) is .Some(e) { out.push(e.clone()) }
+    out
+}
+/// Without the time of the key.
+priv fn only(events: Vec<plat.KeyEvent>) -> Vec<hotkey.Event> {
+    let out: Vec<hotkey.Event> = []
+    for e in events { if e is .Key { event, at_ns } { assert at_ns > 0; out.push(event) } }
+    out
+}
+
+test "Keys: scripted keys go through the matcher, and windows come to the front" {
+    provide { Keys() } {
+        KeysCtl.type_keys("+F8 -F8")
+        assert heard() == [] && KeysCtl.listens_for() is .None
+        plat.Keys.start(hotkey.parse("F8", .Linux)?, false)
+        assert heard() == [.Live]
+        KeysCtl.type_keys("+F8 +A -A -F8")
+        assert KeysCtl.swallowed() > 0 && only(heard())[0] is .Down
+        plat.Keys.tell(.SetHotkey { spec: hotkey.parse("Control+Super", .Linux)? })
+        plat.Keys.tell(.EscCapture { on: true })
+        KeysCtl.type_keys("+LC +LW +Esc -Esc")
+        assert only(heard()) == [.Down, .Escape] && KeysCtl.told().len() == 2
+        // Recording cuts the press; the result comes when all keys are up.
+        plat.Keys.tell(.BeginCapture)
+        assert only(heard()) == [.Up]
+        KeysCtl.type_keys("-LC -LW +LA +F9 -F9 -LA")
+        assert heard() == [.Captured { accel: "Alt", done: false }, .Captured { accel: "Alt+F9", done: false }, .Captured { accel: "Alt+F9", done: true }]
+        plat.Keys.tell(.EndCapture)
+        let editor = plat.Target { id: 7, pid: 1, exe: "gedit" }
+        KeysCtl.show(editor)
+        assert plat.Keys.front() == .Some(editor.clone()) && heard() == [.Front { target: editor }]
+        KeysCtl.say(.Lost { why: "gone" })
+        assert heard() == [.Lost { why: "gone" }]
+        KeysCtl.route_is(.Desktop { label: "Ctrl+Space" })
+        assert plat.Keys.route() is .Desktop { .. }
+        // Started again in the middle of a press, which ends then; keys that stay down count.
+        KeysCtl.type_keys("+LC +LW")
+        assert only(heard()) == [.Down]
+        plat.Keys.start(hotkey.parse("Control+Super", .Linux)?, false)
+        let again = heard()
+        assert only(again) == [.Up] && again[1] is .Live
+        KeysCtl.type_keys("-LW +LW")
+        assert only(heard()) == [.Down]
+        // What nobody has fetched yet is gone after a stop.
+        KeysCtl.say(.NotSwallowed)
+        plat.Keys.stop()
+        KeysCtl.type_keys("+LC +LW")
+        assert heard() == [] && KeysCtl.listens_for() is .None
+    }
+}
+
+test "Keys: every command reaches the matcher" {
+    provide { Keys() } {
+        plat.Keys.start(hotkey.parse("F8", .Linux)?, false)
+        KeysCtl.type_keys("+A +F8 +F8")
+        assert only(heard()) == [.Down] && KeysCtl.swallowed() == 2
+        // A reset (woke up, unlocked) ends the press once.
+        plat.Keys.tell(.Reset)
+        plat.Keys.tell(.Reset)
+        assert only(heard()) == [.Up]
+        KeysCtl.type_keys("-F8 -A")
+        plat.Keys.tell(.BeginCapture)
+        KeysCtl.type_keys("+B -B")
+        plat.Keys.tell(.RearmCapture)
+        KeysCtl.type_keys("+LC +F9 -F9 -LC")
+        let last = heard()
+        assert last[last.len() - 1] == .Captured { accel: "Control+F9", done: true }
+        plat.Keys.tell(.MaskStartMenu { on: false })
+        assert KeysCtl.told() == [.Reset, .Reset, .BeginCapture, .RearmCapture, .MaskStartMenu { on: false }]
+    }
+}
+
+priv fn job(seq: u64, text: str, restore: bool) -> plat.PasteJob { plat.PasteJob { seq, text: text.clone(), spacing: true, restore, target: .None } }
+
+test "Board: a clipboard with an owner and a log of what arrived where" {
+    provide { Board(), std.tasks.PoolTasks } {
+        BoardCtl.user_copies("mine")
+        assert plat.Board.paste(job(1, "hello", true)) is .Pasted && BoardCtl.holds() == (Option.Some("mine"), Owner.User)
+        assert plat.Board.paste(job(2, "again", false)) is .Pasted && BoardCtl.holds() == (Option.Some("again "), Owner.App)
+        assert BoardCtl.pasted() == [Pasted { seq: 1, text: "hello ", into: .None }, Pasted { seq: 2, text: "again ", into: .None }]
+        BoardCtl.answers(.Some(.NoTextField))
+        assert plat.Board.paste(job(3, "left", true)) is .NoTextField && plat.Board.read() == .Some("left ")
+        BoardCtl.answers(.Some(.ClipboardPreserved))
+        assert plat.Board.paste(job(4, "no", true)) is .ClipboardPreserved && plat.Board.read() == .Some("left ")
+        BoardCtl.answers(.None)
+        BoardCtl.locked(true)
+        assert plat.Board.paste(job(5, "no", true)) == .CopiedOnly { reason: flow.BUSY } && !plat.Board.copy("no")
+        BoardCtl.answers(.Some(.NoTextField))
+        assert plat.Board.paste(job(5, "no", true)) == .CopiedOnly { reason: flow.BUSY } && plat.Board.read() == .Some("left ")
+        BoardCtl.answers(.None)
+        BoardCtl.locked(false)
+        assert plat.Board.copy("yes") && BoardCtl.pasted().len() == 2
+        BoardCtl.takes_ms(5000)
+        let begun = std.perf.now_ns()
+        scope {
+            let slow = fork { let _ = plat.Board.paste(job(6, "late", true)) }
+            plat.Board.cancel(6)
+            std.tasks.Task.join_ok(move slow)
+        }
+        assert std.perf.now_ns() - begun < 4000000000 && BoardCtl.pasted().len() == 2
+        plat.Board.prepare()
+        plat.Board.discard()
+        plat.Board.finish()
+        assert BoardCtl.calls() == ["cancel 6", "prepare", "discard", "finish"]
+    }
+}
+
+test "Output: one device, marked before it is muted" {
+    provide { Output() } {
+        let seen: Vec<bool> = []
+        let mark = plat.Output.mute({ token => { seen.push(OutputCtl.is_muted()); assert token == "speakers" } })
+        assert mark == .Some("speakers") && seen == [false] && OutputCtl.is_muted()
+        assert plat.Output.mute({ token => assert token == "" }) is .None
+        OutputCtl.user_mutes(false)
+        OutputCtl.unplugged(true)
+        assert plat.Output.mute({ token => assert token == "" }) is .None && !OutputCtl.is_muted()
+        OutputCtl.user_mutes(true)
+        assert !plat.Output.unmute("speakers") && OutputCtl.is_muted()
+        OutputCtl.unplugged(false)
+        assert !plat.Output.unmute("headset") && plat.Output.unmute("speakers") && !OutputCtl.is_muted()
+        assert plat.Output.tokens(plat.Output.file(["a", "b"])) == ["a", "b"] && plat.Output.tokens("") == []
+        OutputCtl.margin_is(60)
+        OutputCtl.user_mutes(true)
+        assert plat.Output.margin_ms() == 60 && plat.Output.mute({ _ => () }) is .None
+        assert OutputCtl.calls() == ["mark", "mute", "no device", "no device", "unmute"]
+    }
+}
+
+test "Players: only what the app paused is resumed" {
+    provide { Players() } {
+        assert !plat.Players.pause()
+        plat.Players.resume()
+        assert !PlayersCtl.is_playing()
+        PlayersCtl.user_plays(true)
+        assert plat.Players.pause() && !PlayersCtl.is_playing() && !plat.Players.pause()
+        plat.Players.resume()
+        assert PlayersCtl.is_playing() && plat.Players.pause()
+        // The user pressed play and pause since.
+        PlayersCtl.user_plays(false)
+        plat.Players.resume()
+        plat.Players.warm()
+        PlayersCtl.takes_ms(30)
+        let begun = std.perf.now_ns()
+        assert !plat.Players.pause() && std.perf.now_ns() - begun >= 30000000
+        assert !PlayersCtl.is_playing() && PlayersCtl.calls() == ["pause", "resume", "pause", "warm"]
+    }
+}
+
+test "Secrets: every state, a slow and a failing store, and news for whoever waits" {
+    provide { Secrets(), std.tasks.PoolTasks } {
+        SecretsCtl.has("groq", "old")
+        SecretsCtl.env_has("openai", "env")
+        assert plat.Secrets.get("groq") == .Some("old") && plat.Secrets.get("xai") is .None && plat.Secrets.from_env("openai") && !plat.Secrets.from_env("groq")
+        for (state, reads) in [(plat.KeyState.Ready, true), (plat.KeyState.FileOnly, true), (plat.KeyState.Asking { say: "Allow it" }, false),
+            (plat.KeyState.Refused { say: "Allow it" }, false), (plat.KeyState.Broken { say: "Allow it" }, false)] {
+            SecretsCtl.state_is(state)
+            assert plat.Secrets.state() == state && plat.Secrets.get("groq").is_some() == reads && plat.Secrets.get("openai") == .Some("env")
+            let r = try plat.Secrets.set("groq", .Some("new"))
+            assert r.is_ok() == reads && (reads || r == .Err(plat.Failed { what: "Allow it" }))
+        }
+        // Four changes, each told once.
+        for _ in 0..4 { assert plat.Secrets.changed(0) }
+        assert !plat.Secrets.changed(0)
+        SecretsCtl.state_is(.Ready)
+        assert plat.Secrets.changed(0)
+        SecretsCtl.fails_with(.Some("the disk is full"))
+        assert (try plat.Secrets.set("groq", .Some("x"))) == .Err(plat.Failed { what: "the disk is full" }) && SecretsCtl.stored_value("groq") == .Some("new")
+        SecretsCtl.fails_with(.None)
+        SecretsCtl.takes_ms(1500)
+        scope {
+            let slow = fork { let _ = try plat.Secrets.set("groq", .Some("newest")) }
+            // Long enough for the fork to begin; the value is not there yet and reading does not wait for it.
+            nap(100)
+            let begun = std.perf.now_ns()
+            assert plat.Secrets.get("groq") == .Some("new") && std.perf.now_ns() - begun < 700000000
+            std.tasks.Task.join_ok(move slow)
+            let answer = fork { nap(20); SecretsCtl.state_is(.FileOnly) }
+            assert plat.Secrets.changed(5000)
+            std.tasks.Task.join_ok(move answer)
+        }
+        assert plat.Secrets.get("groq") == .Some("newest")
+        SecretsCtl.takes_ms(0)
+        plat.Secrets.set("groq", .None)?
+        plat.Secrets.ask()
+        assert plat.Secrets.stored() == [] && SecretsCtl.asked() == 1
+        assert SecretsCtl.calls() == ["set groq", "set groq", "failed groq", "failed groq", "failed groq", "failed groq", "set groq", "remove groq"]
+    }
+}
+
+test "Host: orders and the end of the session arrive while somebody waits" {
+    provide { Host(), std.tasks.PoolTasks } {
+        assert plat.Host.claim() is .First && plat.Host.next(0) is .None
+        HostCtl.claim_is(.Taken)
+        HostCtl.answers(.Some(3))
+        assert plat.Host.claim() is .Taken && plat.Host.send(.QueryPhase, 100) == .Some(3) && HostCtl.sent() == [.QueryPhase]
+        scope {
+            let system = fork { nap(20); HostCtl.say(.Order { order: .Toggle }); HostCtl.say(.SessionEnds) }
+            assert plat.Host.next(5000) == .Some(.Order { order: .Toggle }) && plat.Host.next(5000) == .Some(.SessionEnds)
+            std.tasks.Task.join_ok(move system)
+        }
+        plat.Host.set_phase(4)
+        assert HostCtl.phase() == 4 && !HostCtl.released()
+        plat.Host.release()
+        assert HostCtl.released()
+    }
+}
+
+test "Login: an entry that can be refused" {
+    provide { Login() } {
+        assert plat.Login.state() is .Off
+        plat.Login.set(true)?
+        assert plat.Login.state() is .On
+        LoginCtl.fails_with(.Some("not allowed"))
+        assert (try plat.Login.set(false)) == .Err(plat.Failed { what: "not allowed" }) && plat.Login.state() is .On
+        LoginCtl.state_is(.SwitchedOff)
+        plat.Login.sync()
+        plat.Login.open_settings()
+        assert plat.Login.state() is .SwitchedOff && LoginCtl.calls() == ["on", "sync", "settings"]
+    }
+}
+
+test "Apps: only known programs have a picture" {
+    provide { Apps() } {
+        AppsCtl.knows("code.exe", "Visual Studio Code", 9)
+        let .Some(i) = plat.Apps.icon(plat.Target { id: 1, exe: "code.exe" }, 4) else { assert false; return }
+        assert i.name == "Visual Studio Code" && i.size == 4 && i.rgba.len() == 64 && i.rgba[0] == 9 && i.rgba[3] == 255
+        assert plat.Apps.icon(plat.Target { id: 2, exe: "x" }, 4) is .None && AppsCtl.asked() == ["code.exe", "x"]
+        AppsCtl.takes_ms(30)
+        let begun = std.perf.now_ns()
+        let _ = plat.Apps.icon(plat.Target { id: 2, exe: "x" }, 4)
+        assert std.perf.now_ns() - begun >= 30000000
+    }
+}
+
+test "Consent: the system asks once" {
+    provide { Consent() } {
+        plat.Consent.ask_control()
+        assert plat.Consent.now().control is .NotAsked
+        ConsentCtl.user_grants(false)
+        plat.Consent.ask_microphone()
+        ConsentCtl.user_grants(true)
+        plat.Consent.ask_microphone()
+        plat.Consent.ask_control()
+        plat.Consent.open_pane(true)
+        assert plat.Consent.now() == plat.Permissions { microphone: .Denied, control: .Granted, pane: "" }
+        ConsentCtl.is(plat.Permissions { microphone: .SomeApps, control: .Granted, pane: "Files" })
+        assert plat.Consent.now().microphone is .SomeApps
+        assert ConsentCtl.calls() == ["ask control", "ask microphone", "ask microphone", "ask control", "open microphone"]
+    }
+}
+
+test "Shell: opens web pages and absolute paths, nothing else" {
+    provide { Shell() } {
+        for t in ["https://a.example/x", "http://localhost:1/", "/data/logs", "C:\\Users\\x"] { assert plat.Shell.open(t) }
+        for t in ["", "a.txt", "file:///etc", "javascript:1", "C:", "mailto:x"] { assert !plat.Shell.open(t) }
+        assert ShellCtl.opened().len() == 4 && plat.Shell.data_dir()? == "/data" && plat.Shell.utc_offset(0) == 0
+        ShellCtl.offset_is(3600)
+        ShellCtl.data_dir_is(.None)
+        assert plat.Shell.utc_offset(0) == 3600 && (try plat.Shell.data_dir()).is_err()
+        assert plat.Shell.stderr_to("/data/logs/e.txt") && ShellCtl.stderr_path() == "/data/logs/e.txt"
+    }
+}
+
+test "Guard: one at a time, and it gives up when another process has it" {
+    provide { Guard(), std.tasks.PoolTasks } {
+        assert store.Guard.enter() && GuardCtl.inside()
+        scope {
+            let other = fork { assert store.Guard.enter(); assert GuardCtl.inside(); store.Guard.leave() }
+            nap(20)
+            assert GuardCtl.entered() == 1
+            store.Guard.leave()
+            std.tasks.Task.join_ok(move other)
+        }
+        assert GuardCtl.entered() == 2 && !GuardCtl.inside()
+        GuardCtl.held_elsewhere(true)
+        assert !store.Guard.enter()
+        GuardCtl.held_elsewhere(false)
+        assert store.Guard.enter()
+    }
+}

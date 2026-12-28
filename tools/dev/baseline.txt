@@ -69,9 +69,6 @@ lint unused_closure_param	linsys.vault.file and keyring
 lint unused_local	mic.Capture.CoreAudio
 text	app/crypt/crypt.blood	for line in pem.lines() { if !line.starts_with("-----") { text.push_str(line.trim()) } }
 text	app/crypt/sign.blood	for w in h.1.split(" ") { if w != "" { words.push(w.trim()) } }
-text	app/hotkey/keys.blood	let p = parse(accel, os) catch { _ => { return accel.trim() } }
-text	app/hotkey/keys.blood	let s = spec.trim()
-text	app/hotkey/keys.blood	let t = tok.trim()
 text	app/linsys/apps.blood	for c in exec.trim().chars() {
 text	app/linsys/apps.blood	let quoted = exec.trim().starts_with("\"")
 text	app/linsys/autostart.blood	if line[0..i].trim() == key { return .Some(line[i + 1..line.len()].trim().clone()) }

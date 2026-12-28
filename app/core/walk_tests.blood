@@ -2,18 +2,40 @@
 /// (`models/`); this one needs no tool and runs with every `blood test`.
 namespace core
 
+/// A job as its worker sees it, and what the user has forbidden since it began.
+@derive(Copy) priv struct Work { seq: u64, ticket: Ticket, may_log: bool, may_keep: bool }
+
+/// The world remembers from the commands and its own messages what must be true; it never asks the
+/// state for more than its public fields.
 priv struct World {
     s: State
     esc: bool = false
     mic: Option<u64> = .None
+    /// The recording is live; the answer came.
+    live: bool = false
     room: Option<u64> = .None
-    jobs: Vec<(u64, Ticket)> = []
+    /// The room has muted for this recording and nobody has taken it back.
+    muted: bool = false
+    jobs: Vec<Work> = []
     /// Recordings the runner holds for "Retry".
     sounds: Vec<u64> = []
     seen: Phase = .Idle
     pill: PillMode = .Idle
-    entries: u64 = 0
-    epoch_ok: bool = true
+    /// Mute and pause as they were when the microphone was opened; "mute off" clears the first.
+    mute: bool = false
+    pause: bool = false
+    /// The window the text goes to, the app of the bubble, and whether they move.
+    target: Option<plat.Target> = .None
+    follows: bool = false
+    key_at: u64 = 0
+    begun_at: u64 = 0
+    /// The five minutes ended this recording; its result says so.
+    capped: bool = false
+    /// The newest test that still describes the settings, if any.
+    probe: u64 = 0
+    arm: u64 = 0
+    cap: u64 = 0
+    prune: u64 = 0
 }
 
 /// Does what the runner would do, and checks that the command makes sense now.
@@ -21,20 +43,49 @@ priv fn World.obey(mut w: World, cmds: Vec<Cmd>) {
     for c in cmds {
         match c {
             .EscCapture { on } => { assert w.esc != on; w.esc = on }
-            .OpenMic { seq } => { assert w.mic is .None; w.mic = .Some(seq) }
-            .CloseMic { seq } | .DropMic { seq } => { assert w.mic == .Some(seq); w.mic = .None }
-            .RoomBegin { seq, .. } => { assert w.room is .None; w.room = .Some(seq) }
-            .RoomEnd { .. } => w.room = .None
-            .RunJob { seq, source, ticket, .. } => {
-                assert w.mic is .None && w.room is .None
-                if source is .Kept { seq: old } { assert w.sounds.contains(old); w.sounds.retain() { x => x != old } }
-                w.jobs.push((seq, ticket))
+            .SetTimer { timer, turn, ms } => match timer {
+                .Arm => { assert ms == ARM_MS; w.arm = turn }
+                .Cap => { assert ms == MAX_RECORDING_MS; w.cap = turn }
+                .Prune => { assert ms == PRUNE_MS; w.prune = turn }
             }
-            .DropKept { seq } => w.sounds.retain() { x => x != seq }
-            .Toast { retry, .. } => if retry { assert w.s.can_retry() }
-            .Phase { phase } => w.seen = phase
+            .OpenMic { seq } => {
+                assert w.mic is .None && w.pill is .Preparing
+                w.mic = .Some(seq)
+                w.live = false
+                w.mute = w.s.cfg.mute_system_audio
+                w.pause = w.s.cfg.pause_media
+            }
+            .CloseMic { seq } => { assert w.mic == .Some(seq) && w.live; w.mic = .None }
+            .DropMic { seq } => { assert w.mic == .Some(seq); w.mic = .None }
+            .RoomBegin { seq, cue, pause, mute } => {
+                assert w.room is .None && w.mic == .Some(seq) && w.pill is .Recording
+                assert cue == w.s.cfg.audio_cues && pause == w.pause && mute == w.mute && (cue || pause || mute)
+                w.room = .Some(seq)
+                w.muted = mute
+            }
+            .RoomUnmute { seq } => { assert w.room == .Some(seq) && w.muted; w.muted = false }
+            .RoomEnd { cue, .. } => {
+                assert w.room.is_some() || cue
+                w.room = .None
+                w.muted = false
+            }
+            .RunJob { seq, source, ticket, target } => {
+                assert w.mic is .None && w.room is .None && w.s.times.stopped_ns == w.s.at_ns
+                if source is .Kept { seq: old } {
+                    assert w.sounds.contains(old) && w.s.times.started_ns == 0
+                    w.sounds.retain() { x => x != old }
+                } else { assert w.s.times.pressed_ns == w.key_at && w.s.times.started_ns == w.begun_at }
+                assert target == w.target
+                assert ticket.history == w.s.cfg.history_enabled && ticket.audio == w.s.cfg.keep_failed_audio
+                w.jobs.push(Work { seq, ticket, may_log: ticket.history, may_keep: ticket.audio })
+            }
+            .PillApp { seq, target } => assert w.s.current() == .Some(seq) && w.follows && w.target == .Some(target.clone())
+            .DropKept { seq } => { assert w.sounds.contains(seq); w.sounds.retain() { x => x != seq } }
+            .Toast { retry, .. } => assert !w.s.phase.busy() && (!retry || w.s.can_retry())
+            .Phase { phase } => { assert w.seen != phase; w.seen = phase }
             .Pill { mode } => w.pill = mode
-            .AddEntry { .. } => assert w.s.cfg.history_enabled
+            .Prune { days } => assert days > 0
+            .StartTest { token, .. } => w.probe = token
             _ => ()
         }
     }
@@ -43,12 +94,99 @@ priv fn World.obey(mut w: World, cmds: Vec<Cmd>) {
     assert w.seen == s.phase
     assert (s.phase is .Recording { .. }) || w.room is .None
     assert !(s.phase is .Idle) || w.mic is .None
-    assert !(s.phase is .Idle) || w.pill is .Idle || w.pill is .Hidden
+    assert w.muted == (w.room.is_some() && w.mute)
+    assert match s.phase { .Idle | .Arming => w.pill == if s.pill_hidden { PillMode.Hidden } else { PillMode.Idle }, .Recording { .. } => w.pill == if w.live { PillMode.Recording } else { PillMode.Preparing }, .Thinking => w.pill is .Thinking }
     assert w.sounds.len() == if s.can_retry() { 1 } else { 0 }
     assert (s.phase is .Idle || s.phase is .Arming) == (s.current() is .None)
 }
 
-priv fn World.go(mut w: World, move m: Msg) { let out = step(mut w.s, move m); w.obey(out) }
+/// A dictation or a retry begins.
+priv fn World.begin(mut w: World) {
+    w.target = w.s.front.clone()
+    w.follows = w.s.cfg.show_app_bubble
+    w.begun_at = w.s.at_ns
+    if !(w.s.phase is .Arming) { w.key_at = w.begun_at }
+}
+
+/// The table of `daemon/app/machine.rs`, written down a second time.
+priv fn World.expected(w: World, m: Msg) -> Phase {
+    let p = w.s.phase
+    let ends = m is .Escape || m is .Cancel || m is .Interrupted
+    match p {
+        .Idle => if m is .KeyDown && w.s.cfg.activation_mode is .Hold { .Arming }
+            else if m is .KeyDown || m is .PillClick || m is .Toggle || m is .Start { .Recording { hold: false } }
+            else if (m is .Retry || m is .RetryClick) && w.s.can_retry() { .Thinking } else { p }
+        .Arming => if ends || m is .KeyUp || m is .Sleeping { .Idle } else if m is .TimerFired { timer: .Arm, turn } && turn == w.arm { .Recording { hold: true } } else { p }
+        .Recording { hold } => if ends || m is .CancelClick || m is .Refused { .. } || m is .MicFailed { .. } { .Idle }
+            else if m is .PillClick || m is .Toggle || m is .Stop || m is .Sleeping || (m is .TimerFired { timer: .Cap, turn } && turn == w.cap) { .Thinking }
+            else if (hold && m is .KeyUp) || (!hold && m is .KeyDown) { .Thinking } else { p }
+        .Thinking => if m is .Escape || m is .Cancel || m is .CancelClick || m is .Refused { .. } || m is .MicFailed { .. } { .Idle }
+            else if m is .JobDone { seq, .. } && w.s.current() == .Some(seq) { .Idle } else { p }
+    }
+}
+
+priv fn World.go(mut w: World, move m: Msg) {
+    w.s.at_ns += 1
+    let want = w.expected(m)
+    if w.s.phase is .Idle && want is .Arming { w.key_at = w.s.at_ns }
+    if (w.s.phase is .Idle || w.s.phase is .Arming) && (want is .Recording { .. } || want is .Thinking) { w.begin() }
+    if m is .MicLive { .. } { w.live = true }
+    if m is .TimerFired { timer: .Cap, turn } && turn == w.cap && w.s.phase is .Recording { .. } { w.capped = true }
+    else if want is .Recording { .. } || !(w.s.phase is .Thinking) || (want is .Idle && !(m is .JobDone { .. })) { w.capped = false }
+    let out = step(mut w.s, move m)
+    assert w.s.phase == want
+    w.obey(out)
+}
+
+priv fn World.change(mut w: World, f: |mut conf.Config| -> ()) {
+    let was = w.s.cfg.clone()
+    let new = was.clone()
+    f(mut new)
+    if was.mute_system_audio && !new.mute_system_audio { w.mute = false }
+    for i in 0..w.jobs.len() {
+        if !new.history_enabled { w.jobs[i].may_log = false }
+        if !new.keep_failed_audio { w.jobs[i].may_keep = false }
+    }
+    if was.ai_cleanup != new.ai_cleanup { w.probe = 0 }
+    w.go(.Settings { cfg: new, save: true })
+}
+
+/// The front window changes; whoever follows goes along, and the bubble only for another app.
+priv fn World.front(mut w: World, id: u64) {
+    let seen = plat.Target { id, pid: (id / 2).to_u32(), path: if id < 4 { "C:\\App${id / 2}.exe" } else { "" } }
+    let moves = w.follows && w.s.cfg.show_app_bubble && w.s.current().is_some()
+    let same_app = w.target is .Some(t) && t.pid == seen.pid
+    if moves { w.target = .Some(seen.clone()) }
+    w.s.at_ns += 1
+    let out = step(mut w.s, .Front { target: seen })
+    assert out.len() == if moves && !same_app { 1 } else { 0 }
+    w.obey(out)
+}
+
+priv fn World.job_ends(mut w: World, pick: u64, kind: u64) fails { std.NotFound } {
+    if w.jobs.is_empty() { return }
+    let j = w.jobs.remove(pick % w.jobs.len())?
+    let mine = w.s.current() == .Some(j.seq)
+    let kept = kind == 0
+    if kept { w.sounds.push(j.seq) }
+    let outcome: Outcome = match kind { 0 => .Failed { card: Card { title: "f" }, kept }, 1 => .Failed { card: Card { title: "f" }, kept }, 2 => .Nothing, 3 => .Cancelled, _ => .Done { card: .None, copied: kind == 5 } }
+    let entry: Option<hist.Entry> = if kind == 3 { .None } else { .Some(hist.Entry { id: j.seq.to_i64() }) }
+    let logged = entry.is_some() && j.may_log
+    let limit = mine && w.capped && kind >= 4
+    w.s.at_ns += 1
+    let out = step(mut w.s, .JobDone { seq: j.seq, ticket: j.ticket, outcome, entry })
+    let entries: u64 = 0
+    let limits: u64 = 0
+    for c in out {
+        if c is .AddEntry { .. } { entries += 1 }
+        if c is .Toast { card, .. } && card.title == "Recording limit reached" { limits += 1 }
+    }
+    assert entries == if logged { 1 } else { 0 }
+    assert limits == if limit { 1 } else { 0 }
+    if mine { w.capped = false }
+    if kept { assert (w.s.kept == .Some(j.seq)) == (mine && j.may_keep) }
+    w.obey(out)
+}
 
 priv fn next(mut x: u64, below: u64) -> u64 {
     x = x ^ (x << 13)
@@ -57,39 +195,66 @@ priv fn next(mut x: u64, below: u64) -> u64 {
     x % below
 }
 
-test "random walks keep the promises" {
-    for seed in 1..400 {
-        let x: u64 = seed.wrapping_mul(0x9E3779B97F4A7C15)
-        let c = conf.Config { activation_mode: if seed % 2 == 0 { .Hold } else { .Tap }, audio_cues: seed % 3 == 0, mute_system_audio: seed % 5 != 0 }
-        let w = World { s: State.new(c, .Linux) }
-        for _ in 0..80 {
-            let r = next(mut x, 24)
-            match r {
-                0 | 1 | 2 => w.go(.KeyDown)
-                3 | 4 => w.go(.KeyUp)
-                5 => w.go(.Interrupted)
-                6 => w.go(.Escape)
-                7 => w.go(.Toggle)
-                8 | 9 => w.go(.Retry)
-                10 => { let n = w.s.cfg.clone(); n.history_enabled = !n.history_enabled; w.go(.Settings { cfg: n, save: true }) }
-                11 => { let n = w.s.cfg.clone(); n.keep_failed_audio = !n.keep_failed_audio; w.go(.Settings { cfg: n, save: true }) }
-                12 => { let n = w.s.cfg.clone(); n.mute_system_audio = !n.mute_system_audio; w.go(.Settings { cfg: n, save: true }) }
-                13 => { let t = w.s.turn; w.go(.TimerFired { timer: .Arm, turn: t }) }
-                14 => { let t = w.s.cap; w.go(.TimerFired { timer: .Cap, turn: t }) }
-                15 => w.go(.ClearHistory)
-                16 | 17 | 18 => if w.mic is .Some(seq) { w.go(.MicLive { seq }) }
-                19 => if w.mic is .Some(seq) { if !(w.s.rec is .Some(r) && r.live) { w.mic = .None; w.go(.MicFailed { seq, card: Card { title: "x" } }) } }
-                _ => if w.jobs.len() > 0 {
-                    let i = next(mut x, w.jobs.len())
-                    let (seq, ticket) = w.jobs.remove(i)?
-                    let kept = r % 2 == 0
-                    if kept { w.sounds.push(seq) }
-                    let outcome: Outcome = if kept { .Failed { card: Card { title: "f" }, kept } } else { .Done { card: .None, copied: false } }
-                    w.go(.JobDone { seq, ticket, outcome, entry: .Some(hist.Entry { id: 1 }) })
-                }
-            }
+priv fn World.turn_of_events(mut w: World, mut x: u64) fails { std.NotFound } {
+    match next(mut x, 38) {
+        0 | 1 | 2 => w.go(.KeyDown)
+        3 | 4 => w.go(.KeyUp)
+        5 => w.go(.Interrupted)
+        6 => w.go(.Escape)
+        7 => w.go(.Toggle)
+        8 => w.go(.Retry)
+        9 => w.go(.PillClick)
+        10 => w.change() { mut n => n.history_enabled = !n.history_enabled }
+        11 => w.change() { mut n => n.keep_failed_audio = !n.keep_failed_audio }
+        12 => w.change() { mut n => n.mute_system_audio = !n.mute_system_audio }
+        13 | 14 => { let turn = w.arm; w.go(.TimerFired { timer: .Arm, turn }) }
+        15 => { let turn = w.cap; w.go(.TimerFired { timer: .Cap, turn }) }
+        16 => { for i in 0..w.jobs.len() { w.jobs[i].may_log = false }; w.go(.ClearHistory) }
+        17 | 18 | 19 => if w.mic is .Some(seq) { if !w.live { w.go(.MicLive { seq }) } }
+        20 => if w.mic is .Some(seq) { if !w.live { w.mic = .None; w.go(.MicFailed { seq, card: Card { title: "x" } }) } }
+        21 => w.go(.Sleeping)
+        22 => w.go(if next(mut x, 2) == 0 { .Start } else { .Stop })
+        23 => w.go(if next(mut x, 2) == 0 { .Cancel } else { .CancelClick })
+        24 | 25 => { let id = next(mut x, 6); w.front(id) }
+        26 => w.change() { mut n => { n.show_app_bubble = !n.show_app_bubble; n.pause_media = !n.pause_media } }
+        27 => w.change() { mut n => { n.audio_cues = !n.audio_cues; n.activation_mode = if n.activation_mode is .Hold { .Tap } else { .Hold } } }
+        28 => { let on = next(mut x, 2) == 0; w.go(.ShowPill { on }) }
+        29 => { let days = next(mut x, 2).to_u32() * 7; w.change() { mut n => n.history_retention_days = days }; let turn = w.prune; w.go(.TimerFired { timer: .Prune, turn }) }
+        30 => { let ago = next(mut x, 3); w.test(ago) }
+        // Answers and timers that belong to something else change nothing.
+        31 => {
+            let before = w.s.phase
+            for m in [Msg.MicLive { seq: 99999 }, Msg.Refused { seq: 0, card: Card { title: "x" } }, Msg.TimerFired { timer: .Arm, turn: 0 }, Msg.TimerFired { timer: .Cap, turn: 0 }] { assert step(mut w.s, m.clone()) == [] }
+            assert w.s.phase == before
         }
-        w.go(.Quit)
-        assert w.mic is .None && w.room is .None
+        _ => { let (pick, kind) = (next(mut x, 8), next(mut x, 6)); w.job_ends(pick, kind)? }
+    }
+}
+
+/// The answer of the last test, or of one before it; what happened in between may have voided it.
+priv fn World.test(mut w: World, ago: u64) {
+    let result = TestResult { kind: .Speech, ok: true, badge: "", text: "" }
+    if ago == 0 { w.go(.RunTest { kind: .Speech }); return }
+    if ago == 2 { w.change() { mut n => n.ai_cleanup.enabled = !n.ai_cleanup.enabled } }
+    let token = w.probe
+    let out = step(mut w.s, .TestDone { token, result: result.clone() })
+    if token != 0 { assert out == [.ShowTest { result }]; assert step(mut w.s, .TestDone { token: token - 1, result: TestResult { kind: .Ai, ok: false, badge: "", text: "" } }) == [] }
+}
+
+test "random walks keep the promises" {
+    for seed in 1u64..2501 {
+        let x: u64 = seed.wrapping_mul(0x9E3779B97F4A7C15)
+        let c = conf.Config { activation_mode: if seed % 2 == 0 { .Hold } else { .Tap }, audio_cues: seed % 3 == 0, mute_system_audio: seed % 5 != 0, show_app_bubble: seed % 7 != 0, history_retention_days: (seed % 4).to_u32() }
+        let w = World { s: State.new(c, .Linux) }
+        let first = w.s.begin()
+        for m in first { if m is .Phase { .. } { w.seen = .Arming } }
+        w.obey(first)
+        for _ in 0..80 { w.turn_of_events(mut x)? }
+        w.s.at_ns += 1
+        let out = step(mut w.s, .Quit)
+        assert out[out.len() - 1] == .Shutdown
+        w.obey(out)
+        assert w.mic is .None && w.room is .None && !w.esc
+        assert step(mut w.s, .Start) == [] && step(mut w.s, .Settings { cfg: conf.Config {}, save: true }) == []
     }
 }

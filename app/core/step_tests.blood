@@ -1,13 +1,13 @@
 namespace core
 
-priv fn fresh(change: |mut conf.Config| -> ()) -> State {
+fn fresh(change: |mut conf.Config| -> ()) -> State {
     let c = conf.Config {}
     change(mut c)
     State.new(c, .Linux)
 }
-priv fn has(cmds: Vec<Cmd>, want: Cmd) -> bool { cmds.contains(want) }
-priv fn job_done(seq: u64, t: Ticket, move o: Outcome) -> Msg { .JobDone { seq, ticket: t, outcome: o, entry: .None } }
-priv fn ticket_of(cmds: Vec<Cmd>) -> Ticket {
+fn has(cmds: Vec<Cmd>, want: Cmd) -> bool { cmds.contains(want) }
+fn job_done(seq: u64, t: Ticket, move o: Outcome) -> Msg { .JobDone { seq, ticket: t, outcome: o, entry: .None } }
+fn ticket_of(cmds: Vec<Cmd>) -> Ticket {
     for c in cmds { if c is .RunJob { ticket, .. } { return ticket } }
     assert false
     Ticket { history: false, audio: false, history_epoch: 0, audio_epoch: 0 }
