@@ -25,7 +25,7 @@ pub fn run_ui(headless: bool, app_id: str, name: str) -> i32 needs { Queues, ui.
     code
 }
 
-pub fn lane_jobs() needs { Queues, work.Net, stt.Speech, plat.Board, plat.Apps } {
+pub fn lane_jobs() needs { Queues, work.Net, stt.Speech, plat.Board, plat.Apps, plat.Keys } {
     defer Queues.left(.Jobs)
     loop {
         match move Queues.take(.Jobs) {

@@ -1,0 +1,87 @@
+/// What the mock provider answers. `server.blood` has its sockets.
+namespace cmd
+
+/// The sentence of `tests/fixtures/tts_fillers.wav`, as a recognizer writes it.
+pub const FILLER_SENTENCE: str = "Um, so I think, uh, we should like ship the new release on Friday, you know, because the the client is waiting."
+
+/// One server for all: OpenAI and Deepgram over HTTP, Deepgram's live protocol, and chat completions for AI cleanup
+/// and rewriting.
+@derive(Eq, Show)
+pub struct Mock {
+    /// The transcript of every recording.
+    pub text: str = FILLER_SENTENCE
+    /// Before every transcript, every live end and every chat answer.
+    pub delay_ms: u64 = 0
+    /// Anything but 200: every transcription is refused with it, live ones too.
+    pub status: u32 = 200
+    /// The chat answer; `.None`: the first 60 % of the words that were sent.
+    pub llm_text: Option<str> = .None
+    pub llm_status: u32 = 200
+    /// On top of `delay_ms`.
+    pub llm_delay_ms: u64 = 0
+}
+
+/// Sound after which a live session gets its one interim result: a second of it.
+priv const INTERIM_BYTES: u64 = 32_000
+
+priv struct Asked { method: str, target: str, close: bool, key: str, body: Vec<u8> }
+
+/// `.../chat/completions`, whatever stands before it or behind a question mark.
+priv fn is_chat(a: Asked) -> bool { a.method == "POST" && (a.target.split("?").get(0) ?? "").ends_with("/chat/completions") }
+
+/// Status, body, and how much later the answer goes out.
+priv fn answer(m: Mock, a: Asked) -> (u32, str, u64) {
+    if is_chat(a) {
+        let (status, body) = chat_answer(m, std.text.from_utf8_lossy(a.body))
+        return (status, body, m.delay_ms.saturating_add(m.llm_delay_ms))
+    }
+    if a.method != "POST" { return (200, "", 0) }
+    if m.status != 200 { return (m.status, refusal("mock stt error", m.status), m.delay_ms) }
+    let t = std.json.encode(m.text)
+    (200, "{\"results\":{\"channels\":[{\"alternatives\":[{\"transcript\":$t}]}]},\"text\":$t}", m.delay_ms)
+}
+
+priv fn chat_answer(m: Mock, request: str) -> (u32, str) {
+    if m.llm_status != 200 { return (m.llm_status, refusal("mock llm error", m.llm_status)) }
+    let said = m.llm_text ?? concise(transcript_in(request) ?? "")
+    (200, "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":${std.json.encode(said)},\"role\":\"assistant\"}}]}")
+}
+
+priv fn refusal(why: str, status: u32) -> str { "{\"error\":{\"code\":$status,\"message\":${std.json.encode(why)}}}" }
+
+/// A result of Deepgram's live protocol; `last` answers `Finalize`.
+priv fn live_result(text: str, last: bool) -> str {
+    "{\"channel\":{\"alternatives\":[{\"transcript\":${std.json.encode(text)}}]},\"from_finalize\":$last,\"is_final\":$last,\"type\":\"Results\"}"
+}
+
+/// The text between `<transcript>` and `</transcript>` in the last message of the user.
+priv fn transcript_in(request: str) -> Option<str> {
+    let doc: Option<std.json.Value> = try std.json.Value.parse(request)
+    let messages = (doc ?? return .None).get("messages") ?? return .None
+    for i in 0..messages.len() {
+        let m = messages.at(messages.len() - 1 - i) ?? return .None
+        if string_at(m, "role") != "user" { continue }
+        let said = string_at(m, "content")
+        let from = said.find("<transcript>") ?? return .None
+        from += "<transcript>".len()
+        let to = said.rfind("</transcript>") ?? return .None
+        return .Some(kit.trim(said[from..std.num.max(from, to)]).clone())
+    }
+    .None
+}
+priv fn string_at(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+priv fn first_words(text: str, n: u64) -> str {
+    let words = kit.words(text)
+    words.truncate(n)
+    std.text.join(words, " ")
+}
+
+/// A rewrite that is the same every time: the first 60 % of the words and a full stop.
+priv fn concise(text: str) -> str {
+    let keep = std.num.max((kit.words(text).len() * 3 + 4) / 5, 1)
+    let out = first_words(text, keep)
+    let end = out.len()
+    while end > 0 && out.byte(end - 1) is '.' | ',' | ';' | ':' | '!' | '?' { end -= 1 }
+    "${out[..end]}."
+}

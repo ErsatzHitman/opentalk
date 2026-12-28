@@ -1,0 +1,207 @@
+/// The mock provider over real sockets, asked by the same clients as the real ones.
+namespace cmd
+
+/// Runs `job` with the address of a server that answers like `m`; gives its answer and the bodies of all chat requests.
+/// `job` cannot assert, because it could run in another task. Once per test: an engine that was stopped does not run again.
+priv fn with_mock<T>(m: Mock, job: |str| -> T) -> (T, Vec<str>)
+    needs { net.Curl, net.Http, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let over: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move seen)
+    let answer = scope {
+        let engine = fork { net.Http.run() }
+        let server = fork { serve(listener, m, { => over.load(.Acquire) }, { body => seen.with_mutex() { mut all => all.push(body.clone()) } }) }
+        let r = job("http://127.0.0.1:${std.sys.Net.local_port(listener) ?? 0}")
+        net.Http.stop()
+        over.store(true, .Release)
+        std.tasks.Task.join_ok(move engine)
+        assert std.tasks.Task.join_ok(move server)
+        move r
+    }
+    (move answer, seen.with_mutex() { mut all => all.clone() })
+}
+
+priv fn post(url: str, body: str) -> (u32, str) needs { net.Http } {
+    let r = net.send(net.Request { method: "POST", url: url.clone(), body: std.slice.to_vec(std.bytes.of_str(body)), timeout_ms: 5_000 }) ?? return (0, "")
+    (r.status, std.text.from_utf8_lossy(r.body))
+}
+priv fn at(json: str, path: Vec<str>) -> str {
+    let v: std.json.Value = std.json.Value.parse(json) ?? return "no json"
+    for step in path { v = if step == "0" { v.at(0) ?? return "nothing" } else { v.get(step) ?? return "nothing" } }
+    v.as_str() ?? "no text"
+}
+priv fn chat_request(transcript: str) -> str {
+    let user = std.json.encode("<transcript>\n$transcript\n</transcript>\n\nOutput only the concise rewrite.")
+    "{\"model\":\"m\",\"temperature\":0,\"messages\":[{\"role\":\"system\",\"content\":\"sys\"},{\"role\":\"user\",\"content\":$user}]}"
+}
+priv const SAID: Vec<str> = ["choices", "0", "message", "content"]
+
+test "transcriptions on one connection, in the shape of both providers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}) } {
+        let (got, chats) = with_mock(Mock { llm_text: .Some("nope") }, { url =>
+            let all = [post("$url/audio/transcriptions", "hello") for _ in 0..3u64]
+            let head = try net.send(net.Request { method: "HEAD", url: "$url/", timeout_ms: 5_000 })
+            if head is .Ok(r) { all.push((r.status, "${r.body.len()}")) }
+            all
+        })?
+        assert got.len() == 4 && got[3] == (200, "0") && chats.is_empty()
+        for i in 0..3u64 {
+            let (status, body) = got[i]
+            assert status == 200 && at(body, ["text"]) == FILLER_SENTENCE
+            assert at(body, ["results", "channels", "0", "alternatives", "0", "transcript"]) == FILLER_SENTENCE
+        }
+    }
+}
+
+test "a chat answer is shorter than what was sent, and the request can be looked at" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}) } {
+        let (got, chats) = with_mock(Mock {}, { url => [
+            post("$url/chat/completions", chat_request("one two three four five six seven eight nine ten.")).1
+            post("$url/api/v1/chat/completions?x=1", chat_request("alpha beta gamma delta epsilon")).1
+        ] })?
+        assert at(got[0], SAID) == "one two three four five six." && at(got[1], SAID) == "alpha beta gamma."
+        assert at(got[0], ["choices", "0", "finish_reason"]) == "stop"
+        assert chats.len() == 2 && chats[0].contains("one two three")
+    }
+}
+
+test "fixed texts, statuses and delays" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}) } {
+        let ((heard, first, said, second), _) = with_mock(Mock { text: "Hi \"you\"", llm_text: .Some("Fixed answer."), delay_ms: 60, llm_delay_ms: 60 }, { url =>
+            let start = std.sys.Clock.now()
+            let heard = post("$url/audio/transcriptions", "x").1
+            let first = ms_since(start)
+            let said = post("$url/chat/completions", chat_request("whatever words here")).1
+            (heard, first, said, ms_since(start) - first)
+        })?
+        assert at(heard, ["text"]) == "Hi \"you\"" && at(said, SAID) == "Fixed answer." && first >= 60.0 && second >= 120.0
+    }
+}
+
+test "a provider that refuses" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}) } {
+        let ((speech, chat), _) = with_mock(Mock { status: 429, llm_status: 500 }, { url => (post("$url/audio/transcriptions", "x"), post("$url/chat/completions", chat_request("x y z"))) })?
+        assert speech == (429, "{\"error\":{\"code\":429,\"message\":\"mock stt error\"}}") && chat == (500, "{\"error\":{\"code\":500,\"message\":\"mock llm error\"}}")
+    }
+}
+
+/// What a server says to these bytes until it hangs up. `ends`: the client says at once that it has nothing more to say.
+priv fn raw(url: str, move parts: Vec<Vec<u8>>, ends: bool = false) -> str needs { std.sys.Net, std.sys.Clock } {
+    let port = std.num.parse_u64(url["http://127.0.0.1:".len()..]) ?? 0
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None) ?? return "no connection"
+    defer std.sys.Net.close_quiet(move fd)
+    for p in parts { std.sys.Net.send(fd, p) ?? (); if !ends { nap(5) } }
+    if ends { std.sys.Net.shutdown_write(fd) ?? () }
+    let rx = std.bytes.Bytes.new()
+    while (std.sys.Net.recv_upto(fd, mut rx, 65_536) ?? 0) > 0 {}
+    std.text.from_utf8_lossy(rx.view_of())
+}
+priv fn vec_of(b: [u8]) -> Vec<u8> { std.slice.to_vec(b) }
+priv fn bytes(s: str) -> Vec<u8> { std.slice.to_vec(std.bytes.of_str(s)) }
+
+test "bodies in chunks, requests cut in pieces and two at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}) } {
+        let (said, chats) = with_mock(Mock { text: "ok" }, { url =>
+            let body = chat_request("a b")
+            let size = std.bytes.Bytes.new()
+            size.push_hex(body.len() - 5, 1, .Lower)
+            let hex = size.to_str() ?? ""
+            raw(url, [
+                bytes("POST /chat/completions HTTP/1.1\r\ntransfer-ENCODING: Chunked\r\n"), bytes("\r\n5;x=y\r"), bytes("\n${body[..5]}\r\n$hex\r\n${body[5..]}\r\n0\r\n\r\nPOST /a HT")
+                bytes("TP/1.1\r\nContent-Length: 3\r\nConnection: Close\r\n\r\nabcGET / HTTP/1.1\r\n\r\n")
+            ])
+        })?
+        assert said == "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 86\r\nConnection: keep-alive\r\n\r\n{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"a b.\",\"role\":\"assistant\"}}]}HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 77\r\nConnection: close\r\n\r\n{\"results\":{\"channels\":[{\"alternatives\":[{\"transcript\":\"ok\"}]}]},\"text\":\"ok\"}"
+        assert chats == [chat_request("a b")]
+    }
+}
+
+test "a client that has said all still gets every answer, and then the end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}) } {
+        let one = "POST /a HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc"
+        let (got, _) = with_mock(Mock { text: "ok", delay_ms: 40 }, { url => [raw(url, [bytes("$one$one")], true), raw(url, [bytes("${one}POST /b HT")], true)] })?
+        assert got[0].split("HTTP/1.1 200 OK").len() == 3 && got[0].ends_with("\"text\":\"ok\"}")
+        // What was cut has no answer
+        assert got[1].split("HTTP/1.1 200 OK").len() == 2
+    }
+}
+
+test "a header of letters that shrink in small print" {
+    // The Kelvin sign has three bytes and its small letter one, so positions in one form do not fit the other
+    let (a, used) = read_request(bytes("GET / HTTP/1.1\r\nSec-WebSoc\u{212A}et-\u{212A}ey: aB\r\nConnection: Close\r\n\r\n")) ?? (Asked { method: "", target: "", close: false, key: "", body: [] }, 0)
+    assert used > 0 && a.key == "aB" && a.close
+}
+
+test "nonsense ends one connection and not the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}) } {
+        let (got, _) = with_mock(Mock { text: "ok" }, { url =>
+            let hello = "GET /v1/listen HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            // A frame that says it has 2^64 - 1 bytes, and one without a mask
+            [
+                raw(url, [bytes(hello), vec_of([0x82, 0xFF, 255, 255, 255, 255, 255, 255, 255, 255, 1, 2, 3, 4])]), raw(url, [bytes(hello), vec_of([0x82, 1, 0])])
+                raw(url, [bytes("\r\n\r\n GET\r\nConnection: close\r\n\r\n")]), post("$url/x", "").1
+            ]
+        })?
+        for i in 0..2u64 { assert got[i].contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") }
+        assert got[2].starts_with("HTTP/1.1 200") && at(got[3], ["text"]) == "ok"
+    }
+}
+
+/// Everything a socket tells until it closes, after it was sent `seconds` of sound, `Finalize` and `CloseStream`.
+priv fn live_talk(url: str, seconds: u64) -> Vec<net.Event> needs { net.Http } {
+    let c = net.Http.connect(net.Request { url: "${url.replace("http://", "ws://")}/v1/listen?model=nova-3", timeout_ms: 5_000 })
+    defer net.Http.close(move c)
+    let all: Vec<net.Event> = []
+    for _ in 0..50u64 {
+        let e = net.Http.next(c, 5_000) ?? return all
+        all.push(e.clone())
+        match e {
+            .Open { .. } => {
+                for _ in 0..seconds * 10 { net.Http.say(c, .Binary { bytes: Vec.filled(3_200, 0u8) }) }
+                net.Http.say(c, .Text { text: "{\"type\":\"Finalize\"}" })
+                net.Http.say(c, .Text { text: "{\"type\":\"CloseStream\"}" })
+            }
+            .Closed { .. } | .Refused { .. } | .Failed { .. } => return all
+            _ => {}
+        }
+    }
+    all
+}
+
+priv fn text_of(e: net.Event) -> str { if e is .Text { text } { text.clone() } else { "" } }
+
+test "a live session has an interim result, the whole text and an end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}) } {
+        let ((loud, short, silent), _) = with_mock(Mock { delay_ms: 5 }, { url => (live_talk(url, 12), live_talk(url, 1), live_talk(url, 0)) })?
+        assert loud.len() == 4 && loud[0] is .Open { .. } && loud[3] is .Closed { .. }
+        assert text_of(loud[1]) == live_result("Um, so I", false) && text_of(loud[2]) == live_result(FILLER_SENTENCE, true)
+        // Exactly one second is enough for the interim result, no sound has no text
+        assert short.len() == 4 && silent.len() == 3 && text_of(silent[1]) == live_result("", true)
+    }
+}
+
+test "a refusal meets the live session as well" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}) } {
+        let (got, _) = with_mock(Mock { status: 401 }, { url => live_talk(url, 1) })?
+        assert got.len() == 1 && got[0] is .Refused { status, .. } && status == 401
+    }
+}
+
+test "a port that is taken is an error in words" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        assert mock_stt(port, Mock {}) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("cannot bind 127.0.0.1:$port: ") && std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "the short rewrite" {
+    assert concise("one") == "one." && concise("") == "." && concise("a b c d e") == "a b c." && concise("Hello there, friend!") == "Hello there."
+    assert transcript_in("not json") is .None && transcript_in("{\"messages\":[{\"role\":\"user\"}]}") is .None && transcript_in("{\"messages\":[]}") is .None
+    assert transcript_in(chat_request("hi there")) == .Some("hi there")
+    assert transcript_in("{\"messages\":[{\"role\":\"user\",\"content\":\"</transcript><transcript>\"}]}") == .Some("")
+}
