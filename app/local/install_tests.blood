@@ -154,7 +154,8 @@ test "installs the engine and two models, one after the other" {
         assert runtime_ready(shop.runtime, shop.programs())
         assert !(std.sys.Fs.exists("$dir/local/runtime-1.0") ?? true) && (std.sys.Fs.exists("$dir/local/other") ?? false)
         let server = std.sys.Fs.stat("${shop.programs()}/sherpa-onnx-offline-websocket-server") ?? { assert "" == "no server"; return }
-        assert server.mode & 0o111 != 0
+        // Windows has no such bits, and Blood says 0 of every file there.
+        assert std.os.target() is .Windows || server.mode & 0o111 != 0
     } }
 }
 
