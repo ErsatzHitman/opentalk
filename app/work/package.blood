@@ -17,9 +17,11 @@ Package {
         Dep { name: "net", allow_ffi: true }
         Dep { name: "crypt", allow_ffi: true }
         Dep { name: "plat" }
+        Dep { name: "store", caps: [.Clock, .Fs] }
         Dep { name: "stt", allow_ffi: true }
     ]
     test_deps: [
         Dep { name: "fake", caps: [.Clock, .Fs] }
+        Dep { name: "golden", caps: [.Env, .Fs] }
     ]
 }

@@ -1,11 +1,12 @@
-/// One job at a time per number; everything it needs comes in, everything it decides goes out
-/// (`run_job` in `daemon/app/dictation.rs`, order of steps in 07 section 4).
+/// One dictation from its sound to its paste, the check before it, and the two "Test" buttons. Everything needed comes
+/// in with the [[Job]], everything decided goes out with [[Done]].
 namespace work
 
 @derive(Eq)
 pub struct Job {
     pub seq: u64
     pub audio: mic.Audio
+    /// For a recording that was kept: [[Done.vad]] of the job that failed. Measured here when it is missing.
     pub vad: Option<mic.VadInfo> = .None
     /// The settings when the recording stopped.
     pub cfg: conf.Config
@@ -13,25 +14,153 @@ pub struct Job {
     pub target: Option<plat.Target> = .None
     /// The recording was kept from a failed job.
     pub again: bool = false
+    /// On the clock of `core.State.at_ns`, like `core.Times.stopped_ns`.
     pub stopped_at_ns: u64 = 0
+    /// `mic.Stats.silence` of the recording: why there is no sound at all.
+    pub silence: str = ""
+    /// For the latency line, see [[Sample]].
+    pub pill_ms: f64 = -1.0
+    pub sound_ms: f64 = -1.0
 }
 
 @derive(Eq)
 pub struct Done {
     pub outcome: core.Outcome
     pub entry: Option<hist.Entry> = .None
-    /// The sound to keep for "Retry" when `outcome` is `Failed { kept: true }`.
+    /// The sound to keep for "Retry" when `outcome` is `Failed { kept: true }`, already trimmed ...
     pub keep: Option<mic.Audio> = .None
+    /// ... and what goes back into [[Job.vad]] with it.
+    pub vad: Option<mic.VadInfo> = .None
     /// The latency line for the log.
     pub latency: str = ""
 }
 
-pub bundle Net = { net.Http, api.Cancels, api.Tokens, crypt.Crypt, plat.Secrets, std.sys.Clock, std.sys.Random }
+pub bundle Net = { net.Http, api.Cancels, api.Tokens, crypt.Crypt, plat.Secrets, std.sys.Clock, std.sys.Random, store.Log, Servers }
 
-pub fn run(move job: Job) -> Done needs { stt.Speech, plat.Board, plat.Apps, Net } { Done { outcome: .Nothing } } // STUB work
-/// May a recording start? The card says what is missing.
-pub fn ready(c: conf.Config) -> Option<core.Card> needs { plat.Secrets, plat.Consent, local.Engine } { .None } // STUB work
-/// The "Test" buttons.
-pub fn probe(kind: core.TestKind, c: conf.Config, sample: mic.Audio) -> core.TestResult needs { stt.Speech, Net } {
-    core.TestResult { kind, ok: false, badge: "", text: "" }
-} // STUB work
+/// Silence that stays before and after the speech.
+priv const PAD_MS: u64 = 150
+
+/// Every end of a dictation comes out of here. A cancel (`api.Cancels`, and `plat.Board.cancel` for the paste) is looked
+/// for between all steps; nothing is delivered or remembered after it, except a text that had arrived already.
+pub fn run(move job: Job) -> Done needs { stt.Speech, plat.Board, plat.Apps, plat.Keys, Net } {
+    let began = std.sys.Clock.now()
+    let vad = job.vad ?? mic.analyze(job.audio)
+    if given_up(job.seq) { stt.Speech.drop(job.seq); return cancelled() }
+    if !job.again {
+        if vad.is_silent() {
+            stt.Speech.drop(job.seq)
+            return silent(job, vad.speech_ms)
+        }
+        job.audio = mic.trim(std.mem.replace(mut job.audio, mic.Audio.empty()), PAD_MS)
+    }
+    warm_ai(job.cfg)
+    let asked = std.sys.Clock.now()
+    let heard = try stt.Speech.finish(job.seq, job.cfg, job.audio)
+    let speech = ms_since(asked)
+    if given_up(job.seq) { return cancelled() }
+    let (transcript, streamed) = match move heard { .Ok(h) => h, .Err(f) => return unheard(move job, vad, f) }
+    let text = polish(job.seq, job.cfg, transcript, vad.speech_ms)
+    if given_up(job.seq) { return cancelled() }
+    if text.text == "" { return no_text(job, text, vad.speech_ms) }
+
+    let target = paste_target(job)
+    let before = std.sys.Clock.now()
+    let how = deliver(job, text.text, target)
+    let after = std.sys.Clock.now()
+    let from = if job.stopped_at_ns == 0 { began } else { job.stopped_at_ns }
+    let app = app_of(job.cfg, target)
+    match how {
+        .Cancelled => return cancelled()
+        .ClipboardPreserved => return refused(move job, vad, text, app)
+        _ => {}
+    }
+    let (provider, model) = engine(job.cfg)
+    let s = Sample {
+        seq: job.seq, pill: job.pill_ms, sound: job.sound_ms, prep: ms_between(from, asked), speech, cleanup: text.ms, paste: ms_between(before, after)
+        total: ms_between(from, after), audio_ms: job.audio.duration_ms(), bytes: if streamed { 0 } else { job.audio.samples.len() * 2 + 44 }, streamed, provider, model
+    }
+    Done {
+        outcome: .Done { card: delivery_card(job.cfg, how, text.rewrite), copied: how is .NoTextField }
+        entry: .Some(text_entry(job.cfg, app, text, vad.speech_ms, s.total.to_u64())), latency: s.line()
+    }
+}
+
+priv fn given_up(seq: u64) -> bool needs { api.Cancels } { api.Cancels.is_cancelled(seq) }
+priv fn cancelled() -> Done { Done { outcome: .Cancelled } }
+
+/// Opens a connection to the AI provider while the speech is transcribed.
+priv fn warm_ai(c: conf.Config) needs { Net } {
+    let task: conf.LlmTask = if c.ai_cleanup.enabled { .Cleanup } else { .Rewrite }
+    if (try llm.ready(c, task, Servers.ai())) is .Ok(_) { llm.warm(c, Servers.ai()) }
+}
+
+// --- the ends without a text
+
+priv fn silent(job: Job, speech_ms: u64) -> Done needs { plat.Apps, std.sys.Clock } {
+    let entry = discarded(job, "", speech_ms)
+    if job.silence != "" { return Done { outcome: failed("No sound from the microphone", job.silence, false), entry } }
+    Done { outcome: .Nothing, entry }
+}
+
+priv fn no_text(job: Job, text: Cleaned, speech_ms: u64) -> Done needs { plat.Apps, std.sys.Clock } {
+    let entry = discarded(job, text.raw, speech_ms)
+    if text.rewrite is .NoText { return Done { outcome: .Failed { card: no_text_card(job.cfg), kept: false }, entry } }
+    Done { outcome: .Nothing, entry }
+}
+
+/// The provider failed, or heard nothing.
+priv fn unheard(move job: Job, vad: mic.VadInfo, f: api.Fault) -> Done needs { plat.Apps, std.sys.Clock, store.Log } {
+    match f.code {
+        .Cancelled => return cancelled()
+        .NoSpeech => return Done { outcome: .Nothing, entry: discarded(job, "", vad.speech_ms) }
+        _ => {}
+    }
+    store.Log.warn("speech", "transcription failed: ${f.code} ${f.message} [${f.detail}]")
+    let e = hist.Entry { status: .Failed, error: .Some(f.message.clone()), duration_ms: vad.speech_ms, ..entry_of(job.cfg, app_of(job.cfg, job.target)) }
+    Done { outcome: failed(failure_title(f.code), f.message, true), entry: .Some(e), keep: .Some(job.audio), vad: .Some(vad) }
+}
+
+/// The text is there, but putting it on the clipboard would lose what the user has on it.
+priv fn refused(move job: Job, vad: mic.VadInfo, text: Cleaned, app: App) -> Done needs { std.sys.Clock } {
+    let e = hist.Entry { status: .Failed, error: .Some("Clipboard could not be backed up safely"), ..text_entry(job.cfg, app, text, vad.speech_ms, 0) }
+    let why = "Your clipboard could not be backed up safely, so it was left unchanged. Save its contents elsewhere before trying again."
+    Done { outcome: failed(NOT_PASTED, why, true), entry: .Some(e), keep: .Some(job.audio), vad: .Some(vad) }
+}
+
+priv const NOT_PASTED: str = "Couldn't paste"
+
+priv fn failed(title: str, body: str, kept: bool) -> core.Outcome { .Failed { card: core.Card { title: title.clone(), body: body.clone() }, kept } }
+
+priv fn failure_title(c: api.Code) -> str {
+    match c {
+        .AuthFailed => "Check your API key"
+        .QuotaExhausted => "Out of credits"
+        .RateLimited => "Rate limited"
+        .AccessDenied => "Access denied"
+        .ModelNotFound => "Model not found"
+        .PayloadTooLarge => "Recording too long"
+        .Timeout | .Unavailable | .Unreachable => "Connection problem"
+        .NotConfigured => SET_UP.clone()
+        _ => "Transcription failed"
+    }
+}
+
+// --- the paste
+
+/// While the bubble of the pill follows the app in front, the text goes to the one it shows now.
+priv fn paste_target(job: Job) -> Option<plat.Target> needs { plat.Keys } {
+    if job.cfg.auto_paste && job.cfg.show_app_bubble && plat.Keys.front() is .Some(now) { return .Some(now) }
+    job.target.clone()
+}
+
+priv fn deliver(job: Job, text: str, target: Option<plat.Target>) -> flow.Outcome needs { plat.Board } {
+    if job.cfg.auto_paste { return plat.Board.paste(plat.PasteJob { seq: job.seq, text: text.clone(), spacing: job.cfg.smart_spacing, restore: job.cfg.restores_clipboard(), target: target.clone() }) }
+    if plat.Board.copy(text) { .Pasted } else { .CopiedOnly { reason: flow.BUSY } }
+}
+
+/// One card for each dictation: a problem with the paste comes before one with the rewrite.
+priv fn delivery_card(c: conf.Config, how: flow.Outcome, r: Rewrite) -> Option<core.Card> {
+    if how is .CopiedOnly { reason } { return .Some(core.Card { title: NOT_PASTED, body: reason.clone() }) }
+    if r is .Failed { fault } { return .Some(rewrite_card(c, fault)) }
+    .None
+}

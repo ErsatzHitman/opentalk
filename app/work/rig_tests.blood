@@ -1,0 +1,33 @@
+/// What the tests share: a log that can be read, settings, sounds.
+namespace work
+
+priv shareable service Written { fn lines() -> Vec<str> }
+priv layer Lines(): store.Log, Written {
+    let all: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn say(area: str, text: str) { all.with { mut v => v.push("$area: $text") } }
+    fn warn(area: str, text: str) { all.with { mut v => v.push("WARN $area: $text") } }
+    fn debug(area: str, text: str) { all.with { mut v => v.push("DEBUG $area: $text") } }
+    fn flush() {}
+    fn lines() -> Vec<str> { all.with { mut v => v.clone() } }
+}
+priv fn logged(part: str) -> bool needs { Written } { Written.lines().any() { l => l.contains(part) } }
+
+/// `ms` of a tone that counts as speech.
+priv fn tone(ms: u64) -> mic.Audio { mic.Audio { samples: [if i / 40 % 2 == 0 { 6000i16 } else { -6000i16 } for i in 0..ms * 16], sample_rate: 16_000 } }
+priv fn hush(ms: u64) -> mic.Audio { mic.Audio { samples: Vec.filled<i16>(ms * 16, 0), sample_rate: 16_000 } }
+priv fn joined(parts: Vec<mic.Audio>) -> mic.Audio {
+    let all: Vec<i16> = []
+    for p in parts { for s in p.samples { all.push(s) } }
+    mic.Audio { samples: all, sample_rate: 16_000 }
+}
+
+priv fn json(s: str) -> str { std.json.encode(s) }
+/// An answer of a chat model.
+priv fn chat(text: str) -> str { "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":${json(text)}},\"finish_reason\":\"stop\"}]}" }
+/// An AI server of the user's own.
+priv fn own_ai(mut c: conf.Config, base: str) {
+    c.ai_cleanup.provider = .Custom
+    c.ai_cleanup.custom_base_url = base.clone()
+    let _ = c.ai_cleanup.models.insert("custom", "llama-3")
+    let _ = c.ai_cleanup.rewrite_models.insert("custom", "llama-3")
+}

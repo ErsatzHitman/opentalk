@@ -16,7 +16,8 @@ pub shareable service Sessions {
     /// The number of the session it replaced, 0 for none.
     fn open(seq: u64, c: conf.Config) -> u64
     fn feed(seq: u64, move pcm: Vec<i16>)
-    fn drop(seq: u64)
+    /// False when `seq` was not live any more.
+    fn drop(seq: u64) -> bool
     fn stop()
     /// The job: the answer of `seq`, at most `ms`; at once when it is not live.
     fn wait(seq: u64, ms: u64) -> Heard
@@ -51,9 +52,10 @@ pub layer Sessions.Live(): Sessions {
         before
     }
     fn feed(seq: u64, move pcm: Vec<i16>) { if live.load(.Acquire) == seq { let _ = packets.send((seq, move pcm)) } }
-    fn drop(seq: u64) {
+    fn drop(seq: u64) -> bool {
         let (_, was) = live.compare_exchange(seq, 0, .AcqRel, .Acquire)
         if was { let _ = packets.send((0, [])) }
+        was
     }
     fn stop() {
         live.store(0, .Release)

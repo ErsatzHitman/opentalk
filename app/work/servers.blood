@@ -1,0 +1,13 @@
+/// Another address for every provider, for tests and mock servers.
+namespace work
+
+/// The values of `OPENTALK_STT_BASE_URL` and `OPENTALK_LLM_BASE_URL`; "" leaves the requests with the providers.
+pub shareable service Servers {
+    fn speech() -> str
+    fn ai() -> str
+}
+
+pub layer Servers.At(speech_url: str, ai_url: str): Servers {
+    fn speech() -> str { speech_url.clone() }
+    fn ai() -> str { ai_url.clone() }
+}
