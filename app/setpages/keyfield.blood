@@ -1,0 +1,158 @@
+/// A provider's key on a page: missing, saved or from the environment. A key is never shown, not even in part,
+/// and never put into an item.
+namespace setpages.keyfield
+
+/// Numbers from the first one of a field.
+pub const FIELD: u32 = 0
+pub const SAVE: u32 = 1
+pub const CANCEL: u32 = 2
+pub const GET: u32 = 3
+pub const ROW: u32 = 4
+pub const REPLACE: u32 = 5
+pub const REMOVE: u32 = 6
+pub const SPAN: u32 = 8
+
+pub struct KeyField {
+    /// The first item number.
+    pub base: u32
+    pub name: str
+    label: str
+    /// Where to get a key; empty: no link.
+    url: str = ""
+    hint: str = "Paste your API key"
+    /// In the buttons: "Save key", "Save client ID".
+    noun: str = "key"
+    saved: bool = false
+    env: bool = false
+    /// Asked for and not confirmed: a key is there afterwards, or not.
+    asked: Option<bool> = .None
+    /// Another key is to replace the saved one.
+    editing: bool = false
+    /// What stands in the field.
+    typed: str = ""
+    rev: u32 = 0
+}
+
+/// `d` changed.
+pub fn KeyField.fresh(mut k: KeyField, d: page.Data) {
+    let there = d.secrets.any() { n => n == k.name }
+    k.env = d.secrets_from_env.any() { n => n == k.name }
+    if k.asked is .Some(want) && there != want && !d.secrets_failed.any({ n => n == k.name }) { return }
+    k.asked = .None
+    k.saved = there
+    if !there { k.editing = false }
+    if !k.open() { k.clear() }
+}
+
+/// The field stands on the page.
+priv fn KeyField.open(k: KeyField) -> bool { !k.env && (!k.saved || k.editing) }
+
+pub fn KeyField.has_key(k: KeyField) -> bool { k.saved || k.env }
+pub fn KeyField.owns(k: KeyField, id: u32) -> bool { id >= k.base && id < k.base + SPAN }
+
+/// Empties the field.
+pub fn KeyField.clear(mut k: KeyField) {
+    if k.typed.is_empty() { return }
+    k.typed = ""
+    k.rev += 1
+}
+
+/// `OPENTALK_SECRET_OPENAI`.
+priv fn variable(name: str) -> str { "OPENTALK_SECRET_${kit.upper(name)}" }
+
+pub fn KeyField.items(k: KeyField) -> Vec<page.Item> {
+    if k.env {
+        let row = page.Row { id: k.base + ROW, primary: k.label.clone(), secondary: if k.saved { "Saved" } else { "" }, trailing: .Badge { text: "From environment", tone: .Info } }
+        return [.Line { row }, setpages.build.note("Set by ${variable(k.name)}. Remove the variable to manage this key here.")]
+    }
+    if k.saved && !k.editing {
+        return [.Tools { label: k.label.clone(), sub: "Saved", tools: [
+            page.Tool { id: k.base + REPLACE, icon: .Pencil, tip: "Replace ${k.noun}" }
+            page.Tool { id: k.base + REMOVE, icon: .Trash, tip: "Remove ${k.noun}", tone: .Danger }
+        ] }]
+    }
+    let tools: Vec<page.Tool> = []
+    if !k.url.is_empty() { tools.push(page.Tool { id: k.base + GET, icon: .Link, tip: "Get a key" }) }
+    if k.saved { tools.push(page.Tool { id: k.base + CANCEL, icon: .Close, tip: "Cancel" }) }
+    tools.push(page.Tool { id: k.base + SAVE, icon: .Check, tip: "Save ${k.noun}", tone: .Primary, enabled: !kit.trim(k.typed).is_empty() })
+    [
+        .Tools { label: k.label.clone(), sub: "", tools }
+        .Field { id: k.base + FIELD, label: "", hint: k.hint.clone(), value: "", rev: k.rev, kind: .Secret, error: .None, max: 0 }
+    ]
+}
+
+/// "API key", or the page's own noun: "Client ID".
+priv fn KeyField.title(k: KeyField) -> str { if k.noun == "key" { "API key" } else { kit.upper_first(k.noun) } }
+
+/// What an event on one of the field's items does, and whether the key changed.
+pub fn KeyField.on(mut k: KeyField, id: u32, e: page.Event, os: hotkey.Os) -> (Vec<page.Effect>, bool) {
+    if !k.owns(id) || k.env { return ([], false) }
+    match e {
+        .Edited { text } | .Committed { text } => {
+            // The text of a field that has just gone can still arrive: it must not wait here unseen
+            if id == k.base + FIELD && k.open() { k.typed = text.clone() }
+            ([], false)
+        }
+        .Pressed => k.press(id - k.base, os)
+        _ => ([], false)
+    }
+}
+
+priv fn KeyField.press(mut k: KeyField, what: u32, os: hotkey.Os) -> (Vec<page.Effect>, bool) {
+    match what {
+        SAVE => {
+            let value = kit.trim(k.typed).clone()
+            if value.is_empty() { return ([], false) }
+            k.clear()
+            (k.set(.Some(value), "saved"), true)
+        }
+        CANCEL => { k.editing = false; k.clear(); ([], false) }
+        GET => (if k.url.is_empty() { [] } else { [.Open { target: k.url.clone() }] }, false)
+        REPLACE => {
+            if !k.saved { return ([], false) }
+            k.editing = true
+            k.clear()
+            ([.Focus { id: k.base + FIELD }], false)
+        }
+        REMOVE => {
+            if !k.saved { return ([], false) }
+            let body = "The saved ${k.noun} is deleted from ${setpages.build.computer(os)}. Features that use it stop working until you add it again."
+            ([.Ask { title: "Remove the ${k.noun}?", body, action: "Remove", destructive: true, then: .RemoveKey { id: k.base } }], false)
+        }
+        _ => ([], false)
+    }
+}
+
+/// The user agreed to remove it.
+pub fn KeyField.remove(mut k: KeyField) -> Vec<page.Effect> {
+    k.clear()
+    k.set(.None, "removed")
+}
+
+priv fn KeyField.set(mut k: KeyField, value: Option<str>, did: str) -> Vec<page.Effect> {
+    k.saved = value is .Some(_)
+    k.asked = .Some(k.saved)
+    k.editing = false
+    [.SetSecret { name: k.name.clone(), value: value.clone() }, .Toast { text: "${k.title()} $did" }]
+}
+
+/// Lets the system ask for the keys.
+pub const UNLOCK: u32 = 120
+
+/// Under the keys: what stands between us and them.
+pub fn state_items(keys: Vec<KeyField>, d: page.Data) -> Vec<page.Item> {
+    if keys.all({ k => k.env }) { return [] }
+    let unlock = setpages.build.button(UNLOCK, match d.os { .Mac => "Allow keychain access", .Linux => "Unlock the keyring", .Windows => "Try again" }, .Outline)
+    match d.key_state {
+        .Ready => []
+        .Asking { say } => [.Banner { tone: .Info, text: sentence(say) }]
+        .Refused { say } => [.Banner { tone: .Warn, text: sentence(say) }, unlock]
+        .Broken { say } => [.Banner { tone: .Err, text: sentence("Saved keys cannot be read: $say") }, unlock]
+        .FileOnly => [setpages.build.note("Keys are kept in a file that only you can read, not in a keyring.")]
+    }
+}
+/// The reasons are written to follow a colon; here they stand alone.
+priv fn sentence(s: str) -> str {
+    let begin = if s.starts_with("macOS") { s.clone() } else { kit.upper_first(s) }
+    if s.ends_with(".") { begin } else { "$begin." }
+}

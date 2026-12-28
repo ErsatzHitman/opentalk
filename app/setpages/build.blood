@@ -1,0 +1,22 @@
+/// Short ways to write items, and the words that differ per system.
+namespace setpages.build
+
+pub fn group(text: str) -> page.Item { .Group { text: text.clone() } }
+pub fn note(text: str) -> page.Item { .Note { text: text.clone() } }
+pub fn toggle(id: u32, label: str, desc: str, on: bool) -> page.Item { .Toggle { id, label: label.clone(), desc: desc.clone(), on } }
+pub fn choice(id: u32, label: str, value: str) -> page.Item { .Choice { id, label: label.clone(), value: value.clone() } }
+pub fn radio(id: u32, label: str, desc: str, on: bool) -> page.Item { .Radio { id, label: label.clone(), desc: desc.clone(), on } }
+pub fn button(id: u32, label: str, style: page.Button, enabled: bool = true) -> page.Item { .Press { id, label: label.clone(), style, enabled } }
+pub fn segmented(id: u32, label: str, options: Vec<str>, selected: u32) -> page.Item { .Segmented { id, label: label.clone(), options: options.clone(), selected } }
+pub fn field(id: u32, label: str, hint: str, value: str, rev: u32) -> page.Item {
+    .Field { id, label: label.clone(), hint: hint.clone(), value: value.clone(), rev, kind: .Text, error: .None, max: 0 }
+}
+/// A line with one icon button.
+pub fn action(label: str, sub: str, tool: page.Tool) -> page.Item { .Tools { label: label.clone(), sub: sub.clone(), tools: [tool.clone()] } }
+
+/// A row, a choice or a radio button was chosen.
+pub fn chosen(e: page.Event) -> bool { e is .Pressed || e is .Toggled { on: true } }
+pub fn go(r: nav.Route) -> Vec<page.Effect> { [.Go { route: r }] }
+
+/// The computer, in on-screen text.
+pub fn computer(os: hotkey.Os) -> str { match os { .Windows => "this PC", .Mac => "this Mac", .Linux => "this computer" } }

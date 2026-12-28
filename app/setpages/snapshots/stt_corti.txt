@@ -1,0 +1,18 @@
+# Bring your own key
+  choice #1 Provider > Corti
+  tools #101 Client ID [Get a key] [Save client ID (disabled)]
+  field #100  [secret] = "" (hint "Paste your client ID")
+  tools #111 Client secret [Save client secret (disabled)]
+  field #110  [secret] = "" (hint "Paste your client secret")
+  note: Client ID + secret (OAuth)
+
+## Corti environment
+  seg #20 Region: (US) | EU
+  field #21 Tenant [text] = "base" (hint "base")
+
+## Model
+  (*) #40 Corti Transcribe -- Recommended · Streaming · Medical dictation
+  [ ] #30 Prefer streaming -- Text is ready sooner
+
+## Test
+  tools #31 Test transcription -- Save the client ID and secret first [Run the test (disabled)]
