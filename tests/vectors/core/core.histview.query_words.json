@@ -1,0 +1,17 @@
+{"fn":"core.histview.query_words","cases":[
+{"in":{"query":""},"out":[]},
+{"in":{"query":"zzz"},"out":["zzz"]},
+{"in":{"query":"first"},"out":["first"]},
+{"in":{"query":"i̇"},"out":["i̇"]},
+{"in":{"query":"y openai"},"out":["y","openai"]},
+{"in":{"query":"SECOND um"},"out":["second","um"]},
+{"in":{"query":"x"},"out":["x"]},
+{"in":{"query":"groq"},"out":["groq"]},
+{"in":{"query":"note"},"out":["note"]},
+{"in":{"query":"QUOTA"},"out":["quota"]},
+{"in":{"query":"OUTLOOK"},"out":["outlook"]},
+{"in":{"query":"raw buy"},"out":["raw","buy"]},
+{"in":{"query":"slack hello"},"out":["slack","hello"]},
+{"in":{"query":"report priya"},"out":["report","priya"]},
+{"in":{"query":"nothing like this"},"out":["nothing","like","this"]}
+]}

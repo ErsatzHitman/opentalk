@@ -1,0 +1,5 @@
+{"fn":"core.histview.meta_line","cases":[
+{"in":{"e":{"ai_cleaned":false,"app_exe":null,"app_name":null,"duration_ms":0,"error":null,"id":0,"latency_ms":0,"model":"","provider":"","raw":"","rewritten":false,"status":"ok","text":"","ts":0}},"out":""},
+{"in":{"e":{"ai_cleaned":false,"app_exe":null,"app_name":null,"duration_ms":0,"error":null,"id":0,"latency_ms":0,"model":"whisper-1","provider":"weird","raw":"","rewritten":false,"status":"ok","text":"","ts":0}},"out":"weird · whisper-1"},
+{"in":{"e":{"ai_cleaned":false,"app_exe":null,"app_name":null,"duration_ms":0,"error":null,"id":0,"latency_ms":640,"model":"whisper-1","provider":"openai","raw":"","rewritten":false,"status":"ok","text":"","ts":0}},"out":"OpenAI · whisper-1 · 640 ms"}
+]}

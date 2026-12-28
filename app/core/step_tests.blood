@@ -1,0 +1,104 @@
+namespace core
+
+priv fn fresh(change: |mut conf.Config| -> ()) -> State {
+    let c = conf.Config {}
+    change(mut c)
+    State.new(c, .Linux)
+}
+priv fn has(cmds: Vec<Cmd>, want: Cmd) -> bool { cmds.contains(want) }
+priv fn job_done(seq: u64, t: Ticket, move o: Outcome) -> Msg { .JobDone { seq, ticket: t, outcome: o, entry: .None } }
+priv fn ticket_of(cmds: Vec<Cmd>) -> Ticket {
+    for c in cmds { if c is .RunJob { ticket, .. } { return ticket } }
+    assert false
+    Ticket { history: false, audio: false, history_epoch: 0, audio_epoch: 0 }
+}
+
+test "a tap dictation runs from key to paste" {
+    let s = fresh() { mut c => c.auto_paste = true }
+    let a = step(mut s, .KeyDown)
+    assert(a[1] == .Pill { mode: .Preparing })
+    assert(a[2] == .OpenMic { seq: 1 })
+    assert(has(a, .SaveClipboard))
+    assert(has(a, .EscCapture { on: true }))
+    let b = step(mut s, .MicLive { seq: 1 })
+    assert(b[0] == .Pill { mode: .Recording })
+    let c = step(mut s, .KeyDown)
+    assert(has(c, .CloseMic { seq: 1 }))
+    assert(s.phase == .Thinking)
+    let d = step(mut s, job_done(1, ticket_of(c), move .Done { card: .None, copied: false }))
+    assert(s.phase == .Idle)
+    assert(has(d, .EscCapture { on: false }))
+}
+
+test "a stop before the microphone is live waits for it" {
+    let s = fresh() { mut c => c.audio_cues = true }
+    let _ = step(mut s, .Start)
+    let a = step(mut s, .Stop)
+    assert(!has(a, .CloseMic { seq: 1 }))
+    let b = step(mut s, .MicLive { seq: 1 })
+    assert(has(b, .CloseMic { seq: 1 }))
+    assert(!has(b, .Pill { mode: .Recording }))
+}
+
+test "a short press in hold mode records nothing" {
+    let s = fresh() { mut c => c.activation_mode = .Hold }
+    let a = step(mut s, .KeyDown)
+    assert(s.phase == .Arming)
+    let _ = step(mut s, .KeyUp)
+    let .SetTimer { turn, .. } = a[0] else { assert false; return }
+    assert(step(mut s, .TimerFired { timer: .Arm, turn }) == [])
+    assert(s.phase == .Idle)
+}
+
+test "speakers are given back exactly once" {
+    let s = fresh() { mut c => c.mute_system_audio = true }
+    let _ = step(mut s, .Start)
+    let _ = step(mut s, .MicLive { seq: 1 })
+    let off = s.cfg.clone()
+    off.mute_system_audio = false
+    assert(has(step(mut s, .Settings { cfg: off, save: true }), .RoomUnmute { seq: 1 }))
+    let c = step(mut s, .Escape)
+    assert(has(c, .RoomEnd { seq: 1, cue: false }))
+    assert(has(c, .DropMic { seq: 1 }))
+    assert(!has(step(mut s, .Escape), .RoomEnd { seq: 1, cue: false }))
+}
+
+test "history switched off during a job also counts for that job" {
+    let s = fresh() { mut c => c.history_enabled = true }
+    let _ = step(mut s, .Start)
+    let _ = step(mut s, .MicLive { seq: 1 })
+    let t = ticket_of(step(mut s, .Stop))
+    let e = hist.Entry { text: "secret" }
+    let _ = step(mut s, .ClearHistory)
+    let out = step(mut s, .JobDone { seq: 1, ticket: t, outcome: .Done { card: .None, copied: false }, entry: .Some(e.clone()) })
+    assert(!has(out, .AddEntry { entry: e }))
+}
+
+test "the kept recording of a late failure is dropped" {
+    let s = fresh() { mut c => c.keep_failed_audio = true }
+    let _ = step(mut s, .Start)
+    let _ = step(mut s, .MicLive { seq: 1 })
+    let t = ticket_of(step(mut s, .Stop))
+    let _ = step(mut s, .Escape)
+    assert(step(mut s, job_done(1, t, move .Failed { card: Card { title: "x" }, kept: true })) == [.DropKept { seq: 1 }])
+    assert(!s.can_retry())
+}
+
+test "a refused hotkey keeps the old one" {
+    let s = fresh() { mut c => c.hotkey = "Control+Super" }
+    let bad = s.cfg.clone()
+    bad.hotkey = "nonsense"
+    let out = step(mut s, .Settings { cfg: bad, save: true })
+    assert(s.cfg.hotkey == "Control+Super")
+    assert(out[0] is .Say { .. })
+}
+
+test "quit ends a recording before the app leaves" {
+    let s = fresh() { mut c => c.audio_cues = true }
+    let _ = step(mut s, .Start)
+    let _ = step(mut s, .MicLive { seq: 1 })
+    let out = step(mut s, .Quit)
+    assert(has(out, .DropMic { seq: 1 }))
+    assert(out[out.len() - 1] == .Shutdown)
+    assert(step(mut s, .Start) == [])
+}

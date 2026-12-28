@@ -1,0 +1,15 @@
+/// Speech to text over HTTP: one function per provider kind, chosen by the settings.
+Package {
+    name: "stt"
+    deps: [
+        Dep { name: "api", allow_ffi: true }
+        Dep { name: "catalog" }
+        Dep { name: "clean" }
+        Dep { name: "conf" }
+        Dep { name: "crypt", allow_ffi: true }
+        Dep { name: "kit" }
+        Dep { name: "mic", allow_ffi: true }
+        Dep { name: "net", allow_ffi: true }
+        Dep { name: "plat" }
+    ]
+}

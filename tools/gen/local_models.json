@@ -1,0 +1,197 @@
+{
+ "base": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models",
+ "taken": "2026-12-28",
+ "models": [
+  {
+   "id": "parakeet-tdt-0.6b-v3",
+   "rust_download_mb": 465,
+   "archive": "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2",
+   "dir": "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
+   "sha256": "45894326b0394a80b928be7f80dad937e94275acd0ebbd8de356c95f4d539f9d",
+   "size": 488140948,
+   "source": "computed here from the full download, length equal to Content-Length",
+   "real_mib": 466
+  },
+  {
+   "id": "qwen3-asr-1.7b",
+   "rust_download_mb": 2300,
+   "repo": "solavr/sherpa-onnx-qwen3-asr-1.7B-int8",
+   "revision": "455608654fe097e55cc9ecac65fd83e53d2347c1",
+   "files": [
+    {
+     "path": "conv_frontend.onnx",
+     "sha256": "04e7cf82516a445c3dfb7d9662ca3231afb8220c14116c7cec83aedb0f3a8fd7",
+     "size": 54223863,
+     "source": "published by Hugging Face and in the repository's SHA256SUMS; not downloaded here"
+    },
+    {
+     "path": "decoder.int8.onnx",
+     "sha256": "5873c56e5431830065bbc7814fe64e65608cb83c60cd346b0649524d0731db37",
+     "size": 5167918,
+     "source": "published by Hugging Face and in the repository's SHA256SUMS; not downloaded here"
+    },
+    {
+     "path": "decoder.int8.onnx.data",
+     "sha256": "92bdbc584e1bc4657cdb4de4cad10f336082a754a0e9ce52acab2f9050a88b20",
+     "size": 4022546432,
+     "source": "published by Hugging Face and in the repository's SHA256SUMS; not downloaded here"
+    },
+    {
+     "path": "encoder.int8.onnx",
+     "sha256": "d4a47f8aef45649486db25a12880e50a4844fe107f4f59adfee79170875c0b7f",
+     "size": 308150640,
+     "source": "published by Hugging Face and in the repository's SHA256SUMS; not downloaded here"
+    },
+    {
+     "path": "tokenizer/merges.txt",
+     "sha256": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+     "size": 1671853,
+     "source": "downloaded and in SHA256SUMS"
+    },
+    {
+     "path": "tokenizer/tokenizer_config.json",
+     "sha256": "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c",
+     "size": 12487,
+     "source": "downloaded and in SHA256SUMS"
+    },
+    {
+     "path": "tokenizer/vocab.json",
+     "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+     "size": 2776833,
+     "source": "downloaded and in SHA256SUMS"
+    }
+   ],
+   "real_mib": 4191
+  },
+  {
+   "id": "whisper-large-v3-turbo",
+   "rust_download_mb": 538,
+   "archive": "sherpa-onnx-whisper-turbo.tar.bz2",
+   "dir": "sherpa-onnx-whisper-turbo",
+   "sha256": "b11acbbcd660b44a8e0df33724feb5aaa709cf65668f2823d59f656312544f22",
+   "size": 563790207,
+   "source": "computed here from the full download, length equal to Content-Length",
+   "real_mib": 538
+  },
+  {
+   "id": "nemotron-3.5-asr-streaming-0.6b",
+   "rust_download_mb": 650,
+   "archive": "sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11.tar.bz2",
+   "dir": "sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11",
+   "sha256": "c6bf5e0df765f9d5b43bc9e0536d4b4b3e7d40bdf5ecf13e45f134c51c05ae3a",
+   "size": 475271763,
+   "source": "computed here from the full download, length equal to Content-Length",
+   "real_mib": 453
+  },
+  {
+   "id": "whisper-small",
+   "rust_download_mb": 610,
+   "archive": "sherpa-onnx-whisper-small.tar.bz2",
+   "dir": "sherpa-onnx-whisper-small",
+   "sha256": "486a46afbb7ba798507190ffe02fea2dd726049af212e774537efac6afb210a6",
+   "size": 639387718,
+   "source": "computed here from the full download, length equal to Content-Length",
+   "real_mib": 610
+  },
+  {
+   "id": "distil-whisper-small.en",
+   "rust_download_mb": 433,
+   "archive": "sherpa-onnx-whisper-distil-small.en.tar.bz2",
+   "dir": "sherpa-onnx-whisper-distil-small.en",
+   "sha256": "1483a4ddd62ea2e892a366262740f4dd5e24fc6effecbdf277c5b2d34600f7f1",
+   "size": 453710017,
+   "source": "computed here from the full download, length equal to Content-Length",
+   "real_mib": 433
+  },
+  {
+   "id": "moonshine-base",
+   "rust_download_mb": 239,
+   "archive": "sherpa-onnx-moonshine-base-en-int8.tar.bz2",
+   "dir": "sherpa-onnx-moonshine-base-en-int8",
+   "sha256": "21870cecaa2e44e4e2bf63e02d1072bed183ccd10284871353bd9d24dad14e5e",
+   "size": 250807309,
+   "source": "computed here from the full download, length equal to Content-Length",
+   "real_mib": 239
+  },
+  {
+   "id": "moonshine-tiny",
+   "rust_download_mb": 103,
+   "archive": "sherpa-onnx-moonshine-tiny-en-int8.tar.bz2",
+   "dir": "sherpa-onnx-moonshine-tiny-en-int8",
+   "sha256": "d5fe6ec4334fef36255b2a4010412cad4c007e33103fec62fb5d17cad88086f2",
+   "size": 107600538,
+   "source": "computed here from the full download, length equal to Content-Length",
+   "real_mib": 103
+  },
+  {
+   "id": "qwen3-asr-0.6b",
+   "rust_download_mb": 900,
+   "archive": "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2",
+   "dir": "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25",
+   "sha256": "393f8a14e2f5fb96746aaab342997a40641001fbd5bf9592a080a8329178ee96",
+   "size": 878702423,
+   "source": "computed here from the full download, length equal to Content-Length",
+   "real_mib": 838
+  },
+  {
+   "id": "whisper-large-v3",
+   "rust_download_mb": 1020,
+   "archive": "sherpa-onnx-whisper-large-v3.tar.bz2",
+   "dir": "sherpa-onnx-whisper-large-v3",
+   "sha256": "2d0e134b3b5fc4a0533baf24a0c9d473b629aa47f030af0a165a05f461df7a03",
+   "size": 1068482488,
+   "source": "computed here from the full download, length equal to Content-Length",
+   "real_mib": 1019
+  },
+  {
+   "id": "distil-whisper-large-v3",
+   "rust_download_mb": 505,
+   "archive": "sherpa-onnx-whisper-distil-large-v3.tar.bz2",
+   "dir": "sherpa-onnx-whisper-distil-large-v3",
+   "sha256": "3c13a06664e66708180baf98d17a35a7bc59b3f0f926c0e300445ce0789b5a73",
+   "size": 529350808,
+   "source": "computed here from the full download, length equal to Content-Length",
+   "real_mib": 505
+  },
+  {
+   "id": "distil-whisper-medium.en",
+   "rust_download_mb": 961,
+   "archive": "sherpa-onnx-whisper-distil-medium.en.tar.bz2",
+   "dir": "sherpa-onnx-whisper-distil-medium.en",
+   "sha256": "e35029f7196c3ea22b1c38f6ddadbf64699ce3dbff49ec20c7394c1bd03a4d02",
+   "size": 1007278599,
+   "source": "computed here from the full download, length equal to Content-Length",
+   "real_mib": 961
+  },
+  {
+   "id": "whisper-medium",
+   "rust_download_mb": 1800,
+   "archive": "sherpa-onnx-whisper-medium.tar.bz2",
+   "dir": "sherpa-onnx-whisper-medium",
+   "sha256": "614b1172557049069d846c29d9399640bce83a4dd6c580decebd9ce2a4f32c33",
+   "size": 1931372882,
+   "source": "computed here from the full download, length equal to Content-Length",
+   "real_mib": 1842
+  },
+  {
+   "id": "whisper-base",
+   "rust_download_mb": 198,
+   "archive": "sherpa-onnx-whisper-base.tar.bz2",
+   "dir": "sherpa-onnx-whisper-base",
+   "sha256": "911b2083efd7c0dca2ac3b358b75222660dc09fb716d64fbfc417ba6c99ff3de",
+   "size": 207557382,
+   "source": "computed here from the full download, length equal to Content-Length",
+   "real_mib": 198
+  },
+  {
+   "id": "whisper-tiny",
+   "rust_download_mb": 111,
+   "archive": "sherpa-onnx-whisper-tiny.tar.bz2",
+   "dir": "sherpa-onnx-whisper-tiny",
+   "sha256": "c46116994e539aa165266d96b325252728429c12535eb9d8b6a2b10f129e66b1",
+   "size": 116204861,
+   "source": "computed here from the full download, length equal to Content-Length",
+   "real_mib": 111
+  }
+ ]
+}

@@ -1,0 +1,19 @@
+{"fn":"core.dictview.parse_import","cases":[
+{"in":{"text":""},"out":[[],[]]},
+{"in":{"text":"{bad"},"out":[["{bad"],[]]},
+{"in":{"text":"a,b\nc"},"out":[["a","b","c"],[]]},
+{"in":{"text":"[\"x\",\"y\"]"},"out":[["x","y"],[]]},
+{"in":{"text":"﻿[\"bom\"]"},"out":[["bom"],[]]},
+{"in":{"text":"word\r\nword\r\n"},"out":[["word"],[]]},
+{"in":{"text":"{\"words\":[\"q\"]}"},"out":[["q"],[]]},
+{"in":{"text":"[{\"trigger\":\"a\",\"replacement\":\"b\"}]"},"out":[[],[{"replacement":"b","trigger":"a"}]]},
+{"in":{"text":"{\"dictionary\":[\"q\"],\"snippets\":[{\"trigger\":\"a\",\"replacement\":\"b\"}]}"},"out":[["q"],[{"replacement":"b","trigger":"a"}]]},
+{"in":{"text":"[oops"},"out":[["[oops"],[]]},
+{"in":{"text":"A\nB c"},"out":[["A","B c"],[]]},
+{"in":{"text":"a, b\nc"},"out":[["a","b","c"],[]]},
+{"in":{"text":"[\"x\",\"y, z\"]"},"out":[["x","y","z"],[]]},
+{"in":{"text":"﻿[{\"trigger\":\"t\",\"replacement\":\"r\"}]"},"out":[[],[{"replacement":"r","trigger":"t"}]]},
+{"in":{"text":"{\n  \"dictionary\": [\n    \"A\",\n    \"B c\"\n  ]\n}"},"out":[["A","B c"],[]]},
+{"in":{"text":"{\"dictionary\":[\"Priya\"],\"snippets\":[{\"trigger\":\"sig\",\"replacement\":\"Best, A\"}]}"},"out":[["Priya"],[{"replacement":"Best, A","trigger":"sig"}]]},
+{"in":{"text":"{\n  \"snippets\": [\n    {\n      \"replacement\": \"multi\\nline\",\n      \"trigger\": \"t\"\n    }\n  ]\n}"},"out":[[],[{"replacement":"multi\nline","trigger":"t"}]]}
+]}

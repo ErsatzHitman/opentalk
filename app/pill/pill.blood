@@ -1,0 +1,40 @@
+/// The pill as a function of what it was told and the time (08, section 3).
+namespace pill
+
+@derive(Eq, Show)
+pub enum In {
+    Mode { mode: core.PillMode }
+    App { name: str, icon: u32 }
+    NoApp
+    Toast { card: core.Card, retry: bool }
+    Copied
+    /// Position, auto-hide, theme, hotkey label.
+    Settings { cfg: conf.Config, dark: bool, still: bool }
+    Ui { event: tree.Event }
+    Tick
+}
+@derive(Eq, Show)
+pub enum Out {
+    Clicked, Cancel, Retry
+    /// The right-click menu: open the popup's Home at the pill, hide for now, quit.
+    OpenHome, Hide, Quit
+    /// Draw again: the tree changed.
+    Draw
+    /// Come back with `Tick` in `ms`.
+    Wake { ms: u32 }
+    /// Ask for the pointer's display, then move.
+    Place
+}
+pub struct Pill { mode: core.PillMode } // STUB pill
+pub fn Pill.new(c: conf.Config, os: hotkey.Os) -> Pill { Pill { mode: .Hidden } } // STUB pill
+pub fn Pill.on(mut p: Pill, i: In, now_ms: u64) -> Vec<Out> { [] } // STUB pill
+/// The whole overlay window; bars and clock are live values, see `Bars`.
+pub fn Pill.draw(p: Pill, mut u: tree.Ui) {} // STUB pill
+
+/// The waveform: 30 times a second from the microphone's level, without a tree.
+pub struct Bars { heights: Vec<f32> } // STUB pill
+pub fn Bars.new() -> Bars { Bars { heights: [] } } // STUB pill
+/// Live values for one frame; `.1` is false when nothing moves until the level leaves `.2`..`.3`.
+pub fn Bars.step(mut b: Bars, level: f32, recording: bool, now_ms: u64) -> (Vec<(u32, f32, f32)>, bool, f32, f32) { ([], false, 0.0, 0.0) } // STUB pill
+/// The tray icon for a phase: 32 x 32 RGBA, and its tooltip.
+pub fn tray(p: core.Phase, c: conf.Config, os: hotkey.Os) -> (Vec<u8>, str) { ([], "") } // STUB pill

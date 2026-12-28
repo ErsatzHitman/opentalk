@@ -1,0 +1,7 @@
+/// Layers for tests: every service of `plat` in memory, and logs to look at.
+Package {
+    name: "fake"
+    deps: [
+        Dep { name: "plat" }
+    ]
+}

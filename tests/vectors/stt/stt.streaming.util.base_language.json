@@ -1,0 +1,8 @@
+{"fn":"stt.streaming.util.base_language","cases":[
+{"in":{"lang":"th"},"out":"th"},
+{"in":{"lang":"pt-BR"},"out":"pt"},
+{"in":{"lang":"pt-br"},"out":"pt"},
+{"in":{"lang":"en"},"out":"en"},
+{"in":{"lang":"de-DE"},"out":"de"},
+{"in":{"lang":"en-us"},"out":"en"}
+]}

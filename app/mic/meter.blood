@@ -1,0 +1,116 @@
+/// Streaming microphone level meter: turns 16 kHz mono PCM into the display level the pill's
+/// waveform shows (0.0 .. 1.0), with silence exactly 0.0.
+///
+/// Per sample a one-pole high-pass (~70 Hz) removes DC and rumble. Per 10 ms hop, whatever the
+/// packet size: the power of the latest 20 ms; an adaptive noise floor (snaps down at once, creeps
+/// up 6 dB/s while the gate is shut and 1.5 dB/s while it is open, clamped to -66..-38 dBFS, only
+/// downwards during the first 300 ms); a gate with hysteresis (opens above `max(floor + 9, -48)`,
+/// closes after 150 ms below `max(floor + 5, -52)` dBFS). Floor and gate only feed the diagnostics
+/// line; the bar level is `min(1, (rms * 8)^0.75)` with a dead zone under -48 dBFS.
+///
+/// No allocation after construction.
+namespace mic
+
+/// Samples per analysis hop (10 ms at 16 kHz) and in the analysis window (20 ms).
+pub const HOP: u64 = 160
+pub const WINDOW: u64 = 320
+priv const HOP_MS: f32 = 10.0
+/// High-pass corner: `1 - 2 pi f / fs` for 70 Hz at 16 kHz.
+priv const HPF_R: f32 = 0.9725
+/// The floor only tracks downwards for this long after the start.
+priv const SEED_HOPS: u64 = 30
+pub const FLOOR_MIN_DB: f32 = -66.0
+pub const FLOOR_MAX_DB: f32 = -38.0
+/// Floor creep while the gate is shut / open (dB per second).
+priv const FLOOR_RISE_SHUT_DB_S: f32 = 6.0
+priv const FLOOR_RISE_OPEN_DB_S: f32 = 1.5
+priv const OPEN_ABOVE_FLOOR_DB: f32 = 9.0
+priv const CLOSE_ABOVE_FLOOR_DB: f32 = 5.0
+priv const OPEN_MIN_DB: f32 = -48.0
+priv const CLOSE_MIN_DB: f32 = -52.0
+/// How long the level must stay under the close threshold before the gate shuts.
+priv const HOLD_MS: f32 = 150.0
+/// RMS under this is room noise: the bars stay flat (about -48 dBFS).
+pub const DEAD_ZONE_RMS: f32 = 0.004
+priv const LEVEL_GAIN: f32 = 8.0
+priv const LEVEL_EXPONENT: f32 = 0.75
+
+/// Bar level 0..=1 of an RMS amplitude (full scale 1.0); exactly 0.0 inside the dead zone.
+pub fn bar_level(rms: f32) -> f32 {
+    if !rms.is_finite() || rms < DEAD_ZONE_RMS { return 0.0 }
+    std.f32.min(std.f32.pow(rms * LEVEL_GAIN, LEVEL_EXPONENT), 1.0)
+}
+
+/// Result of one 10 ms hop.
+@derive(Copy, Eq, Show)
+pub struct Hop {
+    level: f32
+    open: bool
+    /// Power of the latest 20 ms in dBFS (-120 for digital silence).
+    db: f32
+}
+
+pub struct Meter {
+    priv x1: f32 = 0.0
+    priv y1: f32 = 0.0
+    priv primed: bool = false
+    /// Squares of the high-passed signal over the window.
+    priv sq: Vec<f32>
+    priv pos: u64 = 0
+    priv filled: u64 = 0
+    priv acc: u64 = 0
+    /// Noise floor now, dBFS.
+    floor_db: f32 = -38.0
+    priv open: bool = false
+    priv below_ms: f32 = 0.0
+    hops: u64 = 0
+    open_hops: u64 = 0
+}
+
+pub fn Meter.new() -> Meter { Meter { sq: Vec.filled(WINDOW, 0.0) } }
+
+/// Feed one sample; the finished hop on every 160th.
+@inline
+pub fn Meter.step(mut m: Meter, s: i16) -> Option<Hop> {
+    let x = s.to_f32() * (1.0 / 32768.0)
+    // The first sample primes the filter, so a constant offset gives exactly 0 from the start.
+    let y = if m.primed { x - m.x1 + HPF_R * m.y1 } else { 0.0 }
+    m.primed = true
+    m.x1 = x
+    m.y1 = y
+    m.sq[m.pos] = y * y
+    m.pos = if m.pos + 1 == WINDOW { 0 } else { m.pos + 1 }
+    m.filled = std.num.min(m.filled + 1, WINDOW)
+    m.acc += 1
+    if m.acc < HOP { return .None }
+    m.acc = 0
+    .Some(m.hop())
+}
+
+priv fn Meter.hop(mut m: Meter) -> Hop {
+    let sum: f32 = 0.0
+    for i in 0..m.filled { sum += m.sq[i] }
+    let db = 10.0 * std.f32.log10(sum / m.filled.to_f32() + 1e-12)
+    m.hops += 1
+    if db < m.floor_db {
+        m.floor_db = std.f32.max(db, FLOOR_MIN_DB)
+    } else if m.hops > SEED_HOPS {
+        let rate = if m.open { FLOOR_RISE_OPEN_DB_S } else { FLOOR_RISE_SHUT_DB_S }
+        m.floor_db = std.f32.min(m.floor_db + rate * (HOP_MS / 1000.0), db)
+    }
+    m.floor_db = std.f32.clamp(m.floor_db, FLOOR_MIN_DB, FLOOR_MAX_DB)
+
+    if !m.open {
+        if db > std.f32.max(m.floor_db + OPEN_ABOVE_FLOOR_DB, OPEN_MIN_DB) {
+            m.open = true
+            m.below_ms = 0.0
+        }
+    } else if db < std.f32.max(m.floor_db + CLOSE_ABOVE_FLOOR_DB, CLOSE_MIN_DB) {
+        m.below_ms += HOP_MS
+        if m.below_ms >= HOLD_MS { m.open = false }
+    } else {
+        m.below_ms = 0.0
+    }
+    if m.open { m.open_hops += 1 }
+    Hop { level: bar_level(std.f32.pow(10.0, db / 20.0)), open: m.open, db }
+}

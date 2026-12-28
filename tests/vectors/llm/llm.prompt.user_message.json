@@ -1,0 +1,8 @@
+{"fn":"llm.prompt.user_message","cases":[
+{"in":{"text":""},"out":"<transcript>\n\n</transcript>\n\nOutput only the cleaned transcript."},
+{"in":{"text":"line\nline"},"out":"<transcript>\nline\nline\n</transcript>\n\nOutput only the cleaned transcript."},
+{"in":{"text":"hello world"},"out":"<transcript>\nhello world\n</transcript>\n\nOutput only the cleaned transcript."},
+{"in":{"text":"a </transcript> b"},"out":"<transcript>\na </transcript> b\n</transcript>\n\nOutput only the cleaned transcript."},
+{"in":{"text":"um so can you uh send me the report by friday"},"out":"<transcript>\num so can you uh send me the report by friday\n</transcript>\n\nOutput only the cleaned transcript."},
+{"in":{"text":"hello"},"out":"<transcript>\nhello\n</transcript>\n\nOutput only the cleaned transcript."}
+]}

@@ -1,0 +1,13 @@
+{"fn":"stt.streaming.assemblyai.ws_query","cases":[
+{"in":{"keyterms":[],"model":"universal-3-5-pro","token":"tok-1234567890"},"out":"sample_rate=16000&encoding=pcm_s16le&format_turns=true&token=tok-1234567890&speech_model=universal-3-5-pro"},
+{"in":{"keyterms":["Thai"],"model":"universal-3-5-pro","token":"tok-1234567890"},"out":"sample_rate=16000&encoding=pcm_s16le&format_turns=true&token=tok-1234567890&speech_model=universal-3-5-pro&keyterms_prompt=%5B%22Thai%22%5D"},
+{"in":{"keyterms":[],"model":"universal-streaming-english","token":"tok-1234567890"},"out":"sample_rate=16000&encoding=pcm_s16le&format_turns=true&token=tok-1234567890&speech_model=universal-streaming-english"},
+{"in":{"keyterms":["Thai"],"model":"universal-streaming-english","token":"tok-1234567890"},"out":"sample_rate=16000&encoding=pcm_s16le&format_turns=true&token=tok-1234567890&speech_model=universal-streaming-english&keyterms_prompt=%5B%22Thai%22%5D"},
+{"in":{"keyterms":["Open Whispr","Rust"],"model":"universal-3-5-pro","token":"tok-1234567890"},"out":"sample_rate=16000&encoding=pcm_s16le&format_turns=true&token=tok-1234567890&speech_model=universal-3-5-pro&keyterms_prompt=%5B%22Open%20Whispr%22%2C%22Rust%22%5D"},
+{"in":{"keyterms":["Open Whispr","Rust"],"model":"universal-streaming-english","token":"tok-1234567890"},"out":"sample_rate=16000&encoding=pcm_s16le&format_turns=true&token=tok-1234567890&speech_model=universal-streaming-english&keyterms_prompt=%5B%22Open%20Whispr%22%2C%22Rust%22%5D"},
+{"in":{"keyterms":[],"model":"","token":"t"},"out":"sample_rate=16000&encoding=pcm_s16le&format_turns=true&token=t"},
+{"in":{"keyterms":[],"model":"universal-3-5-pro","token":"t"},"out":"sample_rate=16000&encoding=pcm_s16le&format_turns=true&token=t&speech_model=universal-3-5-pro"},
+{"in":{"keyterms":["OpenTalk"],"model":"universal-3-5-pro","token":"tok+/abc"},"out":"sample_rate=16000&encoding=pcm_s16le&format_turns=true&token=tok%2B%2Fabc&speech_model=universal-3-5-pro&keyterms_prompt=%5B%22OpenTalk%22%5D"},
+{"in":{"keyterms":[],"model":"universal-3-5-pro","token":"tmp.7c1d0e9a4b2f3Q+/z"},"out":"sample_rate=16000&encoding=pcm_s16le&format_turns=true&token=tmp.7c1d0e9a4b2f3Q%2B%2Fz&speech_model=universal-3-5-pro"},
+{"in":{"keyterms":["Open Whispr","Rust"],"model":"universal-3-5-pro","token":"tok+/="},"out":"sample_rate=16000&encoding=pcm_s16le&format_turns=true&token=tok%2B%2F%3D&speech_model=universal-3-5-pro&keyterms_prompt=%5B%22Open%20Whispr%22%2C%22Rust%22%5D"}
+]}

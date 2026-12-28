@@ -1,0 +1,24 @@
+/// What happens to a transcript before and after an AI model (07, section 4). Offsets are byte
+/// offsets into the text they were given.
+namespace clean
+
+@derive(Eq, Show)
+pub struct Context {
+    pub filler_mode: conf.FillerMode
+    pub fuzzy_dictionary: bool
+    pub spoken_line_breaks: bool
+    pub dictionary: Vec<str>
+    /// The detected language only when the setting is "auto".
+    pub language: str
+    pub speech_ms: u64
+}
+
+pub fn Context.of(c: conf.Config, detected: Option<str>, speech_ms: u64) -> Context {
+    Context {
+        filler_mode: c.filler_mode, fuzzy_dictionary: c.fuzzy_dictionary, spoken_line_breaks: c.spoken_line_breaks, dictionary: c.dictionary.clone()
+        language: if c.language == "auto" { detected.clone() ?? "auto" } else { c.language.clone() }, speech_ms
+    }
+}
+
+/// `core::cleanup::process_pre_llm`: "" when no word is left.
+pub fn before_ai(raw: str, cx: Context) -> str { raw.clone() } // STUB clean

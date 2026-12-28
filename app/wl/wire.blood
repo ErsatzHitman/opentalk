@@ -1,0 +1,144 @@
+namespace wl
+
+@repr(C) @derive(Copy) pub struct PollFd { fd: i32, events: i16, revents: i16 }
+
+pub shareable extern service Net {
+    fn socket(domain: i32, kind: i32, proto: i32) -> i32 = "socket"
+    fn connect(fd: i32, @ptr addr: [u8], n: u32) -> i32 = "connect"
+    fn sendmsg(fd: i32, msg: u64, flags: i32) -> i64 = "sendmsg"
+    fn recvmsg(fd: i32, msg: u64, flags: i32) -> i64 = "recvmsg"
+    fn poll(@ptr mut fds: [PollFd], n: u64, ms: i32) -> i32 = "poll"
+    fn pipe(@ptr mut fds: [i32], flags: i32) -> i32 = "pipe2"
+    fn read(fd: i32, @ptr mut buf: [u8], n: u64) -> i64 = "read"
+    fn write(fd: i32, @ptr buf: [u8], n: u64) -> i64 = "write"
+    fn close(fd: i32) -> i32 = "close"
+    fn malloc(n: u64) -> u64 = "malloc"
+    fn copy_out(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy"
+    fn copy_in(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+    fn memfd(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create"
+    fn usleep(us: u32) -> i32 = "usleep"
+}
+
+pub fn u32_at(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24) }
+pub fn put(mut v: Vec<u8>, x: u32) { for i in 0u32..4u32 { v.push(((x >> (8 * i)) & 255).to_u8()) } }
+priv fn put64(mut v: Vec<u8>, x: u64) { put(mut v, (x & 0xFFFFFFFF).to_u32()); put(mut v, (x >> 32).to_u32()) }
+/// Length with the NUL, bytes, padding to 4.
+pub fn put_str(mut v: Vec<u8>, s: str) {
+    put(mut v, s.len().to_u32() + 1)
+    v.append_copy(std.bytes.of_str(s))
+    v.push(0)
+    while v.len() % 4 != 0 { v.push(0) }
+}
+pub fn str_at(b: [u8], at: u64) -> str {
+    let n = u32_at(b, at).to_u64()
+    let v: Vec<u8> = []
+    for i in 1..n { v.push(b[at + 3 + i]) }
+    std.text.from_utf8(v) ?? ""
+}
+
+pub struct Msg { obj: u32, op: u32, body: Vec<u8> }
+
+pub struct Wire {
+    fd: i32
+    /// Scratch in C memory, so that msghdr can hold its addresses: header, iovec, control, 64 KiB data.
+    priv mem: u64
+    priv buf: Vec<u8>
+    /// File descriptors in the order they came; each `fd` argument takes the next one.
+    fds: Vec<i32>
+    priv next_id: u32
+    dead: bool
+}
+
+priv const IOV: u64 = 64
+priv const CTL: u64 = 96
+priv const DATA: u64 = 512
+priv const ROOM: u64 = 65536
+
+/// `path`: $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY.
+pub fn Wire.open(path: str) -> Option<Wire> needs { Net } {
+    let fd = Net.socket(1, 1 | 0x80000, 0) // AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC
+    let addr: Vec<u8> = [1, 0]
+    addr.append_copy(std.bytes.of_str(path))
+    addr.push(0)
+    if fd < 0 || path.len() > 106 || Net.connect(fd, addr, addr.len().to_u32()) != 0 {
+        if fd >= 0 { let _ = Net.close(fd) }
+        return .None
+    }
+    // Object 1 is the display.
+    .Some(Wire { fd, mem: Net.malloc(DATA + ROOM), buf: [], fds: [], next_id: 2, dead: false })
+}
+
+pub fn Wire.id(mut w: Wire) -> u32 { let i = w.next_id; w.next_id += 1; i }
+
+priv fn Wire.header(w: Wire, n: u64, control: u64) needs { Net } {
+    let h: Vec<u8> = []
+    put64(mut h, 0)
+    put64(mut h, 0)
+    put64(mut h, w.mem + IOV)
+    put64(mut h, 1)
+    put64(mut h, if control > 0 { w.mem + CTL } else { 0 })
+    put64(mut h, control)
+    put64(mut h, 0)
+    put64(mut h, 0)
+    put64(mut h, w.mem + DATA)
+    put64(mut h, n)
+    let _ = Net.copy_out(w.mem, h, 80)
+}
+
+/// Send one request, with a file descriptor if `fd >= 0` (the caller keeps and closes its own).
+pub fn Wire.send(mut w: Wire, obj: u32, op: u32, body: [u8], fd: i32) needs { Net } {
+    let m: Vec<u8> = []
+    put(mut m, obj)
+    put(mut m, ((8 + body.len()).to_u32() << 16) | op)
+    for x in body { m.push(x) }
+    let _ = Net.copy_out(w.mem + DATA, m, m.len())
+    let ctl: u64 = 0
+    if fd >= 0 {
+        // cmsghdr { len 20, SOL_SOCKET, SCM_RIGHTS } + the fd, padded.
+        let c: Vec<u8> = []
+        put64(mut c, 20)
+        put(mut c, 1)
+        put(mut c, 1)
+        put(mut c, fd.to_u32())
+        put(mut c, 0)
+        let _ = Net.copy_out(w.mem + CTL, c, 24)
+        ctl = 24
+    }
+    w.header(m.len(), ctl)
+    // Requests are far smaller than the socket buffer, so they go out whole. 0x4000 = MSG_NOSIGNAL.
+    if Net.sendmsg(w.fd, w.mem, 0x4000) != m.len().to_i64() { w.dead = true }
+}
+
+/// The next event, waiting up to `ms`.
+pub fn Wire.next(mut w: Wire, ms: i32) -> Option<Msg> needs { Net } {
+    let waited = false
+    loop {
+        if w.buf.len() >= 8 {
+            let size = (u32_at(w.buf, 4) >> 16).to_u64()
+            if size < 8 { w.dead = true; return .None }
+            if w.buf.len() >= size {
+                let m = Msg { obj: u32_at(w.buf, 0), op: u32_at(w.buf, 4) & 0xFFFF, body: w.buf.slice(8, size) }
+                w.buf = w.buf.slice(size, w.buf.len())
+                return .Some(move m)
+            }
+        }
+        if w.dead || waited { return .None }
+        let fds = [PollFd { fd: w.fd, events: 1, revents: 0 }]
+        if Net.poll(mut fds, 1, ms) <= 0 { waited = true; continue }
+        w.header(ROOM, 256)
+        let n = Net.recvmsg(w.fd, w.mem, 0x40000000) // MSG_CMSG_CLOEXEC
+        if n <= 0 { w.dead = true; return .None }
+        let got = Vec.filled<u8>(n.to_u64(), 0)
+        let _ = Net.copy_in(mut got.items.slice_mut(0, n.to_u64()), w.mem + DATA, n.to_u64())
+        w.buf.append_copy(got)
+        let h: [u8; 48] = [0u8; 48]
+        let _ = Net.copy_in(mut h, w.mem, 48)
+        if u32_at(h, 40) >= 20 {
+            let c: [u8; 256] = [0u8; 256]
+            let _ = Net.copy_in(mut c, w.mem + CTL, 256)
+            for i in 0..(u32_at(c, 0).to_u64() - 16) / 4 { w.fds.push(u32_at(c, 16 + 4 * i).to_i32()) }
+        }
+    }
+}
+
+pub fn Wire.take_fd(mut w: Wire) -> i32 { if w.fds.is_empty() { -1 } else { w.fds.remove(0) ?? -1 } }

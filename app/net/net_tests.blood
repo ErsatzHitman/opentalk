@@ -1,0 +1,66 @@
+namespace net
+
+test "multipart shape" {
+    provide { std.sys.Random.Fixed } {
+        let m = Multipart.new()
+        m.text("model", "whisper-1")
+        m.file("file", "audio.wav", "audio/wav", b"RIFF")
+        let (ct, body) = m.finish()
+        let b = std.text.from_utf8_lossy(body)
+        let boundary = ct["multipart/form-data; boundary=".len()..].clone()
+        assert b == "--$boundary\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF\r\n--$boundary--\r\n"
+    }
+}
+
+test "percent encoding" {
+    assert percent_encode("a b/ü~") == "a%20b%2F%C3%BC~"
+    assert percent_decode("a%20b%2F%C3%BC%zz%4") == "a b/ü%zz%4"
+}
+
+test "sse in any slicing" (seed: u64) {
+    let src = "event: delta\r\ndata: {\"a\":1}\r\n\r\n: comment\ndata: x\ndata:  y\n\nid: 3\n\ndata\r\rdata: cut"
+    let s = Sse.new()
+    let got: Vec<SseEvent> = []
+    let bytes = std.bytes.of_str(src)
+    let at = 0u64
+    while at < bytes.len() {
+        let to = std.num.min(at + seed + 1, bytes.len())
+        for e in s.feed(bytes[at..to]) { got.push(e.clone()) }
+        at = to
+    }
+    assert got == [SseEvent { name: "delta", data: "{\"a\":1}" }, SseEvent { name: "", data: "x\n y" }, SseEvent { name: "", data: "" }]
+}
+
+test "heads and urls" {
+    let (status, hs) = parse_head(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"a:b\"\r\nx-empty:\r\n\r\n")
+    assert status == 401
+    assert find_header(hs, "www-authenticate") == .Some("Basic realm=\"a:b\"")
+    assert find_header(hs, "X-Empty") == .Some("")
+    assert parse_head(b"HTTP/2 200\r\n\r\n").0 == 200
+    assert parse_head(b"junk").0 == 0
+    assert origin("https://OpenRouter.ai/api/v1?x=1") == "https://openrouter.ai"
+    assert origin("http://127.0.0.1:8080?x") == "http://127.0.0.1:8080"
+    assert http_url("wss://h/x") == "https://h/x"
+    assert is_loopback("http://localhost:8080/v1") && is_loopback("http://[::1]:9/") && is_loopback("http://127.0.0.1/")
+    assert !is_loopback("https://localhost.example.com/")
+}
+
+test "frames" {
+    assert frame_at(b"") == .Short
+    assert frame_at([0x81, 2, 'h']) == .Short
+    assert frame_at([0x81, 2, 'h', 'i', 0x88]) == .Whole { head: 2, len: 2, op: 1, fin: true }
+    assert frame_at([0xc1, 0]) == .Bad
+    assert frame_at([0x81, 0x80]) == .Bad
+    assert frame_at([0x09, 0]) == .Bad
+    assert frame_at([0x82, 127, 0xff, 0, 0, 0, 0, 0, 0, 0]) == .Bad
+    provide { std.sys.Random.Fixed } {
+        for n in [0u64, 125, 126, 65535, 65536] {
+            let out = std.bytes.Bytes.new()
+            put_frame(mut out, 2, Vec.filled<u8>(n, 0x33))
+            let head = if n < 126 { 2u64 } else if n < 65536 { 4 } else { 10 }
+            assert out.len() == head + 4 + n
+            assert out.byte(1) & 0x80 != 0
+            for i in 0..n { assert out.byte(head + 4 + i) ^ out.byte(head + (i & 3)) == 0x33 }
+        }
+    }
+}

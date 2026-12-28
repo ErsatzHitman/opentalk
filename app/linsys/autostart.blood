@@ -1,0 +1,79 @@
+/// Launch at login on Linux: an XDG autostart entry. GNOME, KDE, Xfce, Cinnamon, MATE, LXQt and (through
+/// systemd's xdg-autostart-generator) most others start it.
+namespace linsys.autostart
+
+priv const FILE: str = "opentalk.desktop"
+
+priv fn path() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    std.path.join(std.path.join(linsys.place.base("XDG_CONFIG_HOME", ".config")?, "autostart"), FILE)
+}
+
+/// One argument quoted for an `Exec` line: the desktop entry quoting rules, then the string escaping of the
+/// file itself (which doubles every backslash), then `%%` for a percent sign.
+pub fn quote_exec(arg: str) -> str {
+    let s = "\""
+    for c in arg.chars() {
+        if c == '"' || c == '`' || c == '$' { s.push("\\\\") }
+        if c == '\\' { s.push("\\\\\\\\") } else if c == '%' { s.push("%%") } else { s.push_char(c) }
+    }
+    s.push("\"")
+    s
+}
+
+pub fn entry(exe: str) -> str {
+    "[Desktop Entry]\nType=Application\nVersion=1.5\nName=OpenTalk\nComment=Dictate anywhere\nExec=${quote_exec(exe)} --hidden\nIcon=opentalk\nTerminal=false\nStartupNotify=false\nX-GNOME-Autostart-enabled=true\n"
+}
+
+/// The program to start: an AppImage's own file, not the folder it is mounted at.
+pub fn target() -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let app = std.sys.Env.var("APPIMAGE") ?? ""
+    if app.starts_with("/") { return app }
+    std.sys.Process.self_path()?
+}
+
+/// The value of `key` in the `[Desktop Entry]` group.
+pub fn value(text: str, key: str) -> Option<str> {
+    let inside = false
+    for l in text.split("\n") {
+        let line = l.trim()
+        if line.starts_with("[") { inside = line == "[Desktop Entry]"; continue }
+        if !inside || line.starts_with("#") { continue }
+        if (try line.find("=")) is .Ok(i) {
+            if line[0..i].trim() == key { return .Some(line[i + 1..line.len()].trim().clone()) }
+        }
+    }
+    .None
+}
+
+/// A desktop's own switch writes `Hidden=true` or `X-GNOME-Autostart-enabled=false` into our file.
+pub fn is_enabled() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let p = path() catch { _ => return false }
+    let text = std.sys.Fs.read_text(p) catch { _ => return false }
+    (value(text, "Hidden") ?? "false") != "true" && (value(text, "X-GNOME-Autostart-enabled") ?? "true") != "false" && (value(text, "Exec") ?? "").len() > 0
+}
+
+pub fn set_enabled(on: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let p = path()?
+    if on {
+        std.sys.Fs.make_dir_all(std.path.parent(p) ?? "/")?
+        std.sys.Fs.write(p, std.bytes.of_str(entry(target()?)))?
+    } else {
+        try { std.sys.Fs.remove(p)? } catch { std.sys.IoError { kind: .NotFound, .. } => {}, _ => ? }
+    }
+}
+
+/// At start: point an enabled entry at where the program is now. Never creates one, never re-enables one.
+pub fn sync() needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !is_enabled() { return }
+    let p = path()?
+    let want = entry(target()?)
+    let have = std.sys.Fs.read_text(p) catch { _ => return }
+    if value(have, "Exec") != value(want, "Exec") { std.sys.Fs.write(p, std.bytes.of_str(want))? }
+}
+
+test "exec quoting" {
+    assert quote_exec("/opt/Open Talk/opentalk") == "\"/opt/Open Talk/opentalk\""
+    assert quote_exec("/a%b$$c\"d\\e") == "\"/a%%b\\\\$$c\\\\\"d\\\\\\\\e\""
+    assert value("[Desktop Entry]\nHidden = true\n[Other]\nExec=x\n", "Hidden") == Option.Some("true")
+    assert value("[Desktop Entry]\nHidden=true\n[Other]\nExec=x\n", "Exec") == Option.None
+}

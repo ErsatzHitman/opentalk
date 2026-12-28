@@ -1,0 +1,4 @@
+/// `models <name>` speaks tear's protocol for that model on standard input and output.
+namespace models
+
+pub fn main() -> u8 { 2 } // STUB tear-core

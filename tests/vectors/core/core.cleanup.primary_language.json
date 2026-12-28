@@ -1,0 +1,15 @@
+{"fn":"core.cleanup.primary_language","cases":[
+{"in":{"language":""},"out":""},
+{"in":{"language":"de"},"out":"de"},
+{"in":{"language":"en"},"out":"en"},
+{"in":{"language":"fr"},"out":"fr"},
+{"in":{"language":"ja"},"out":"ja"},
+{"in":{"language":"nl"},"out":"nl"},
+{"in":{"language":"pt"},"out":"pt"},
+{"in":{"language":"tr"},"out":"tr"},
+{"in":{"language":"zh"},"out":"zh"},
+{"in":{"language":"auto"},"out":""},
+{"in":{"language":"en-US"},"out":"en"},
+{"in":{"language":"it"},"out":"it"},
+{"in":{"language":"en_GB"},"out":"en"}
+]}

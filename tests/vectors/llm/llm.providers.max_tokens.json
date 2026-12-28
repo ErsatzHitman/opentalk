@@ -1,0 +1,9 @@
+{"fn":"llm.providers.max_tokens","cases":[
+{"in":{"reasoning":true,"text_chars":45},"out":4096},
+{"in":{"reasoning":true,"text_chars":90},"out":4096},
+{"in":{"reasoning":false,"text_chars":45},"out":256},
+{"in":{"reasoning":false,"text_chars":90},"out":256},
+{"in":{"reasoning":true,"text_chars":162},"out":4096},
+{"in":{"reasoning":false,"text_chars":162},"out":324},
+{"in":{"reasoning":false,"text_chars":324},"out":648}
+]}

@@ -1,0 +1,92 @@
+/// Single instance and commands from a second launch on macOS: one CFMessagePort, named and spoken as in the Rust app.
+/// (LaunchServices already sends a second click to the running app; this covers a launch by path and `--settings`.)
+namespace macsys.ipc
+
+priv const PORT: str = "com.opentalk.OpenTalk.daemon"
+pub shareable extern service M {
+    priv fn CFMessagePortCreateLocal(alloc: u64, name: u64, cb: std.ffi.CFn<u64>, ctx: Context, freed: u64) -> u64 = "CFMessagePortCreateLocal"
+    priv fn CFMessagePortCreateRemote(alloc: u64, name: u64) -> u64 = "CFMessagePortCreateRemote"
+    priv fn CFMessagePortCreateRunLoopSource(alloc: u64, port: u64, order: i64) -> u64 = "CFMessagePortCreateRunLoopSource"
+    priv fn CFMessagePortSendRequest(port: u64, id: i32, data: u64, send: f64, recv: f64, mode: u64, reply: u64) -> i32 = "CFMessagePortSendRequest"
+    priv fn CFMessagePortSendRequestReply(port: u64, id: i32, data: u64, send: f64, recv: f64, mode: u64, mut reply: u64) -> i32 = "CFMessagePortSendRequest"
+    priv fn CFMessagePortInvalidate(port: u64) = "CFMessagePortInvalidate"
+    priv fn write(fd: i32, @ptr b: [u8], n: u64) -> i64 = "write"
+}
+pub shareable extern service Entry { @c_symbol("ot_port") priv fn on_message() -> std.ffi.CFn<u64> }
+/// `CFMessagePortContext`
+@derive(Copy) @repr(C) pub struct Context { version: i64 = 0, info: u64 = 0, retain: u64 = 0, release: u64 = 0, describe: u64 = 0 }
+
+/// `info` is a cell of two words: the phase the app shows now, and the descriptor that takes 12-byte records
+/// (id, word; little-endian). The reply must be a CFData we own; the port releases it.
+@target(os: "macos") @c_fn("ot_port") pub fn on_message(_port: u64, id: i32, data: u64, info: u64) -> u64 {
+    provide { M, macsys.cf.C } {
+        if id < 0x8001 || id > 0x800B { return 0 }
+        if id == 0x800A {
+            let out: Vec<u8> = []
+            out.push_u64_le(macsys.cf.word_at(info))
+            return macsys.cf.data(out)
+        }
+        let b = macsys.cf.bytes(data)
+        let rec: Vec<u8> = []
+        rec.push_u32_le(id.to_u32())
+        rec.push_u64_le(if b.len() == 8 { std.bytes.load_u64_le(b, 0) } else { 0 })
+        let _ = M.write(macsys.cf.word_at(info + 8).to_i32(), rec, 12)
+        0
+    }
+}
+
+@derive(Copy) pub struct Held { port: u64, cell: u64 }
+pub enum First { Mine(Held), Taken }
+
+/// `fd`: our end of a `std.sys.Unix.pair()`; a task reads the other end.
+pub fn acquire(fd: i32) -> First needs { M, Entry, macsys.cf.C } {
+    let name = macsys.cf.string(PORT)
+    defer macsys.cf.C.CFRelease(name)
+    // Ask first: some systems hand out a second local port of the same name instead of refusing.
+    let there = M.CFMessagePortCreateRemote(0, name)
+    if there != 0 { macsys.cf.C.CFRelease(there); return .Taken }
+    let cell = macsys.cf.C.calloc(2, 8)
+    let init: Vec<u8> = []
+    init.push_u64_le(0)
+    init.push_u64_le(fd.to_u64())
+    let _ = macsys.cf.C.store(cell, init, 16)
+    let port = M.CFMessagePortCreateLocal(0, name, Entry.on_message(), Context { info: cell }, 0)
+    if port == 0 {
+        let other = M.CFMessagePortCreateRemote(0, name)
+        if other != 0 { macsys.cf.C.CFRelease(other); return .Taken } // another launch was faster
+    }
+    .Mine(Held { port, cell }) // port 0: start anyway, without commands
+}
+/// Serve the port for ever. Blocks in a run loop: a thread of its own (the main run loop belongs to the UI).
+pub fn serve(h: Held) needs { M, macsys.cf.C } {
+    if h.port == 0 { return }
+    let src = M.CFMessagePortCreateRunLoopSource(0, h.port, 0)
+    macsys.cf.C.CFRunLoopAddSource(macsys.cf.C.CFRunLoopGetCurrent(), src, macsys.cf.constant(c"kCFRunLoopCommonModes"))
+    macsys.cf.C.CFRunLoopRun() // returns when the port was invalidated and nothing is left to wait for
+    macsys.cf.C.CFRelease(src)
+}
+pub fn set_phase(h: Held, code: u64) needs { macsys.cf.C } {
+    let b: Vec<u8> = []
+    b.push_u64_le(code)
+    let _ = macsys.cf.C.store(h.cell, b, 8)
+}
+pub fn release(h: Held) needs { M } { if h.port != 0 { M.CFMessagePortInvalidate(h.port) } }
+
+/// `None`: nothing runs, or no answer within two seconds. For commands other than 0x800A the answer is 0.
+pub fn send(id: i32, word: u64) -> Option<u64> needs { M, macsys.cf.C } {
+    let name = macsys.cf.string(PORT)
+    let port = M.CFMessagePortCreateRemote(0, name)
+    macsys.cf.C.CFRelease(name)
+    if port == 0 { return .None }
+    defer macsys.cf.C.CFRelease(port)
+    let w: Vec<u8> = []
+    w.push_u64_le(word)
+    let d = macsys.cf.data(w)
+    defer macsys.cf.C.CFRelease(d)
+    if id != 0x800A { return if M.CFMessagePortSendRequest(port, id, d, 2.0, 0.0, 0, 0) == 0 { .Some(0) } else { .None } }
+    let reply: u64 = 0
+    if M.CFMessagePortSendRequestReply(port, id, d, 2.0, 2.0, macsys.cf.constant(c"kCFRunLoopDefaultMode"), mut reply) != 0 { return .None }
+    let b = macsys.cf.bytes(reply)
+    if reply != 0 { macsys.cf.C.CFRelease(reply) }
+    if b.len() == 8 { .Some(std.bytes.load_u64_le(b, 0)) } else { .None }
+}

@@ -1,0 +1,5 @@
+{"fn":"local.pe_imports","cases":[
+{"in":"fixtures/pe_small.exe","out":{"ok":["KERNEL32.dll","USER32.dll"]}},
+{"in":{"bytes":[77,90,0,0]},"out":{"err":"truncated header"}},
+{"in":{"bytes":[110,111,116,32,97,32,112,101]},"out":{"err":"not a PE image (no MZ header)"}}
+]}

@@ -1,0 +1,5 @@
+{"fn":"stt.errors.from_transport_with","cases":[
+{"in":{"e":"Timeout","provider":"Groq","secrets":[],"self_hosted":false},"out":{"code":"Timeout","detail":"request timed out","message":"Groq took too long to respond.","status":null}},
+{"in":{"e":{"Network":"dns"},"provider":"Groq","secrets":[],"self_hosted":false},"out":{"code":"Unreachable","detail":"network error: dns","message":"Couldn't reach Groq. Check your connection.","status":null}},
+{"in":{"e":{"Network":"http://127.0.0.1:1/audio/transcriptions: Connection Failed: Connect error: Connection refused (os error 111)"},"provider":"OpenAI","secrets":[],"self_hosted":false},"out":{"code":"Unreachable","detail":"network error: http://127.0.0.1:1/audio/transcriptions: Connection Failed: Connect error: Connection refused (os error 111)","message":"Couldn't reach OpenAI. Check your connection.","status":null}}
+]}

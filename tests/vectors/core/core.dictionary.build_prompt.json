@@ -1,0 +1,14 @@
+{"fn":"core.dictionary.build_prompt","cases":[
+{"in":{"max_chars":900,"words":["Kubernetes","Rune UI"]},"out":"Kubernetes, Rune UI"},
+{"in":{"max_chars":0,"words":["Alpha","beta",""," gamma ","delta, epsilon"]},"out":""},
+{"in":{"max_chars":3,"words":["Alpha","beta",""," gamma ","delta, epsilon"]},"out":"Alp"},
+{"in":{"max_chars":5,"words":["Alpha","beta",""," gamma ","delta, epsilon"]},"out":"Alpha"},
+{"in":{"max_chars":10,"words":["Alpha","beta",""," gamma ","delta, epsilon"]},"out":"Alpha"},
+{"in":{"max_chars":12,"words":["Alpha","beta",""," gamma ","delta, epsilon"]},"out":"Alpha, beta"},
+{"in":{"max_chars":100,"words":["Alpha","beta",""," gamma ","delta, epsilon"]},"out":"Alpha, beta, gamma, delta, epsilon"},
+{"in":{"max_chars":25,"words":[]},"out":""},
+{"in":{"max_chars":890,"words":["Priya","OpenTalk","Kubernetes"]},"out":"Priya, OpenTalk, Kubernetes"},
+{"in":{"max_chars":25,"words":["OpenWhispr"," ","Parakeet","Alcahest"]},"out":"OpenWhispr, Parakeet"},
+{"in":{"max_chars":900,"words":["OpenWhispr"," ","Parakeet","Alcahest"]},"out":"OpenWhispr, Parakeet, Alcahest"},
+{"in":{"max_chars":11,"words":["日本語","東京都","大阪府"]},"out":"日本語, 東京都"}
+]}

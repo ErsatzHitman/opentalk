@@ -1,0 +1,6 @@
+{"fn":"llm.enterprise.azure.supports_reasoning_effort","cases":[
+{"in":{"version":"2024-10-21"},"out":false},
+{"in":{"version":"v1"},"out":true},
+{"in":{"version":"preview"},"out":true},
+{"in":{"version":"2025-04-01-preview"},"out":true}
+]}

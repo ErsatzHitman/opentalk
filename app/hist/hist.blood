@@ -1,0 +1,42 @@
+/// `history.jsonl`: one compact object per line, appended; the Rust app may write to it as well.
+namespace hist
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "kebab-case")
+pub enum Status { Ok, Failed, Discarded }
+
+/// Field order is the file's. The writer is hand-made: `app_path`, `cleanup_failed` and `original`
+/// are left out when empty, everything else is always there (06, section 4.4).
+@derive(std.Json, Eq, Show)
+pub struct Entry {
+    pub id: i64 = 0
+    pub ts: i64 = 0
+    pub text: str = ""
+    pub raw: str = ""
+    pub status: Status = .Ok
+    pub error: Option<str> = .None
+    pub app_name: Option<str> = .None
+    pub app_exe: Option<str> = .None
+    pub app_path: Option<str> = .None
+    pub provider: str = ""
+    pub model: str = ""
+    pub duration_ms: u64 = 0
+    pub latency_ms: u64 = 0
+    pub ai_cleaned: bool = false
+    pub cleanup_failed: bool = false
+    pub rewritten: bool = false
+    pub original: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct Recent { pub entries: Vec<Entry> = [], pub more: bool = false }
+@derive(Copy, Eq, Show)
+pub struct Totals { pub count: u64 = 0, pub words: u64 = 0, pub avg_latency_ms: u64 = 0, pub failed: u64 = 0, pub discarded: u64 = 0 }
+
+pub fn line(e: Entry) -> str { "" } // STUB hist
+pub fn parse_line(line: str) -> Option<Entry> { .None } // STUB hist
+
+/// "12 dictations · 1,204 words · avg 1.2 s · 2 failed".
+pub fn totals_line(t: Totals) -> str { "" } // STUB hist
+/// "820 ms", "1.1 s", "12 s".
+pub fn latency_label(ms: u64) -> str { "" } // STUB hist
+pub fn matches(e: Entry, query: str) -> bool { false } // STUB hist

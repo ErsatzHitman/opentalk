@@ -1,0 +1,4 @@
+{"fn":"daemon.app.latency.parse_line","cases":[
+{"in":{"line":"[1.0] INFO  hello"},"out":null},
+{"in":{"line":"[    123.4] INFO  latency seq=7 hotkey_pill=3.2 hotkey_audio=21.5 prep=4.0 stt=612.3 cleanup=0.4 paste=38.1 total=655.0 audio_ms=8300 bytes=265000 streamed=0 provider=openrouter model=some/model:free"},"out":{"audio_ms":8300,"cleanup":0.4,"hotkey_audio":21.5,"hotkey_pill":3.2,"model":"some/model:free","paste":38.1,"prep":4.0,"provider":"openrouter","seq":7,"streamed":false,"stt":612.3,"total":655.0,"upload_bytes":265000}}
+]}

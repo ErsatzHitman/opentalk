@@ -1,0 +1,48 @@
+/// Server-sent events (`text/event-stream`), fed with the bytes of [[Event.Data]] as they come.
+namespace net
+
+@derive(Eq, Show)
+pub struct SseEvent { name: str, data: str }
+
+pub struct Sse {
+    priv line: Vec<u8> = [],
+    priv name: str = "",
+    priv data: Vec<u8> = [],
+    priv any: bool = false,
+    /// The last byte was CR: a LF right after it belongs to the same line end.
+    priv cr: bool = false,
+}
+
+pub fn Sse.new() -> Sse { Sse {} }
+
+/// The events that `bytes` completes.
+pub fn Sse.feed(mut s: Sse, bytes: [u8]) -> Vec<SseEvent> {
+    let out: Vec<SseEvent> = []
+    for b in bytes {
+        if b == '\n' && s.cr { s.cr = false; continue }
+        s.cr = b == '\r'
+        if b != '\n' && b != '\r' { s.line.push(b); continue }
+        let raw = std.mem.take(mut s.line)
+        if raw.is_empty() {
+            if s.any {
+                let data = std.mem.take(mut s.data)
+                let name = std.mem.take(mut s.name)
+                out.push(SseEvent { name, data: std.text.from_utf8_lossy(data) })
+            }
+            s.any = false
+            s.name = ""
+            continue
+        }
+        let line = std.text.from_utf8_lossy(raw)
+        let colon = line.find(":") ?? line.len()
+        let value = if colon < line.len() { line[colon + 1..].clone() } else { "" }
+        if value.starts_with(" ") { value = value[1..].clone() }
+        if line[..colon] == "data" {
+            if s.any { s.data.push('\n') }
+            s.data.push_str(value)
+            s.any = true
+        }
+        if line[..colon] == "event" { s.name = value }
+    }
+    out
+}

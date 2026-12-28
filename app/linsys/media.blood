@@ -1,0 +1,50 @@
+/// Pausing other players on Linux: MPRIS over the session bus.
+namespace linsys.media
+
+priv const PATH: str = "/org/mpris/MediaPlayer2"
+priv const PLAYER: str = "org.mpris.MediaPlayer2.Player"
+
+/// A player we paused. `owner` is its unique bus name: a player that was restarted meanwhile is another one.
+pub struct Paused { name: str, owner: str }
+
+priv fn bus_call(b: dbus.Bus, member: str, args: Vec<dbus.Val>) -> Vec<dbus.Val> needs { dbus.Sys } fails { dbus.Failed } {
+    b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", member, args, 500)?
+}
+
+priv fn status(b: dbus.Bus, dest: str) -> str needs { dbus.Sys } {
+    let v = b.property(dest, PATH, PLAYER, "PlaybackStatus", 300) catch { _ => return "" }
+    v.text() ?? ""
+}
+
+/// Pause everything that is playing and can be paused; the answer goes to [[resume]].
+/// A silent player costs at most 300 ms, so run it on a task of its own, never on the start path.
+pub fn pause_playing(b: dbus.Bus) -> Vec<Paused> needs { dbus.Sys } {
+    let out: Vec<Paused> = []
+    let names = bus_call(b, "ListNames", []) ?? []
+    if names.len() == 0 { return out }
+    for v in names[0].items() {
+        let name = v.text() ?? ""
+        // playerctld is a proxy for the player used last: pausing it as well would pause one twice.
+        if !name.starts_with("org.mpris.MediaPlayer2.") || name == "org.mpris.MediaPlayer2.playerctld" { continue }
+        if status(b, name) != "Playing" { continue }
+        let can = b.property(name, PATH, PLAYER, "CanPause", 300) catch { _ => continue }
+        if can.truth() != Option.Some(true) { continue }
+        let who = bus_call(b, "GetNameOwner", [.Str(name.clone())]) catch { _ => continue }
+        let owner = if who.len() > 0 { who[0].text() ?? "" } else { "" }
+        if owner.len() == 0 { continue }
+        let _ = b.call(owner, PATH, PLAYER, "Pause", [], 500) catch { _ => continue }
+        out.push(Paused { name, owner })
+    }
+    out
+}
+
+/// Continue what [[pause_playing]] paused, unless the user did something with it since.
+pub fn resume(b: dbus.Bus, players: Vec<Paused>) -> u64 needs { dbus.Sys } {
+    let n: u64 = 0
+    for p in players {
+        if status(b, p.owner) != "Paused" { continue }
+        let _ = b.call(p.owner, PATH, PLAYER, "Play", [], 500) catch { _ => continue }
+        n += 1
+    }
+    n
+}

@@ -1,0 +1,30 @@
+/// Opening links and folders, and the crash log, on Linux.
+namespace linsys.shell
+
+/// Open a web address or a folder with the user's program. Only `https:`, `http:` and absolute paths: never a
+/// text that could be an option. `false`: nothing could open it.
+pub fn open(target: str) -> bool needs { std.sys.Process } {
+    if !(target.starts_with("https://") || target.starts_with("http://") || target.starts_with("/")) { return false }
+    let c = std.sys.command("xdg-open")
+    std.sys.arg(mut c, target)
+    // Never wait and never set a timeout: when no browser runs yet, xdg-open can *be* the browser for hours.
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }) catch { _ => return false }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => true
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = e
+            let _ = try std.sys.IoChild.wait(move child)
+            true
+        }
+    }
+}
+
+pub extern service Sys { priv fn dup2(from: i32, to: i32) -> i32 = "dup2" }
+
+/// Send stderr to `path` from here on. A trap ends the process and writes its reason only there.
+pub fn stderr_to(path: str) needs { Sys, std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.stat(path)) is .Ok(s) { if s.len > 1_000_000 { std.sys.Fs.remove(path)? } }
+    let fd = std.sys.Fs.open(path, .Append)?
+    let _ = Sys.dup2(fd.borrow().raw_fd(), 2)
+    std.sys.Fs.close_quiet(move fd)
+}

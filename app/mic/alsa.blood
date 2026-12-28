@@ -1,0 +1,138 @@
+/// Linux without a sound server: capture straight from ALSA, behind [[Capture.Pulse]]. Ids start with
+/// `alsa:` so a stored choice says which way it goes.
+namespace mic
+
+pub shareable extern service Alsa {
+    fn open(mut pcm: u64, name: std.ffi.CStr, stream: i32, mode: i32) -> i32 = "snd_pcm_open"
+    fn close(pcm: u64) -> i32 = "snd_pcm_close"
+    fn set_params(pcm: u64, format: i32, access: i32, channels: u32, rate: u32, resample: i32, latency_us: u32) -> i32 = "snd_pcm_set_params"
+    fn start(pcm: u64) -> i32 = "snd_pcm_start"
+    fn drop(pcm: u64) -> i32 = "snd_pcm_drop"
+    fn prepare(pcm: u64) -> i32 = "snd_pcm_prepare"
+    fn wait(pcm: u64, ms: i32) -> i32 = "snd_pcm_wait"
+    fn readi(pcm: u64, @ptr mut data: [u8], frames: u64) -> i64 = "snd_pcm_readi"
+    fn strerror(e: i32) -> u64 = "snd_strerror"
+    fn hints(card: i32, iface: std.ffi.CStr, mut list: u64) -> i32 = "snd_device_name_hint"
+    fn hint(h: u64, key: std.ffi.CStr) -> u64 = "snd_device_name_get_hint"
+    fn free_hints(list: u64) -> i32 = "snd_device_name_free_hint"
+}
+
+priv const ALSA: str = "alsa:"
+/// What every sound card does; ALSA's own resampler is poor, ours is not.
+priv const ALSA_RATE: u32 = 48_000
+priv const ALSA_FRAMES: u64 = 4800
+
+/// A hint's text, freed.
+priv fn hint_text(h: u64, key: std.ffi.CStr) -> str needs { Alsa, Mem } {
+    let p = Alsa.hint(h, key)
+    let s = read_cstr(p)
+    if p != 0 { Mem.free(p) }
+    s
+}
+
+/// The default device and the ones that convert for us (`plughw`).
+priv fn alsa_devices() -> Vec<Device> needs { Alsa, Mem } {
+    let out: Vec<Device> = []
+    let list: u64 = 0
+    if Alsa.hints(-1, c"pcm", mut list) < 0 || list == 0 { return out }
+    let at = list
+    while true {
+        let raw: Vec<u8> = []
+        read_bytes(at, 8, mut raw)
+        let h = u64_at(raw, 0)
+        if h == 0 { break }
+        at += 8
+        let name = hint_text(h, c"NAME")
+        let dir = hint_text(h, c"IOID")
+        if dir == "Output" || !(name == "default" || name.starts_with("plughw:")) { continue }
+        let text = hint_text(h, c"DESC").replace("\n", " - ")
+        out.push(Device { id: "$ALSA$name", is_default: name == "default", name: if text.is_empty() { name } else { text } })
+    }
+    let _ = Alsa.free_hints(list)
+    out
+}
+
+priv fn alsa_fail(what: str, e: i32) -> MicError needs { Alsa, Mem } { MicError.System { what: "$what: ${read_cstr(Alsa.strerror(e))}" } }
+
+/// Handle in `Stream.h[0]`: the pcm.
+pub layer Capture.OrAlsa: Capture needs { Capture, Alsa, Mem } {
+    fn enter_thread() { Capture.enter_thread() }
+
+    fn devices() -> Vec<Device> {
+        let ds = Capture.devices()
+        if ds.is_empty() { alsa_devices() } else { ds }
+    }
+
+    fn resolve(requested: Option<str>) -> str fails { MicError } {
+        Capture.resolve(requested) catch {
+            MicError.System { what } => {
+                let ds = alsa_devices()
+                if ds.is_empty() { fail MicError.System { what } }
+                if requested is .Some(id) { for d in ds { if d.id == id { return id.clone() } } }
+                "alsa:default"
+            }
+            e => { fail e }
+        }
+    }
+
+    fn open(id: str) -> Stream fails { MicError } {
+        if !id.starts_with(ALSA) { return Capture.open(id)? }
+        let pcm: u64 = 0
+        let e = provide { std.mem.Arena } {
+            let name = try { std.ffi.CStr.from_str(id[ALSA.len()..id.len()])? } catch { _ => c"default" }
+            Alsa.open(mut pcm, name, 1, 1)   // SND_PCM_STREAM_CAPTURE, SND_PCM_NONBLOCK
+        }
+        if e < 0 { fail alsa_fail("snd_pcm_open", e) }
+        // S16_LE, interleaved, mono; 100 ms of buffer.
+        let e = Alsa.set_params(pcm, 2, 3, 1, ALSA_RATE, 1, 100_000)
+        if e < 0 {
+            let _ = Alsa.close(pcm)
+            fail alsa_fail("snd_pcm_set_params", e)
+        }
+        Stream {
+            h: [pcm, 0, 0, 0, 0, 0], id: id.clone(), desc: "$ALSA_RATE Hz mono s16 (ALSA)", rate: ALSA_RATE
+            conv: Converter.new(.I16, 1, ALSA_RATE), live_at_start: false, slow: false, lost_frames: 0
+        }
+    }
+
+    fn is_stale(s: Stream) -> bool { if s.id.starts_with(ALSA) { false } else { Capture.is_stale(s) } }
+
+    fn start(mut s: Stream) -> () fails { MicError } {
+        if !s.id.starts_with(ALSA) { return Capture.start(mut s)? }
+        let _ = Alsa.prepare(s.h[0])
+        let e = Alsa.start(s.h[0])
+        if e < 0 { fail alsa_fail("snd_pcm_start", e) }
+    }
+
+    fn read(mut s: Stream, wait_ms: u32, mut out: Vec<i16>) -> Got {
+        if !s.id.starts_with(ALSA) { return Capture.read(mut s, wait_ms, mut out) }
+        let got = Got {}
+        let raw: Vec<u8> = Vec.filled(ALSA_FRAMES * 2, 0)
+        let w = Alsa.wait(s.h[0], wait_ms.to_i32())
+        while w != 0 {
+            let n = Alsa.readi(s.h[0], mut raw, ALSA_FRAMES)
+            if n > 0 {
+                s.conv.push(raw.view_of()[0..n.to_u64() * 2], n.to_u64(), false, mut out)
+                got.packets += 1
+            } else if n == 0 || n == -11 {    // EAGAIN
+                break
+            } else if n == -32 {              // EPIPE: we were too slow
+                got.gaps += 1
+                if Alsa.prepare(s.h[0]) < 0 || Alsa.start(s.h[0]) < 0 { return Got { health: .Dead, ..got } }
+                break
+            } else {
+                return Got { health: .Dead, ..got }
+            }
+        }
+        got
+    }
+
+    fn park(mut s: Stream) -> bool {
+        if !s.id.starts_with(ALSA) { return Capture.park(mut s) }
+        Alsa.drop(s.h[0]) >= 0
+    }
+
+    fn close(move s: Stream) { if s.id.starts_with(ALSA) { let _ = Alsa.close(s.h[0]) } else { Capture.close(move s) } }
+
+    fn silence_reason(id: str) -> str { Capture.silence_reason(id) }
+}

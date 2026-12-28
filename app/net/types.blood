@@ -1,0 +1,105 @@
+/// What callers see: a request in, events or a whole response out.
+namespace net
+
+@derive(Eq, Show)
+pub struct Header { name: str, value: str }
+
+/// Why no HTTP answer came. A 4xx or 5xx is an answer, not an error. Texts never hold a URL, a
+/// header or a body, so they are safe to log.
+@derive(Eq, Show)
+pub enum NetError {
+    /// The deadline passed, or a connection attempt or download stalled.
+    Timeout,
+    /// DNS, connect or I/O failure.
+    Network { msg: str },
+    /// The secure connection failed: bad certificate, wrong host name, no common TLS version.
+    Tls { msg: str },
+    /// The request itself is unusable (malformed URL, a line break in a header).
+    BadRequest { msg: str },
+    /// The answer is larger than the request allowed.
+    TooLarge,
+    Cancelled,
+}
+
+pub struct Request {
+    method: str = "GET",
+    url: str,
+    headers: Vec<Header> = [],
+    body: Vec<u8> = [],
+    /// Whole request, from DNS to the last byte. 0 = no limit.
+    timeout_ms: u64 = 0,
+    connect_ms: u64 = 10_000,
+    /// Fail when nothing arrives for this long. 0 = off. For downloads. Rounded up to seconds.
+    stall_ms: u64 = 0,
+    /// Redirects to follow. Leave 0 whenever `headers` holds a secret: libcurl drops only
+    /// `Authorization` and `Cookie` when the host changes, not `x-api-key` and friends.
+    redirects: u32 = 0,
+    /// `send` fails with `TooLarge` past this.
+    max_body: u64 = 33_554_432,
+    /// Ask for the rest of a file from this offset (`Range: bytes=N-`): 206 = the rest, 200 = the
+    /// server ignored it and sends everything.
+    resume_from: u64 = 0,
+}
+
+pub fn Request.get(url: str) -> Request { Request { url: url.clone() } }
+pub fn Request.post(url: str, content_type: str, move body: Vec<u8>) -> Request {
+    Request { url: url.clone(), method: "POST", body, headers: [Header { name: "Content-Type", value: content_type.clone() }] }
+}
+pub fn Request.with(move r: Request, name: str, value: str) -> Request {
+    r.headers.push(Header { name: name.clone(), value: value.clone() })
+    r
+}
+pub fn Request.timeout(move r: Request, ms: u64) -> Request { r.timeout_ms = ms; r }
+
+pub struct Response { status: u32, headers: Vec<Header>, body: Vec<u8> }
+
+pub fn Response.ok(r: Response) -> bool { r.status >= 200 && r.status < 300 }
+pub fn Response.header(r: Response, name: str) -> Option<str> { find_header(r.headers, name) }
+/// The body as text; invalid UTF-8 becomes U+FFFD.
+pub fn Response.text(r: Response) -> str { std.text.from_utf8_lossy(r.body) }
+
+pub fn find_header(hs: Vec<Header>, name: str) -> Option<str> {
+    for h in hs { if eq_ignore_case(h.name, name) { return .Some(h.value.clone()) } }
+    .None
+}
+
+/// What a running request or socket reports, in order. `Done`, `Closed` and `Failed` are last.
+pub enum Event {
+    Head { status: u32, headers: Vec<Header> },
+    Data { bytes: Vec<u8> },
+    Done,
+    /// WebSocket: the upgrade was accepted.
+    Open { headers: Vec<Header> },
+    Text { text: str },
+    Binary { bytes: Vec<u8> },
+    /// WebSocket: the server closed (1006 = it just dropped the connection).
+    Closed { code: u16, reason: str },
+    /// WebSocket: the server answered the upgrade with a normal HTTP response.
+    Refused { status: u32, body: str },
+    Failed { why: NetError },
+}
+
+/// A message to send on a socket.
+pub enum Message { Text { text: str }, Binary { bytes: Vec<u8> } }
+
+/// One running request or socket. Take events with `Http.next`; hand it back with `Http.close`,
+/// which cancels at once whatever is still running.
+pub linear struct Call { priv id: u64, priv rx: std.sync.Channel<Event>, priv queued: std.sync.Shared<std.sync.Atomic<u64>> }
+
+@derive(Eq, Show)
+pub struct Config {
+    user_agent: str = "OpenTalk",
+    /// `None`: libcurl reads `https_proxy`, `http_proxy`, `all_proxy` and `no_proxy`.
+    /// `Some("")`: no proxy at all. `Some("http://host:port")`: that one.
+    proxy: Option<str> = .None,
+    /// A PEM file to trust INSTEAD of the system's roots. Tests only.
+    ca_file: Option<str> = .None,
+}
+
+priv fn lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+pub fn eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if lower(a.byte(i)) != lower(b.byte(i)) { return false } }
+    true
+}

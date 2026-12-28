@@ -1,0 +1,240 @@
+/// One service per system feature. App code asks for these and never names a system. No call here
+/// blocks longer than its comment says; what waits, waits in a lane of the app or in a thread of
+/// the layer.
+namespace plat
+
+/// A system call failed: `what` is for the log and for "Could not …: {what}".
+@derive(Eq, Show)
+pub struct Failed { what: str }
+
+/// The window or app a dictation goes to.
+@derive(Eq, Show)
+pub struct Target {
+    /// HWND, X window, pid (macOS), toplevel number (wlroots).
+    pub id: u64
+    pub pid: u32 = 0
+    /// Lower-case file name of the program, or "Name.app".
+    pub exe: str = ""
+    /// Full path; empty when the system does not tell.
+    pub path: str = ""
+    /// Window class, WM_CLASS or app_id.
+    pub class_name: str = ""
+}
+
+// --- global hotkey and the app in front
+
+@derive(Eq, Show)
+pub enum KeyCommand {
+    SetHotkey { spec: hotkey.Spec }
+    /// Esc is ours, and kept from the app in front, while this is on.
+    EscCapture { on: bool }
+    BeginCapture
+    EndCapture
+    RearmCapture
+    /// Windows: hide a used Win or Alt key from the Start menu.
+    MaskStartMenu { on: bool }
+    /// Woke up, unlocked, or the keyboard layout changed: read the real key state, hook again.
+    Reset
+}
+
+@derive(Eq, Show)
+pub enum KeyEvent {
+    Key { event: hotkey.Event, at_ns: u64 }
+    /// While recording a hotkey: the combination so far, or (`done`) the result.
+    Captured { accel: str, done: bool }
+    CaptureCancelled
+    /// Another window came to the front. Shell surfaces and our own windows are left out.
+    Front { target: Target }
+    /// The hotkey works, but its key also reaches the apps (another program holds it, or Wayland).
+    NotSwallowed
+    /// The desktop chose this key for us (portal); the text is for the Settings page.
+    Assigned { label: str }
+    /// No hotkey now; `why` completes "{why}. Choose another hotkey in Settings.".
+    Lost { why: str }
+    Live
+}
+
+/// How a user can set the hotkey on this desktop.
+@derive(Eq, Show)
+pub enum KeyRoute {
+    /// We see the keys ourselves: recording a hotkey works.
+    Direct
+    /// The desktop assigns it (portal). `label` is what it shows, empty before the first answer.
+    Desktop { label: str }
+    /// The compositor must call us; `lines` go into its configuration.
+    Command { lines: Vec<str> }
+}
+
+pub shareable service Keys {
+    /// Starts the listener; `Live` or `Lost` follows.
+    fn start(spec: hotkey.Spec, allow_injected: bool)
+    fn tell(c: KeyCommand)
+    /// The next event, waiting up to `wait_ms`; `.None` also after `stop`.
+    fn next(wait_ms: u64) -> Option<KeyEvent>
+    /// The front app now, at once; our own windows and shell surfaces give the last real one.
+    fn front() -> Option<Target>
+    fn route() -> KeyRoute
+    fn stop()
+}
+
+// --- clipboard and typing: one thread of the layer owns the clipboard and runs `flow.Paster`
+
+@derive(Eq, Show)
+pub struct PasteJob {
+    pub seq: u64
+    pub text: str
+    pub spacing: bool
+    /// Put the user's clipboard back afterwards.
+    pub restore: bool
+    pub target: Option<Target>
+}
+
+pub shareable service Board {
+    /// Recording started: back the clipboard up in the background.
+    fn prepare()
+    /// That backup is not needed after all.
+    fn discard()
+    /// Blocks until the text was delivered or left on the clipboard; the restore comes later.
+    fn paste(job: PasteJob) -> flow.Outcome
+    fn cancel(seq: u64)
+    fn copy(text: str) -> bool
+    fn read() -> Option<str>
+    /// Quitting: restore what is owed, turn promises into data, hand the clipboard over (1 s).
+    fn finish()
+}
+
+// --- speakers and other players
+
+pub shareable service Output {
+    /// Mutes the default output unless it is muted already. The token goes into `muted-device.txt`
+    /// and says what to undo; `mark` is called with it before anything is muted.
+    fn mute(mark: |str| -> ()) -> Option<str>
+    /// True when undone or no longer muted; false when the device is not there now.
+    fn unmute(token: str) -> bool
+    /// Splits and joins the marker file (06, section 4.5).
+    fn tokens(file: str) -> Vec<str>
+    fn file(tokens: Vec<str>) -> str
+    /// After the start cue, before muting: 60 ms, macOS 150.
+    fn margin_ms() -> u64
+}
+
+pub shareable service Players {
+    fn warm()
+    /// Pauses what plays; false when nothing did or it took longer than the system's budget
+    /// (a late pause is undone).
+    fn pause() -> bool
+    /// Resumes only what `pause` paused and nobody touched since.
+    fn resume()
+}
+
+// --- keys of the providers
+
+@derive(Eq, Show)
+pub enum KeyState {
+    /// Values can be read.
+    Ready
+    /// The system asks the user now. `say` tells them what to do.
+    Asking { say: str }
+    Refused { say: str }
+    /// Linux without a keyring: the key lies in a file only this user can read.
+    FileOnly
+    Broken { say: str }
+}
+
+pub shareable service Secrets {
+    /// `OPENTALK_SECRET_<NAME>` wins. Never shows a dialog and never blocks on one.
+    fn get(name: str) -> Option<str>
+    /// `.None` removes. At most 3 s, because a dictation started meanwhile waits for it; when the
+    /// system must ask the user first it fails with the words that say so.
+    fn set(name: str, value: Option<str>) fails { Failed }
+    /// Names with a stored value.
+    fn stored() -> Vec<str>
+    fn from_env(name: str) -> bool
+    fn state() -> KeyState
+    /// Let the system ask the user now (a click, or a dictation that needs a key).
+    fn ask()
+    /// True once after an answer changed the state; waits up to `wait_ms`.
+    fn changed(wait_ms: u64) -> bool
+}
+
+// --- the process among others
+
+@derive(Eq, Show)
+pub enum HostEvent {
+    Order { order: nav.Order }
+    /// A second start on Wayland: with this token our window may come to the front.
+    Token { token: str }
+    Sleeping
+    Woke
+    Locked
+    Unlocked
+    ThemeChanged
+    LayoutChanged
+    /// Microphones or speakers came or went.
+    DevicesChanged
+    PermissionsChanged
+    /// Log-off, shutdown or SIGTERM: quit cleanly now.
+    SessionEnds
+}
+
+@derive(Copy, Eq, Show)
+pub enum Claim { First, Taken, Failed }
+
+pub shareable service Host {
+    /// The single-instance lock; also starts answering other processes.
+    fn claim() -> Claim
+    fn next(wait_ms: u64) -> Option<HostEvent>
+    /// What `QueryPhase` answers: 1 idle, 2 arming, 3 recording, 4 thinking.
+    fn set_phase(code: u64)
+    /// To the running app: its answer, or `.None` when there is none within `wait_ms`.
+    fn send(order: nav.Order, wait_ms: u64) -> Option<u64>
+    fn release()
+}
+
+// --- small things
+
+@derive(Copy, Eq, Show)
+pub enum LoginState {
+    Off
+    On
+    /// macOS: listed, but switched off in System Settings.
+    SwitchedOff
+    Unsupported
+}
+pub shareable service Login {
+    fn state() -> LoginState
+    fn set(on: bool) fails { Failed }
+    /// At start: point an existing entry at this program. Skipped with `OPENTALK_HOME`.
+    fn sync()
+    fn open_settings()
+}
+
+@derive(Eq, Show)
+pub struct Icon { pub name: str, pub size: u32, pub rgba: Vec<u8> }
+pub shareable service Apps {
+    /// Name and picture of an app, `size` pixels; may take tens of ms, so call it from a lane.
+    fn icon(target: Target, size: u32) -> Option<Icon>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Access { Granted, NotAsked, Denied, SomeApps }
+@derive(Eq, Show)
+pub struct Permissions { pub microphone: Access, pub control: Access, pub pane: str }
+/// macOS. Elsewhere everything is granted.
+pub shareable service Consent {
+    fn now() -> Permissions
+    fn ask_microphone()
+    fn ask_control()
+    fn open_pane(microphone: bool)
+}
+
+pub shareable service Shell {
+    /// `https://`, `http://` or an absolute path, nothing else.
+    fn open(target: str) -> bool
+    /// Seconds east of UTC at that moment.
+    fn utc_offset(ts_ms: i64) -> i64
+    /// From here on, what a trap prints goes to this file.
+    fn stderr_to(path: str) -> bool
+    /// The data folder (made if missing) and where program files such as local engines may go.
+    fn data_dir() -> str fails { Failed }
+}

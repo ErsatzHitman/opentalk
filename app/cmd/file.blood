@@ -1,0 +1,5 @@
+/// `--transcribe-file`, `--bench`, and the mock provider they are tested with.
+namespace cmd
+
+pub fn transcribe_file(path: str, c: conf.Config) -> i32 needs { stt.Speech, std.sys.Fs, std.sys.Stdio, work.Net } { 1 } // STUB cmd
+pub fn bench(args: Vec<str>, c: conf.Config) -> i32 needs { stt.Speech, std.sys.Fs, std.sys.Stdio, work.Net } { 1 } // STUB cmd

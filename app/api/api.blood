@@ -1,0 +1,45 @@
+/// Failures in the user's words, and HTTP with cancel. Speech and AI providers build on this.
+namespace api
+
+@derive(Copy, Eq, Show)
+pub enum Code {
+    AuthFailed, QuotaExhausted, AccessDenied, RateLimited, ModelNotFound, PayloadTooLarge, BadRequest, Timeout
+    Unavailable, Unreachable, NoSpeech, StreamingOnly, NotConfigured, Cancelled, Other
+}
+
+@derive(Eq, Show)
+pub struct Fault {
+    code: Code
+    /// For the user, "{provider} rejected the API key." and so on (07, section 5).
+    message: str
+    /// For the log: what the provider said, already without keys.
+    detail: str = ""
+    status: Option<u32> = .None
+}
+/// Worth one more try after a short pause.
+pub fn Fault.retryable(f: Fault) -> bool { f.code is .Unavailable || f.code is .Unreachable || f.code is .RateLimited }
+
+/// Numbers of jobs that were given up. A provider call looks at it at least every 100 ms.
+pub shareable service Cancels {
+    fn cancel(seq: u64)
+    fn is_cancelled(seq: u64) -> bool
+    /// The job answered: forget the number.
+    fn forget(seq: u64)
+}
+pub layer Cancels.Live(): Cancels {
+    fn cancel(seq: u64) {}
+    fn is_cancelled(seq: u64) -> bool { false }
+    fn forget(seq: u64) {}
+} // STUB api
+
+/// One request, polled so that a cancel ends it within 100 ms. `.Err` for no answer; an HTTP error
+/// status is an answer.
+pub fn call(seq: u64, provider: str, move req: net.Request) -> net.Response needs { net.Http, Cancels } fails { Fault } {
+    fail Fault { code: .Other, message: "" }
+} // STUB api
+/// The error for a status and body, from the table in 07 section 5; `secrets` never show up in it.
+pub fn from_response(provider: str, r: net.Response, secrets: Vec<str>) -> Fault { Fault { code: .Other, message: "" } } // STUB api
+/// Hides `secrets` and anything that looks like a key.
+pub fn redact(text: str, secrets: Vec<str>) -> str { text.clone() } // STUB api
+/// A base URL a key may be sent to: `https://`, or `http://` to this computer or a private address.
+pub fn check_base(url: str) -> str fails { Fault } { url.clone() } // STUB api

@@ -1,0 +1,32 @@
+/// The popup as a function of what it was told (08, section 4).
+namespace popup
+
+@derive(Eq, Show)
+pub enum Order {
+    Toggle, Close
+    Open { route: nav.Route }
+}
+pub enum In {
+    Order { order: Order }
+    /// New settings or data; `cfg` replaces the working copy unless a field is being edited.
+    Data { cfg: conf.Config, data: page.Data, phase: core.Phase, dark: bool }
+    Captured { accel: str, done: bool }
+    Ui { event: tree.Event }
+    Tick
+}
+pub enum Out {
+    /// The effects that leave the popup: everything except `Go`, `Back`, `Toast`, `Ask`, `Focus`.
+    Effect { effect: page.Effect, cfg: Option<conf.Config> }
+    /// The button of Home.
+    Dictate, StopDictation, Quit, ShowPill { on: bool }
+    /// Window orders for the bridge; `Draw` sends the tree.
+    Show { w: f32, h: f32 }, Hide, Resize { w: f32, h: f32 }, Draw, Focus { key: str }
+    Wake { ms: u32 }
+}
+pub struct Popup { open: bool } // STUB popup
+pub fn Popup.new(c: conf.Config, move d: page.Data) -> Popup { Popup { open: false } } // STUB popup
+pub fn Popup.on(mut p: Popup, move i: In, now_ms: u64) -> Vec<Out> { [] } // STUB popup
+pub fn Popup.draw(p: Popup, mut u: tree.Ui) {} // STUB popup
+/// The rows the bridge asked for with `Visible`.
+pub fn Popup.rows(p: Popup, mut u: tree.Ui, from: u32, to: u32) {} // STUB popup
+pub fn Popup.is_open(p: Popup) -> bool { p.open }

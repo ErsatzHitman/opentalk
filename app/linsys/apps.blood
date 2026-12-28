@@ -1,0 +1,89 @@
+/// Name and icon of another program on Linux, from its desktop entry and the icon theme.
+namespace linsys.apps
+
+pub struct App { name: str, desktop_id: str, icon_path: Option<str> }
+
+priv fn data_dirs() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if (try linsys.place.base("XDG_DATA_HOME", ".local/share")) is .Ok(d) { out.push(d) }
+    let more = std.sys.Env.var("XDG_DATA_DIRS") ?? ""
+    if more.len() == 0 { more = "/usr/local/share:/usr/share" }
+    for d in more.split(":") { if d.starts_with("/") { out.push(d.clone()) } }
+    // Flatpak and Snap export here; a program started outside the desktop session lacks them in XDG_DATA_DIRS.
+    for d in ["/var/lib/flatpak/exports/share", "/var/lib/snapd/desktop"] { if !out.contains(d) { out.push(d.clone()) } }
+    out
+}
+
+/// `/proc/<pid>/exe`: the program behind a window's process.
+pub fn exe_of(pid: u32) -> Option<str> needs { std.sys.Fs } {
+    let p = std.sys.Fs.read_link("/proc/$pid/exe") catch { _ => return .None }
+    // The kernel adds this when an update replaced the file under a running program.
+    .Some(p.strip_suffix(" (deleted)") ?? p)
+}
+
+priv fn read_entry(path: str, id: str) -> Option<App> needs { std.sys.Env, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let name = linsys.autostart.value(text, "Name") ?? return .None
+    let icon = linsys.autostart.value(text, "Icon") ?? ""
+    .Some(App { name, desktop_id: id.clone(), icon_path: find_icon(icon) })
+}
+
+/// By application id: the Wayland `app_id`, or the X11 `WM_CLASS` class. The file `<id>.desktop` first, then
+/// an entry whose `StartupWMClass` is the id, then one whose program is `exe`.
+pub fn find(app_id: str, exe: str) -> Option<App> needs { std.sys.Env, std.sys.Fs } {
+    let base = std.path.file_name(exe) ?? ""
+    let ids = [app_id.clone(), std.text.ascii_lower_str(app_id), base.clone()]
+    let dirs = data_dirs()
+    for d in dirs {
+        for id in ids {
+            if id.len() == 0 || id.contains("/") { continue }
+            if read_entry("$d/applications/$id.desktop", id) is .Some(a) { return .Some(a) }
+        }
+    }
+    let by_exe: Option<App> = .None
+    for d in dirs {
+        let list = std.sys.Fs.list("$d/applications") catch { _ => continue }
+        for e in list {
+            let id = e.name.strip_suffix(".desktop") ?? continue
+            let path = "$d/applications/${e.name}"
+            let text = std.sys.Fs.read_text(path) catch { _ => continue }
+            let class = linsys.autostart.value(text, "StartupWMClass") ?? ""
+            if app_id.len() > 0 && std.text.eq_ignore_ascii_case(class, app_id) { return read_entry(path, id) }
+            if by_exe is .None && base.len() > 0 && program(linsys.autostart.value(text, "Exec") ?? "") == base { by_exe = read_entry(path, id) }
+        }
+    }
+    by_exe
+}
+
+/// The program's file name in an `Exec` line.
+priv fn program(exec: str) -> str {
+    let first = ""
+    let quoted = exec.trim().starts_with("\"")
+    for c in exec.trim().chars() {
+        if c == '"' && first.len() == 0 { continue }
+        if c == '"' || (c == ' ' && !quoted) { break }
+        first.push_char(c)
+    }
+    (std.path.file_name(first) ?? "").clone()
+}
+
+/// A PNG or SVG for an `Icon=` value: an absolute path, or a name in the hicolor theme (every application must
+/// install its icon there), then `pixmaps`. Big ones first: the card draws at up to 64 px.
+pub fn find_icon(icon: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if icon.len() == 0 { return .None }
+    if icon.starts_with("/") { return if std.sys.Fs.exists(icon) ?? false { .Some(icon.clone()) } else { .None } }
+    let dirs = data_dirs()
+    for d in dirs {
+        for s in ["128x128", "96x96", "64x64", "scalable", "256x256", "512x512", "48x48", "32x32"] {
+            let p = "$d/icons/hicolor/$s/apps/$icon.${if s == "scalable" { "svg" } else { "png" }}"
+            if std.sys.Fs.exists(p) ?? false { return .Some(p) }
+        }
+    }
+    for d in dirs {
+        for x in ["png", "svg"] {
+            let p = "$d/pixmaps/$icon.$x"
+            if std.sys.Fs.exists(p) ?? false { return .Some(p) }
+        }
+    }
+    .None
+}

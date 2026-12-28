@@ -1,0 +1,11 @@
+/// What the app needs from an operating system: services only, no code. Each system package
+/// provides layers; `plat.fake` has the ones for tests.
+Package {
+    name: "plat"
+    caps: []
+    deps: [
+        Dep { name: "flow" }
+        Dep { name: "hotkey" }
+        Dep { name: "nav" }
+    ]
+}

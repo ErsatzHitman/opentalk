@@ -1,0 +1,11 @@
+{"fn":"stt.providers.gemini.parse_response","cases":[
+{"in":{"data":{"output_text":"Hello there.","status":"completed"},"secrets":["test-key-123456"]},"out":{"ok":{"detected_language":null,"text":"Hello there."}}},
+{"in":{"data":{"status":"budget_exceeded"},"secrets":[]},"out":{"err":{"code":"Other","detail":"status budget_exceeded","message":"Gemini transcription did not complete (status: budget_exceeded)","status":null}}},
+{"in":{"data":{"output_text":"five","status":"completed"},"secrets":["key-1234567"]},"out":{"ok":{"detected_language":null,"text":"five"}}},
+{"in":{"data":{"output_text":"x","status":"completed"},"secrets":["AIzaSy-test-key"]},"out":{"ok":{"detected_language":null,"text":"x"}}},
+{"in":{"data":{"output_text":"Hello there.","status":"completed"},"secrets":["AIzaSy-test-key"]},"out":{"ok":{"detected_language":null,"text":"Hello there."}}},
+{"in":{"data":{"output_text":"  ","steps":[{"content":[{"text":"ok","type":"text"}]}]},"secrets":[]},"out":{"ok":{"detected_language":null,"text":"ok"}}},
+{"in":{"data":{"error":{"message":"quota blew up"},"output_text":"partial","status":"failed"},"secrets":[]},"out":{"err":{"code":"Other","detail":"status failed","message":"Gemini transcription failed: quota blew up","status":null}}},
+{"in":{"data":{"error":{"message":"rejected gm8Hq2Wz6Ne1Vt5Rb9Xc3Lk7Pd4Sf0Jy"},"status":"failed"},"secrets":["gm8Hq2Wz6Ne1Vt5Rb9Xc3Lk7Pd4Sf0Jy"]},"out":{"err":{"code":"Other","detail":"status failed","message":"Gemini transcription failed: rejected [redacted]","status":null}}},
+{"in":{"data":{"status":"completed","steps":[{"content":[{"text":"Hello","type":"text"},{"text":"hmm","type":"thought"}]},{"content":[{"text":"world.","type":"text"}]}]},"secrets":["AIzaSy-test-key"]},"out":{"ok":{"detected_language":null,"text":"Hello world."}}}
+]}

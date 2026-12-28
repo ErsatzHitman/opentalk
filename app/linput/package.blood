@@ -1,0 +1,14 @@
+/// Linux input: picks X11, wlroots or the portal when the app starts, and provides `plat.Keys` and
+/// `plat.Board` for it.
+Package {
+    name: "linput"
+    deps: [
+        Dep { name: "dbus", allow_ffi: true }
+        Dep { name: "flow" }
+        Dep { name: "hotkey" }
+        Dep { name: "plat" }
+        Dep { name: "portal", allow_ffi: true }
+        Dep { name: "wl", allow_ffi: true }
+        Dep { name: "x11", allow_ffi: true }
+    ]
+}

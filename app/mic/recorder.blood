@@ -1,0 +1,443 @@
+/// The microphone: one task ([[run_recorder]]) owns the capture stream; everyone else tells it what to
+/// do through the service [[Mic]] and gets its answers from `Mic.event`.
+///
+/// Between recordings the stream may stay parked (opened, not started) for `hold_secs`, so the next
+/// start is fast. A command wakes the task; idle, it sleeps in the channel.
+namespace mic
+
+/// Look for the stop signal at least this often while recording.
+priv const POLL_MS: u32 = 10
+/// A Bluetooth headset sends near-silence (about -86 dBFS) while it changes its profile. Its
+/// microphone is live once it is louder than this (-70 dBFS) ...
+priv const AUDIBLE: i32 = 10
+/// ... or this long after the start: the room may simply be quiet.
+priv const SLOW_START_CAP_MS: u64 = 2500
+/// Give up on a microphone that sends nothing.
+priv const READY_CAP_MS: u64 = 4500
+/// A running stream without audio for this long has stalled; more time before the first audio, and
+/// for microphones that start slowly.
+priv const STALL_MS: u64 = 1000
+priv const FIRST_AUDIO_MS: u64 = 2000
+priv const FIRST_AUDIO_SLOW_MS: u64 = 4000
+/// Reopen a stream that stalls again and again only this often.
+priv const MAX_REOPENS: u32 = 3
+/// A real microphone always has some noise: this much pure digital silence has a cause to report.
+priv const DEAD_SILENCE_SAMPLES: u64 = 16_000
+
+priv const LOOK_NS: u64 = 5_000_000_000
+priv const IDLE_NS: u64 = 3_600_000_000_000
+
+/// Measurements from one recording, for the log line and the tests.
+@derive(Eq, Show)
+pub struct Stats {
+    format: str = ""
+    /// From the start command until audio was live.
+    activation_ms: f64 = 0.0
+    packets: u64 = 0
+    mean_gap_ms: f64 = 0.0
+    max_gap_ms: f64 = 0.0
+    /// Holes in the audio, and reopened streams.
+    gaps: u64 = 0
+    /// The device disappeared before the stop.
+    device_lost: bool = false
+    gate_open_pct: f32 = 0.0
+    floor_dbfs: f32 = 0.0
+    /// Why every sample was exactly zero, for the user; empty for a recording with any sound.
+    silence: str = ""
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    /// Recording `seq` is live: play the start cue, show "Recording".
+    Live { seq: u64, activation_ms: f64 }
+    Failed { seq: u64, error: MicError }
+    /// Always the last event of a recording that was live.
+    Done { seq: u64, audio: Audio, stats: Stats }
+    /// The level left the band given to [[Mic.arm_wake]] (sent once).
+    LevelMoved
+}
+
+@derive(Eq, Show)
+pub struct Start {
+    seq: u64
+    /// `.None` is the system's default microphone.
+    device: Option<str>
+    /// Also hand every packet to `Mic.packet` (streaming transcription).
+    stream: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Cmd {
+    Prepare { device: Option<str>, hold_secs: u32 }
+    /// The devices changed: is the parked stream still the right one?
+    Revalidate
+    Hold { secs: u32 }
+    Begin { req: Start, at_ns: u64 }
+    Quit
+}
+
+/// The app's side of the recorder, reachable from every task. State lives in the layer.
+pub shareable service Mic {
+    /// Open `device` in the background and keep it parked for `hold_secs` after the last use (0:
+    /// until told otherwise). Never lights a microphone indicator.
+    fn prepare(device: Option<str>, hold_secs: u32)
+    fn revalidate()
+    /// A recording ended: keep the stream parked for `secs` more, or close it now (0).
+    fn hold(secs: u32)
+    /// `seq` must grow from one recording to the next.
+    fn start(move req: Start)
+    /// End recording `seq` (and every earlier one). Its audio comes with `Event.Done`.
+    fn stop(seq: u64)
+    /// End the recorder task.
+    fn quit()
+    /// The next event, waiting up to `wait_ms`.
+    fn event(wait_ms: u64) -> Option<Event>
+    /// The next packet of a recording started with `stream`, and that recording's `seq`, waiting up
+    /// to `wait_ms`. An empty packet is the last of its recording and comes exactly once for each,
+    /// also when the microphone failed or the recording was stopped before it began.
+    fn packet(wait_ms: u64) -> Option<(u64, Vec<i16>)>
+    /// For when `Event.Done` does not come within 2 s of a stop (a driver call hangs): what there is.
+    fn salvage() -> Audio
+    fn level() -> f32
+    /// The highest level since the previous call: a sound shorter than a frame still moves the bars.
+    fn take_peak() -> f32
+    /// Send `Event.LevelMoved` once when the level leaves `lo..=hi`, so a still waveform need not poll.
+    fn arm_wake(lo: f32, hi: f32)
+    fn disarm_wake()
+
+    // For the recorder task only.
+    fn command(wait_ns: u64) -> Option<Cmd>
+    fn stopped(seq: u64) -> bool
+    fn emit(move e: Event)
+    fn send_packet(seq: u64, move pcm: Vec<i16>)
+    /// Store a packet of the running recording; the number of samples so far.
+    fn keep(pcm: [i16]) -> u64
+    fn publish(value: f32)
+    /// Forget the levels and the samples of the last recording.
+    fn clear()
+}
+
+priv fn drop_events(move c: std.sync.Channel<Event>) { std.sync.Channel.release(move c) }
+priv fn drop_packets(move c: std.sync.Channel<(u64, Vec<i16>)>) { std.sync.Channel.release(move c) }
+priv fn drop_cmds(move c: std.sync.Channel<Cmd>) { std.sync.Channel.release(move c) }
+
+pub layer Mic.Live(): Mic {
+    let events: std.sync.Channel<Event> = std.sync.Channel.new(0)
+    defer drop_events(move events)
+    let packets: std.sync.Channel<(u64, Vec<i16>)> = std.sync.Channel.new(0)
+    defer drop_packets(move packets)
+    let cmds: std.sync.Channel<Cmd> = std.sync.Channel.new(0)
+    defer drop_cmds(move cmds)
+    /// Recordings up to this number shall end.
+    let stop_seq: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    /// Newest display level 0..=1 and the highest one since `take_peak`, as f32 bits.
+    let newest: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
+    let peak: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
+    let wake_on: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let wake_lo: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
+    let wake_hi: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
+    /// What the running recording has captured.
+    let taken: std.sync.Mutex<Vec<i16>> = std.sync.Mutex.new([])
+
+    fn prepare(device: Option<str>, hold_secs: u32) { let _ = cmds.send(.Prepare { device: device.clone(), hold_secs }) }
+    fn revalidate() { let _ = cmds.send(.Revalidate) }
+    fn hold(secs: u32) { let _ = cmds.send(.Hold { secs }) }
+    fn start(move req: Start) { let _ = cmds.send(.Begin { req: move req, at_ns: std.perf.now_ns() }) }
+    fn stop(seq: u64) { stop_seq.store(seq, .Release) }
+    fn quit() {
+        stop_seq.store(std.u64.MAX, .Release)
+        let _ = cmds.send(.Quit)
+    }
+    fn event(wait_ms: u64) -> Option<Event> { events.recv_timeout(wait_ms * 1_000_000).ok() }
+    fn packet(wait_ms: u64) -> Option<(u64, Vec<i16>)> { packets.recv_timeout(wait_ms * 1_000_000).ok() }
+    fn salvage() -> Audio { Audio { samples: taken.with { mut v => std.mem.take(mut v) }, sample_rate: SAMPLE_RATE } }
+    fn level() -> f32 { std.f32.from_bits(newest.load(.Relaxed)) }
+    fn take_peak() -> f32 { std.f32.from_bits(peak.swap(0, .Relaxed)) }
+    fn arm_wake(lo: f32, hi: f32) {
+        wake_lo.store(lo.to_bits(), .Relaxed)
+        wake_hi.store(hi.to_bits(), .Relaxed)
+        wake_on.store(true, .Release)
+    }
+    fn disarm_wake() { wake_on.store(false, .Release) }
+
+    fn command(wait_ns: u64) -> Option<Cmd> { cmds.recv_timeout(wait_ns).ok() }
+    fn stopped(seq: u64) -> bool { stop_seq.load(.Acquire) >= seq }
+    fn emit(move e: Event) { let _ = events.send(move e) }
+    fn send_packet(seq: u64, move pcm: Vec<i16>) { let _ = packets.send((seq, move pcm)) }
+    fn keep(pcm: [i16]) -> u64 {
+        taken.with { mut v =>
+            for s in pcm { v.push(s) }
+            v.len()
+        }
+    }
+    fn publish(value: f32) {
+        let v = if value.is_finite() { std.f32.clamp(value, 0.0, 1.0) } else { 0.0 }
+        newest.store(v.to_bits(), .Relaxed)
+        // Non-negative floats order like their bits.
+        let seen = peak.load(.Relaxed)
+        while v.to_bits() > seen {
+            let (now, done) = peak.compare_exchange(seen, v.to_bits(), .Relaxed, .Relaxed)
+            if done { break }
+            seen = now
+        }
+        if !wake_on.load(.Acquire) { return }
+        if v >= std.f32.from_bits(wake_lo.load(.Relaxed)) && v <= std.f32.from_bits(wake_hi.load(.Relaxed)) { return }
+        if wake_on.swap(false, .AcqRel) { let _ = events.send(.LevelMoved) }
+    }
+    fn clear() {
+        newest.store(0, .Relaxed)
+        peak.store(0, .Relaxed)
+        taken.with { mut v => v.clear() }
+    }
+}
+
+priv fn ms_since(t0: u64) -> u64 { (std.perf.now_ns() - t0) / 1_000_000 }
+priv fn ms_between(a: u64, b: u64) -> f64 { (b - a).to_f64() / 1e6 }
+
+priv fn nap(ms: u64) {
+    let f = std.sync.WaitFlag.new()
+    let _ = f.wait_timeout(ms * 1_000_000)
+    std.sync.WaitFlag.close(move f)
+}
+
+/// Whether a stream counts as live, so that the start cue may play.
+pub fn is_live(has_audio: bool, slow: bool, audible: bool, since_start_ms: u64, since_request_ms: u64) -> bool {
+    has_audio && (!slow || audible || since_start_ms >= SLOW_START_CAP_MS || since_request_ms >= READY_CAP_MS)
+}
+
+/// How long to wait for the next audio before the stream counts as stalled.
+pub fn patience_ms(has_audio: bool, slow: bool) -> u64 {
+    if slow { FIRST_AUDIO_SLOW_MS } else if has_audio { STALL_MS } else { FIRST_AUDIO_MS }
+}
+
+/// The recorder task: runs until `Mic.quit`.
+pub fn run_recorder() needs { Mic, Capture } {
+    Capture.enter_thread()
+    let parked: Option<Stream> = .None
+    // What the user last asked to be kept ready, for how long, and when that ends.
+    let wanted: Option<str> = .None
+    let hold_secs: u32 = 0
+    let release_at: Option<u64> = .None
+    while true {
+        let now = std.perf.now_ns()
+        let left = if release_at is .Some(t) { if t > now { t - now } else { 0 } } else { std.u64.MAX }
+        // While a stream is parked, look now and then whether it still is the right one: that costs a
+        // few hundred microseconds, and needs no notification callbacks from the system.
+        let wait = std.num.min(left, if parked is .Some(_) { LOOK_NS } else { IDLE_NS })
+        match Mic.command(wait) {
+            .Some(.Prepare { device, hold_secs: secs }) => {
+                wanted = move device
+                hold_secs = secs
+                let _ = try { ensure_parked(mut parked, wanted)? } catch { _ => () }
+                release_at = deadline(hold_secs)
+            }
+            .Some(.Revalidate) => if parked is .Some(_) {
+                let _ = try { ensure_parked(mut parked, wanted)? } catch { _ => () }
+            }
+            .Some(.Hold { secs }) => {
+                hold_secs = secs
+                if secs == 0 { drop_parked(mut parked) }
+                release_at = if parked is .Some(_) { deadline(secs) } else { .None }
+            }
+            .Some(.Begin { req, at_ns }) => {
+                wanted = req.device.clone()
+                record(mut parked, move req, at_ns)
+                // Worth keeping only while it is used.
+                if hold_secs == 0 { drop_parked(mut parked) }
+                release_at = if parked is .Some(_) { deadline(hold_secs) } else { .None }
+            }
+            .Some(.Quit) => break
+            .None => if left <= wait {
+                drop_parked(mut parked)
+                release_at = .None
+            } else if parked is .Some(_) {
+                let _ = try { ensure_parked(mut parked, wanted)? } catch { _ => () }
+            }
+        }
+    }
+    drop_parked(mut parked)
+}
+
+priv fn deadline(secs: u32) -> Option<u64> {
+    if secs == 0 { .None } else { .Some(std.perf.now_ns() + secs.to_u64() * 1_000_000_000) }
+}
+
+priv fn drop_parked(mut parked: Option<Stream>) needs { Capture } {
+    let old = std.mem.take(mut parked)
+    if move old is .Some(s) { Capture.close(move s) }
+}
+
+/// Make sure `parked` is an unstarted stream of the device `wanted` means now.
+priv fn ensure_parked(mut parked: Option<Stream>, wanted: Option<str>) -> () needs { Capture } fails { MicError } {
+    let id = Capture.resolve(wanted)?
+    if parked is .Some(s) && s.id == id && !Capture.is_stale(s) { return }
+    drop_parked(mut parked)
+    parked = .Some(open_or_default(id)?)
+}
+
+/// A chosen microphone that does not open falls back to the default one.
+priv fn open_or_default(id: str) -> Stream needs { Capture } fails { MicError } {
+    Capture.open(id) catch { first => {
+        let other = Capture.resolve(.None) catch { _ => { fail first } }
+        if other == id { fail first }
+        Capture.open(other)?
+    } }
+}
+
+/// Take the parked stream (opened first when missing or stale) and start it. The first start after
+/// a long idle time can fail; a moment later it works.
+priv fn take_started(mut parked: Option<Stream>, wanted: Option<str>) -> Stream needs { Capture } fails { MicError } {
+    let error = MicError.NoDevice
+    for _try in 0..2 {
+        ensure_parked(mut parked, wanted)?
+        let old = std.mem.take(mut parked)
+        let .Some(s) = move old else { break }
+        s.conv.reset()
+        match try Capture.start(mut s) {
+            .Ok(_) => return move s
+            .Err(e) => {
+                Capture.close(move s)
+                error = e
+            }
+        }
+        nap(120)
+    }
+    fail error
+}
+
+/// Open and start device `id` again in the middle of a recording. `.None` when it is gone or the
+/// recording was stopped meanwhile.
+priv fn reopen(id: str, seq: u64) -> Option<Stream> needs { Mic, Capture } {
+    for _i in 0..5 {
+        let there = (Capture.resolve(.Some(id.clone())) ?? "") == id
+        if there {
+            match try Capture.open(id) {
+                .Ok(s) => match try Capture.start(mut s) {
+                    .Ok(_) => return .Some(move s)
+                    .Err(_) => Capture.close(move s)
+                }
+                .Err(_) => {}
+            }
+        }
+        if Mic.stopped(seq) { return .None }
+        nap(200)
+    }
+    .None
+}
+
+/// Store, meter and forward one packet.
+priv fn deliver(mut meter: Meter, pcm: [i16], req: Start) needs { Mic } {
+    if pcm.len() == 0 { return }
+    let _ = Mic.keep(pcm)
+    for s in pcm { if meter.step(s) is .Some(h) { Mic.publish(h.level) } }
+    if req.stream { Mic.send_packet(req.seq, pcm.to_vec()) }
+}
+
+/// One recording: start, capture until the stop, report, then park the stream.
+priv fn record(mut parked: Option<Stream>, move req: Start, t0: u64) needs { Mic, Capture } {
+    let seq = req.seq
+    // On every way out: a live session must learn that nothing more comes.
+    defer if req.stream { Mic.send_packet(seq, []) }
+    if Mic.stopped(seq) {
+        // Cancelled before we got to it.
+        Mic.emit(.Done { seq, audio: Audio.empty(), stats: Stats {} })
+        return
+    }
+    Mic.clear()
+    let first = take_started(mut parked, req.device) catch { error => {
+        Mic.emit(.Failed { seq, error })
+        return
+    } }
+    let stats = Stats { format: first.desc.clone() }
+    let id = first.id.clone()
+    let slow = first.slow
+    let started = std.perf.now_ns()
+    let meter = Meter.new()
+    let chunk: Vec<i16> = []
+    let live = false
+    let (audible, silent) = (false, true)
+    let reopens: u32 = 0
+    // Of the current stream: whether it delivered anything, and when it last did (or was started).
+    let has_audio = false
+    let last_sign = started
+    let first_at: u64 = 0
+    let last_at: u64 = 0
+    // `.None` once the device is lost.
+    let current: Option<Stream> = .Some(move first)
+    let failed: Option<MicError> = .None
+    while true {
+        let held = std.mem.take(mut current)
+        let .Some(s) = move held else { break }
+        // Read once more after the stop: that picks up the last packets.
+        let stopping = Mic.stopped(seq)
+        chunk.clear()
+        let got = Capture.read(mut s, if stopping { 0 } else { POLL_MS }, mut chunk)
+        for x in chunk {
+            if x != 0 { silent = false }
+            if x.to_i32().abs() > AUDIBLE { audible = true; break }
+        }
+        deliver(mut meter, chunk, req)
+        if got.packets > 0 {
+            let now = std.perf.now_ns()
+            if first_at == 0 { first_at = now } else { stats.max_gap_ms = std.f64.max(stats.max_gap_ms, ms_between(last_at, now)) }
+            stats.packets += got.packets
+            last_at = now
+            last_sign = now
+            has_audio = true
+            reopens = 0
+        }
+        stats.gaps += got.gaps
+        if !live && (s.live_at_start || is_live(has_audio, slow, audible, ms_since(started), ms_since(t0))) {
+            live = true
+            stats.activation_ms = ms_between(t0, std.perf.now_ns())
+            Mic.emit(.Live { seq, activation_ms: stats.activation_ms })
+        }
+        if stopping {
+            current = .Some(move s)
+            break
+        }
+        if !live && ms_since(t0) >= READY_CAP_MS {
+            Capture.close(move s)
+            failed = .Some(.System { what: "the microphone started but sends nothing" })
+            break
+        }
+        if got.health == .Ok && ms_since(last_sign) < patience_ms(has_audio, slow) {
+            current = .Some(move s)
+            continue
+        }
+        reopens += 1
+        stats.gaps += 1
+        chunk.clear()
+        s.conv.finish(mut chunk)
+        deliver(mut meter, chunk, req)
+        // Closed before it is opened again: a second stream would keep a stuck device stuck.
+        Capture.close(move s)
+        if reopens <= MAX_REOPENS { current = reopen(id, seq) }
+        has_audio = false
+        last_sign = std.perf.now_ns()
+    }
+    // The filter still holds the last few milliseconds.
+    let held = std.mem.take(mut current)
+    if move held is .Some(s) {
+        chunk.clear()
+        s.conv.finish(mut chunk)
+        deliver(mut meter, chunk, req)
+        if silent && Mic.keep([]) >= DEAD_SILENCE_SAMPLES { stats.silence = Capture.silence_reason(id) }
+        // A device that sent pure silence may be stuck: open it anew next time.
+        if Capture.park(mut s) && stats.silence.is_empty() { parked = .Some(move s) } else { Capture.close(move s) }
+    } else {
+        stats.device_lost = true
+    }
+    if !live && failed is .None && stats.device_lost { failed = .Some(.System { what: "the microphone went away while it started" }) }
+    if failed is .Some(error) {
+        Mic.clear()
+        Mic.emit(.Failed { seq, error: error.clone() })
+        return
+    }
+    if stats.packets > 1 { stats.mean_gap_ms = ms_between(first_at, last_at) / (stats.packets - 1).to_f64() }
+    if meter.hops > 0 { stats.gate_open_pct = meter.open_hops.to_f32() * 100.0 / meter.hops.to_f32() }
+    stats.floor_dbfs = meter.floor_db
+    let audio = Mic.salvage()
+    Mic.clear()
+    Mic.emit(.Done { seq, audio, stats })
+}

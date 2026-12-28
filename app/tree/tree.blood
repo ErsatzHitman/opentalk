@@ -1,0 +1,241 @@
+/// The language of the bridge: writes trees and commands, reads events. Bytes only, no C.
+namespace tree
+
+/// Writes a batch of commands and the trees in them.
+pub struct Ui { b: std.bytes.Bytes }
+
+pub fn Ui.new() -> Ui { Ui { b: std.bytes.Bytes.new() } }
+
+pub fn Ui.u8(mut u: Ui, v: u8) { u.b.push_byte(v) }
+pub fn Ui.u32(mut u: Ui, v: u32) { u.b.push_u32_le(v) }
+pub fn Ui.f32(mut u: Ui, v: f32) { u.b.push_u32_le(v.to_bits()) }
+pub fn Ui.s(mut u: Ui, v: str) { u.b.push_u32_le(v.len().to_u32()); u.b.push_str(v) }
+priv fn Ui.op1(mut u: Ui, op: u8, v: f32) { u.u8(op); u.f32(v) }
+priv fn Ui.op4(mut u: Ui, op: u8, a: f32, b: f32, c: f32, d: f32) { u.u8(op); u.f32(a); u.f32(b); u.f32(c); u.f32(d) }
+priv fn Ui.opc(mut u: Ui, op: u8, v: u32) { u.u8(op); u.u32(v) }
+priv fn Ui.opt(mut u: Ui, op: u8, token: u64) { u.u8(op); u.b.push_u64_le(token) }
+priv fn Ui.ops(mut u: Ui, op: u8, v: str) { u.u8(op); u.s(v) }
+
+/// The batch as bytes for `ui.send`; empty when nothing was written.
+pub fn Ui.bytes(u: Ui) -> Vec<u8> { u.b.view_of().to_vec() }
+pub fn Ui.clear(mut u: Ui) { u.b.clear() }
+pub fn Ui.is_empty(u: Ui) -> bool { u.b.len() == 0 }
+
+// --- nodes: each takes a block that writes properties first or children, in any order
+pub fn Ui.end(mut u: Ui) { u.u8(0) }
+pub fn Ui.row(mut u: Ui, f: |mut Ui| -> ()) { u.u8(1); f(mut u); u.end() }
+pub fn Ui.col(mut u: Ui, f: |mut Ui| -> ()) { u.u8(2); f(mut u); u.end() }
+pub fn Ui.box(mut u: Ui, f: |mut Ui| -> ()) { u.u8(3); f(mut u); u.end() }
+pub fn Ui.text(mut u: Ui, s: str, f: |mut Ui| -> ()) { u.ops(4, s); f(mut u); u.end() }
+pub fn Ui.icon(mut u: Ui, id: u32, size: f32, f: |mut Ui| -> ()) { u.opc(5, id); u.f32(size); f(mut u); u.end() }
+pub fn Ui.image(mut u: Ui, id: u32, f: |mut Ui| -> ()) { u.opc(6, id); f(mut u); u.end() }
+/// An editable field. `key` keeps its text, caret and undo in the bridge; raise `rev` to set the text again.
+pub fn Ui.input(mut u: Ui, key: str, initial: str, rev: u32, f: |mut Ui| -> ()) { u.ops(7, initial); u.key(key); u.opc(154, rev); f(mut u); u.end() }
+pub fn Ui.list(mut u: Ui, id: u32, row_h: f32, f: |mut Ui| -> ()) { u.opc(8, id); u.f32(row_h); f(mut u); u.end() }
+pub fn Ui.shape(mut u: Ui, id: u32, f: |mut Ui| -> ()) { u.opc(9, id); f(mut u); u.end() }
+
+// --- layout
+pub fn Ui.w(mut u: Ui, v: f32) { u.op1(16, v) }
+pub fn Ui.h(mut u: Ui, v: f32) { u.op1(17, v) }
+pub fn Ui.size(mut u: Ui, w: f32, h: f32) { u.w(w); u.h(h) }
+pub fn Ui.fill_w(mut u: Ui) { u.u8(18) }
+pub fn Ui.fill_h(mut u: Ui) { u.u8(19) }
+pub fn Ui.grow(mut u: Ui) { u.op1(20, 1.0) }
+pub fn Ui.min_h(mut u: Ui, v: f32) { u.op1(24, v) }
+pub fn Ui.pad(mut u: Ui, x: f32, y: f32) { u.op4(26, x, y, x, y) }
+pub fn Ui.gap(mut u: Ui, v: f32) { u.op1(28, v) }
+@derive(Copy)
+pub enum At { Start, Center, End, Stretch }
+priv fn at_code(a: At) -> u8 { match a { At.Start => 0, At.Center => 1, At.End => 2, At.Stretch => 3 } }
+pub fn Ui.items(mut u: Ui, a: At) { u.u8(29); u.u8(at_code(a)) }
+/// `Stretch` puts the space between the children.
+pub fn Ui.justify(mut u: Ui, a: At) { u.u8(30); u.u8(at_code(a)) }
+/// Out of the flow, by its distances from the parent's sides.
+pub fn Ui.pin(mut u: Ui, l: Option<f32>, t: Option<f32>, r: Option<f32>, b: Option<f32>) {
+    u.u8(32)
+    let m: u8 = 0
+    if l is .Some(_) { m = m | 1 }
+    if t is .Some(_) { m = m | 2 }
+    if r is .Some(_) { m = m | 4 }
+    if b is .Some(_) { m = m | 8 }
+    u.u8(m); u.f32(l ?? 0.0); u.f32(t ?? 0.0); u.f32(r ?? 0.0); u.f32(b ?? 0.0)
+}
+
+// --- paint; colours are 0xRRGGBBAA
+pub fn Ui.bg(mut u: Ui, c: u32) { u.opc(40, c) }
+pub fn Ui.border(mut u: Ui, w: f32, c: u32) { u.op1(41, w); u.u32(c) }
+pub fn Ui.radius(mut u: Ui, r: f32) { u.op1(42, r) }
+pub fn Ui.shadow(mut u: Ui, y: f32, blur: f32, c: u32) { u.op4(44, 0.0, y, blur, 0.0); u.u32(c) }
+pub fn Ui.clip(mut u: Ui) { u.u8(47) }
+/// 0 glass, 1 popover, 2 sidebar, 3 backdrop: the system's own material, where there is one.
+pub fn Ui.material(mut u: Ui, kind: u8) { u.u8(48); u.u8(kind) }
+pub fn Ui.font(mut u: Ui, size: f32, weight: f32) { u.op4(60, size, weight, 0.0, 0.0); u.u8(0) }
+pub fn Ui.fg(mut u: Ui, c: u32) { u.opc(61, c) }
+pub fn Ui.hover_bg(mut u: Ui, c: u32) { u.opc(70, c) }
+pub fn Ui.press_bg(mut u: Ui, c: u32) { u.opc(71, c) }
+
+// --- identity
+pub fn Ui.key(mut u: Ui, k: str) { u.ops(80, k) }
+pub fn Ui.role(mut u: Ui, r: str) { u.ops(81, r) }
+pub fn Ui.label(mut u: Ui, t: str) { u.ops(82, t) }
+pub fn Ui.help(mut u: Ui, t: str) { u.ops(83, t) }
+pub fn Ui.checked(mut u: Ui, on: bool) { u.u8(84); u.u8(if on { 1 } else { 0 }) }
+
+// --- events: the token comes back with the event
+pub fn Ui.on_press(mut u: Ui, token: u64) { u.opt(90, token) }
+pub fn Ui.on_secondary(mut u: Ui, token: u64) { u.opt(91, token) }
+pub fn Ui.on_hover(mut u: Ui, token: u64) { u.opt(92, token) }
+pub fn Ui.on_drag(mut u: Ui, token: u64) { u.opt(93, token) }
+pub fn Ui.on_submit(mut u: Ui, token: u64) { u.opt(94, token) }
+pub fn Ui.on_edit(mut u: Ui, token: u64) { u.opt(95, token) }
+pub fn Ui.on_escape(mut u: Ui, token: u64) { u.opt(97, token) }
+pub fn Ui.on_visible(mut u: Ui, token: u64) { u.opt(101, token) }
+
+// --- behaviour
+pub fn Ui.focusable(mut u: Ui) { u.u8(111) }
+pub fn Ui.scroll(mut u: Ui) { u.u8(112) }
+pub fn Ui.hit(mut u: Ui) { u.u8(114) }
+pub fn Ui.motion(mut u: Ui, dur: f32, bounce: f32) { u.op1(130, dur); u.f32(bounce) }
+pub fn Ui.placeholder(mut u: Ui, t: str, c: u32) { u.ops(150, t); u.u32(c) }
+pub fn Ui.secure(mut u: Ui) { u.u8(151) }
+pub fn Ui.single_line(mut u: Ui) { u.u8(152) }
+
+@derive(Copy)
+pub enum Live { Height, HeightFrac, WidthFrac, Opacity, Offset, Rotation, Scale, ConicAngle, Trim, Range, Text }
+priv fn live_code(p: Live) -> u8 {
+    match p { Live.Height => 1, Live.HeightFrac => 2, Live.WidthFrac => 3, Live.Opacity => 4, Live.Offset => 5, Live.Rotation => 6,
+        Live.Scale => 7, Live.ConicAngle => 8, Live.Trim => 9, Live.Range => 10, Live.Text => 20 }
+}
+/// Binds a property to live value `id`; with `smooth`, on a spring of that duration and bounce.
+pub fn Ui.bind(mut u: Ui, p: Live, id: u32, smooth: Option<(f32, f32)>) {
+    u.u8(140); u.u8(live_code(p)); u.u32(id)
+    match smooth { .Some((dur, bounce)) => { u.u8(1); u.f32(dur); u.f32(bounce) }, .None => u.u8(0) }
+}
+
+// --- commands
+@derive(Copy)
+pub enum Place { Edge { bottom: bool, margin: f32, align: At, inset: f32 }, Point { x: f32, y: f32 }, Tray { gap: f32 }, Center, Pointer { dx: f32, dy: f32 } }
+priv fn Ui.place(mut u: Ui, p: Place) {
+    match p {
+        Place.Edge { bottom, margin, align, inset } => {
+            let a: f32 = match align { At.Start => 1.0, At.End => 2.0, _ => 0.0 }
+            u.op4(0, if bottom { 1.0 } else { 0.0 }, margin, a, inset)
+        },
+        Place.Point { x, y } => u.op4(1, x, y, 0.0, 0.0),
+        Place.Tray { gap } => u.op4(2, gap, 0.0, 0.0, 0.0),
+        Place.Center => u.op4(3, 0.0, 0.0, 0.0, 0.0),
+        Place.Pointer { dx, dy } => u.op4(4, dx, dy, 0.0, 0.0),
+    }
+}
+pub const HIDDEN: u32 = 1
+pub const TRANSPARENT: u32 = 2
+pub const BORDERLESS: u32 = 4
+pub const TOP: u32 = 8
+pub const RESIZABLE: u32 = 16
+pub const NO_CAPTURE: u32 = 32
+pub const FOLLOW: u32 = 64
+pub const KEYS: u32 = 128
+pub fn Ui.open_window(mut u: Ui, win: u32, title: str, w: f32, h: f32, flags: u32, p: Place) { u.open(win, 0, title, w, h, flags, p) }
+pub fn Ui.open_overlay(mut u: Ui, win: u32, w: f32, h: f32, flags: u32, p: Place) { u.open(win, 1, "", w, h, flags, p) }
+priv fn Ui.open(mut u: Ui, win: u32, kind: u8, title: str, w: f32, h: f32, flags: u32, p: Place) {
+    u.opc(1, win); u.u8(kind); u.s(title); u.f32(w); u.f32(h); u.f32(0.0); u.f32(0.0); u.u32(flags); u.place(p); u.u8(0)
+}
+/// The window's new tree: `f` writes exactly one node.
+pub fn Ui.tree(mut u: Ui, win: u32, serial: u32, f: |mut Ui| -> ()) { u.opc(2, win); u.u32(serial); u.u8(0); f(mut u) }
+pub fn Ui.show(mut u: Ui, win: u32, focus: bool) { u.opc(3, win); u.u8(if focus { 1 } else { 0 }) }
+pub fn Ui.hide(mut u: Ui, win: u32) { u.opc(4, win) }
+pub fn Ui.close(mut u: Ui, win: u32) { u.opc(5, win) }
+pub fn Ui.move_to(mut u: Ui, win: u32, p: Place) { u.opc(6, win); u.place(p); u.u8(0) }
+pub fn Ui.resize(mut u: Ui, win: u32, w: f32, h: f32) { u.opc(7, win); u.f32(w); u.f32(h) }
+/// 0 click-through, 1 only `hit()` elements, 2 everything.
+pub fn Ui.input_mode(mut u: Ui, win: u32, mode: u8) { u.opc(8, win); u.u8(mode) }
+pub fn Ui.focus(mut u: Ui, win: u32, key: str) { u.opc(9, win); u.s(key) }
+pub fn Ui.rows_reset(mut u: Ui, list: u32, count: u32) { u.opc(20, list); u.u32(count) }
+pub fn Ui.row_put(mut u: Ui, list: u32, index: u32, key: str, f: |mut Ui| -> ()) { u.opc(21, list); u.u32(index); u.s(key); f(mut u) }
+pub fn Ui.icon_def(mut u: Ui, id: u32, svg: str) { u.opc(30, id); u.s(svg) }
+pub fn Ui.live_text(mut u: Ui, id: u32, t: str) { u.opc(32, id); u.s(t) }
+pub fn Ui.tray(mut u: Ui, w: u32, h: u32, rgba: [u8], tooltip: str) { u.opc(40, w); u.u32(h); u.u32(rgba.len().to_u32()); u.b.push_bytes(rgba); u.u8(0); u.s(tooltip); u.u32(0); u.u8(0) }
+pub fn Ui.hold_shortcut(mut u: Ui, id: u32, chord: str, desktop_id: str, description: str) { u.opc(42, id); u.s(chord); u.s(desktop_id); u.s(description) }
+pub fn Ui.clip_set(mut u: Ui, t: str) { u.ops(50, t); u.u8(0) }
+pub fn Ui.clip_get(mut u: Ui, req: u32) { u.opc(51, req) }
+pub fn Ui.displays(mut u: Ui, req: u32) { u.opc(52, req) }
+pub fn Ui.menu(mut u: Ui, win: u32, x: f32, y: f32, items: [(u32, str)]) {
+    u.opc(55, win); u.f32(x); u.f32(y); u.u32(items.len().to_u32())
+    for (id, label) in items { u.u32(id); u.s(label); u.u8(0) }
+}
+/// Ends `ui.run`; also the answer to `QuitRequested`.
+pub fn Ui.quit(mut u: Ui) { u.u8(57) }
+
+// --- headless only
+pub fn Ui.t_step(mut u: Ui, req: u32, seconds: f32) { u.opc(90, req); u.f32(seconds) }
+pub fn Ui.t_press(mut u: Ui, req: u32, win: u32, key: str) { u.opc(91, req); u.u32(win); u.s(key); u.u8(0) }
+pub fn Ui.t_rpress(mut u: Ui, req: u32, win: u32, key: str) { u.opc(91, req); u.u32(win); u.s(key); u.u8(1) }
+/// Picks `item` of the menu that is open (or presses the tray icon with 0).
+pub fn Ui.t_pick(mut u: Ui, req: u32, item: u32) { u.opc(100, req); u.u32(item) }
+pub fn Ui.t_text(mut u: Ui, req: u32, win: u32, t: str) { u.opc(92, req); u.u32(win); u.s(t) }
+pub fn Ui.t_key(mut u: Ui, req: u32, win: u32, key: str, mods: u8) { u.opc(93, req); u.u32(win); u.s(key); u.u8(mods) }
+pub fn Ui.t_wheel(mut u: Ui, req: u32, win: u32, key: str, dy: f32) { u.opc(94, req); u.u32(win); u.s(key); u.f32(dy) }
+pub fn Ui.t_png(mut u: Ui, req: u32, win: u32, path: str) { u.opc(96, req); u.u32(win); u.s(path) }
+pub fn Ui.t_dump(mut u: Ui, req: u32, win: u32) { u.opc(97, req); u.u32(win) }
+
+// --- events
+@derive(Eq, Show)
+pub enum Event {
+    Closed
+    Woken
+    Press { win: u32, token: u64, clicks: u32 }
+    Secondary { win: u32, token: u64, x: f32, y: f32 }
+    Hover { win: u32, token: u64, on: bool }
+    Submit { win: u32, token: u64, text: str }
+    Edit { win: u32, token: u64, text: str }
+    Escape { win: u32, token: u64 }
+    Visible { win: u32, token: u64, from: u32, to: u32 }
+    Window { win: u32, state: u8 }
+    Geometry { win: u32, w: f32, h: f32, scale: f32 }
+    TrayActivate
+    MenuItem { win: u32, id: u32 }
+    Shortcut { id: u32, down: bool }
+    ShortcutFailed { id: u32, why: str }
+    Clipboard { req: u32, text: str }
+    Displays { req: u32, json: str }
+    Test { req: u32, ok: bool, text: str }
+    Refused { why: str }
+    /// macOS asks whether the app may end now (Cmd+Q, "quit" by another app, or `session`: log out,
+    /// restart, shut down), and waits for the command `quit`, at most 4 s.
+    QuitRequested { session: bool }
+    Other { kind: u8 }
+}
+priv fn text_of(mut r: std.bytes.Reader) -> str {
+    let n = r.u32_le() ?? 0
+    std.text.from_utf8_lossy(r.take(n.to_u64()) ?? b"")
+}
+priv fn f32_of(mut r: std.bytes.Reader) -> f32 { std.f32.from_bits(r.u32_le() ?? 0) }
+
+/// One event record, as `rb_next_event` writes it.
+pub fn read_event(bytes: [u8]) -> Event {
+    let r = std.bytes.Reader.new(bytes)
+    let kind = r.u8() ?? 255
+    let win = r.u32_le() ?? 0
+    let token = r.u64_le() ?? 0
+    match kind {
+        1 => Event.Press { win, token, clicks: r.u32_le() ?? 0 },
+        2 => { let x = f32_of(mut r); Event.Secondary { win, token, x, y: f32_of(mut r) } },
+        3 => Event.Hover { win, token, on: r.u8() == Option<u8>.Some(1) },
+        5 => Event.Submit { win, token, text: text_of(mut r) },
+        6 => Event.Edit { win, token, text: text_of(mut r) },
+        8 => Event.Escape { win, token },
+        11 => { let from = r.u32_le() ?? 0; Event.Visible { win, token, from, to: r.u32_le() ?? 0 } },
+        20 => Event.Window { win, state: r.u8() ?? 0 },
+        21 => { let w = f32_of(mut r); let h = f32_of(mut r); Event.Geometry { win, w, h, scale: f32_of(mut r) } },
+        30 => Event.TrayActivate,
+        31 => Event.MenuItem { win, id: token.to_u32() },
+        34 => Event.Shortcut { id: win, down: r.u8() == Option<u8>.Some(1) },
+        35 => Event.ShortcutFailed { id: win, why: text_of(mut r) },
+        40 => { let _ = r.u8(); Event.Clipboard { req: token.to_u32(), text: text_of(mut r) } },
+        41 => Event.Displays { req: token.to_u32(), json: text_of(mut r) },
+        45 => Event.QuitRequested { session: r.u8() == Option<u8>.Some(1) },
+        90 => { let ok = r.u8() == Option<u8>.Some(1); Event.Test { req: token.to_u32(), ok, text: text_of(mut r) } },
+        91 => Event.Refused { why: text_of(mut r) },
+        k => Event.Other { kind: k },
+    }
+}

@@ -1,0 +1,17 @@
+{"fn":"stt.providers.custom.split_decorators","cases":[
+{"in":{"url":"http://127.0.0.1:1"},"out":["http://127.0.0.1:1","",""]},
+{"in":{"url":"https://h/v1?a=b"},"out":["https://h/v1","?a=b",""]},
+{"in":{"url":"http://127.0.0.1:1/v1"},"out":["http://127.0.0.1:1/v1","",""]},
+{"in":{"url":"http://example.com/v1"},"out":["http://example.com/v1","",""]},
+{"in":{"url":"http://stt.example.com/v1"},"out":["http://stt.example.com/v1","",""]},
+{"in":{"url":"https://api.example.com/v1"},"out":["https://api.example.com/v1","",""]},
+{"in":{"url":"https://api.example.com/v1/"},"out":["https://api.example.com/v1/","",""]},
+{"in":{"url":"https://my-res.openai.azure.com"},"out":["https://my-res.openai.azure.com","",""]},
+{"in":{"url":"https://api.example.com/V1/Models"},"out":["https://api.example.com/V1/Models","",""]},
+{"in":{"url":"https://contoso.openai.azure.com/"},"out":["https://contoso.openai.azure.com/","",""]},
+{"in":{"url":"http://127.0.0.1:1/v1/audio/transcriptions"},"out":["http://127.0.0.1:1/v1/audio/transcriptions","",""]},
+{"in":{"url":"https://api.example.com/v1/chat/completions"},"out":["https://api.example.com/v1/chat/completions","",""]},
+{"in":{"url":"https://api.example.com/audio/transcriptions/"},"out":["https://api.example.com/audio/transcriptions/","",""]},
+{"in":{"url":"https://api.example.com/v1/audio/transcriptions"},"out":["https://api.example.com/v1/audio/transcriptions","",""]},
+{"in":{"url":"https://x.openai.azure.com/openai/v1/audio/transcriptions?api-version=2024-10-21"},"out":["https://x.openai.azure.com/openai/v1/audio/transcriptions","?api-version=2024-10-21",""]}
+]}

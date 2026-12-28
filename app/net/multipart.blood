@@ -1,0 +1,56 @@
+/// `multipart/form-data` and `application/x-www-form-urlencoded` bodies.
+namespace net
+
+pub struct Multipart { priv boundary: str, priv buf: Vec<u8> }
+
+pub fn Multipart.new() -> Multipart needs { std.sys.Random } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("----OpenTalkBoundary")
+    for x in std.sys.Random.bytes(12) ?? Vec.filled<u8>(12, 0x42) { b.push_hex(x.to_u64(), 2, .Lower) }
+    Multipart { boundary: b.to_str() ?? "----OpenTalkBoundary", buf: [] }
+}
+
+/// `"`, CR and LF in a name are escaped the way browsers do it (WHATWG).
+priv fn field(s: str) -> str { s.replace("\r", "%0D").replace("\n", "%0A").replace("\"", "%22") }
+
+pub fn Multipart.text(mut m: Multipart, name: str, value: str) {
+    m.buf.push_str("--${m.boundary}\r\nContent-Disposition: form-data; name=\"${field(name)}\"\r\n\r\n$value\r\n")
+}
+
+pub fn Multipart.file(mut m: Multipart, name: str, filename: str, content_type: str, data: [u8]) {
+    m.buf.push_str("--${m.boundary}\r\nContent-Disposition: form-data; name=\"${field(name)}\"; filename=\"${field(filename)}\"\r\nContent-Type: $content_type\r\n\r\n")
+    m.buf.push_bytes(data)
+    m.buf.push_str("\r\n")
+}
+
+/// `(content type, body)`
+pub fn Multipart.finish(move m: Multipart) -> (str, Vec<u8>) {
+    m.buf.push_str("--${m.boundary}--\r\n")
+    ("multipart/form-data; boundary=${m.boundary}", m.buf)
+}
+
+/// RFC 3986 percent-encoding: only `A-Z a-z 0-9 - _ . ~` stay (also what SigV4 asks for).
+pub fn percent_encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let plain = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if plain { out.push_byte(b) } else { out.push_byte('%'); out.push_hex(b.to_u64(), 2, .Upper) }
+    }
+    out.to_str() ?? ""
+}
+
+/// The inverse; malformed escapes stay as they are.
+pub fn percent_decode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        let hi = if s.byte(i) == '%' && i + 2 < s.len() { std.enc.hex_nibble(s.byte(i + 1)) } else { Option<u8>.None }
+        let lo = if hi is .Some { std.enc.hex_nibble(s.byte(i + 2)) } else { Option<u8>.None }
+        match (hi, lo) {
+            (.Some(h), .Some(l)) => { out.push_byte(h << 4 | l); i += 3 }
+            _ => { out.push_byte(s.byte(i)); i += 1 }
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}

@@ -1,0 +1,5 @@
+{"fn":"daemon.app.pipeline.nothing_to_rewrite_card","cases":[
+{"in":{"cfg":{}},"out":["Nothing to rewrite","Say your message first, then \"rewrite this concisely\"."]},
+{"in":{"cfg":{"rewrite_trigger":""}},"out":["Nothing to rewrite","Say your message first, then the rewrite phrase."]},
+{"in":{"cfg":{"ai_cleanup":{"enabled":true}}},"out":["Nothing to rewrite","Say your message first, then \"rewrite this concisely\"."]}
+]}

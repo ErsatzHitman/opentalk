@@ -1,0 +1,5 @@
+{"fn":"core.settings_logic.editor_text","cases":[
+{"in":{"custom":"","default":"DEF"},"out":"DEF"},
+{"in":{"custom":"  ","default":"DEF"},"out":"DEF"},
+{"in":{"custom":"mine","default":"DEF"},"out":"mine"}
+]}

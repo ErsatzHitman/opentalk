@@ -1,0 +1,3 @@
+{"fn":"core.dictview.one_line","cases":[
+{"in":{"s":"a\n  b\tc"},"out":"a b c"}
+]}

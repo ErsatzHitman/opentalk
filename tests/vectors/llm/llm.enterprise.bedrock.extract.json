@@ -1,0 +1,7 @@
+{"fn":"llm.enterprise.bedrock.extract","cases":[
+{"in":{"v":{}},"out":{"err":{"InvalidOutput":"empty completion"}}},
+{"in":{"v":{"error":{"code":404,"message":"No endpoints"}}},"out":{"err":{"InvalidOutput":"empty completion"}}},
+{"in":{"v":{"output":{"message":{"content":[{"text":"Can you send me the report by Friday?"}]}},"stopReason":"end_turn"}},"out":{"ok":"Can you send me the report by Friday?"}},
+{"in":{"v":{"output":{"message":{"content":[]}}}},"out":{"err":{"InvalidOutput":"empty completion"}}},
+{"in":{"v":{"output":{"message":{"content":[{"text":"Hello, "},{"text":"world."}],"role":"assistant"}},"stopReason":"end_turn"}},"out":{"ok":"Hello, world."}}
+]}

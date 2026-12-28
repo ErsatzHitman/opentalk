@@ -1,0 +1,25 @@
+/// Protected values on Windows: DPAPI, current user, entropy `OpenTalk`. Byte-compatible with the Rust app.
+namespace winsys.dpapi
+
+priv fn run(data: [u8], seal: bool) -> Vec<u8> needs { winsys.sys.W } fails { winsys.sys.Failed } {
+    // Both inputs live in one C allocation, so no Blood buffer has to stay in place during the call.
+    let n = data.len()
+    let p = winsys.sys.W.LocalAlloc(0x40, n + 8)
+    if p == 0 { fail winsys.sys.last("LocalAlloc") }
+    defer { winsys.sys.W.wipe(p, n + 8); let _ = winsys.sys.W.LocalFree(p) }
+    winsys.sys.W.copy_in(p, std.bytes.of_str("OpenTalk"), 8)
+    if n > 0 { winsys.sys.W.copy_in(p + 8, data, n) }
+    let entropy = winsys.sys.Blob { len: 8, data: p }
+    let input = winsys.sys.Blob { len: n.to_u32(), data: p + 8 }
+    let out = winsys.sys.Blob {}
+    // 1: CRYPTPROTECT_UI_FORBIDDEN
+    let ok = if seal { winsys.sys.W.CryptProtectData(input, winsys.sys.wide("OpenTalk"), entropy, 0, 0, 1, mut out) }
+             else { winsys.sys.W.CryptUnprotectData(input, 0, entropy, 0, 0, 1, mut out) }
+    if ok == 0 { fail winsys.sys.last(if seal { "CryptProtectData" } else { "CryptUnprotectData" }) }
+    let v = winsys.sys.bytes_at(out.data, out.len.to_u64())
+    winsys.sys.W.wipe(out.data, out.len.to_u64())
+    let _ = winsys.sys.W.LocalFree(out.data)
+    v
+}
+pub fn protect(data: [u8]) -> Vec<u8> needs { winsys.sys.W } fails { winsys.sys.Failed } { run(data, true)? }
+pub fn unprotect(blob: [u8]) -> Vec<u8> needs { winsys.sys.W } fails { winsys.sys.Failed } { run(blob, false)? }

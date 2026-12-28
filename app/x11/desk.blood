@@ -1,0 +1,124 @@
+/// The app in front, its focus, and synthetic keys.
+namespace x11
+
+@derive(Eq, Show)
+pub struct Target {
+    window: u32
+    pid: u32
+    /// WM_CLASS class ("firefox", "Alacritty"): what desktop entries and icons are found by.
+    class_name: str
+    /// Full path of the program ("" when unreadable, e.g. in another sandbox).
+    exe_path: str
+    paste_key: PasteKey
+}
+
+/// How an app pastes.
+@derive(Copy, Eq, Show)
+pub enum PasteKey { CtrlV, CtrlShiftV, ShiftInsert }
+
+priv const CTRL_SHIFT_V: str = "gnome-terminal-server gnome-terminal org.gnome.terminal org.gnome.ptyxis org.gnome.console kgx konsole alacritty kitty foot footclient org.wezfurlong.wezterm wezterm com.mitchellh.ghostty ghostty tilix terminator xfce4-terminal mate-terminal lxterminal qterminal cool-retro-term hyper tabby dev.warp.warp warp rio guake yakuake tilda terminology contour deepin-terminal blackbox com.raggesilver.blackbox io.elementary.terminal termius waveterm"
+/// These paste PRIMARY with Shift+Insert and have no Ctrl+Shift+V by default.
+priv const SHIFT_INSERT: str = "xterm uxterm urxvt urxvtd rxvt st st-256color aterm eterm mlterm"
+
+pub fn paste_key(class_name: str) -> PasteKey {
+    let c = std.bytes.Bytes.new()
+    for i in 0..class_name.len() { let x = class_name.byte(i); c.push_byte(if x >= 'A' && x <= 'Z' { x + 32 } else { x }) }
+    let low = c.to_str() ?? ""
+    for w in SHIFT_INSERT.split(" ") { if w == low { return .ShiftInsert } }
+    for w in CTRL_SHIFT_V.split(" ") { if w == low { return .CtrlShiftV } }
+    .CtrlV
+}
+
+pub fn Display.describe(d: Display, win: u32) -> Option<Target> needs { Xcb, std.sys.Fs } {
+    if win == 0 { return .None }
+    // WM_CLASS is "instance\0class\0".
+    let class_name = ""
+    if d.prop(win, d.atom("WM_CLASS"), 1024, false) is .Some(p) {
+        let parts = (std.text.from_utf8(p.data.clone()) ?? "").split("\0")
+        if parts.len() >= 2 { class_name = parts[1].clone() }
+    }
+    let pid = d.prop_u32(win, "_NET_WM_PID") ?? 0
+    let exe_path = if pid == 0 { "" } else { std.sys.Fs.read_link("/proc/$pid/exe") ?? "" }
+    let key = paste_key(class_name)
+    .Some(Target { window: win, pid, class_name: move class_name, exe_path, paste_key: key })
+}
+
+/// The active window: the window manager's answer, else the window with the keyboard focus.
+pub fn Display.active(d: Display) -> u32 needs { Xcb } {
+    if d.prop_u32(d.root, "_NET_ACTIVE_WINDOW") is .Some(w) { if w != 0 { return w } }
+    let .Some(r) = take_reply(Xcb.get_focus_reply(d.c, Xcb.get_focus(d.c), .None)) else { return 0 }
+    // 1 = PointerRoot: nobody in particular
+    if u32_at(r, 8) > 1 { u32_at(r, 8) } else { 0 }
+}
+
+/// Bring the window to the front if the focus moved. Returns whether it is there.
+pub fn Display.ensure_foreground(d: Display, win: u32) -> bool needs { Xcb } {
+    if win == 0 || d.active() == win { return true }
+    if d.prop_u32(d.root, "_NET_SUPPORTING_WM_CHECK").is_some() {
+        // Source 2 = "a pager": a request on the user's behalf that focus-stealing prevention lets by.
+        let e: Vec<u8> = [33, 32, 0, 0]
+        for x in [win, d.atom("_NET_ACTIVE_WINDOW"), 2u32, 0u32, 0u32, 0u32, 0u32] { put_u32(mut e, x) }
+        let _ = Xcb.send_event(d.c, 0, d.root, 0x180000, e) // SubstructureRedirect | SubstructureNotify
+        let _ = Xcb.flush(d.c)
+    } else if Xcb.check(d.c, Xcb.set_focus(d.c, 2, win, 0)) is .Some(e) {
+        Xcb.free(e)
+        return false
+    }
+    for _ in 0..30 {
+        if d.active() == win { return true }
+        let _ = Xcb.usleep(10000)
+    }
+    false
+}
+
+/// Is Ctrl, Alt, Shift or Super down?
+pub fn Display.modifiers_held(d: Display, km: Keymap) -> bool needs { Xcb } {
+    let .Some(r) = take_reply(Xcb.query_keymap_reply(d.c, Xcb.query_keymap(d.c), .None)) else { return false }
+    for i in 0..256 { if r[8 + i / 8] & (1u8 << (i % 8).to_u8()) != 0 && hotkey.mod_bit(km.vk[i]) != 0 { return true } }
+    false
+}
+
+priv fn Display.tap(d: Display, codes: Vec<u32>) needs { Xcb } {
+    for c in codes { let _ = Xcb.fake_input(d.c, 2, c.to_u8(), 0, 0, 0, 0, 0) }
+    for i in 0..codes.len() { let _ = Xcb.fake_input(d.c, 3, codes[codes.len() - 1 - i].to_u8(), 0, 0, 0, 0, 0) }
+    let _ = Xcb.flush(d.c)
+}
+
+/// The paste chord. False when the layout lacks one of its keys.
+pub fn Display.send_paste(d: Display, km: Keymap, key: PasteKey) -> bool needs { Xcb } {
+    let vks = match key {
+        .CtrlV => [hotkey.VK_LCONTROL, 0x56, 0u32], .CtrlShiftV => [hotkey.VK_LCONTROL, hotkey.VK_LSHIFT, 0x56],
+        .ShiftInsert => [hotkey.VK_LSHIFT, hotkey.VK_INSERT, 0],
+    }
+    let codes: Vec<u32> = []
+    for vk in vks {
+        if vk == 0 { continue }
+        let c = km.code_of(vk)
+        if c == 0 { return false }
+        codes.push(c)
+    }
+    d.ours(true)
+    d.tap(codes)
+    d.ours(false)
+    true
+}
+
+/// Type text as keys. A character is bound to an unused key for a moment, so any character works on
+/// any layout; the pauses let the app read the new keymap. About 60 characters a second.
+pub fn Display.type_text(d: Display, km: Keymap, text: str) -> bool needs { Xcb } {
+    let spare = km.spare()
+    if spare == 0 || km.per == 0 { return false }
+    d.ours(true)
+    for ch: u32 in text.chars() {
+        let sym = if ch == 10 { 0xFF0Du32 } else if ch == 9 { 0xFF09u32 } else if ch >= 32 && ch < 256 { ch } else { 0x1000000 + ch }
+        let syms = Vec.filled<u32>(km.per, sym)
+        let _ = Xcb.change_mapping(d.c, 1, spare.to_u8(), km.per.to_u8(), syms)
+        let _ = Xcb.flush(d.c)
+        let _ = Xcb.usleep(8000)
+        d.tap([spare])
+        let _ = Xcb.usleep(8000)
+    }
+    let _ = Xcb.change_mapping(d.c, 1, spare.to_u8(), km.per.to_u8(), Vec.filled<u32>(km.per, 0))
+    d.ours(false)
+    true
+}

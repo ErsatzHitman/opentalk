@@ -1,0 +1,38 @@
+/// Leaving: everything the user would miss is put back or saved, within `LEAVE_MS` in all, because
+/// a log-off waits no longer.
+namespace runner
+
+pub const LEAVE_MS: u64 = 3000
+
+priv struct Limit { until_ns: u64 }
+/// `ms`, or less when the time for leaving is nearly over.
+priv fn Limit.cut(l: Limit, ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    std.num.min(ms, if l.until_ns > now { (l.until_ns - now) / 1000000 } else { 0 })
+}
+
+/// The core has dropped the recording and the job. What takes time is started first and side by
+/// side: speakers, files, the speech server.
+pub fn App.go(mut a: App) needs { System, Inside, ui.Raw } {
+    let limit = Limit { until_ns: std.sys.Clock.now() + LEAVE_MS * 1000000 }
+    room.Room.tell(.Close)
+    mic.Mic.quit()
+    stt.Speech.stop()
+    for lane in [Lane.Jobs, Lane.Files, Lane.System] { Queues.end(lane) }
+    plat.Board.finish()
+    if !room.Room.closed(limit.cut(1000)) { store.Log.warn("quit", "the speakers did not answer") }
+    if !Queues.wait_left(.Files, limit.cut(1500)) { store.Log.warn("quit", "a file was still being written") }
+    local.Engine.shutdown()
+    let _ = Queues.wait_left(.Jobs, limit.cut(300))
+    plat.Keys.stop()
+    Queues.stop()
+    store.Log.flush()
+    // From here on a new start is the first one again, and Windows may end the session.
+    plat.Host.release()
+    // Also the answer macOS waits for. `ui.run` returns, and `main` ends the process.
+    // Sent even when Rune is gone: the bridge may hold the main thread until then (section 5.4).
+    if a.blind { a.out.clear() }
+    a.out.quit()
+    ui.send(mut a.out)
+    Queues.finish(if a.blind { 1 } else { 0 })
+}

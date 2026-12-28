@@ -1,0 +1,6 @@
+{"fn":"stt.transcribe_with","cases":[
+{"in":{"options":{"hints":[],"language":null,"model":"whisper-1","timeout_ms":5000},"provider":"openai","reply_text":""},"out":{"err":{"code":"NoSpeech","detail":"","message":"No audio detected","status":null}}},
+{"in":{"options":{"hints":[],"language":null,"model":"whisper-1","timeout_ms":5000},"provider":"openai","reply_text":"   "},"out":{"err":{"code":"NoSpeech","detail":"","message":"No audio detected","status":null}}},
+{"in":{"options":{"hints":["Kubernetes","Rune UI"],"language":null,"model":"whisper-1","timeout_ms":5000},"provider":"openai","reply_text":"Hello Rune UI"},"out":{"ok":{"detected_language":null,"text":"Hello Rune UI"}}},
+{"in":{"options":{"hints":["Kubernetes","Rune UI"],"language":null,"model":"whisper-1","timeout_ms":5000},"provider":"openai","reply_text":"Kubernetes, Rune UI"},"out":{"err":{"code":"NoSpeech","detail":"","message":"No audio detected","status":null}}}
+]}

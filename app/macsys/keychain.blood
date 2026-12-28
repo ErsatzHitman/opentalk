@@ -1,0 +1,66 @@
+/// The master key in the login keychain: the very item the Rust app made. Changing the service, the account, the
+/// class or the app's signing identity loses every user's saved keys.
+namespace macsys.keychain
+
+pub shareable extern service S {
+    priv fn SecItemCopyMatching(query: u64, mut out: u64) -> i32 = "SecItemCopyMatching"
+    priv fn SecItemAdd(attributes: u64, out: u64) -> i32 = "SecItemAdd"
+    priv fn SecKeychainSetUserInteractionAllowed(on: u8) -> i32 = "SecKeychainSetUserInteractionAllowed"
+}
+priv const SERVICE: str = "com.opentalk.OpenTalk"
+priv const ACCOUNT: str = "secrets.json master key"
+
+/// Same meaning as [[lin.keyring.Found]]: one state machine serves both systems.
+pub enum Found { Key(Vec<u8>), Missing, NeedsUser, Refused, Broken(str) }
+
+priv fn failed(s: i32, asking: bool) -> Found {
+    // canceled, authorization failed, interaction not allowed, interaction required
+    if s == -128 || s == -25293 || s == -25308 || s == -25315 { return if asking { .Refused } else { .NeedsUser } }
+    .Broken("keychain error $s")
+}
+
+/// `ask` false: a look that would need a dialog answers `NeedsUser` instead. `ask` true may take as long as the user
+/// does, so give it a thread of its own.
+pub fn read(create: bool, ask: bool) -> Found needs { S, macsys.cf.C, seal.Sys } {
+    if !ask { let _ = S.SecKeychainSetUserInteractionAllowed(0) } // process-wide: hence one reader at a time
+    let r = look(create, ask)
+    if !ask { let _ = S.SecKeychainSetUserInteractionAllowed(1) }
+    r
+}
+priv fn look(create: bool, ask: bool) -> Found needs { S, macsys.cf.C, seal.Sys } {
+    let found = item(ask)
+    if !(found is .Missing) || !create { return found }
+    let key = seal.random_bytes(32)
+    let st = add(key)
+    if st == 0 { return .Key(key) }
+    if st == -25299 { return item(ask) } // another process was faster: its key counts
+    failed(st, ask)
+}
+priv fn item(ask: bool) -> Found needs { S, macsys.cf.C } {
+    let service = macsys.cf.string(SERVICE)
+    let account = macsys.cf.string(ACCOUNT)
+    let q = macsys.cf.dict(
+        [macsys.cf.constant(c"kSecClass"), macsys.cf.constant(c"kSecAttrService"), macsys.cf.constant(c"kSecAttrAccount"), macsys.cf.constant(c"kSecReturnData")]
+        [macsys.cf.constant(c"kSecClassGenericPassword"), service, account, macsys.cf.constant(c"kCFBooleanTrue")])
+    let out: u64 = 0
+    let st = S.SecItemCopyMatching(q, mut out)
+    for r in [q, service, account] { macsys.cf.C.CFRelease(r) }
+    if st == -25300 { return .Missing }
+    if st != 0 { return failed(st, ask) }
+    let key = macsys.cf.bytes(out)
+    if out != 0 { macsys.cf.C.CFRelease(out) }
+    // errSecDecode's meaning in the Rust app: never replace an item we do not understand.
+    if key.len() == 32 { .Key(key) } else { .Broken("keychain error -26275") }
+}
+priv fn add(key: [u8]) -> i32 needs { S, macsys.cf.C } {
+    let service = macsys.cf.string(SERVICE)
+    let account = macsys.cf.string(ACCOUNT)
+    let label = macsys.cf.string("OpenTalk")
+    let value = macsys.cf.data(key)
+    let q = macsys.cf.dict(
+        [macsys.cf.constant(c"kSecClass"), macsys.cf.constant(c"kSecAttrService"), macsys.cf.constant(c"kSecAttrAccount"), macsys.cf.constant(c"kSecAttrLabel"), macsys.cf.constant(c"kSecValueData")]
+        [macsys.cf.constant(c"kSecClassGenericPassword"), service, account, label, value])
+    let st = S.SecItemAdd(q, 0)
+    for r in [q, service, account, label, value] { macsys.cf.C.CFRelease(r) }
+    st
+}

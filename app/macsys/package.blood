@@ -1,0 +1,32 @@
+/// macOS: Keychain, launch agent, message port, mute, permissions, system events.
+Package {
+    name: "macsys"
+    deps: [
+        Dep { name: "kit" }
+        Dep { name: "store", caps: [.Clock, .Fs] }
+        Dep { name: "plat" }
+        Dep { name: "nav" }
+        Dep { name: "objc", allow_ffi: true }
+        Dep { name: "seal", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "ot_*", "dlsym", "memmove", "calloc", "free", "write", "removexattr",
+            "notify_register_file_descriptor", "notify_cancel", "CFRelease", "CFRetain", "CFStringCreateWithBytes",
+            "CFStringGetLength", "CFStringGetMaximumSizeForEncoding", "CFStringGetCString", "CFStringCompare",
+            "CFDataCreate", "CFDataGetLength", "CFDataGetBytes", "CFDictionaryCreate",
+            "CFURLCreateWithFileSystemPath", "CFMessagePortCreateLocal", "CFMessagePortCreateRemote",
+            "CFMessagePortCreateRunLoopSource", "CFMessagePortSendRequest", "CFMessagePortInvalidate",
+            "CFRunLoopGetCurrent", "CFRunLoopAddSource", "CFRunLoopRun", "CFRunLoopStop",
+            "CFNotificationCenterGetDistributedCenter", "CFNotificationCenterAddObserver", "SecItemCopyMatching",
+            "SecItemAdd", "SecKeychainSetUserInteractionAllowed", "AXIsProcessTrusted",
+            "AXIsProcessTrustedWithOptions", "AudioObjectGetPropertyData", "AudioObjectSetPropertyData",
+            "AudioObjectHasProperty", "AudioObjectIsPropertySettable", "_Block_copy", "SMAppService",
+            "statusForLegacyURL:", "openSystemSettingsLoginItems", "AVCaptureDevice",
+            "authorizationStatusForMediaType:", "requestAccessForMediaType:completionHandler:", "NSWorkspace",
+            "sharedWorkspace", "notificationCenter", "addObserverForName:object:queue:usingBlock:", "openURL:",
+            "URLWithString:", "NSURL", "NSProcessInfo", "processInfo", "beginActivityWithOptions:reason:",
+        ]
+        macos: Link { frameworks: ["CoreFoundation", "Security", "ApplicationServices", "CoreAudio", "AVFoundation", "ServiceManagement", "AppKit"] }
+    }
+}

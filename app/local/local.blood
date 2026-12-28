@@ -1,0 +1,37 @@
+/// `local/` in the data folder, and the child process that listens on 127.0.0.1 (07, section 6.4).
+namespace local
+
+pub shareable service Engine {
+    fn installed() -> Vec<str>
+    /// Downloads and unpacking now, in the order they were asked for.
+    fn progress() -> Vec<catalog.Progress>
+    fn install(model: str)
+    fn cancel_install(model: str)
+    fn remove(model: str)
+    /// True once after `installed` or `progress` changed; waits up to `wait_ms`.
+    fn changed(wait_ms: u64) -> bool
+    /// Start the server for this model, and close the one of another. "" closes any.
+    fn warm(model: str)
+    fn transcribe(seq: u64, audio: mic.Audio, o: stt.Options) -> stt.Transcript fails { api.Fault }
+    /// A streaming model: like `live.session`.
+    fn stream(seq: u64, o: stt.Options, next: || -> Vec<i16>) -> stt.Transcript fails { api.Fault }
+    /// The install lane; a fork of the app.
+    fn run()
+    /// Quit: stop downloads and the server, at most 1 s.
+    fn shutdown()
+}
+
+/// `dir` is `local/` in the data folder, or `OPENTALK_LOCAL_DIR`.
+pub layer EngineLive(dir: str): Engine needs { net.Http, crypt.Crypt, api.Cancels, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn installed() -> Vec<str> { [] }
+    fn progress() -> Vec<catalog.Progress> { [] }
+    fn install(model: str) {}
+    fn cancel_install(model: str) {}
+    fn remove(model: str) {}
+    fn changed(wait_ms: u64) -> bool { std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64())); false }
+    fn warm(model: str) {}
+    fn transcribe(seq: u64, audio: mic.Audio, o: stt.Options) -> stt.Transcript fails { api.Fault } { fail api.Fault { code: .NotConfigured, message: "" } }
+    fn stream(seq: u64, o: stt.Options, next: || -> Vec<i16>) -> stt.Transcript fails { api.Fault } { fail api.Fault { code: .NotConfigured, message: "" } }
+    fn run() {}
+    fn shutdown() {}
+} // STUB local

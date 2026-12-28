@@ -1,0 +1,12 @@
+/// Calendar arithmetic without a time zone database: the caller brings the offset.
+namespace kit
+
+@derive(Copy, Eq, Show)
+pub struct Civil { pub year: i32, pub month: u32, pub day: u32, pub hour: u32, pub minute: u32, pub second: u32 }
+
+/// Local calendar date and time of `ts_ms` (Unix ms) at `offset_secs` east of UTC.
+pub fn civil(ts_ms: i64, offset_secs: i64) -> Civil { Civil { year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 0 } } // STUB kit
+/// "14:05", "Yesterday 14:05", "Oct 2, 14:05", "Oct 2, 2025, 14:05". Each time has its own offset.
+pub fn when_label(ts_ms: i64, offset_secs: i64, now_ms: i64, now_offset_secs: i64) -> str { "" } // STUB kit
+/// "Oct 9, 2026, 14:05".
+pub fn full_label(ts_ms: i64, offset_secs: i64) -> str { "" } // STUB kit

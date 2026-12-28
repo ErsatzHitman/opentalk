@@ -1,0 +1,133 @@
+/// The keyboard layout, and synthetic keys.
+namespace macin
+
+/// What the current layout says. Text input sources belong to the main thread: read this there, at
+/// the start and on kTISNotifySelectedKeyboardInputSourceChanged, and send it to the other threads.
+@derive(Copy)
+pub struct Layout {
+    vk: [u8; 128]
+    /// The key that gives "v" with Cmd held (Dvorak-QWERTY changes with Cmd).
+    v_key: u32
+    /// A composing input method (Japanese, Chinese...) is on: typed text would go through it.
+    input_method: bool
+}
+
+/// The character of each key with `mods` (0 = none, 1 = Cmd), 0 where there is none or a dead key.
+priv fn characters(source: u64, mods: u32) -> Option<[u32; 128]> needs { Os } {
+    if source == 0 { return .None }
+    let data = Os.source_property(source, constant(c"kTISPropertyUnicodeKeyLayoutData"))
+    if data == 0 { return .None }
+    let layout = Os.data_ptr(data)
+    let kind = Os.keyboard_type().to_u32()
+    let t: [u32; 128] = [0u32; 128]
+    for kc in 0..128 {
+        let dead: u32 = 0
+        let n: u64 = 0
+        let out: [u16; 4] = [0u16; 4]
+        // 3 = kUCKeyActionDisplay, 1 = kUCKeyTranslateNoDeadKeysMask
+        if Os.translate(layout, kc.to_u16(), 3, mods, kind, 1, mut dead, 4, mut n, mut out) == 0 && n == 1 { t[kc] = out[0].to_u32() }
+    }
+    .Some(t)
+}
+
+pub fn Layout.read() -> Layout needs { Os } {
+    let now = Os.layout_now()
+    let ascii = Os.layout_ascii()
+    // Input methods and layouts without Latin letters answer nothing usable: take the ASCII one.
+    let plain = characters(now, 0) ?? characters(ascii, 0) ?? [0u32; 128]
+    let v_key: u32 = 0xFFFF
+    for src in [now, ascii] {
+        if characters(src, 1) is .Some(t) { for kc in 0u32..128u32 { if v_key == 0xFFFF && t[kc.to_u64()] == 'v' { v_key = kc } } }
+    }
+    let source = Os.source_now()
+    let kind = if source == 0 { 0 } else { Os.source_property(source, constant(c"kTISPropertyInputSourceType")) }
+    // Interned constants: the same object when equal.
+    let input_method = kind != 0 && kind != constant(c"kTISTypeKeyboardLayout")
+    for s in [now, ascii, source] { if s != 0 { Os.cf_release(s) } }
+    Layout { vk: hotkey.mac_layout(plain), v_key: if v_key == 0xFFFF { 9 } else { v_key }, input_method }
+}
+
+/// Is Cmd, Shift, Ctrl, Option or Fn down?
+pub fn modifiers_held() -> bool needs { Os } { Os.source_flags(1) & 0x9E0000 != 0 }
+
+/// A private source: the user's own modifiers do not leak into our events, and no input is held up.
+priv fn source() -> u64 needs { Os } {
+    let s = Os.new_source(-1)
+    if s != 0 { Os.source_suppression(s, 0.0) }
+    s
+}
+
+/// Cmd+V. `whole`: with the Cmd key itself, which remote desktops and virtual machines need.
+pub fn send_paste(v_key: u32, whole: bool) -> bool needs { Os } {
+    let src = source()
+    if src == 0 { return false }
+    let cmd: u64 = 0x100008
+    let keys: Vec<(u32, bool, u64)> = [(v_key, true, cmd), (v_key, false, cmd)]
+    if whole { keys = [(0x37u32, true, cmd), (v_key, true, cmd), (v_key, false, cmd), (0x37u32, false, 0u64)] }
+    let events: Vec<u64> = []
+    for (key, down, flags) in keys {
+        let e = Os.new_key_event(src, key.to_u16(), down)
+        if e == 0 { continue }
+        Os.set_flags(e, flags)
+        Os.set_field(e, 42, PASTE_MARK)
+        events.push(e)
+    }
+    // All or nothing: half a chord would leave Cmd down.
+    let ok = events.len() == keys.len()
+    for i in 0..events.len() {
+        if ok {
+            if i > 0 { let _ = Os.usleep(8000) }
+            Os.post(1, events[i])
+        }
+        Os.cf_release(events[i])
+    }
+    Os.cf_release(src)
+    ok
+}
+
+/// Short text without control characters can be typed instead of pasted.
+pub fn typeable(text: str) -> bool {
+    let n: u64 = 0
+    for c: u32 in text.chars() { if c < 32 || c == 127 { return false }; n += if c > 0xFFFF { 2 } else { 1 } }
+    n <= 2000
+}
+
+/// Cut into pieces of at most 20 UTF-16 units (more is dropped by the system), never inside a
+/// surrogate pair, a combining sequence or a joined emoji.
+pub fn pieces(text: str) -> Vec<Vec<u16>> {
+    let out: Vec<Vec<u16>> = []
+    let cur: Vec<u16> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.text.next_grapheme(text, at)
+        let u = std.utf16.utf8_to_utf16(text[at..end])
+        at = end
+        if cur.len() > 0 && cur.len() + u.len() > 20 { out.push(move cur); cur = [] }
+        for x in u {
+            // One character longer than an event: at least keep its pairs whole.
+            if cur.len() >= 20 || (cur.len() == 19 && x >= 0xD800 && x < 0xDC00) { out.push(move cur); cur = [] }
+            cur.push(x)
+        }
+    }
+    if cur.len() > 0 { out.push(move cur) }
+    out
+}
+
+pub fn type_text(pid: i32, text: str) -> bool needs { Os } {
+    let src = source()
+    if src == 0 { return false }
+    for p in pieces(text) {
+        for down in [true, false] {
+            let e = Os.new_key_event(src, 0, down)
+            if e == 0 { Os.cf_release(src); return false }
+            Os.set_flags(e, 0)
+            Os.set_field(e, 42, PASTE_MARK)
+            Os.set_text(e, p.len(), p)
+            Os.post_to(pid, e)
+            Os.cf_release(e)
+        }
+        let _ = Os.usleep(2000)
+    }
+    Os.cf_release(src)
+    true
+}

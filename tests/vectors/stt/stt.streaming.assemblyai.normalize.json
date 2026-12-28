@@ -1,0 +1,12 @@
+{"fn":"stt.streaming.assemblyai.normalize","cases":[
+{"in":{"text":"Three."},"out":"three"},
+{"in":{"text":"one two"},"out":"one two"},
+{"in":{"text":"One two."},"out":"one two"},
+{"in":{"text":"next one"},"out":"next one"},
+{"in":{"text":"Next one."},"out":"next one"},
+{"in":{"text":"hello world"},"out":"hello world"},
+{"in":{"text":"Hello, world."},"out":"hello world"},
+{"in":{"text":"first turn"},"out":"first turn"},
+{"in":{"text":"First turn."},"out":"first turn"},
+{"in":{"text":"Second turn."},"out":"second turn"}
+]}

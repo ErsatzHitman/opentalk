@@ -1,0 +1,34 @@
+/// Launch at login on macOS: a LaunchAgent in the user's folder, the same file as the Rust app's.
+namespace macsys.autostart
+
+priv const LABEL: str = "com.opentalk.OpenTalk.login"
+pub shareable extern service X { priv fn removexattr(path: std.ffi.CStr, name: std.ffi.CStr, opts: i32) -> i32 = "removexattr" }
+
+pub fn plist(exe: str) -> str {
+    let e = std.text.replace(std.text.replace(std.text.replace(exe, "&", "&amp;"), "<", "&lt;"), ">", "&gt;")
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>$LABEL</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>$e</string>\n\t\t<string>--hidden</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>ProcessType</key>\n\t<string>Interactive</string>\n\t<key>LimitLoadToSessionType</key>\n\t<string>Aqua</string>\n\t<key>AssociatedBundleIdentifiers</key>\n\t<string>com.opentalk.OpenTalk</string>\n</dict>\n</plist>\n"
+}
+pub fn file() -> str needs { std.sys.Env } { "${std.sys.Env.var("HOME") ?? "."}/Library/LaunchAgents/$LABEL.plist" }
+priv fn write(f: str, text: str) needs { std.sys.Fs, X } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(f) ?? "/")?
+    // Not named .plist until complete: launchd reads the folder at any time.
+    let tmp = "$f.tmp"
+    std.sys.Fs.write(tmp, std.bytes.of_str(text))?
+    provide { std.mem.Arena } {
+        // Agents with the "downloaded" mark are ignored by macOS 27, and new files can inherit it from the app.
+        if (try std.ffi.CStr.from_str(tmp)) is .Ok(p) { let _ = X.removexattr(p, c"com.apple.quarantine", 0) }
+    }
+    std.sys.Fs.rename(tmp, f)?
+}
+/// The caller refuses a read-only volume before this, and looks at [[macsys.perms.agent_switched_off]] after it.
+pub fn enable(exe: str) needs { std.sys.Env, std.sys.Fs, X } fails { std.sys.IoError } { write(file(), plist(exe))? }
+pub fn disable() needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.remove(file())? } catch { std.sys.IoError { kind: .NotFound, .. } => {}, _ => ? }
+}
+/// At start: re-point an existing agent only. `true` when it was rewritten.
+pub fn sync(exe: str) -> bool needs { std.sys.Env, std.sys.Fs, X } fails { std.sys.IoError } {
+    let have = std.sys.Fs.read_text(file()) catch { _ => return false }
+    if have == plist(exe) { return false }
+    write(file(), plist(exe))?
+    true
+}

@@ -1,0 +1,9 @@
+{"fn":"stt.streaming.util.clean_hints","cases":[
+{"in":{"hints":[],"max":100},"out":[]},
+{"in":{"hints":["Thai"],"max":100},"out":["Thai"]},
+{"in":{"hints":["Open Whispr","Rust","rust"],"max":100},"out":["Open Whispr","Rust"]},
+{"in":{"hints":["OpenTalk"],"max":100},"out":["OpenTalk"]},
+{"in":{"hints":["OpenTalk","Whispr"],"max":100},"out":["OpenTalk","Whispr"]},
+{"in":{"hints":["Rust","Rust","Whispr"],"max":100},"out":["Rust","Whispr"]},
+{"in":{"hints":["Rust"," rust ","","Tungstenite","Deepgram"],"max":2},"out":["Rust","Tungstenite"]}
+]}

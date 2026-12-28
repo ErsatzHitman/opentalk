@@ -1,0 +1,425 @@
+/// macOS: capture through the CoreAudio HAL, cues through an AudioQueue.
+///
+/// An IOProc on the device's realtime thread fills a lock-free ring (`native/ring.c`); the recorder task drains it every 10 ms.
+/// A parked stream has its IOProc but its hardware is stopped: only a running input lights the orange
+/// dot. Without permission every call succeeds and delivers silence, so the permission is asked for
+/// first. Instead of listening for changes the recorder looks at the device on every read: that is a
+/// lookup inside this process.
+namespace mic
+
+@repr(C) pub struct HalAddr { selector: u32, scope: u32, element: u32 }
+
+pub shareable extern service Hal {
+    fn size(id: u32, a: HalAddr, qsize: u32, q: u64, mut bytes: u32) -> i32 = "AudioObjectGetPropertyDataSize"
+    fn get(id: u32, a: HalAddr, qsize: u32, q: u64, mut bytes: u32, @ptr mut out: [u8]) -> i32 = "AudioObjectGetPropertyData"
+    fn get_for(id: u32, a: HalAddr, qsize: u32, mut q: u64, mut bytes: u32, @ptr mut out: [u8]) -> i32 = "AudioObjectGetPropertyData"
+    fn set(id: u32, a: HalAddr, qsize: u32, q: u64, bytes: u32, @ptr data: [u8]) -> i32 = "AudioObjectSetPropertyData"
+    fn create_proc(dev: u32, f: u64, user: u64, mut id: u64) -> i32 = "AudioDeviceCreateIOProcID"
+    fn destroy_proc(dev: u32, id: u64) -> i32 = "AudioDeviceDestroyIOProcID"
+    fn start(dev: u32, id: u64) -> i32 = "AudioDeviceStart"
+    fn stop(dev: u32, id: u64) -> i32 = "AudioDeviceStop"
+
+    fn cfstr(alloc: u64, @ptr text: [u8], len: i64, encoding: u32, external: u8) -> u64 = "CFStringCreateWithBytes"
+    fn cfstr_get(s: u64, @ptr mut out: [u8], size: i64, encoding: u32) -> u8 = "CFStringGetCString"
+    fn cfbool(b: u64) -> u8 = "CFBooleanGetValue"
+    fn cftype(v: u64) -> u64 = "CFGetTypeID"
+    fn cfbool_type() -> u64 = "CFBooleanGetTypeID"
+    fn cfrelease(v: u64) = "CFRelease"
+
+    fn service_named(name: std.ffi.CStr) -> u64 = "IOServiceMatching"
+    fn service_find(port: u32, matching: u64) -> u32 = "IOServiceGetMatchingService"
+    fn service_prop(entry: u32, key: u64, alloc: u64, options: u32) -> u64 = "IORegistryEntryCreateCFProperty"
+    fn service_release(o: u32) -> i32 = "IOObjectRelease"
+
+    fn qos(class: u32, relative: i32) -> i32 = "pthread_set_qos_class_self_np"
+    fn class_named(name: std.ffi.CStr) -> u64 = "objc_getClass"
+    fn sel(name: std.ffi.CStr) -> u64 = "sel_registerName"
+    fn retain(o: u64) -> u64 = "objc_retain"
+    fn release(o: u64) = "objc_release"
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(p: u64) = "objc_autoreleasePoolPop"
+    fn send(o: u64, sel: u64) -> u64 = "objc_msgSend"
+    fn send_id(o: u64, sel: u64, a: u64) -> i64 = "objc_msgSend"
+    fn send_u64_id(o: u64, sel: u64, a: u64, b: u64) -> u64 = "objc_msgSend"
+
+    fn queue_new(@ptr format: [u8], done: u64, user: u64, run_loop: u64, mode: u64, flags: u32, mut q: u64) -> i32 = "AudioQueueNewOutput"
+    fn queue_buffer(q: u64, bytes: u32, mut buffer: u64) -> i32 = "AudioQueueAllocateBuffer"
+    fn queue_add(q: u64, buffer: u64, n: u32, packets: u64) -> i32 = "AudioQueueEnqueueBuffer"
+    fn queue_start(q: u64, at: u64) -> i32 = "AudioQueueStart"
+    fn queue_flush(q: u64) -> i32 = "AudioQueueFlush"
+    fn queue_stop(q: u64, now: u8) -> i32 = "AudioQueueStop"
+    fn queue_dispose(q: u64, now: u8) -> i32 = "AudioQueueDispose"
+}
+
+pub shareable extern service HalCallbacks {
+    @c_symbol("mic_io_proc") fn io_proc() -> std.ffi.CFn<fn(u32, u64, u64, u64, u64, u64, u64) -> i32>
+    @c_symbol("mic_cue_done") fn cue_done() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+}
+
+/// `native/ring.c`
+pub shareable extern service Ring {
+    fn new() -> u64 = "mic_ring_new"
+    fn take(r: u64, @ptr mut out: [f32], max: u64) -> u64 = "mic_ring_take"
+    fn clear(r: u64) = "mic_ring_clear"
+    fn calls(r: u64) -> u64 = "mic_ring_calls"
+    fn dropped(r: u64) -> u64 = "mic_ring_dropped"
+}
+
+pub bundle MacSys = { Mem, Hal, HalCallbacks, Ring }
+
+/// Frames taken at once: 340 ms at 48 kHz.
+priv const TAKE_FRAMES: u64 = 16_384
+
+priv const HAL_SYSTEM: u32 = 1
+priv const UTF8: u32 = 0x0800_0100
+priv const RETIRE_NS: u64 = 1_000_000_000
+
+// ---------------------------------------------------------------------------------------------
+// Properties
+
+/// A four-character code.
+priv fn cc(s: str) -> u32 {
+    let v: u32 = 0
+    for b in std.bytes.of_str(s) { v = (v << 8) | b.to_u32() }
+    v
+}
+priv fn at(selector: str, scope: str) -> HalAddr { HalAddr { selector: cc(selector), scope: cc(scope), element: 0 } }
+
+/// CoreAudio's error codes are mostly four characters.
+priv fn hal_status(st: i32) -> str {
+    let v = if st < 0 { (st.to_i64() + 0x1_0000_0000).to_u32() } else { st.to_u32() }
+    let b: Vec<u8> = []
+    for i in 0u32..4 {
+        let c = ((v >> (24 - i * 8)) & 0xff).to_u8()
+        if c < 0x20 || c > 0x7e { return "$st" }
+        b.push(c)
+    }
+    "'${std.text.from_utf8(b) ?? "?"}'"
+}
+priv fn hal_ok(what: str, st: i32) -> () fails { MicError } { if st != 0 { fail MicError.System { what: "$what: ${hal_status(st)}" } } }
+
+/// A property of exactly `n` bytes; empty when unreadable.
+priv fn hal_get(id: u32, a: HalAddr, n: u32) -> Vec<u8> needs { Hal } {
+    let out: Vec<u8> = Vec.filled(n.to_u64(), 0)
+    let size = n
+    if Hal.get(id, a, 0, 0, mut size, mut out) != 0 || size != n { return [] }
+    out
+}
+priv fn hal_u32(id: u32, a: HalAddr) -> Option<u32> needs { Hal } {
+    let b = hal_get(id, a, 4)
+    if b.is_empty() { .None } else { .Some(u32_at(b, 0)) }
+}
+
+/// A list of object ids; empty when unreadable. It can shrink between the two calls.
+priv fn hal_ids(id: u32, a: HalAddr) -> Vec<u32> needs { Hal } {
+    let out: Vec<u32> = []
+    let size: u32 = 0
+    if Hal.size(id, a, 0, 0, mut size) != 0 || size == 0 { return out }
+    let raw: Vec<u8> = Vec.filled(size.to_u64(), 0)
+    if Hal.get(id, a, 0, 0, mut size, mut raw) != 0 { return out }
+    for i in 0..size.to_u64() / 4 { out.push(u32_at(raw, i * 4)) }
+    out
+}
+
+priv fn cfstr(s: str) -> u64 needs { Hal } { Hal.cfstr(0, std.bytes.of_str(s), s.len().to_i64(), UTF8, 0) }
+
+/// A CFString property comes back with a reference that is ours.
+priv fn hal_str(id: u32, a: HalAddr) -> str needs { Hal } {
+    let b = hal_get(id, a, 8)
+    if b.is_empty() { return "" }
+    let s = u64_at(b, 0)
+    if s == 0 { return "" }
+    let text: Vec<u8> = Vec.filled(1024, 0)
+    let ok = Hal.cfstr_get(s, mut text, 1024, UTF8) != 0
+    Hal.cfrelease(s)
+    if !ok { return "" }
+    let n: u64 = 0
+    while text[n] != 0 { n += 1 }
+    text.truncate(n)
+    std.text.from_utf8(text) ?? ""
+}
+
+// ---------------------------------------------------------------------------------------------
+// Devices. Outside this file a device is named by its UID: its number changes when it reconnects.
+
+priv fn hal_uid(dev: u32) -> str needs { Hal } { hal_str(dev, at("uid ", "glob")) }
+priv fn hal_alive(dev: u32) -> bool needs { Hal } { hal_u32(dev, at("livn", "glob")) == .Some(1) }
+priv fn hal_streams(dev: u32, scope: str) -> Vec<u32> needs { Hal } { hal_ids(dev, at("stm#", scope)) }
+priv fn hal_default() -> u32 needs { Hal } { hal_u32(HAL_SYSTEM, at("dIn ", "glob")) ?? 0 }
+
+/// The present device with this UID, or 0.
+priv fn hal_by_uid(uid: str) -> u32 needs { Hal } {
+    let name = cfstr(uid)
+    let out: Vec<u8> = Vec.filled(4, 0)
+    let size: u32 = 4
+    let st = Hal.get_for(HAL_SYSTEM, at("uidd", "glob"), 8, mut name, mut size, mut out)
+    Hal.cfrelease(name)
+    if st == 0 { u32_at(out, 0) } else { 0 }
+}
+
+/// A Bluetooth headset changes its profile first, an iPhone connects first.
+priv fn hal_slow(dev: u32) -> bool needs { Hal } {
+    let t = hal_u32(dev, at("tran", "glob")) ?? 0
+    t == cc("blue") || t == cc("blea") || t == cc("ccwd") || t == cc("ccwl")
+}
+
+/// The microphone in the Mac's own case. A headset in the jack counts as "built-in" too, but has its
+/// own device (Apple silicon) or data source (Intel).
+priv fn hal_case_mic(dev: u32) -> bool needs { Hal } {
+    hal_u32(dev, at("tran", "glob")) == .Some(cc("bltn")) && !hal_uid(dev).contains("HeadphoneInput") && hal_u32(dev, at("ssrc", "inpt")) != .Some(cc("emic"))
+}
+
+/// False on a Mac without a lid.
+pub fn lid_closed() -> bool needs { Hal } {
+    let root = Hal.service_find(0, Hal.service_named(c"IOPMrootDomain"))
+    if root == 0 { return false }
+    let key = cfstr("AppleClamshellState")
+    let v = Hal.service_prop(root, key, 0, 0)
+    Hal.cfrelease(key)
+    let _ = Hal.service_release(root)
+    if v == 0 { return false }
+    let closed = Hal.cftype(v) == Hal.cfbool_type() && Hal.cfbool(v) != 0
+    Hal.cfrelease(v)
+    closed
+}
+
+/// `[AVCaptureDevice authorizationStatusForMediaType: AVMediaTypeAudio]`. The app asks the user when it
+/// gets `.NotAsked` (that call takes a block; see the permissions code).
+pub fn mic_allowed() -> () needs { Hal } fails { MicError } {
+    let pool = Hal.pool_push()
+    let audio = cfstr("soun")
+    let st = Hal.send_id(Hal.class_named(c"AVCaptureDevice"), Hal.sel(c"authorizationStatusForMediaType:"), audio)
+    Hal.cfrelease(audio)
+    Hal.pool_pop(pool)
+    match st {
+        3 => {}
+        0 => fail MicError.NotAsked
+        _ => fail MicError.NotAllowed
+    }
+}
+
+/// Keeps macOS from slowing this process down (App Nap, coalesced timers) until [[awake_end]].
+priv fn awake_begin() -> u64 needs { Hal } {
+    let pool = Hal.pool_push()
+    let info = Hal.send(Hal.class_named(c"NSProcessInfo"), Hal.sel(c"processInfo"))
+    let why = cfstr("Dictation")
+    // UserInitiatedAllowingIdleSystemSleep | LatencyCritical
+    let token = Hal.retain(Hal.send_u64_id(info, Hal.sel(c"beginActivityWithOptions:reason:"), 0xFF_00EF_FFFF, why))
+    Hal.cfrelease(why)
+    Hal.pool_pop(pool)
+    token
+}
+priv fn awake_end(token: u64) needs { Hal } {
+    if token == 0 { return }
+    let pool = Hal.pool_push()
+    let _ = Hal.send_id(Hal.send(Hal.class_named(c"NSProcessInfo"), Hal.sel(c"processInfo")), Hal.sel(c"endActivity:"), token)
+    Hal.release(token)
+    Hal.pool_pop(pool)
+}
+
+/// Rate and channels every IOProc on `dev` receives from its first input stream. CoreAudio converts
+/// to f32 for us; anything else would be a surprise.
+priv fn hal_format(dev: u32) -> (u32, u32) needs { Hal } fails { MicError } {
+    let streams = hal_streams(dev, "inpt")
+    if streams.is_empty() { fail MicError.System { what: "the device has no input" } }
+    // AudioStreamBasicDescription: rate f64, format, flags, 3 sizes, channels (28), bits (32), 0.
+    let f = hal_get(streams[0], at("sfmt", "glob"), 40)
+    if f.is_empty() { fail MicError.System { what: "input format" } }
+    let rate = std.f64.from_bits(u64_at(f, 0))
+    if u32_at(f, 8) != cc("lpcm") || u32_at(f, 12) & 1 == 0 || u32_at(f, 32) != 32 || !(rate >= 1.0) {
+        fail MicError.System { what: "unsupported input format flags ${u32_at(f, 12)}, ${u32_at(f, 32)} bits, $rate Hz" }
+    }
+    ((rate + 0.5).to_u32(), u32_at(f, 28))
+}
+
+/// A headset can be one device for both directions: do not run its speaker for a recording. Best
+/// effort. AudioHardwareIOProcStreamUsage: the IOProc, a count (u32), one u32 per stream (0 = off).
+priv fn hal_no_output(dev: u32, proc: u64) needs { Hal } {
+    let n = hal_streams(dev, "outp").len()
+    if n == 0 { return }
+    let b: Vec<u8> = []
+    put_u32le(mut b, (proc & 0xffff_ffff).to_u32())
+    put_u32le(mut b, (proc >> 32).to_u32())
+    put_u32le(mut b, n.to_u32())
+    for _i in 0..n { put_u32le(mut b, 0) }
+    let _ = Hal.set(dev, at("suse", "outp"), 0, 0, b.len().to_u32(), b)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Capture
+
+/// CoreAudio does not promise that no callback runs any more when its calls return: a ring is freed
+/// at least a second after its stream.
+priv struct Retired { ring: u64, at_ns: u64 }
+
+/// Handles in `Stream.h`: 0 device, 1 the IOProc's id, 2 ring, 3 the App Nap token, 4 callbacks seen,
+/// 5 dropped frames seen.
+pub layer Capture.CoreAudio: Capture needs { MacSys } {
+    let retired: std.sync.Mutex<Vec<Retired>> = std.sync.Mutex.new([])
+
+    // QOS_CLASS_USER_INTERACTIVE: a lower class would let the 10 ms waits slip.
+    fn enter_thread() { let _ = Hal.qos(0x21, 0) }
+
+    fn devices() -> Vec<Device> {
+        let standard = hal_default()
+        let out: Vec<Device> = []
+        for d in hal_ids(HAL_SYSTEM, at("dev#", "glob")) {
+            if hal_streams(d, "inpt").is_empty() || hal_u32(d, at("hidn", "glob")) == .Some(1) { continue }
+            let id = hal_uid(d)
+            if id.is_empty() { continue }
+            let name = hal_str(d, at("lnam", "glob"))
+            out.push(Device { is_default: d == standard, name: if name.is_empty() { id.clone() } else { name }, id })
+        }
+        out
+    }
+
+    fn resolve(requested: Option<str>) -> str fails { MicError } {
+        if requested is .Some(id) {
+            let d = hal_by_uid(id)
+            if d != 0 && hal_alive(d) && !hal_streams(d, "inpt").is_empty() { return id.clone() }
+        }
+        let id = hal_uid(hal_default())
+        if id.is_empty() { fail .NoDevice }
+        id
+    }
+
+    fn open(id: str) -> Stream fails { MicError } {
+        mic_allowed()?
+        let dev = hal_by_uid(id)
+        if dev == 0 { fail .NoDevice }
+        let (rate, channels) = hal_format(dev)?
+        let ring = Ring.new()
+        if ring == 0 { fail MicError.System { what: "out of memory" } }
+        let proc: u64 = 0
+        let st = Hal.create_proc(dev, std.ffi.CFn.raw(HalCallbacks.io_proc()), ring, mut proc)
+        if st != 0 || proc == 0 {
+            Mem.free(ring)
+            fail MicError.System { what: "AudioDeviceCreateIOProcID: ${hal_status(st)}" }
+        }
+        hal_no_output(dev, proc)
+        Stream {
+            h: [dev.to_u64(), proc, ring, 0, 0, 0], id: id.clone(), desc: "$rate Hz $channels ch f32 (CoreAudio)", rate
+            conv: Converter.new(.F32, 1, rate), live_at_start: false, slow: hal_slow(dev), lost_frames: 0
+        }
+    }
+
+    /// Unplugged, another rate, or a device number from before coreaudiod restarted.
+    fn is_stale(s: Stream) -> bool {
+        let dev = s.h[0].to_u32()
+        if !hal_alive(dev) || hal_by_uid(s.id) != dev { return true }
+        let (rate, _ch) = hal_format(dev) catch { _ => { return true } }
+        rate != s.rate
+    }
+
+    /// Blocks: tens of milliseconds for a built-in microphone, a second or more for Bluetooth.
+    fn start(mut s: Stream) -> () fails { MicError } {
+        mic_allowed()?
+        let dev = s.h[0].to_u32()
+        if hal_case_mic(dev) && lid_closed() { fail .LidClosed }
+        Ring.clear(s.h[2])
+        s.h[4] = Ring.calls(s.h[2])
+        s.h[5] = Ring.dropped(s.h[2])
+        hal_ok("AudioDeviceStart", Hal.start(dev, s.h[1]))?
+        s.h[3] = awake_begin()
+    }
+
+    fn read(mut s: Stream, wait_ms: u32, mut out: Vec<i16>) -> Got {
+        if wait_ms > 0 { nap(wait_ms.to_u64()) }
+        let (calls, dropped) = (Ring.calls(s.h[2]), Ring.dropped(s.h[2]))
+        let mono: Vec<f32> = Vec.filled(TAKE_FRAMES, 0.0)
+        while true {
+            let n = Ring.take(s.h[2], mut mono, TAKE_FRAMES)
+            s.conv.push_mono(mono[0..n], mut out)
+            if n < TAKE_FRAMES { break }
+        }
+        let got = Got { packets: calls - s.h[4], gaps: if dropped > s.h[5] { 1 } else { 0 } }
+        s.h[4] = calls
+        s.h[5] = dropped
+        let dev = s.h[0].to_u32()
+        if !hal_alive(dev) { return Got { health: .Dead, ..got } }
+        // Unreadable for a moment: look again next time.
+        let (rate, _ch) = hal_format(dev) catch { _ => { return got } }
+        if rate != s.rate {
+            // A headset changed its profile: go on with a new converter. If the callbacks stop, the
+            // recorder opens the device again.
+            s.conv.finish(mut out)
+            s.conv = Converter.new(.F32, 1, rate)
+            s.rate = rate
+        }
+        got
+    }
+
+    fn park(mut s: Stream) -> bool {
+        awake_end(s.h[3])
+        s.h[3] = 0
+        Hal.stop(s.h[0].to_u32(), s.h[1]) == 0
+    }
+
+    fn close(move s: Stream) {
+        awake_end(s.h[3])
+        let _ = Hal.stop(s.h[0].to_u32(), s.h[1])
+        let _ = Hal.destroy_proc(s.h[0].to_u32(), s.h[1])
+        let now = std.perf.now_ns()
+        let old = retired.with { mut v =>
+            v.push(Retired { ring: s.h[2], at_ns: now })
+            std.mem.take(mut v)
+        }
+        let keep: Vec<Retired> = []
+        for r in old { if now - r.at_ns >= RETIRE_NS { Mem.free(r.ring) } else { keep.push(Retired { ring: r.ring, at_ns: r.at_ns }) } }
+        retired.with { mut v => v.append_move(move keep) }
+    }
+
+    fn silence_reason(id: str) -> str {
+        let dev = hal_by_uid(id)
+        let (_t, said) = MicError.NotAllowed.card()
+        let ok = try { mic_allowed()? } catch { _ => { return said } }
+        if hal_case_mic(dev) && lid_closed() {
+            let (_t, said) = MicError.LidClosed.card()
+            return said
+        }
+        let name = hal_str(dev, at("lnam", "glob"))
+        "${if name.is_empty() { "The microphone" } else { name }} sent no sound at all. Check that it is not muted, or choose another microphone in Settings."
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cues
+
+/// Each cue gets a new queue: it opens on the default output of that moment, and no output device is
+/// kept awake between cues. Handle 0: the queue.
+pub layer Speaker.AudioQueue: Speaker needs { MacSys } {
+    fn begin(wav: [u8]) -> Option<Playing> {
+        let rate = u32_at(wav, 24)
+        let pcm = wav[44..wav.len()]
+        let bits = rate.to_f64().to_bits()
+        let f: Vec<u8> = []
+        put_u32le(mut f, (bits & 0xffff_ffff).to_u32())
+        put_u32le(mut f, (bits >> 32).to_u32())
+        put_u32le(mut f, cc("lpcm"))
+        // Signed integer, packed; 2 bytes per packet, 1 frame, 2 bytes per frame, mono, 16 bits.
+        for v in [12u32, 2, 1, 2, 1, 16, 0] { put_u32le(mut f, v) }
+        let q: u64 = 0
+        if Hal.queue_new(f, std.ffi.CFn.raw(HalCallbacks.cue_done()), 0, 0, 0, 0, mut q) != 0 { return .None }
+        let n = pcm.len().to_u32()
+        let b: u64 = 0
+        let ok = Hal.queue_buffer(q, n, mut b) == 0
+        if ok {
+            // AudioQueueBuffer: capacity (u32), address of the data (8), bytes used (u32 at 16).
+            let _ = Mem.copy_out(u64_at_addr(b + 8), pcm, std.ffi.CSize.from_u64(pcm.len()))
+            let used: Vec<u8> = []
+            put_u32le(mut used, n)
+            let _ = Mem.copy_out(b + 16, used, std.ffi.CSize.from_u64(4))
+            ok = Hal.queue_add(q, b, 0, 0) == 0 && Hal.queue_start(q, 0) == 0
+        }
+        if !ok {
+            let _ = Hal.queue_dispose(q, 1)
+            return .None
+        }
+        // Not at once: the queue stops after its last sample.
+        let _ = Hal.queue_flush(q)
+        let _ = Hal.queue_stop(q, 0)
+        .Some(Playing { h: [q, 0, 0, 0] })
+    }
+    fn step(mut _p: Playing) { nap(10) }
+    fn end(move p: Playing) { let _ = Hal.queue_dispose(p.h[0], 1) }
+}

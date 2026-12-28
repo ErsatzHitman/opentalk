@@ -1,0 +1,10 @@
+{"fn":"core.dictview.trigger_taken","cases":[
+{"in":{"skip":18446744073709551615,"snippets":[{"replacement":"someone@example.com","trigger":"my email"},{"replacement":"Best,\nSam","trigger":"sig"}],"trigger":"x"},"out":false},
+{"in":{"skip":18446744073709551615,"snippets":[{"replacement":"someone@example.com","trigger":"my email"},{"replacement":"Best,\nSam","trigger":"sig"}],"trigger":"SIG"},"out":true},
+{"in":{"skip":18446744073709551615,"snippets":[{"replacement":"a@b.c","trigger":"My Email"}],"trigger":"sig"},"out":false},
+{"in":{"skip":0,"snippets":[{"replacement":"a","trigger":"my email"},{"replacement":"b","trigger":"sig"}],"trigger":"   "},"out":false},
+{"in":{"skip":0,"snippets":[{"replacement":"a","trigger":"my email"},{"replacement":"b","trigger":"sig"}],"trigger":"my email"},"out":false},
+{"in":{"skip":1,"snippets":[{"replacement":"a","trigger":"my email"},{"replacement":"b","trigger":"sig"}],"trigger":" My Email "},"out":true},
+{"in":{"skip":18446744073709551615,"snippets":[{"replacement":"a@b.c","trigger":"My Email"},{"replacement":"Best, A","trigger":"sig"}],"trigger":"SIG"},"out":true},
+{"in":{"skip":18446744073709551615,"snippets":[{"replacement":"a@b.c","trigger":"My Email"},{"replacement":"Best, A","trigger":"sig"}],"trigger":"my email"},"out":true}
+]}

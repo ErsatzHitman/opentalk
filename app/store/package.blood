@@ -1,0 +1,11 @@
+/// Files in the data folder: history, settings, log.
+Package {
+    name: "store"
+    caps: [.Fs, .Clock]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "conf" }
+        Dep { name: "hist" }
+        Dep { name: "kit" }
+    ]
+}

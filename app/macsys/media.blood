@@ -1,0 +1,36 @@
+/// Pausing the "now playing" app on macOS: a script in Apple's own `osascript`, which alone may still ask
+/// MediaRemote (macOS 15.4+). The script file is the Rust app's `media_mac.jxa.js`, unchanged.
+namespace macsys.media
+
+/// What the script saw. A resume is sent only while this same player shows this same title and is still paused.
+pub struct Owner { pid: i64, bundle: str, title: str }
+pub enum Reply { Done(Owner), Nothing(str), Failed(str) }
+
+@derive(std.Json) priv struct Now { pid: i64 = 0, bundle: str = "", title: str = "", playing: bool = false }
+@derive(std.Json) priv struct Answer { r: str = "", now: Option<Now> = .None }
+
+/// `action`: `get`, `pause` or `resume`. The owner goes in on stdin: arguments show up in `ps`.
+/// `program` is `/usr/bin/osascript`; a test puts a stand-in there.
+pub fn run(program: str, script: str, action: str, owner: Option<Owner>) -> Reply needs { std.sys.Process, std.sys.Clock } {
+    let own = match owner { .None => "null", .Some(o) => "{\"pid\":${o.pid},\"bundle\":${std.json.encode(o.bundle)},\"title\":${std.json.encode(o.title)}}" }
+    let text = "const OWNER = $own;\n$script"
+    let out = std.bytes.Bytes.new()
+    try {
+        let c = std.sys.command(program)
+        for a in ["-l", "JavaScript", "-", action.clone()] { std.sys.arg(mut c, a) }
+        let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        errdefer std.sys.IoChild.abort(move child)
+        child.write_all(std.bytes.of_str(text))?
+        child.close_stdin()
+        // The script waits up to 1 s for the player; a cold start of osascript comes on top.
+        let until = std.sys.Clock.now() + 3_000_000_000
+        while std.sys.Clock.now() < until {
+            if child.read_stdout_within(mut out, until - std.sys.Clock.now())? == 0 { break }
+        }
+        std.sys.IoChild.abort(move child)
+    } catch { e => return .Failed("$e") }
+    let line = (std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) catch { _ => "" }).trim().clone()
+    let a = std.json.decode<Answer>(line) catch { _ => return .Failed("no answer") }
+    if a.r == "done" { if a.now is .Some(n) { return .Done(Owner { pid: n.pid, bundle: n.bundle.clone(), title: n.title.clone() }) } }
+    .Nothing(a.r.clone())
+}

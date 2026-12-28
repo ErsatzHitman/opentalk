@@ -1,0 +1,32 @@
+namespace hotkey
+
+test "flagsChanged gives the key and its direction" {
+    assert mac_flags_edge(0x3B, 0x40001) is .Some((0xA2, true))
+    // the left one released while the right one stays down
+    assert mac_flags_edge(0x3B, 0x42000) is .Some((0xA2, false))
+    // a synthetic event has the generic bit only
+    assert mac_flags_edge(0x36, 0x100000) is .Some((0x5C, true))
+    assert mac_flags_edge(KC_FN, F_FN) is .Some((v, true)) && v == VK_FN
+    assert mac_flags_edge(0x00, 0) is .None
+}
+
+test "modifiers from flags" {
+    assert mac_mods(0x40001 | 0x100008) == M_LCTRL | M_LWIN
+    assert mac_mods(0x42000) == M_RCTRL
+    assert mac_mods(0x40000) == M_LCTRL
+    assert mac_mods(0) == 0
+}
+
+test "letters follow the layout and the azerty digit row keeps its place" {
+    let us: [u32; 128] = [0u32; 128]
+    for kc in 0u32..0x33u32 { let vk = mac_ansi_vk(kc); if vk >= 0x30 && vk <= 0x5A { us[kc.to_u64()] = vk } }
+    let t = mac_layout(us)
+    for kc in 0u32..128u32 { assert t[kc.to_u64()].to_u32() == mac_ansi_vk(kc) }
+    // AZERTY: Q and A change places, Z and W too; the 1 key gives '&'
+    let fr = us
+    fr[0x00] = 'q'
+    fr[0x0C] = 'a'
+    fr[0x12] = '&'
+    let f = mac_layout(fr)
+    assert f[0x00] == 'Q' && f[0x0C] == 'A' && f[0x12] == '1'
+}

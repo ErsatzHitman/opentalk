@@ -1,0 +1,46 @@
+/// One lane does everything other people hear: begin = start cue, pause media, mute after the cue;
+/// end = unmute, stop cue, resume. The dictation core never waits for it.
+namespace room
+
+@derive(Eq, Show)
+pub enum Task {
+    /// At start: undo a mute that a crash left behind, warm what the settings use.
+    Open { cues: bool, media: bool }
+    Begin { seq: u64, cue: bool, pause: bool, mute: bool }
+    /// `cue`: play the stop cue. Without its `Begin` (stopped before the microphone was live) only
+    /// the cue plays; a `Begin` that comes after its `End` does nothing.
+    End { seq: u64, cue: bool }
+    /// "Mute system audio" was switched off during recording `seq`.
+    Unmute { seq: u64 }
+    DevicesChanged
+    /// Quit: unmute (800 ms), resume, stop.
+    Close
+}
+
+pub shareable service Room {
+    fn tell(t: Task)
+    fn next() -> Task
+    /// The lane has finished `Close`.
+    fn finished()
+    /// Waits until `Close` is done or `ms` passed.
+    fn closed(ms: u64) -> bool
+}
+
+priv fn drop_tasks(move c: std.sync.Channel<Task>) { std.sync.Channel.release(move c) }
+priv fn drop_done(move c: std.sync.Channel<bool>) { std.sync.Channel.release(move c) }
+
+pub layer Room.Live(): Room {
+    let tasks: std.sync.Channel<Task> = std.sync.Channel.new(0)
+    defer drop_tasks(move tasks)
+    let done: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    defer drop_done(move done)
+    fn tell(t: Task) { let _ = tasks.send(t.clone()) }
+    fn next() -> Task { tasks.recv() ?? .Close }
+    fn finished() { let _ = done.send(true) }
+    fn closed(ms: u64) -> bool { done.recv_timeout(ms * 1000000) is .Ok(_) }
+}
+
+/// The lane; `dir` holds `muted-device.txt`.
+pub fn run(dir: str) needs { Room, mic.Cues, plat.Output, plat.Players, std.sys.Fs, std.sys.Clock } {
+    while true { if Room.next() is .Close { Room.finished(); return } }
+} // STUB room

@@ -1,0 +1,100 @@
+/// The part of libcurl's C API this package uses (curl/curl.h, curl/multi.h). Every option and
+/// constant here exists since curl 7.68 (2020) or earlier.
+///
+/// `curl_easy_setopt` and `curl_easy_getinfo` are variadic in C. `...` marks the variadic argument,
+/// so the call is right on arm64 macOS too, where variadic arguments go on the stack. One Blood name
+/// per argument type, all on the same symbol. A C `long` is passed as `i64`: the same thing on Linux
+/// and macOS, and on 64-bit Windows curl reads the low half of the same 8-byte slot.
+namespace net
+
+pub shareable extern service Curl {
+    priv fn global_init(flags: std.ffi.CLong) -> i32 = "curl_global_init"
+    priv fn version() -> std.ffi.CStr = "curl_version"
+    priv fn easy_init() -> u64 = "curl_easy_init"
+    priv fn easy_cleanup(h: u64) = "curl_easy_cleanup"
+    priv fn easy_strerror(code: i32) -> std.ffi.CStr = "curl_easy_strerror"
+    priv fn set_long(h: u64, opt: i32, ...v: i64) -> i32 = "curl_easy_setopt"
+    priv fn set_str(h: u64, opt: i32, ...v: std.ffi.CStr) -> i32 = "curl_easy_setopt"
+    priv fn set_ptr(h: u64, opt: i32, ...v: u64) -> i32 = "curl_easy_setopt"
+    priv fn set_cb(h: u64, opt: i32, ...v: std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.CSize, std.ffi.CSize, u64) -> std.ffi.CSize>) -> i32 = "curl_easy_setopt"
+    /// Only with `COPYPOSTFIELDS`, after `POSTFIELDSIZE_LARGE`: curl copies the bytes at once.
+    priv fn set_body(h: u64, opt: i32, ...@ptr v: [u8]) -> i32 = "curl_easy_setopt"
+    priv fn info_i64(h: u64, info: i32, ...mut v: i64) -> i32 = "curl_easy_getinfo"
+    priv fn easy_pause(h: u64, mask: i32) -> i32 = "curl_easy_pause"
+    priv fn easy_send(h: u64, data: [u8], mut n: u64) -> i32 = "curl_easy_send"
+    priv fn easy_recv(h: u64, mut data: [u8], mut n: u64) -> i32 = "curl_easy_recv"
+    priv fn slist_append(list: u64, s: std.ffi.CStr) -> u64 = "curl_slist_append"
+    priv fn slist_free(list: u64) = "curl_slist_free_all"
+    priv fn multi_init() -> u64 = "curl_multi_init"
+    priv fn multi_cleanup(m: u64) -> i32 = "curl_multi_cleanup"
+    priv fn multi_setopt(m: u64, opt: i32, ...v: i64) -> i32 = "curl_multi_setopt"
+    priv fn multi_add(m: u64, h: u64) -> i32 = "curl_multi_add_handle"
+    priv fn multi_remove(m: u64, h: u64) -> i32 = "curl_multi_remove_handle"
+    priv fn multi_perform(m: u64, mut running: i32) -> i32 = "curl_multi_perform"
+    /// `fds` holds packed `struct curl_waitfd`s (see [[wait_words]]); `n` is how many.
+    priv fn multi_poll(m: u64, @ptr mut fds: [u64], n: u32, ms: i32, mut ready: i32) -> i32 = "curl_multi_poll"
+    priv fn multi_wakeup(m: u64) -> i32 = "curl_multi_wakeup"
+    priv fn multi_info(m: u64, mut left: i32) -> Option<std.ffi.Ptr<u8>> = "curl_multi_info_read"
+    priv fn memcpy(@ptr mut dst: [u8], src: std.ffi.Ptr<u8>, n: std.ffi.CSize) -> u64 = "memcpy"
+    @c_symbol("ot_net_on_body") priv fn on_body_fn() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.CSize, std.ffi.CSize, u64) -> std.ffi.CSize>
+    @c_symbol("ot_net_on_header") priv fn on_header_fn() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.CSize, std.ffi.CSize, u64) -> std.ffi.CSize>
+}
+
+/// Values from curl/curl.h, printed by a C program compiled against it (they never change: libcurl's
+/// ABI is stable since 2006).
+priv const OPT_URL: i32 = 10002
+priv const OPT_USERAGENT: i32 = 10018
+priv const OPT_PROXY: i32 = 10004
+priv const OPT_NOPROXY: i32 = 10177
+priv const OPT_HTTPHEADER: i32 = 10023
+priv const OPT_CUSTOMREQUEST: i32 = 10036
+priv const OPT_HTTPGET: i32 = 80
+priv const OPT_NOBODY: i32 = 44
+priv const OPT_POST: i32 = 47
+priv const OPT_POSTFIELDSIZE_LARGE: i32 = 30120
+priv const OPT_COPYPOSTFIELDS: i32 = 10165
+priv const OPT_WRITEFUNCTION: i32 = 20011
+priv const OPT_WRITEDATA: i32 = 10001
+priv const OPT_HEADERFUNCTION: i32 = 20079
+priv const OPT_HEADERDATA: i32 = 10029
+priv const OPT_SUPPRESS_CONNECT_HEADERS: i32 = 265
+priv const OPT_PATH_AS_IS: i32 = 234
+priv const OPT_FOLLOWLOCATION: i32 = 52
+priv const OPT_MAXREDIRS: i32 = 68
+priv const OPT_PROTOCOLS: i32 = 181
+priv const OPT_REDIR_PROTOCOLS: i32 = 182
+priv const OPT_HTTP_VERSION: i32 = 84
+priv const OPT_NOSIGNAL: i32 = 99
+priv const OPT_TIMEOUT_MS: i32 = 155
+priv const OPT_CONNECTTIMEOUT_MS: i32 = 156
+priv const OPT_LOW_SPEED_LIMIT: i32 = 19
+priv const OPT_LOW_SPEED_TIME: i32 = 20
+priv const OPT_RESUME_FROM_LARGE: i32 = 30116
+priv const OPT_MAXAGE_CONN: i32 = 288
+priv const OPT_CONNECT_ONLY: i32 = 141
+priv const OPT_HTTPPROXYTUNNEL: i32 = 61
+priv const OPT_SSL_VERIFYPEER: i32 = 64
+priv const OPT_SSL_VERIFYHOST: i32 = 81
+priv const OPT_SSLVERSION: i32 = 32
+priv const OPT_CAINFO: i32 = 10065
+priv const OPT_SSL_OPTIONS: i32 = 216
+priv const INFO_ACTIVESOCKET: i32 = 5242924
+priv const INFO_RESPONSE_CODE: i32 = 2097154
+priv const INFO_OS_ERRNO: i32 = 2097177
+priv const INFO_NUM_CONNECTS: i32 = 2097178
+priv const MOPT_MAXCONNECTS: i32 = 6
+priv const E_OK: i32 = 0
+priv const E_WRITE: i32 = 23
+priv const E_TIMEOUT: i32 = 28
+priv const E_AGAIN: i32 = 81
+/// `CURL_WRITEFUNC_PAUSE`: "keep this data, stop reading, I will call curl_easy_pause".
+priv const WRITE_PAUSE: u64 = 0x10000001
+priv const PROTO_HTTP: i64 = 1
+priv const PROTO_HTTPS: i64 = 2
+priv const HTTP_1_1: i64 = 2
+priv const TLS_1_2: i64 = 6
+/// Schannel only: do not fail when a revocation server cannot be reached (a bad or revoked
+/// certificate still fails). Without it, every request fails behind firewalls that block CRL hosts.
+priv const SSLOPT_REVOKE_BEST_EFFORT: i64 = 8
+priv const POLL_IN: u64 = 1
+priv const POLL_OUT: u64 = 4

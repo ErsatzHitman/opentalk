@@ -1,0 +1,12 @@
+{"fn":"stt.providers.prompt_limit","cases":[
+{"in":{"groq":true,"model":""},"out":890},
+{"in":{"groq":false,"model":"my-model"},"out":900},
+{"in":{"groq":false,"model":"whisper-1"},"out":900},
+{"in":{"groq":false,"model":"gpt-transcribe"},"out":65536},
+{"in":{"groq":false,"model":"gpt-4o-transcribe"},"out":8000},
+{"in":{"groq":false,"model":"voxtral-small-24b"},"out":900},
+{"in":{"groq":false,"model":"gpt-4o-mini-transcribe"},"out":8000},
+{"in":{"groq":false,"model":"whisper-9"},"out":900},
+{"in":{"groq":false,"model":"my-whisper"},"out":900},
+{"in":{"groq":true,"model":"whisper-large-v3"},"out":890}
+]}

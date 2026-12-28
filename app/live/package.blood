@@ -1,0 +1,14 @@
+/// Speech to text over WebSockets while the user speaks.
+Package {
+    name: "live"
+    deps: [
+        Dep { name: "api", allow_ffi: true }
+        Dep { name: "catalog" }
+        Dep { name: "conf" }
+        Dep { name: "kit" }
+        Dep { name: "mic", allow_ffi: true }
+        Dep { name: "net", allow_ffi: true }
+        Dep { name: "plat" }
+        Dep { name: "stt", allow_ffi: true }
+    ]
+}

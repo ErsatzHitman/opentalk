@@ -1,0 +1,86 @@
+/// macOS permissions: accessibility and the microphone; login item state; opening links; keeping App Nap away.
+namespace macsys.perms
+
+pub enum Mic { NotAsked, Restricted, Denied, Granted }
+
+pub shareable extern service P {
+    priv fn AXIsProcessTrusted() -> u8 = "AXIsProcessTrusted"
+    priv fn AXIsProcessTrustedWithOptions(options: u64) -> u8 = "AXIsProcessTrustedWithOptions"
+}
+pub extern service O {
+    @objc_class("AVCaptureDevice") priv fn capture_class() -> objc.ObjcClass
+    @objc("authorizationStatusForMediaType:") priv fn mic_status(c: objc.ObjcClass, media: u64) -> i64
+    @objc("requestAccessForMediaType:completionHandler:") priv fn mic_ask(c: objc.ObjcClass, media: u64, b: objc.ObjcBlock<fn(u8) -> ()>)
+    @objc_block("repeatable") priv fn block(f: u8 -> ()) -> objc.ObjcBlock<fn(u8) -> ()>
+    @objc_class("SMAppService") priv fn login_class() -> objc.ObjcClass
+    @objc("statusForLegacyURL:") priv fn legacy_status(c: objc.ObjcClass, url: u64) -> i64
+    @objc("openSystemSettingsLoginItems") priv fn open_login_items(c: objc.ObjcClass)
+    @objc_class("NSWorkspace") priv fn workspace_class() -> objc.ObjcClass
+    @objc("sharedWorkspace") priv fn shared(c: objc.ObjcClass) -> objc.Id<objc.AnyObj>
+    @objc("openURL:") priv fn open_url(w: objc.Id<objc.AnyObj>, url: u64) -> i8
+    @objc_class("NSURL") priv fn url_class() -> objc.ObjcClass
+    @objc("URLWithString:") priv fn url(c: objc.ObjcClass, s: u64) -> u64
+    @objc_class("NSProcessInfo") priv fn process_class() -> objc.ObjcClass
+    @objc("processInfo") priv fn process(c: objc.ObjcClass) -> objc.Id<objc.AnyObj>
+    @objc("beginActivityWithOptions:reason:") priv fn begin(p: objc.Id<objc.AnyObj>, options: u64, reason: u64) -> objc.Retained<objc.AnyObj>
+}
+
+pub fn control() -> bool needs { P } { P.AXIsProcessTrusted() != 0 }
+/// Shows the system's own request once and lists the app in System Settings.
+pub fn ask_control() -> bool needs { P, macsys.cf.C } {
+    let k = macsys.cf.string("AXTrustedCheckOptionPrompt")
+    let d = macsys.cf.dict([k], [macsys.cf.constant(c"kCFBooleanTrue")])
+    let r = P.AXIsProcessTrustedWithOptions(d)
+    macsys.cf.C.CFRelease(d)
+    macsys.cf.C.CFRelease(k)
+    r != 0
+}
+pub fn microphone() -> Mic needs { O, macsys.cf.C } {
+    let media = macsys.cf.string("soun") // AVMediaTypeAudio
+    let s = O.mic_status(O.capture_class(), media)
+    macsys.cf.C.CFRelease(media)
+    match s { 0 => .NotAsked, 1 => .Restricted, 2 => .Denied, _ => .Granted }
+}
+/// Only while [[Mic.NotAsked]]. `NSMicrophoneUsageDescription` must be in Info.plist, or macOS ends the process. The
+/// answer comes as `code_yes` or `code_no` on `fd` ([[macsys.events]] records), from a thread of AVFoundation's.
+pub fn ask_microphone(fd: i32, code_yes: u32, code_no: u32) needs { O, macsys.events.N, macsys.cf.C, objc.BlockRuntime } {
+    let media = macsys.cf.string("soun")
+    let b = O.block() { granted => macsys.events.post(fd, if granted != 0 { code_yes } else { code_no }) }
+    O.mic_ask(O.capture_class(), media, b)
+    objc.block_release(move b)
+    macsys.cf.C.CFRelease(media)
+}
+/// System Settings > General > Login Items: the user's switch for our agent file is off.
+pub fn agent_switched_off(file: str) -> bool needs { O, macsys.cf.C } {
+    let u = macsys.cf.file_url(file)
+    let s = O.legacy_status(O.login_class(), u)
+    macsys.cf.C.CFRelease(u)
+    s == 2 // SMAppServiceStatusRequiresApproval
+}
+pub fn show_login_items() needs { O } { O.open_login_items(O.login_class()) }
+/// Web links, folders as `file://` URLs, and `x-apple.systempreferences:` panes. On the main thread.
+pub fn open(url: str) -> bool needs { O, macsys.cf.C, objc.AutoreleasePool } {
+    objc.with_autorelease_pool() {
+        let s = macsys.cf.string(url)
+        let u = O.url(O.url_class(), s)
+        macsys.cf.C.CFRelease(s)
+        if u == 0 { false } else {
+            let w = O.shared(O.workspace_class())
+            let ok = O.open_url(w, u) != 0
+            objc.end_autoreleased(move w)
+            ok
+        }
+    }
+}
+/// Without a window on screen, App Nap slows our timers down to seconds. Keep the token until the end of the process.
+/// NSActivityUserInitiatedAllowingIdleSystemSleep: the machine may still sleep.
+pub fn stay_awake() -> objc.Retained<objc.AnyObj> needs { O, macsys.cf.C, objc.AutoreleasePool } {
+    objc.with_autorelease_pool() {
+        let why = macsys.cf.string("Dictation starts on a key press")
+        let p = O.process(O.process_class())
+        let t = O.begin(p, 0x00EFFFFF, why)
+        objc.end_autoreleased(move p)
+        macsys.cf.C.CFRelease(why)
+        t
+    }
+}

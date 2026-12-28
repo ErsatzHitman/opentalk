@@ -1,0 +1,23 @@
+/// File operations on `history.jsonl` in the data folder `dir`.
+namespace store
+
+/// The interprocess lock: a named mutex on Windows, `flock` on `history.lock` elsewhere, both given
+/// up after 2 s. The layer lives in the system packages.
+pub shareable service Guard { fn enter() -> bool
+    fn leave() }
+
+/// Appends; returns the entry with its final `id`, larger than every id before.
+pub fn append(dir: str, move e: hist.Entry) -> hist.Entry needs { std.sys.Fs, Guard } fails { std.sys.IoError } { e } // STUB store
+/// The newest `n` of any status, newest first, reading only the end of the file.
+pub fn recent(dir: str, n: u64) -> hist.Recent needs { std.sys.Fs } { hist.Recent {} } // STUB store
+/// The newest `n` successful ones (Home and "Recent").
+pub fn recent_ok(dir: str, n: u64) -> Vec<hist.Entry> needs { std.sys.Fs } { [] } // STUB store
+pub fn find(dir: str, id: i64) -> Option<hist.Entry> needs { std.sys.Fs } { .None } // STUB store
+/// Whole-file search, newest first, at most `cap`.
+pub fn search(dir: str, query: str, cap: u64) -> hist.Recent needs { std.sys.Fs } { hist.Recent {} } // STUB store
+pub fn totals(dir: str) -> hist.Totals needs { std.sys.Fs } { hist.Totals {} } // STUB store
+pub fn delete(dir: str, id: i64) needs { std.sys.Fs, Guard } fails { std.sys.IoError } {} // STUB store
+pub fn clear(dir: str) needs { std.sys.Fs, Guard } fails { std.sys.IoError } {} // STUB store
+/// Drops entries older than `days`; returns how many.
+pub fn prune(dir: str, days: u32, now_ms: i64) -> u64 needs { std.sys.Fs, Guard } fails { std.sys.IoError } { 0 } // STUB store
+

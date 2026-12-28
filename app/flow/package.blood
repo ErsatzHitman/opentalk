@@ -1,0 +1,5 @@
+/// What a paste does, step by step, without a system call.
+Package {
+    name: "flow"
+    caps: []
+}

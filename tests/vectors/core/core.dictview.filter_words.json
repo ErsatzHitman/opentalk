@@ -1,0 +1,5 @@
+{"fn":"core.dictview.filter_words","cases":[
+{"in":{"query":"","words":["OpenWhispr","Priya","whisper"]},"out":[0,1,2]},
+{"in":{"query":"zzz","words":["OpenWhispr","Priya","whisper"]},"out":[]},
+{"in":{"query":"WHISP","words":["OpenWhispr","Priya","whisper"]},"out":[0,2]}
+]}

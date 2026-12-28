@@ -1,0 +1,46 @@
+/// Sleep, screen lock and shutdown on Linux, from systemd-logind (or elogind) and the desktop's screen saver.
+namespace linsys.power
+
+pub enum Event {
+    /// About to sleep: end a recording now.
+    Sleeping
+    /// Awake again: reopen hotkeys and audio.
+    Woke
+    Locked
+    Unlocked
+    /// The machine is going down: write what is unwritten and quit.
+    ShuttingDown
+}
+
+priv const LOGIND: str = "org.freedesktop.login1"
+
+/// Subscribe on the system bus. Without logind nothing ever arrives, which is fine.
+pub fn watch_system(sys: dbus.Bus, pid: u32) needs { dbus.Sys } {
+    let _ = try sys.add_match("type='signal',interface='org.freedesktop.login1.Manager',path='/org/freedesktop/login1'")
+    let r = sys.call(LOGIND, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "GetSessionByPID", [.U32(pid)], 2000) catch { _ => [] }
+    // A systemd user service is in no session: fall back to the user's display session.
+    let path = if r.len() > 0 { r[0].text() ?? "" } else { "" }
+    if path.len() == 0 {
+        let d = sys.property(LOGIND, "/org/freedesktop/login1/user/self", "org.freedesktop.login1.User", "Display", 2000) catch { _ => dbus.Val.Str("") }
+        let parts = d.items()
+        if parts.len() > 1 { path = parts[1].text() ?? "" }
+    }
+    if path.len() > 0 { let _ = try sys.add_match("type='signal',interface='org.freedesktop.login1.Session',path='$path'") }
+}
+/// Subscribe on the session bus: KDE, Xfce and Cinnamon tell the lock here, GNOME under its own name too.
+pub fn watch_session(ses: dbus.Bus) needs { dbus.Sys } {
+    let _ = try ses.add_match("type='signal',interface='org.freedesktop.ScreenSaver',member='ActiveChanged'")
+    let _ = try ses.add_match("type='signal',interface='org.gnome.ScreenSaver',member='ActiveChanged'")
+}
+
+pub fn event_of(m: dbus.Msg) -> Option<Event> {
+    let on = m.args.len() > 0 && m.args[0].truth() == Option.Some(true)
+    match m.member {
+        "PrepareForSleep" => .Some(if on { .Sleeping } else { .Woke })
+        "PrepareForShutdown" => if on { .Some(.ShuttingDown) } else { .None }
+        "Lock" => .Some(.Locked)
+        "Unlock" => .Some(.Unlocked)
+        "ActiveChanged" => .Some(if on { .Locked } else { .Unlocked })
+        _ => .None
+    }
+}

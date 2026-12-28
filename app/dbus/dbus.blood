@@ -1,0 +1,411 @@
+/// A small D-Bus client over libdbus-1: typed values, blocking calls, signals and replies.
+/// No C callbacks: signals and incoming calls are popped with [[Bus.next]]. One `Bus` belongs to one task.
+namespace dbus
+
+@derive(Copy) @repr(transparent) pub struct Conn { priv raw: u64 }
+@derive(Copy) @repr(transparent) priv struct RawMsg { priv raw: u64 }
+/// `DBusError`: filled by C, freed with `dbus_error_free`.
+@derive(Copy) @repr(C) priv struct CErr { name: u64 = 0, message: u64 = 0, bits: u32 = 0, pad: u32 = 0, padding1: u64 = 0 }
+/// `DBusMessageIter` (72 bytes in libdbus 1.x; caller-allocated and movable).
+@derive(Copy) @repr(C) priv struct Iter {
+    a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0, f: u64 = 0
+    g: u64 = 0, h: u64 = 0, i: u64 = 0, j: u64 = 0, k: u64 = 0, l: u64 = 0
+}
+
+/// libdbus-1. Provide it at the root; its operations stay private to this file.
+pub shareable extern service Sys {
+    priv fn error_init(mut e: CErr) = "dbus_error_init"
+    priv fn error_free(mut e: CErr) = "dbus_error_free"
+    priv fn bus_get_private(kind: i32, mut e: CErr) -> Option<Conn> = "dbus_bus_get_private"
+    priv fn open_private(addr: std.ffi.CStr, mut e: CErr) -> Option<Conn> = "dbus_connection_open_private"
+    priv fn bus_register(c: Conn, mut e: CErr) -> u32 = "dbus_bus_register"
+    priv fn no_exit(c: Conn, on: u32) = "dbus_connection_set_exit_on_disconnect"
+    priv fn close(c: Conn) = "dbus_connection_close"
+    priv fn conn_unref(c: Conn) = "dbus_connection_unref"
+    priv fn connected(c: Conn) -> u32 = "dbus_connection_get_is_connected"
+    priv fn flush(c: Conn) = "dbus_connection_flush"
+    priv fn read_write(c: Conn, ms: i32) -> u32 = "dbus_connection_read_write"
+    priv fn unix_fd(c: Conn, mut fd: i32) -> u32 = "dbus_connection_get_unix_fd"
+    priv fn pop(c: Conn) -> Option<RawMsg> = "dbus_connection_pop_message"
+    priv fn send(c: Conn, m: RawMsg, serial: u64) -> u32 = "dbus_connection_send"
+    priv fn send_block(c: Conn, m: RawMsg, ms: i32, mut e: CErr) -> Option<RawMsg> = "dbus_connection_send_with_reply_and_block"
+    priv fn add_match(c: Conn, rule: std.ffi.CStr, mut e: CErr) = "dbus_bus_add_match"
+    priv fn request_name(c: Conn, name: std.ffi.CStr, flags: u32, mut e: CErr) -> i32 = "dbus_bus_request_name"
+    priv fn unique_name(c: Conn) -> Option<std.ffi.CStr> = "dbus_bus_get_unique_name"
+    priv fn new_call(dest: std.ffi.CStr, path: std.ffi.CStr, iface: std.ffi.CStr, member: std.ffi.CStr) -> Option<RawMsg> = "dbus_message_new_method_call"
+    priv fn new_signal(path: std.ffi.CStr, iface: std.ffi.CStr, member: std.ffi.CStr) -> Option<RawMsg> = "dbus_message_new_signal"
+    priv fn new_return(m: RawMsg) -> Option<RawMsg> = "dbus_message_new_method_return"
+    priv fn new_error(m: RawMsg, name: std.ffi.CStr, text: std.ffi.CStr) -> Option<RawMsg> = "dbus_message_new_error"
+    priv fn unref(m: RawMsg) = "dbus_message_unref"
+    priv fn msg_type(m: RawMsg) -> i32 = "dbus_message_get_type"
+    priv fn path(m: RawMsg) -> Option<std.ffi.CStr> = "dbus_message_get_path"
+    priv fn iface(m: RawMsg) -> Option<std.ffi.CStr> = "dbus_message_get_interface"
+    priv fn member(m: RawMsg) -> Option<std.ffi.CStr> = "dbus_message_get_member"
+    priv fn sender(m: RawMsg) -> Option<std.ffi.CStr> = "dbus_message_get_sender"
+    priv fn iter_append_init(m: RawMsg, mut it: Iter) = "dbus_message_iter_init_append"
+    priv fn iter_init(m: RawMsg, mut it: Iter) -> u32 = "dbus_message_iter_init"
+    priv fn iter_next(mut it: Iter) -> u32 = "dbus_message_iter_next"
+    priv fn iter_type(mut it: Iter) -> i32 = "dbus_message_iter_get_arg_type"
+    priv fn iter_elem(mut it: Iter) -> i32 = "dbus_message_iter_get_element_type"
+    priv fn iter_recurse(mut it: Iter, mut sub: Iter) = "dbus_message_iter_recurse"
+    priv fn put_u64(mut it: Iter, kind: i32, mut v: u64) -> u32 = "dbus_message_iter_append_basic"
+    priv fn get_u64(mut it: Iter, mut v: u64) = "dbus_message_iter_get_basic"
+    priv fn open(mut it: Iter, kind: i32, sig: Option<std.ffi.CStr>, mut sub: Iter) -> u32 = "dbus_message_iter_open_container"
+    priv fn shut(mut it: Iter, mut sub: Iter) -> u32 = "dbus_message_iter_close_container"
+    /// `memmove(p, p, 0)` returns `p`: turns an address libdbus wrote into a `CStr` without `std.Unsafe`.
+    priv fn text_at(p: u64, q: u64, n: u64) -> Option<std.ffi.CStr> = "memmove"
+}
+
+/// One D-Bus value. `Arr` carries its element signature so an empty array still has a type.
+pub enum Val {
+    Str(str), Path(str), Sig(str), Bool(bool), Byte(u8), I16(i16), U16(u16), I32(i32), U32(u32), I64(i64), U64(u64), F64(f64)
+    /// A received descriptor; the receiver owns it and must close it.
+    Fd(i32)
+    Var(Box<Val>)
+    Arr { of: str, items: Vec<Val> }
+    Struct(Vec<Val>)
+    Entry { key: Box<Val>, value: Box<Val> }
+}
+
+/// The error a peer or the bus answered with (`name` such as `org.freedesktop.DBus.Error.ServiceUnknown`).
+@derive(Show) pub struct Failed { name: str, message: str }
+
+pub enum Kind { Call, Signal, Other }
+/// A signal or an incoming method call.
+pub linear struct Msg { kind: Kind, sender: str, path: str, iface: str, member: str, args: Vec<Val>, priv raw: RawMsg }
+
+pub linear struct Bus { priv conn: Conn }
+
+priv fn text(p: Option<std.ffi.CStr>) -> str {
+    match p { .Some(s) => s.to_str() ?? "", .None => "" }
+}
+
+priv fn take_error(mut e: CErr) -> Failed needs { Sys } {
+    let f = Failed { name: text(Sys.text_at(e.name, e.name, 0)), message: text(Sys.text_at(e.message, e.message, 0)) }
+    Sys.error_free(mut e)
+    f
+}
+
+priv fn no_memory() -> Failed { Failed { name: "org.freedesktop.DBus.Error.NoMemory", message: "out of memory" } }
+priv fn bad_text() -> Failed { Failed { name: "org.freedesktop.DBus.Error.InvalidArgs", message: "a name or text contains NUL" } }
+
+/// `D-Bus` signature of one value.
+pub fn Val.signature(v: Val) -> str {
+    match v {
+        .Str(_) => "s", .Path(_) => "o", .Sig(_) => "g", .Bool(_) => "b", .Byte(_) => "y", .I16(_) => "n", .U16(_) => "q"
+        .I32(_) => "i", .U32(_) => "u", .I64(_) => "x", .U64(_) => "t", .F64(_) => "d", .Fd(_) => "h", .Var(_) => "v"
+        .Arr { of, .. } => "a$of"
+        .Struct(items) => {
+            let s = "("
+            for i in items { s.push(i.signature()) }
+            s.push(")")
+            s
+        }
+        .Entry { key, value } => "{${key.view().signature()}${value.view().signature()}}"
+    }
+}
+
+/// Connect to the session bus (`DBUS_SESSION_BUS_ADDRESS`, else `$XDG_RUNTIME_DIR/bus`).
+pub fn Bus.session() -> Bus needs { Sys } fails { Failed } { open_bus(0)? }
+/// Connect to the system bus (`DBUS_SYSTEM_BUS_ADDRESS`, else the standard socket).
+pub fn Bus.system() -> Bus needs { Sys } fails { Failed } { open_bus(1)? }
+
+priv fn open_bus(kind: i32) -> Bus needs { Sys } fails { Failed } {
+    let e = CErr {}
+    Sys.error_init(mut e)
+    match Sys.bus_get_private(kind, mut e) {
+        .Some(conn) => {
+            // libdbus would otherwise call _exit() when the bus goes away.
+            Sys.no_exit(conn, 0)
+            Bus { conn }
+        }
+        .None => { fail take_error(mut e) }
+    }
+}
+
+pub fn Bus.close(move b: Bus) needs { Sys } {
+    let Bus { conn } = b
+    Sys.close(conn)
+    Sys.conn_unref(conn)
+}
+
+pub fn Bus.connected(b: Bus) -> bool needs { Sys } { Sys.connected(b.conn) != 0 }
+
+/// Our own unique name (`:1.42`).
+pub fn Bus.unique(b: Bus) -> str needs { Sys } { text(Sys.unique_name(b.conn)) }
+
+priv fn put(mut it: Iter, v: Val) needs { Sys } fails { Failed } {
+    match v {
+        .Str(s) => put_text(mut it, 's', s)?
+        .Path(s) => put_text(mut it, 'o', s)?
+        .Sig(s) => put_text(mut it, 'g', s)?
+        .Bool(x) => put_word(mut it, 'b', if x { 1 } else { 0 })?
+        .Byte(x) => put_word(mut it, 'y', x.to_u64())?
+        .I16(x) => put_word(mut it, 'n', x.to_u64())?
+        .U16(x) => put_word(mut it, 'q', x.to_u64())?
+        .I32(x) => put_word(mut it, 'i', x.to_u64())?
+        .U32(x) => put_word(mut it, 'u', x.to_u64())?
+        .I64(x) => put_word(mut it, 'x', x.to_u64())?
+        .U64(x) => put_word(mut it, 't', x)?
+        .F64(x) => put_word(mut it, 'd', x.to_bits())?
+        .Fd(x) => put_word(mut it, 'h', x.to_u64())?
+        .Var(inner) => put_group(mut it, 'v', .Some(inner.view().signature()), [], .Some(inner.get()))?
+        .Arr { of, items } => put_group(mut it, 'a', .Some(of.clone()), items, .None)?
+        .Struct(items) => put_group(mut it, 'r', .None, items, .None)?
+        .Entry { key, value } => {
+            let sub = Iter {}
+            if Sys.open(mut it, 101, .None, mut sub) == 0 { fail no_memory() }
+            put(mut sub, key.view())?
+            put(mut sub, value.view())?
+            if Sys.shut(mut it, mut sub) == 0 { fail no_memory() }
+        }
+    }
+}
+
+priv fn put_word(mut it: Iter, kind: u8, v: u64) needs { Sys } fails { Failed } {
+    let w = v
+    if Sys.put_u64(mut it, kind.to_i32(), mut w) == 0 { fail no_memory() }
+}
+
+priv fn put_text(mut it: Iter, kind: u8, s: str) needs { Sys } fails { Failed } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(s) catch { _ => fail bad_text() }
+        put_word(mut it, kind, c.as_ptr())?
+    }
+}
+
+priv fn put_group(mut it: Iter, kind: u8, sig: Option<str>, items: Vec<Val>, one: Option<Val>) needs { Sys } fails { Failed } {
+    let sub = Iter {}
+    let opened = provide { std.mem.Arena } {
+        match sig {
+            .Some(s) => {
+                let c = std.ffi.CStr.from_str(s) catch { _ => fail bad_text() }
+                Sys.open(mut it, kind.to_i32(), .Some(c), mut sub)
+            }
+            .None => Sys.open(mut it, kind.to_i32(), .None, mut sub)
+        }
+    }
+    if opened == 0 { fail no_memory() }
+    for v in items { put(mut sub, v)? }
+    if one is .Some(v) { put(mut sub, v)? }
+    if Sys.shut(mut it, mut sub) == 0 { fail no_memory() }
+}
+
+priv fn read_all(mut it: Iter) -> Vec<Val> needs { Sys } {
+    let out: Vec<Val> = []
+    while Sys.iter_type(mut it) != 0 {
+        out.push(read_one(mut it))
+        if Sys.iter_next(mut it) == 0 { break }
+    }
+    out
+}
+
+priv fn read_one(mut it: Iter) -> Val needs { Sys } {
+    let kind = Sys.iter_type(mut it).to_u8()
+    if kind == 'a' || kind == 'r' || kind == 'e' || kind == 'v' {
+        let sub = Iter {}
+        let elem = if kind == 'a' { Sys.iter_elem(mut it).to_u8() } else { 0 }
+        Sys.iter_recurse(mut it, mut sub)
+        let items = read_all(mut sub)
+        if kind == 'a' {
+            // The element signature only matters for sending; for containers take it from the first item.
+            let of = if items.len() > 0 { items[0].signature() } else { let s = ""; if elem < 128 { s.push_byte(elem) }; s }
+            return .Arr { of, items }
+        }
+        if kind == 'r' { return .Struct(items) }
+        if kind == 'e' {
+            let value = items.pop() ?? Val.Str("")
+            let key = items.pop() ?? Val.Str("")
+            return .Entry { key: Box.new(key), value: Box.new(value) }
+        }
+        return .Var(Box.new(items.pop() ?? Val.Str("")))
+    }
+    let w: u64 = 0
+    Sys.get_u64(mut it, mut w)
+    match kind {
+        's' => .Str(text(Sys.text_at(w, w, 0)))
+        'o' => .Path(text(Sys.text_at(w, w, 0)))
+        'g' => .Sig(text(Sys.text_at(w, w, 0)))
+        'b' => .Bool(w.to_u32() != 0)
+        'y' => .Byte(w.to_u8())
+        'n' => .I16(w.to_i16())
+        'q' => .U16(w.to_u16())
+        'i' => .I32(w.to_i32())
+        'u' => .U32(w.to_u32())
+        'x' => .I64(w.to_i64())
+        't' => .U64(w)
+        'd' => .F64(std.f64.from_bits(w))
+        'h' => .Fd(w.to_i32())
+        _ => .Str("")
+    }
+}
+
+priv fn fill(m: RawMsg, args: Vec<Val>) needs { Sys } fails { Failed } {
+    let it = Iter {}
+    Sys.iter_append_init(m, mut it)
+    for a in args { put(mut it, a)? }
+}
+
+/// Call a method and wait for its answer (at most `ms`; peers that show a dialog need a long one).
+pub fn Bus.call(b: Bus, dest: str, path: str, iface: str, member: str, args: Vec<Val>, ms: i32) -> Vec<Val> needs { Sys } fails { Failed } {
+    let made = provide { std.mem.Arena } {
+        let d = std.ffi.CStr.from_str(dest) catch { _ => fail bad_text() }
+        let p = std.ffi.CStr.from_str(path) catch { _ => fail bad_text() }
+        let i = std.ffi.CStr.from_str(iface) catch { _ => fail bad_text() }
+        let n = std.ffi.CStr.from_str(member) catch { _ => fail bad_text() }
+        Sys.new_call(d, p, i, n)
+    }
+    let .Some(m) = made else { fail no_memory() }
+    defer Sys.unref(m)
+    fill(m, args)?
+    let e = CErr {}
+    Sys.error_init(mut e)
+    let .Some(r) = Sys.send_block(b.conn, m, ms, mut e) else { fail take_error(mut e) }
+    defer Sys.unref(r)
+    let it = Iter {}
+    if Sys.iter_init(r, mut it) == 0 { return [] }
+    read_all(mut it)
+}
+
+/// Receive the signals (or, for a named service, the calls) matching `rule`.
+pub fn Bus.add_match(b: Bus, rule: str) needs { Sys } fails { Failed } {
+    let e = CErr {}
+    Sys.error_init(mut e)
+    provide { std.mem.Arena } {
+        let r = std.ffi.CStr.from_str(rule) catch { _ => fail bad_text() }
+        Sys.add_match(b.conn, r, mut e)
+    }
+    if e.name != 0 { fail take_error(mut e) }
+}
+
+/// Own a well-known name; `true` when we are its primary owner. Never queues.
+pub fn Bus.own_name(b: Bus, name: str) -> bool needs { Sys } fails { Failed } {
+    let e = CErr {}
+    Sys.error_init(mut e)
+    let r = provide { std.mem.Arena } {
+        let n = std.ffi.CStr.from_str(name) catch { _ => fail bad_text() }
+        Sys.request_name(b.conn, n, 4, mut e)
+    }
+    if e.name != 0 { fail take_error(mut e) }
+    r == 1 || r == 4
+}
+
+/// The next signal or incoming call, waiting at most `ms` (-1: for ever). `None`: timeout, or the bus is gone
+/// (then [[Bus.connected]] is false).
+pub fn Bus.next(b: Bus, ms: i32) -> Option<Msg> needs { Sys } {
+    let waited = false
+    while true {
+        if Sys.pop(b.conn) is .Some(m) {
+            let t = Sys.msg_type(m)
+            if t == 1 || t == 4 {
+                let it = Iter {}
+                let args: Vec<Val> = if Sys.iter_init(m, mut it) == 0 { [] } else { read_all(mut it) }
+                return .Some(Msg {
+                    kind: if t == 1 { .Call } else { .Signal }
+                    sender: text(Sys.sender(m)), path: text(Sys.path(m)), iface: text(Sys.iface(m)), member: text(Sys.member(m)), args, raw: m
+                })
+            }
+            Sys.unref(m)
+        } else {
+            if waited { return .None }
+            if Sys.read_write(b.conn, ms) == 0 { return .None }
+            waited = ms >= 0
+        }
+    }
+    .None
+}
+
+pub fn Msg.drop(move m: Msg) needs { Sys } {
+    let Msg { raw, .. } = m
+    Sys.unref(raw)
+}
+
+/// Answer an incoming call and release it.
+pub fn Bus.reply(b: Bus, move m: Msg, args: Vec<Val>) needs { Sys } fails { Failed } {
+    let Msg { raw, .. } = m
+    defer Sys.unref(raw)
+    let .Some(r) = Sys.new_return(raw) else { fail no_memory() }
+    defer Sys.unref(r)
+    fill(r, args)?
+    let _ = Sys.send(b.conn, r, 0)
+    Sys.flush(b.conn)
+}
+
+/// Answer an incoming call with an error and release it.
+pub fn Bus.reply_error(b: Bus, move m: Msg, name: str, message: str) needs { Sys } {
+    let Msg { raw, .. } = m
+    provide { std.mem.Arena } {
+        let n = std.ffi.CStr.from_str(name) catch { _ => c"org.freedesktop.DBus.Error.Failed" }
+        let t = std.ffi.CStr.from_str(message) catch { _ => c"" }
+        if Sys.new_error(raw, n, t) is .Some(r) {
+            let _ = Sys.send(b.conn, r, 0)
+            Sys.unref(r)
+        }
+    }
+    Sys.unref(raw)
+    Sys.flush(b.conn)
+}
+
+pub fn Bus.emit(b: Bus, path: str, iface: str, member: str, args: Vec<Val>) needs { Sys } fails { Failed } {
+    let made = provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(path) catch { _ => fail bad_text() }
+        let i = std.ffi.CStr.from_str(iface) catch { _ => fail bad_text() }
+        let n = std.ffi.CStr.from_str(member) catch { _ => fail bad_text() }
+        Sys.new_signal(p, i, n)
+    }
+    let .Some(m) = made else { fail no_memory() }
+    defer Sys.unref(m)
+    fill(m, args)?
+    let _ = Sys.send(b.conn, m, 0)
+    Sys.flush(b.conn)
+}
+
+// ---- Reading values ---------------------------------------------------------------------------
+
+/// The text of a string, object path or signature, also inside a variant.
+pub fn Val.text(v: Val) -> Option<str> {
+    match v {
+        .Str(s) | .Path(s) | .Sig(s) => .Some(s.clone())
+        .Var(x) => x.view().text()
+        _ => .None
+    }
+}
+pub fn Val.truth(v: Val) -> Option<bool> {
+    match v { .Bool(b) => .Some(b), .Var(x) => x.view().truth(), _ => .None }
+}
+pub fn Val.items(v: Val) -> Vec<Val> {
+    match v { .Arr { items, .. } => items.clone(), .Struct(items) => items.clone(), .Var(x) => x.view().items(), _ => [] }
+}
+/// The bytes of an `ay`.
+pub fn Val.bytes(v: Val) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if v is .Arr { items, .. } {
+        for i in items { if i is .Byte(b) { out.push(b) } }
+    }
+    out
+}
+pub fn text_array(items: Vec<str>) -> Val {
+    let v: Vec<Val> = []
+    for s in items { v.push(.Str(s.clone())) }
+    .Arr { of: "s", items: v }
+}
+pub fn byte_array(b: [u8]) -> Val {
+    let v: Vec<Val> = []
+    for x in b { v.push(.Byte(x)) }
+    .Arr { of: "y", items: v }
+}
+pub fn variant(move v: Val) -> Val { .Var(Box.new(v)) }
+/// `org.freedesktop.DBus.Properties.Get`.
+pub fn Bus.property(b: Bus, dest: str, path: str, iface: str, name: str, ms: i32) -> Val needs { Sys } fails { Failed } {
+    let r = b.call(dest, path, "org.freedesktop.DBus.Properties", "Get", [.Str(iface.clone()), .Str(name.clone())], ms)?
+    r.pop() ?? Val.Str("")
+}
+/// Whether someone owns `name` now, or the bus can start it on demand.
+pub fn Bus.available(b: Bus, name: str) -> bool needs { Sys } {
+    let owned = b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", [.Str(name.clone())], 2000) ?? []
+    if owned.len() > 0 && owned[0].truth() == Option.Some(true) { return true }
+    let r = b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListActivatableNames", [], 2000) ?? []
+    if r.len() == 0 { return false }
+    for v in r[0].items() { if v.text() == Option.Some(name.clone()) { return true } }
+    false
+}

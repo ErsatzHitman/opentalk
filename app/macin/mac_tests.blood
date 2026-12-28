@@ -1,0 +1,68 @@
+namespace macin
+
+priv fn state(spec: str) -> State fails { hotkey.BadHotkey } {
+    let vk: [u8; 128] = [0u8; 128]
+    for i in 0u32..128u32 { vk[i.to_u64()] = hotkey.mac_ansi_vk(i).to_u8() }
+    let m = hotkey.Matcher.new(.Mac, hotkey.parse(spec, .Mac)?)
+    State { m, vk, ring: [(0u32, 0u64); 16], n: 0, fn_swallowed: false, disabled: false }
+}
+
+/// The events noted since the last call, as codes.
+priv fn took(mut s: State) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for i in 0..s.n { v.push(s.ring[i].0) }
+    s.n = 0
+    v
+}
+
+test "ctrl+cmd from raw event-tap fields, and a joining key" {
+    let s = state("Control+Super")?
+    assert !s.decide(12, 0x3B, 0x40001, false, false, false, 1000000)
+    assert took(mut s).is_empty()
+    assert !s.decide(12, 0x37, 0x140009, false, false, false, 2000000)
+    assert took(mut s) == [hotkey.Event.Down.code()]
+    // Q joins within the first second: the app is told, the key is not eaten
+    assert !s.decide(10, 0x0C, 0x140009, false, false, false, 100000000)
+    assert took(mut s) == [hotkey.Event.Interrupted.code()]
+    assert !s.decide(12, 0x37, 0x40001, false, false, false, 200000000)
+    assert took(mut s) == [hotkey.Event.Up.code()]
+}
+
+test "the main key is swallowed down, repeating and up" {
+    let s = state("Alt+Space")?
+    assert !s.decide(12, 0x3A, 0x80020, false, false, false, 1)
+    assert s.decide(10, 0x31, 0x80020, false, false, false, 2)
+    assert s.decide(10, 0x31, 0x80020, true, false, false, 3)
+    assert s.decide(11, 0x31, 0x80020, false, false, false, 4)
+    assert took(mut s) == [hotkey.Event.Down.code(), hotkey.Event.Up.code()]
+}
+
+test "fn as the hotkey swallows the globe key too" {
+    let s = state("Fn")?
+    let _ = s.decide(12, 0x3F, 0x800000, false, false, false, 1)
+    assert s.decide(10, 0xB3, 0x800000, false, false, false, 2)
+    let _ = s.decide(12, 0x3F, 0, false, false, false, 3)
+    assert took(mut s) == [hotkey.Event.Down.code(), hotkey.Event.Up.code()]
+}
+
+test "typed text is cut between characters" {
+    assert pieces("").is_empty()
+    let p = pieces("aaaaaaaaaaaaaaaaaaae\u{301} end")
+    assert p[0].len() == 19 && p[1][0] == 'e' && p[1][1] == 0x301
+    let q = pieces("aaaaaaaaaaaaaaaaaaa👨‍👩‍👧 end")
+    assert q[0].len() == 19 && q[1].len() == 12
+    assert typeable("Hello, wörld. ") && !typeable("two\nlines") && !typeable("a\tb")
+}
+
+test "the clipboard comes back after the read, not before 450 ms" {
+    let r = Receipt { text: "x", sent_ns: 0, before: false, after_ns: 0 }
+    assert r.restore_at() == 0
+    r.sent_ns = 1000
+    assert r.restore_at() == 0
+    r.before = true
+    assert r.restore_at() == 1000001000
+    r.after_ns = 2000
+    assert r.restore_at() == 450001000
+    r.after_ns = 900000000
+    assert r.restore_at() == 950000000
+}

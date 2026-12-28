@@ -1,0 +1,132 @@
+/// Large downloads to a file: progress, cancel, resume, length and SHA-256 check.
+namespace net
+
+@derive(Eq, Show)
+pub enum DownloadError {
+    Net { why: NetError },
+    /// The server's answer was neither 200 nor 206.
+    Status { status: u32 },
+    /// Writing failed (disk full, no permission).
+    Disk { path: str },
+    /// The finished file does not have the expected SHA-256. It was deleted.
+    BadHash,
+    Cancelled,
+}
+
+/// Fetches `url` into `dest` (through `dest.part`, renamed only when complete and checked).
+///
+/// `on(done, total)` runs about ten times a second; false cancels. After a network failure the
+/// `.part` file stays and the next call goes on from there: `dest.part.tag` keeps the server's
+/// `ETag`, sent as `If-Range`, so a file that changed meanwhile starts over. After a cancel, a wrong
+/// hash or a disk error both are deleted.
+pub fn download(url: str, dest: str, sha256: Option<str>, on: |u64, Option<u64>| -> bool from { on }) -> u64 needs { Http, crypt.Crypt, std.sys.Fs } fails { DownloadError } {
+    let part = "$dest.part"
+    let tag_file = "$part.tag"
+    let have = 0u64
+    let tag = std.sys.Fs.read_text(tag_file) ?? ""
+    if tag != "" { have = file_len(part) }
+    let sha = crypt.Crypt.sha_begin()
+    let r = run_download(url, part, tag_file, have, tag, mut sha, on)
+    let digest = crypt.hex(crypt.Crypt.sha_finish(move sha))
+    match move r {
+        .Ok(done) => {
+            if sha256 is .Some(want) {
+                if !eq_ignore_case(want, digest) { wipe(part, tag_file); fail .BadHash }
+            }
+            std.sys.Fs.remove(tag_file) ?? ()
+            std.sys.Fs.rename(part, dest) ?? fail .Disk { path: dest.clone() }
+            done
+        }
+        .Err(e) => {
+            if !(e is .Net) { wipe(part, tag_file) }
+            fail e
+        }
+    }
+}
+
+priv fn file_len(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+}
+
+priv fn wipe(part: str, tag_file: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(part) ?? ()
+    std.sys.Fs.remove(tag_file) ?? ()
+}
+
+priv fn hash_file(path: str, mut sha: crypt.Sha) -> bool needs { crypt.Crypt, std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    let at = 0u64
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(1_048_576)
+        let n = std.sys.Fs.read_at(fd, at, 1_048_576, mut buf) ?? return false
+        if n == 0 { return true }
+        crypt.Crypt.sha_add(mut sha, buf)
+        at += n
+    }
+}
+
+priv fn run_download(url: str, part: str, tag_file: str, have: u64, tag: str, mut sha: crypt.Sha, on: |u64, Option<u64>| -> bool from { on }) -> Result<u64, DownloadError> needs { Http, crypt.Crypt, std.sys.Fs } {
+    let req = Request { url: url.clone(), redirects: 8, stall_ms: 60_000, resume_from: have }
+    if have > 0 { req = req.with("If-Range", tag) }
+    let c = Http.start(move req)
+    let r = pour(c, part, tag_file, have, mut sha, on)
+    Http.close(move c)
+    r
+}
+
+priv fn pour(c: Call, part: str, tag_file: str, have: u64, mut sha: crypt.Sha, on: |u64, Option<u64>| -> bool from { on }) -> Result<u64, DownloadError> needs { Http, crypt.Crypt, std.sys.Fs } {
+    let status = 0u32
+    let headers: Vec<Header> = []
+    // The head decides whether to append or to start over.
+    while status == 0 {
+        match Http.next(c, 100) {
+            .Some(.Head { status: s, headers: h }) => { status = s; headers = h }
+            .Some(.Failed { why }) => return .Err(.Net { why })
+            .Some(_) => {}
+            .None => if !on(0, .None) { return .Err(.Cancelled) }
+        }
+    }
+    let resumed = status == 206 && have > 0
+    if !resumed && status != 200 { return .Err(.Status { status }) }
+    let done = if resumed { have } else { 0u64 }
+    if resumed && !hash_file(part, mut sha) { return .Err(.Disk { path: part.clone() }) }
+    let total: Option<u64> = match find_header(headers, "Content-Length") {
+        .Some(n) => Option<u64>.Some(done + (std.num.parse_u64(n) ?? 0))
+        .None => .None
+    }
+    // A weak tag cannot be used with If-Range.
+    let tag = find_header(headers, "ETag") ?? ""
+    if !resumed {
+        let keep_tag = if tag.starts_with("W/") { "" } else { tag }
+        if !write_text(tag_file, keep_tag) { return .Err(.Disk { path: tag_file.clone() }) }
+    }
+    let fd = std.sys.Fs.open(part, if resumed { .Append } else { .Truncate }) ?? return .Err(.Disk { path: part.clone() })
+    defer std.sys.Fs.close_quiet(move fd)
+    let told = 0u64
+    loop {
+        let now = std.perf.now_ns()
+        if now - told >= 100_000_000 {
+            told = now
+            if !on(done, total) { return .Err(.Cancelled) }
+        }
+        match Http.next(c, 100) {
+            .Some(.Data { bytes }) => {
+                crypt.Crypt.sha_add(mut sha, bytes)
+                std.sys.Fs.write_all(fd, bytes) ?? return .Err(.Disk { path: part.clone() })
+                done += bytes.len()
+            }
+            .Some(.Failed { why }) => return .Err(.Net { why })
+            .Some(.Done) => {
+                std.sys.Fs.sync(fd, .Ordered) ?? return .Err(.Disk { path: part.clone() })
+                let _ = on(done, .Some(done))
+                return .Ok(done)
+            }
+            .Some(_) | .None => {}
+        }
+    }
+}
+
+priv fn write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.write(path, std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
+}

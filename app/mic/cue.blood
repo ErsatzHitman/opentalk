@@ -1,0 +1,55 @@
+/// Dictation cues, synthesised (OpenWhispr dictationCues.js): start C5 -> E5, stop D5 -> A4; each
+/// note 90 ms, 25 ms gap, 5 ms lead, attack 15 ms linear to gain 0.2, exponential decay to 0.0001
+/// at 90 ms, and the oscillator runs 10 ms on.
+namespace mic
+
+pub const CUE_RATE: u32 = 44_100
+priv const NOTE_DURATION: f64 = 0.09
+priv const NOTE_GAP: f64 = 0.025
+priv const NOTE_ATTACK: f64 = 0.015
+priv const NOTE_TAIL: f64 = 0.01
+priv const LEAD: f64 = 0.005
+priv const MAX_GAIN: f64 = 0.2
+priv const MIN_GAIN: f64 = 0.0001
+
+@derive(Copy, Eq, Show)
+pub enum Cue { Warm, Start, Stop }
+
+/// Mono samples at `CUE_RATE`. `Warm` is 20 ms of silence that opens the audio path.
+pub fn Cue.samples(c: Cue) -> Vec<i16> {
+    match c {
+        .Warm => Vec.filled(882, 0)
+        .Start => synth([523.25, 659.25], CUE_RATE)
+        .Stop => synth([587.33, 440.0], CUE_RATE)
+    }
+}
+
+/// How long the start cue sounds (220 ms). "Mute system audio" waits this long before muting.
+pub fn start_cue_ms() -> u64 { ((LEAD + NOTE_DURATION + NOTE_GAP + NOTE_DURATION + NOTE_TAIL) * 1000.0).round().to_u64() }
+
+pub fn synth(notes: [f32], rate: u32) -> Vec<i16> {
+    if notes.len() == 0 || rate == 0 { return [] }
+    let sr = rate.to_f64()
+    let pitch = NOTE_DURATION + NOTE_GAP
+    let total = LEAD + (notes.len() - 1).to_f64() * pitch + NOTE_DURATION + NOTE_TAIL
+    let mix: Vec<f64> = Vec.filled(std.f64.ceil(total * sr).to_u64(), 0.0)
+    let note_len = std.f64.round((NOTE_DURATION + NOTE_TAIL) * sr).to_u64()
+    for i in 0..notes.len() {
+        let first = std.f64.round((LEAD + i.to_f64() * pitch) * sr).to_u64()
+        let w = 2.0 * std.f64.PI * notes[i].to_f64()
+        for k in 0..std.num.min(note_len, mix.len() - first) {
+            let t = k.to_f64() / sr
+            let gain = if t < NOTE_ATTACK {
+                MIN_GAIN + (MAX_GAIN - MIN_GAIN) * (t / NOTE_ATTACK)
+            } else if t < NOTE_DURATION {
+                MAX_GAIN * std.f64.pow(MIN_GAIN / MAX_GAIN, (t - NOTE_ATTACK) / (NOTE_DURATION - NOTE_ATTACK))
+            } else {
+                MIN_GAIN
+            }
+            mix[first + k] += std.f64.sin(w * t) * gain
+        }
+    }
+    let out: Vec<i16> = Vec.with_capacity(mix.len())
+    for s in mix { out.push(std.f64.clamp(std.f64.round(s * 32767.0), -32768.0, 32767.0).to_i16()) }
+    out
+}

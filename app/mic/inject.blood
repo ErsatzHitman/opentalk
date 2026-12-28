@@ -1,0 +1,68 @@
+/// Recordings for tests: a WAV file played back in real time instead of a microphone.
+namespace mic
+
+/// The file to play instead of the microphone.
+pub const INJECT_WAV: str = "OPENTALK_INJECT_WAV"
+/// How long the injected microphone takes to start.
+pub const INJECT_START_MS: str = "OPENTALK_INJECT_START_MS"
+
+/// `wav` as 16 kHz samples; `.None` when it is not a WAV file we read.
+pub fn inject_samples(wav: [u8]) -> Option<Vec<i16>> {
+    let .Some(a) = Audio.from_wav(wav) else { return .None }
+    if a.sample_rate == SAMPLE_RATE {
+        let Audio { samples, .. } = a
+        return .Some(samples)
+    }
+    let input: Vec<f32> = Vec.with_capacity(a.samples.len())
+    for s in a.samples { input.push(s.to_f32() / 32768.0) }
+    let fine: Vec<f32> = []
+    let r = Resampler.new(a.sample_rate, SAMPLE_RATE)
+    r.process(input, mut fine)
+    r.finish(mut fine)
+    let out: Vec<i16> = Vec.with_capacity(fine.len())
+    for v in fine { out.push(f32_to_i16(v)) }
+    .Some(out)
+}
+
+/// Plays `samples` in 10 ms steps, then silence until the stop. Handles: 0 when it started, 1 samples
+/// delivered.
+pub layer Capture.Inject(move samples: Vec<i16>, start_ms: u64): Capture {
+    fn enter_thread() {}
+    fn devices() -> Vec<Device> { [Device { id: "inject", name: "Injected WAV", is_default: true }] }
+    fn resolve(_requested: Option<str>) -> str { "inject" }
+    fn open(id: str) -> Stream {
+        Stream {
+            h: [0, 0, 0, 0, 0, 0], id: id.clone(), desc: "16000 Hz mono s16 (injected WAV)", rate: SAMPLE_RATE
+            conv: Converter.new(.I16, 1, SAMPLE_RATE), live_at_start: true, slow: false, lost_frames: 0
+        }
+    }
+    fn is_stale(_s: Stream) -> bool { false }
+    fn start(mut s: Stream) {
+        if start_ms > 0 { nap(start_ms) }
+        s.h[0] = std.perf.now_ns()
+        s.h[1] = 0
+    }
+    fn read(mut s: Stream, wait_ms: u32, mut out: Vec<i16>) -> Got {
+        let step = SAMPLE_RATE.to_u64() / 100
+        // The step after the one delivered last ends at:
+        let due = s.h[0] + (s.h[1] / step + 1) * 10_000_000
+        let now = std.perf.now_ns()
+        if now < due { nap_until(std.num.min(due, now + wait_ms.to_u64() * 1_000_000)) }
+        let steps = (std.perf.now_ns() - s.h[0]) / 10_000_000
+        let to = steps * step
+        if to <= s.h[1] { return Got {} }
+        for i in s.h[1]..to { out.push(if i < samples.len() { samples[i] } else { 0 }) }
+        s.h[1] = to
+        Got { packets: 1 }
+    }
+    fn park(mut _s: Stream) -> bool { true }
+    fn close(move _s: Stream) {}
+    fn silence_reason(_id: str) -> str { "The injected WAV is silent." }
+}
+
+priv fn nap_until(t: u64) {
+    let f = std.sync.WaitFlag.new()
+    let now = std.perf.now_ns()
+    if t > now { let _ = f.wait_timeout(t - now) }
+    std.sync.WaitFlag.close(move f)
+}

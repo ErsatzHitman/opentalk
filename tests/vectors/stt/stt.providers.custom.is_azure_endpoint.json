@@ -1,0 +1,10 @@
+{"fn":"stt.providers.custom.is_azure_endpoint","cases":[
+{"in":{"url":"http://127.0.0.1:1"},"out":false},
+{"in":{"url":"http://127.0.0.1:1/v1"},"out":false},
+{"in":{"url":"https://api.openai.com/v1"},"out":false},
+{"in":{"url":"https://api.example.com/v1"},"out":false},
+{"in":{"url":"https://my-res.openai.azure.com"},"out":true},
+{"in":{"url":"https://my-res.openai.azure.com/"},"out":true},
+{"in":{"url":"https://openai.azure.com.evil.example/"},"out":false},
+{"in":{"url":"https://my-res.cognitiveservices.azure.com"},"out":true}
+]}

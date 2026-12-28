@@ -1,0 +1,24 @@
+/// The design of 08, sections 3.3 and 4.7, once: pill, popup and dialogs use nothing else.
+namespace look
+
+/// 0xRRGGBBAA, as the bridge wants it.
+@derive(Copy, Eq, Show)
+pub struct Palette {
+    pub card: u32, pub card_line: u32, pub field: u32, pub field_line: u32, pub text: u32, pub muted: u32, pub faint: u32
+    pub hover: u32, pub press: u32, pub accent: u32, pub on_accent: u32, pub ok: u32, pub warn: u32, pub err: u32, pub divider: u32
+    pub shadow: u32, pub glass: bool
+}
+pub fn palette(dark: bool, os: hotkey.Os) -> Palette {
+    Palette { card: 0, card_line: 0, field: 0, field_line: 0, text: 0, muted: 0, faint: 0, hover: 0, press: 0, accent: 0, on_accent: 0, ok: 0, warn: 0, err: 0, divider: 0, shadow: 0, glass: false }
+} // STUB look
+
+/// What a press means: an item, one part of it, or a control of the frame. Goes over the bridge as
+/// the event token.
+@derive(Copy, Eq, Show)
+pub enum Part { Main, Delete, Copy, Option { index: u32 }, Frame }
+pub fn token(id: u32, p: Part) -> u64 { id.to_u64() } // STUB look
+pub fn from_token(t: u64) -> (u32, Part) { (t.to_u32(), .Main) } // STUB look
+
+/// Draws one item of a page into `u`, with all its tokens, roles and labels.
+pub fn item(mut u: tree.Ui, p: Palette, i: page.Item, focused: Option<u32>) {} // STUB look
+pub fn row(mut u: tree.Ui, p: Palette, r: page.Row) {} // STUB look

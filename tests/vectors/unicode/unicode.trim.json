@@ -1,0 +1,11 @@
+{"fn":"unicode.trim","cases":[
+{"in":{"s":""},"out":""},
+{"in":{"s":" "},"out":""},
+{"in":{"s":"\u001cx"},"out":"\u001cx"},
+{"in":{"s":"﻿x"},"out":"﻿x"},
+{"in":{"s":"\u000bx\f"},"out":"x"},
+{"in":{"s":"  a \t b\r\n"},"out":"a \t b"},
+{"in":{"s":"​x​"},"out":"​x​"},
+{"in":{"s":" a b "},"out":"a b"},
+{"in":{"s":" a b　c d e"},"out":"a b　c d e"}
+]}

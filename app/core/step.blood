@@ -1,0 +1,294 @@
+/// The dictation state machine and the rules around it (08, sections 2.1 to 2.6).
+namespace core
+
+@derive(Eq, Show)
+priv struct Rec {
+    seq: u64
+    live: bool = false
+    /// Stop was asked before the microphone was live.
+    stopping: bool = false
+    /// `RoomBegin` was sent.
+    room: bool = false
+    muted: bool = false
+}
+
+@derive(Eq, Show)
+pub struct State {
+    pub cfg: conf.Config
+    pub os: hotkey.Os
+    pub phase: Phase = .Idle
+    pub pill_hidden: bool = false
+    pub quitting: bool = false
+    /// The front app, as last told.
+    pub front: Option<plat.Target> = .None
+    /// The failed job whose recording can be sent again.
+    pub kept: Option<u64> = .None
+    priv seq: u64 = 0
+    priv turn: u64 = 0
+    priv arm: u64 = 0
+    priv cap: u64 = 0
+    priv prune: u64 = 0
+    priv rec: Option<Rec> = .None
+    priv job: Option<u64> = .None
+    priv capped: bool = false
+    priv history_epoch: u64 = 0
+    priv audio_epoch: u64 = 0
+    priv probe: u64 = 0
+}
+
+pub fn State.new(cfg: conf.Config, os: hotkey.Os) -> State { State { cfg: cfg.clone(), os } }
+
+/// What to do when the app has started.
+pub fn State.begin(mut s: State) -> Vec<Cmd> {
+    let out: Vec<Cmd> = [.Phase { phase: .Idle }, .Pill { mode: s.resting() }, .Prune { days: s.cfg.history_retention_days }]
+    s.prune = s.timer(.Prune, PRUNE_MS, mut out)
+    out
+}
+
+pub fn State.can_retry(s: State) -> bool { s.kept is .Some(_) }
+/// The recording or job that is going on.
+pub fn State.current(s: State) -> Option<u64> { if s.rec is .Some(r) { .Some(r.seq) } else { s.job } }
+priv fn State.resting(s: State) -> PillMode { if s.pill_hidden { .Hidden } else { .Idle } }
+priv fn State.ticket(s: State) -> Ticket {
+    Ticket { history: s.cfg.history_enabled, audio: s.cfg.keep_failed_audio, history_epoch: s.history_epoch, audio_epoch: s.audio_epoch }
+}
+priv fn State.may_log(s: State, t: Ticket) -> bool { t.history && s.cfg.history_enabled && t.history_epoch == s.history_epoch }
+priv fn State.may_keep(s: State, t: Ticket) -> bool { t.audio && s.cfg.keep_failed_audio && t.audio_epoch == s.audio_epoch }
+
+priv fn State.timer(mut s: State, timer: Timer, ms: u32, mut out: Vec<Cmd>) -> u64 {
+    s.turn += 1
+    out.push(.SetTimer { timer, turn: s.turn, ms })
+    s.turn
+}
+
+/// Takes one message. The commands must be carried out in order.
+pub fn step(mut s: State, move m: Msg) -> Vec<Cmd> {
+    let out: Vec<Cmd> = []
+    if s.quitting { return out }
+    let before = s.phase
+    match move m {
+        .KeyDown => match s.phase {
+            .Idle => match s.cfg.activation_mode {
+                .Tap => s.record(false, mut out)
+                .Hold => { s.phase = .Arming; s.arm = s.timer(.Arm, ARM_MS, mut out) }
+            }
+            .Recording { hold } => if !hold { s.stop(mut out) }
+            _ => ()
+        }
+        .KeyUp => match s.phase {
+            .Arming => s.phase = .Idle
+            .Recording { hold } => if hold { s.stop(mut out) }
+            _ => ()
+        }
+        .Interrupted => if s.phase is .Arming { s.phase = .Idle } else if s.phase is .Recording { .. } { s.drop_all(mut out) }
+        .Escape | .CancelClick | .Cancel => if s.phase is .Arming { s.phase = .Idle } else if s.phase.busy() { s.drop_all(mut out) }
+        .PillClick | .Toggle => if s.phase is .Idle { s.record(false, mut out) } else if s.phase is .Recording { .. } { s.stop(mut out) }
+        .Start => if s.phase is .Idle { s.record(false, mut out) }
+        .Stop => if s.phase is .Recording { .. } { s.stop(mut out) }
+        .Retry | .RetryClick => s.retry(mut out)
+        .ShowPill { on } => {
+            s.pill_hidden = !on
+            if s.phase is .Idle || s.phase is .Arming { out.push(.Pill { mode: s.resting() }) }
+        }
+        .Quit => {
+            s.drop_all(mut out)
+            s.phase = .Idle
+            s.quitting = true
+        }
+        .TimerFired { timer, turn } => match timer {
+            .Arm => if s.phase is .Arming && turn == s.arm { s.record(true, mut out) }
+            .Cap => if s.phase is .Recording { .. } && turn == s.cap { s.capped = true; s.stop(mut out) }
+            .Prune => if turn == s.prune {
+                out.push(.Prune { days: s.cfg.history_retention_days })
+                s.prune = s.timer(.Prune, PRUNE_MS, mut out)
+            }
+        }
+        .Refused { seq, card } | .MicFailed { seq, card } => if s.is_rec(seq) {
+            s.end_room(false, mut out)
+            s.rec = .None
+            out.push(.ForgetClipboard)
+            s.rest(mut out)
+            out.push(.Toast { card, retry: false })
+        }
+        .MicLive { seq } => if s.is_rec(seq) { s.live(mut out) }
+        .JobDone { seq, ticket, outcome, entry } => {
+            // The text of a job that was cancelled too late has been pasted: it belongs in the history.
+            if entry is .Some(e) && s.may_log(ticket) { out.push(.AddEntry { entry: e.clone() }) }
+            if s.job == .Some(seq) { s.finish(seq, ticket, move outcome, mut out) }
+            else if outcome is .Failed { kept, .. } && kept { out.push(.DropKept { seq }) }
+        }
+        .Front { target } => {
+            let same_window = s.front is .Some(f) && f.id == target.id
+            s.front = .Some(target.clone())
+            if s.cfg.show_app_bubble && !same_window && s.current() is .Some(seq) { out.push(.PillApp { seq, target }) }
+        }
+        .Settings { cfg, save } => s.settings(move cfg, save, mut out)
+        .SecretsChanged => s.probe += 1
+        .ClearHistory => { s.history_epoch += 1; out.push(.ClearHistory) }
+        .DeleteEntry { id } => out.push(.DeleteEntry { id })
+        .WasReset => {
+            s.probe += 1
+            s.history_epoch += 1
+            s.settings(conf.Config {}, true, mut out)
+        }
+        .RunTest { kind } => { s.probe += 1; out.push(.StartTest { token: s.probe, kind }) }
+        .TestDone { token, result } => if token == s.probe { out.push(.ShowTest { result }) }
+    }
+    if s.phase != before {
+        if s.phase.busy() != before.busy() { out.push(.EscCapture { on: s.phase.busy() }) }
+        out.push(.Phase { phase: s.phase })
+    }
+    if s.quitting { out.push(.Shutdown) }
+    out
+}
+
+priv fn State.is_rec(s: State, seq: u64) -> bool { s.rec is .Some(r) && r.seq == seq }
+
+/// The pill changes first: it is the feedback.
+priv fn State.record(mut s: State, hold: bool, mut out: Vec<Cmd>) {
+    s.seq += 1
+    s.capped = false
+    s.phase = .Recording { hold }
+    s.rec = .Some(Rec { seq: s.seq })
+    out.push(.PillHere)
+    out.push(.Pill { mode: .Preparing })
+    out.push(.OpenMic { seq: s.seq })
+    if s.cfg.restores_clipboard() { out.push(.SaveClipboard) }
+    if s.cfg.show_app_bubble && s.front is .Some(t) { out.push(.PillApp { seq: s.seq, target: t.clone() }) }
+    s.cap = s.timer(.Cap, MAX_RECORDING_MS, mut out)
+}
+
+priv fn State.live(mut s: State, mut out: Vec<Cmd>) {
+    let .Some(r) = s.rec.clone() else { return }
+    if r.live { return }
+    r.live = true
+    if r.stopping {
+        s.rec = .Some(r)
+        s.send(mut out)
+        return
+    }
+    r.room = s.cfg.audio_cues || s.cfg.pause_media || s.cfg.mute_system_audio
+    r.muted = s.cfg.mute_system_audio
+    s.rec = .Some(r.clone())
+    out.push(.Pill { mode: .Recording })
+    if r.room { out.push(.RoomBegin { seq: r.seq, cue: s.cfg.audio_cues, pause: s.cfg.pause_media, mute: s.cfg.mute_system_audio }) }
+}
+
+priv fn State.stop(mut s: State, mut out: Vec<Cmd>) {
+    s.phase = .Thinking
+    out.push(.Pill { mode: .Thinking })
+    let .Some(r) = s.rec.clone() else { return }
+    if r.live { s.send(mut out) } else { r.stopping = true; s.rec = .Some(r) }
+}
+
+/// The recording is over: its sound goes to a worker.
+priv fn State.send(mut s: State, mut out: Vec<Cmd>) {
+    let .Some(r) = s.rec.clone() else { return }
+    out.push(.CloseMic { seq: r.seq })
+    s.end_room(s.cfg.audio_cues, mut out)
+    s.rec = .None
+    s.job = .Some(r.seq)
+    out.push(.RunJob { seq: r.seq, source: .Live, ticket: s.ticket(), target: s.front.clone() })
+}
+
+/// Speakers and players come back once for each time they were taken.
+priv fn State.end_room(mut s: State, cue: bool, mut out: Vec<Cmd>) {
+    let .Some(r) = s.rec.clone() else { return }
+    if r.room || cue { out.push(.RoomEnd { seq: r.seq, cue }) }
+    r.room = false
+    s.rec = .Some(r)
+}
+
+priv fn State.retry(mut s: State, mut out: Vec<Cmd>) {
+    if !(s.phase is .Idle) { return }
+    let .Some(old) = s.kept else { return }
+    s.kept = .None
+    s.seq += 1
+    s.capped = false
+    s.phase = .Thinking
+    s.job = .Some(s.seq)
+    out.push(.PillHere)
+    out.push(.Pill { mode: .Thinking })
+    if s.cfg.restores_clipboard() { out.push(.SaveClipboard) }
+    if s.cfg.show_app_bubble && s.front is .Some(t) { out.push(.PillApp { seq: s.seq, target: t.clone() }) }
+    out.push(.RunJob { seq: s.seq, source: .Kept { seq: old }, ticket: s.ticket(), target: s.front.clone() })
+}
+
+/// Esc, cancel, interrupted, quit.
+priv fn State.drop_all(mut s: State, mut out: Vec<Cmd>) {
+    if s.rec is .Some(r) {
+        let seq = r.seq
+        s.end_room(false, mut out)
+        out.push(.DropMic { seq })
+        s.rec = .None
+        out.push(.ForgetClipboard)
+    }
+    if s.job is .Some(seq) {
+        out.push(.CancelJob { seq })
+        s.job = .None
+        out.push(.ForgetClipboard)
+    }
+    s.capped = false
+    if !(s.phase is .Idle) { s.rest(mut out) }
+}
+
+priv fn State.rest(mut s: State, mut out: Vec<Cmd>) {
+    s.phase = .Idle
+    out.push(.Pill { mode: s.resting() })
+}
+
+priv fn State.finish(mut s: State, seq: u64, ticket: Ticket, move outcome: Outcome, mut out: Vec<Cmd>) {
+    let capped = s.capped
+    s.capped = false
+    s.job = .None
+    out.push(.ForgetClipboard)
+    s.rest(mut out)
+    match move outcome {
+        .Done { card, copied } => {
+            s.drop_kept(mut out)
+            if copied { out.push(.ToastCopied) }
+            match card {
+                .Some(c) => out.push(.Toast { card: c, retry: false })
+                .None => if capped {
+                    out.push(.Toast { card: Card { title: "Recording limit reached", body: "OpenTalk stops a recording after 5 minutes; everything up to then was transcribed." }, retry: false })
+                }
+            }
+        }
+        .Nothing => out.push(.Toast { card: Card { title: "We didn't catch that", body: "Try speaking a little closer to the microphone." }, retry: false })
+        .Failed { card, kept } => {
+            // Only the newest failure can be sent again.
+            s.drop_kept(mut out)
+            let keep = kept && s.may_keep(ticket)
+            if keep { s.kept = .Some(seq) } else if kept { out.push(.DropKept { seq }) }
+            out.push(.Toast { card, retry: keep })
+        }
+        .Cancelled => ()
+    }
+}
+
+priv fn State.drop_kept(mut s: State, mut out: Vec<Cmd>) {
+    if s.kept is .Some(seq) { out.push(.DropKept { seq }); s.kept = .None }
+}
+
+/// Never interrupts a running dictation.
+priv fn State.settings(mut s: State, move new: conf.Config, save: bool, mut out: Vec<Cmd>) {
+    let old = std.mem.replace(mut s.cfg, move new)
+    if old.hotkey != s.cfg.hotkey {
+        match move try hotkey.parse(s.cfg.hotkey, s.os) {
+            .Ok(spec) => out.push(.SetHotkey { spec })
+            .Err(_) => {
+                out.push(.Say { text: "That hotkey cannot be used; keeping ${hotkey.label(old.hotkey, s.os)}" })
+                s.cfg.hotkey = old.hotkey.clone()
+            }
+        }
+    }
+    let diff = conf.Diff.between(old, s.cfg)
+    if old.history_enabled && !s.cfg.history_enabled { s.history_epoch += 1 }
+    if old.keep_failed_audio && !s.cfg.keep_failed_audio { s.audio_epoch += 1 }
+    if diff.providers { s.probe += 1 }
+    if diff.release_mute && s.rec is .Some(r) && r.room && r.muted { out.push(.RoomUnmute { seq: r.seq }) }
+    if diff.drop_kept { s.drop_kept(mut out) }
+    if diff.prune { out.push(.Prune { days: s.cfg.history_retention_days }) }
+    out.push(.Apply { diff })
+    if save { out.push(.SaveConfig) }
+}

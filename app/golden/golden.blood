@@ -1,0 +1,16 @@
+/// One file per Rust function, `{"fn":..,"cases":[{"in":..,"out":..}]}` (07, section 3).
+namespace golden
+
+@derive(Eq, Show)
+pub struct Case { pub given: str, pub want: str }
+
+/// The cases of `tests/vectors/<file>`, `in` and `out` as JSON text; read them with `std.json`.
+/// `OPENTALK_VECTORS` names another folder. A test runs in the workspace root.
+pub fn cases(file: str) -> Vec<Case> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let dir = std.sys.Env.var("OPENTALK_VECTORS") ?? "../tests/vectors"
+    let raw = std.bytes.of_str(std.sys.Fs.read_text("$dir/$file")?)
+    let c = std.json.Cursor.new(raw.view_of()).field("cases")?
+    let all: Vec<Case> = []
+    while c.next_elem()? is .Some(x) { all.push(Case { given: std.text.from_utf8_lossy(x.field("in")?.raw()?), want: std.text.from_utf8_lossy(x.field("out")?.raw()?) }) }
+    all
+}

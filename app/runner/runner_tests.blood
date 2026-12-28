@@ -1,0 +1,72 @@
+namespace runner
+
+priv layer QuietLog: store.Log { fn say(area: str, text: str) {}
+    fn warn(area: str, text: str) {}
+    fn flush() {} }
+priv layer OpenGuard: store.Guard { fn enter() -> bool { true }
+    fn leave() {} }
+
+/// Saving takes long the first time. `stored` gives what was saved, in order.
+priv layer SlowSecrets(): plat.Secrets {
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn get(name: str) -> Option<str> { .None }
+    fn set(name: str, value: Option<str>) {
+        let first = seen.with { mut v => v.is_empty() }
+        if first { nap(50) }
+        seen.with { mut v => v.push("$name=${value ?? ""}") }
+    }
+    fn stored() -> Vec<str> { seen.with { mut v => v.clone() } }
+    fn from_env(name: str) -> bool { false }
+    fn state() -> plat.KeyState { .Ready }
+    fn ask() {}
+    fn changed(wait_ms: u64) -> bool { nap(wait_ms); false }
+}
+priv fn nap(ms: u64) {
+    let f = std.sync.WaitFlag.new()
+    let _ = f.wait_timeout(ms * 1000000)
+    std.sync.WaitFlag.close(move f)
+}
+
+test "whatever writes goes through the lane with one worker" {
+    assert Lane.Files.workers() == 1
+    for o in [Order.SetSecret { name: "a", value: .None }, .Login { on: true }, .Reset, .SaveConfig { cfg: conf.Config {} }, .ClearHistory, .Prune { days: 1 }] {
+        assert o.lane() == .Files
+    }
+}
+
+test "keys are saved in the order given, and a reset comes after them" {
+    provide { Queues.Live(), SlowSecrets(), fake.NoLogin, OpenGuard, QuietLog, std.sys.MemFs, std.tasks.PoolTasks } {
+        scope {
+            let lane = fork { lane_files("/d") }
+            Queues.give(.SetSecret { name: "openai", value: .Some("old") })
+            Queues.give(.SetSecret { name: "openai", value: .Some("new") })
+            Queues.give(.Reset)
+            Queues.end(.Files)
+            assert Queues.wait_left(.Files, 5000)
+            std.tasks.Task.join_ok(move lane)
+            assert plat.Secrets.stored() == ["openai=old", "openai=new"]
+            assert Queues.next(0) is .Some(.SecretSaved { why: .None, .. })
+            assert Queues.next(0) is .Some(.SecretSaved { why: .None, .. })
+            assert Queues.next(0) is .Some(.Core { msg: .WasReset })
+        }
+    }
+}
+
+test "a dictation and a test wait for the key that is being saved" {
+    let g = Gate {}
+    assert g.may_open(1)
+    assert g.pass(.Reset) is .Some(_)
+    g.saving(); g.saving()
+    assert !g.may_open(2)
+    assert g.pass(.Probe { token: 7, kind: .Speech, cfg: conf.Config {} }) is .None
+    let (mic, orders) = g.saved()
+    assert mic is .None && orders.is_empty()
+    let (mic2, orders2) = g.saved()
+    assert mic2 == .Some(2) && orders2.len() == 1
+    g.saving()
+    assert !g.may_open(3)
+    g.forget(3)
+    let (mic3, orders3) = g.saved()
+    assert mic3 is .None && orders3.is_empty()
+    assert g.may_open(4)
+}

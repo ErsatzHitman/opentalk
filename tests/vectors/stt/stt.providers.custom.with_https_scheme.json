@@ -1,0 +1,9 @@
+{"fn":"stt.providers.custom.with_https_scheme","cases":[
+{"in":{"url":"http://127.0.0.1:1"},"out":"http://127.0.0.1:1"},
+{"in":{"url":"http://example.com/v1"},"out":"http://example.com/v1"},
+{"in":{"url":"my-res.openai.azure.com"},"out":"https://my-res.openai.azure.com"},
+{"in":{"url":"contoso.openai.azure.com/"},"out":"https://contoso.openai.azure.com/"},
+{"in":{"url":"http://stt.example.com/v1"},"out":"http://stt.example.com/v1"},
+{"in":{"url":"https://api.example.com/v1/"},"out":"https://api.example.com/v1/"},
+{"in":{"url":"http://127.0.0.1:1/v1/audio/transcriptions"},"out":"http://127.0.0.1:1/v1/audio/transcriptions"}
+]}

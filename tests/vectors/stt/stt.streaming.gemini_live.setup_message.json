@@ -1,0 +1,8 @@
+{"fn":"stt.streaming.gemini_live.setup_message","cases":[
+{"in":{"hints":[],"language":null,"model":"gemini-3.5-transcribe-live"},"out":{"setup":{"generationConfig":{"responseModalities":["TEXT"]},"inputAudioTranscription":{},"model":"models/gemini-3.5-transcribe-live"}}},
+{"in":{"hints":["Thai"],"language":"th","model":"gemini-3.5-transcribe-live"},"out":{"setup":{"generationConfig":{"responseModalities":["TEXT"]},"inputAudioTranscription":{"customVocabulary":["Thai"],"languageCodes":["th"]},"model":"models/gemini-3.5-transcribe-live"}}},
+{"in":{"hints":["Open Whispr","Rust","rust"],"language":"pt-BR","model":"gemini-3.5-transcribe-live"},"out":{"setup":{"generationConfig":{"responseModalities":["TEXT"]},"inputAudioTranscription":{"customVocabulary":["Open Whispr","Rust"],"languageCodes":["pt-BR"]},"model":"models/gemini-3.5-transcribe-live"}}},
+{"in":{"hints":[],"language":null,"model":"gpt-4o-transcribe"},"out":{"setup":{"generationConfig":{"responseModalities":["TEXT"]},"inputAudioTranscription":{},"model":"models/gemini-3.5-transcribe-live"}}},
+{"in":{"hints":["OpenTalk"],"language":"en","model":"gemini-3.5-transcribe-live"},"out":{"setup":{"generationConfig":{"responseModalities":["TEXT"]},"inputAudioTranscription":{"customVocabulary":["OpenTalk"],"languageCodes":["en"]},"model":"models/gemini-3.5-transcribe-live"}}},
+{"in":{"hints":["Rust","Rust","Whispr"],"language":"fr","model":"gemini-3.5-transcribe-live"},"out":{"setup":{"generationConfig":{"responseModalities":["TEXT"]},"inputAudioTranscription":{"customVocabulary":["Rust","Whispr"],"languageCodes":["fr"]},"model":"models/gemini-3.5-transcribe-live"}}}
+]}

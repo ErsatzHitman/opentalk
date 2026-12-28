@@ -1,0 +1,15 @@
+/// HTTP(S), WebSocket and downloads over libcurl. TLS comes from the system, never from Blood.
+Package {
+    name: "net"
+    deps: [
+        Dep { name: "crypt", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "curl_*", "memcpy", "ot_net_on_body", "ot_net_on_header",
+        ]
+        linux: Link { libs: ["curl"] }
+        macos: Link { libs: ["curl"] }
+        windows: Link { libs: ["libcurl"], lib_dirs: ["vendor/win-x64"] }
+    }
+}

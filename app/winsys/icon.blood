@@ -1,0 +1,86 @@
+/// Name and icon of a classic (not packaged) program on Windows.
+namespace winsys.icon
+
+/// Straight-alpha RGBA, `size` x `size`.
+pub struct Icon { size: u64, rgba: Vec<u8> }
+
+priv fn draw(icon: u64, px: u64, back: u8) -> Vec<u8> needs { winsys.sys.W } fails { winsys.sys.Failed } {
+    let n = px * px * 4
+    let dc = winsys.sys.W.CreateCompatibleDC(0)
+    defer { let _ = winsys.sys.W.DeleteDC(dc) }
+    let bits: u64 = 0
+    // Negative height: top row first.
+    let bmp = winsys.sys.W.CreateDIBSection(dc, winsys.sys.BmpHeader { w: px.to_i32(), h: 0 - px.to_i32() }, 0, mut bits, 0, 0)
+    if bmp == 0 || bits == 0 { fail winsys.sys.last("CreateDIBSection") }
+    defer { let _ = winsys.sys.W.DeleteObject(bmp) }
+    let old = winsys.sys.W.SelectObject(dc, bmp)
+    winsys.sys.W.copy_in(bits, Vec.filled<u8>(n, back), n)
+    let ok = winsys.sys.W.DrawIconEx(dc, 0, 0, icon, px.to_i32(), px.to_i32(), 0, 0, 3) // DI_NORMAL
+    let _ = winsys.sys.W.GdiFlush()
+    let out = winsys.sys.bytes_at(bits, n)
+    let _ = winsys.sys.W.SelectObject(dc, old)
+    if ok == 0 { fail winsys.sys.last("DrawIconEx") }
+    out
+}
+
+/// Any icon, also an old one without an alpha channel: drawn on black and on white, the difference is its transparency.
+pub fn pixels(icon: u64, px: u64) -> Vec<u8> needs { winsys.sys.W } fails { winsys.sys.Failed } {
+    let k = draw(icon, px, 0)?
+    let w = draw(icon, px, 255)?
+    let out = Vec.filled<u8>(k.len(), 0)
+    let i: u64 = 0
+    while i + 3 < k.len() {
+        let d = w[i + 1].to_i32() - k[i + 1].to_i32()
+        let a = 255 - (if d < 0 { 0 } else if d > 255 { 255 } else { d })
+        if a > 0 {
+            for c in 0..3 {
+                let v = (k[i + 2 - c].to_i32() * 255 + a / 2) / a // BGR to RGB, premultiplied to straight
+                out[i + c] = (if v > 255 { 255 } else { v }).to_u8()
+            }
+            out[i + 3] = a.to_u8()
+        }
+        i += 4
+    }
+    out
+}
+
+pub fn of_file(path: str, px: u64) -> Option<Icon> needs { winsys.sys.W } {
+    let h: u64 = 0
+    let p = winsys.sys.wide(path)
+    let n = winsys.sys.W.PrivateExtractIconsW(p, 0, px.to_i32(), px.to_i32(), mut h, 0, 1, 0)
+    if n != 1 || h == 0 {
+        // SHFILEINFOW: HICON first, 696 bytes in all. SHGFI_ICON | SHGFI_LARGEICON.
+        let info = Vec.filled<u8>(696, 0)
+        if winsys.sys.W.SHGetFileInfoW(p, 0, mut info, 696, 0x100) == 0 { return .None }
+        h = std.bytes.load_u64_le(info, 0)
+        if h == 0 { return .None }
+    }
+    defer { let _ = winsys.sys.W.DestroyIcon(h) }
+    let rgba = pixels(h, px) catch { _ => return .None }
+    .Some(Icon { size: px, rgba })
+}
+
+/// `FileDescription` from the version resource: the name Task Manager shows.
+pub fn description(path: str) -> Option<str> needs { winsys.sys.W } {
+    let p = winsys.sys.wide(path)
+    let n = winsys.sys.W.GetFileVersionInfoSizeW(p, 0)
+    if n == 0 { return .None }
+    let data = winsys.sys.W.LocalAlloc(0x40, n.to_u64())
+    defer { let _ = winsys.sys.W.LocalFree(data) }
+    if winsys.sys.W.GetFileVersionInfoW(p, 0, n, data) == 0 { return .None }
+    let at: u64 = 0
+    let len: u32 = 0
+    let langs: Vec<str> = []
+    if winsys.sys.W.VerQueryValueW(data, winsys.sys.wide("\\VarFileInfo\\Translation"), mut at, mut len) != 0 && len >= 4 {
+        let t = winsys.sys.bytes_at(at, 4)
+        langs.push(std.enc.hex_str([t[1], t[0], t[3], t[2]]))
+    }
+    for l in ["040904B0", "040904E4", "000004B0"] { langs.push(l.clone()) }
+    for l in langs {
+        if winsys.sys.W.VerQueryValueW(data, winsys.sys.wide("\\StringFileInfo\\$l\\FileDescription"), mut at, mut len) != 0 && len > 1 {
+            let s = winsys.sys.text_of(winsys.sys.bytes_at(at, len.to_u64() * 2)).trim().clone()
+            if s.len() > 0 { return .Some(s) }
+        }
+    }
+    .None
+}

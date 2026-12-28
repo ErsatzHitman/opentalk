@@ -1,0 +1,14 @@
+/// Hotkey, clipboard and keys on X11, straight on XCB.
+Package {
+    name: "x11"
+    deps: [
+        Dep { name: "hotkey" }
+        Dep { name: "flow" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "xcb_*", "poll", "memcpy", "free", "usleep",
+        ]
+        linux: Link { libs: ["xcb", "xcb-xinput", "xcb-xtest", "xcb-xfixes"] }
+    }
+}

@@ -1,0 +1,14 @@
+/// Which way in and out this desktop offers (05, section 5).
+namespace linput
+
+@derive(Copy, Eq, Show)
+pub enum Desktop {
+    X11
+    /// wlroots, Hyprland, niri: virtual keyboard and data control.
+    Wlroots
+    /// GNOME, KDE: portals.
+    Portal
+    /// None of them: text goes to the clipboard, the hotkey is a command.
+    Bare
+}
+pub fn detect() -> Desktop needs { std.sys.Env } { .Bare } // STUB lin-input

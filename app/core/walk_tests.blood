@@ -1,0 +1,95 @@
+/// Random walks through the machine with a small model of the world. The real search is Tear's
+/// (`models/`); this one needs no tool and runs with every `blood test`.
+namespace core
+
+priv struct World {
+    s: State
+    esc: bool = false
+    mic: Option<u64> = .None
+    room: Option<u64> = .None
+    jobs: Vec<(u64, Ticket)> = []
+    /// Recordings the runner holds for "Retry".
+    sounds: Vec<u64> = []
+    seen: Phase = .Idle
+    pill: PillMode = .Idle
+    entries: u64 = 0
+    epoch_ok: bool = true
+}
+
+/// Does what the runner would do, and checks that the command makes sense now.
+priv fn World.obey(mut w: World, cmds: Vec<Cmd>) {
+    for c in cmds {
+        match c {
+            .EscCapture { on } => { assert w.esc != on; w.esc = on }
+            .OpenMic { seq } => { assert w.mic is .None; w.mic = .Some(seq) }
+            .CloseMic { seq } | .DropMic { seq } => { assert w.mic == .Some(seq); w.mic = .None }
+            .RoomBegin { seq, .. } => { assert w.room is .None; w.room = .Some(seq) }
+            .RoomEnd { .. } => w.room = .None
+            .RunJob { seq, source, ticket, .. } => {
+                assert w.mic is .None && w.room is .None
+                if source is .Kept { seq: old } { assert w.sounds.contains(old); w.sounds.retain() { x => x != old } }
+                w.jobs.push((seq, ticket))
+            }
+            .DropKept { seq } => w.sounds.retain() { x => x != seq }
+            .Toast { retry, .. } => if retry { assert w.s.can_retry() }
+            .Phase { phase } => w.seen = phase
+            .Pill { mode } => w.pill = mode
+            .AddEntry { .. } => assert w.s.cfg.history_enabled
+            _ => ()
+        }
+    }
+    let s = w.s
+    assert w.esc == s.phase.busy()
+    assert w.seen == s.phase
+    assert (s.phase is .Recording { .. }) || w.room is .None
+    assert !(s.phase is .Idle) || w.mic is .None
+    assert !(s.phase is .Idle) || w.pill is .Idle || w.pill is .Hidden
+    assert w.sounds.len() == if s.can_retry() { 1 } else { 0 }
+    assert (s.phase is .Idle || s.phase is .Arming) == (s.current() is .None)
+}
+
+priv fn World.go(mut w: World, move m: Msg) { let out = step(mut w.s, move m); w.obey(out) }
+
+priv fn next(mut x: u64, below: u64) -> u64 {
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x % below
+}
+
+test "random walks keep the promises" {
+    for seed in 1..400 {
+        let x: u64 = seed.wrapping_mul(0x9E3779B97F4A7C15)
+        let c = conf.Config { activation_mode: if seed % 2 == 0 { .Hold } else { .Tap }, audio_cues: seed % 3 == 0, mute_system_audio: seed % 5 != 0 }
+        let w = World { s: State.new(c, .Linux) }
+        for _ in 0..80 {
+            let r = next(mut x, 24)
+            match r {
+                0 | 1 | 2 => w.go(.KeyDown)
+                3 | 4 => w.go(.KeyUp)
+                5 => w.go(.Interrupted)
+                6 => w.go(.Escape)
+                7 => w.go(.Toggle)
+                8 | 9 => w.go(.Retry)
+                10 => { let n = w.s.cfg.clone(); n.history_enabled = !n.history_enabled; w.go(.Settings { cfg: n, save: true }) }
+                11 => { let n = w.s.cfg.clone(); n.keep_failed_audio = !n.keep_failed_audio; w.go(.Settings { cfg: n, save: true }) }
+                12 => { let n = w.s.cfg.clone(); n.mute_system_audio = !n.mute_system_audio; w.go(.Settings { cfg: n, save: true }) }
+                13 => { let t = w.s.turn; w.go(.TimerFired { timer: .Arm, turn: t }) }
+                14 => { let t = w.s.cap; w.go(.TimerFired { timer: .Cap, turn: t }) }
+                15 => w.go(.ClearHistory)
+                16 | 17 | 18 => if w.mic is .Some(seq) { w.go(.MicLive { seq }) }
+                19 => if w.mic is .Some(seq) { if !(w.s.rec is .Some(r) && r.live) { w.mic = .None; w.go(.MicFailed { seq, card: Card { title: "x" } }) } }
+                _ => if w.jobs.len() > 0 {
+                    let i = next(mut x, w.jobs.len())
+                    let (seq, ticket) = w.jobs.remove(i)?
+                    let kept = r % 2 == 0
+                    if kept { w.sounds.push(seq) }
+                    let outcome: Outcome = if kept { .Failed { card: Card { title: "f" }, kept } } else { .Done { card: .None, copied: false } }
+                    w.go(.JobDone { seq, ticket, outcome, entry: .Some(hist.Entry { id: 1 }) })
+                }
+            }
+        }
+        w.go(.Quit)
+        assert w.mic is .None && w.room is .None
+    }
+}

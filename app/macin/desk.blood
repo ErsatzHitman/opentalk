@@ -1,0 +1,50 @@
+/// The app in front. macOS targets are apps, not windows; floating panels do not count.
+namespace macin
+
+@derive(Eq, Show)
+pub struct Target { pid: i32, bundle_id: str, path: str, terminal: bool, whole_chord: bool }
+
+/// Bundle ids. All terminals paste with Cmd+V.
+priv const TERMINALS: str = "com.apple.terminal com.googlecode.iterm2 com.mitchellh.ghostty net.kovidgoyal.kitty org.alacritty io.alacritty com.github.wez.wezterm dev.warp.warp-stable co.zeit.hyper com.termius-dmg.mac com.termius.mac org.tabby com.raphaelamorim.rio dev.commandline.waveterm"
+/// These pass the keyboard on to another system and follow every single key: they get the whole chord.
+priv const REMOTE_DESKTOPS: str = "com.microsoft.rdc.macos com.apple.screensharing com.teamviewer.teamviewer com.philandro.anydesk com.carriez.rustdesk com.p5sys.jump.mac.viewer com.citrix.receiver.icaviewer.mac com.omnissa.horizon.client.mac com.vmware.horizon com.vmware.fusion com.parallels.desktop.console com.utmapp.utm org.virtualbox.app.virtualboxvm"
+
+priv fn listed(list: str, low: str) -> bool { for w in list.split(" ") { if w == low { return true } }; false }
+priv fn lower(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() { let x = s.byte(i); b.push_byte(if x >= 'A' && x <= 'Z' { x + 32 } else { x }) }
+    b.to_str() ?? ""
+}
+
+priv fn describe(app: Obj) -> Option<Target> needs { Os } {
+    let pid = Os.pid(app)
+    if pid <= 0 { return .None }
+    let bundle_id = match Os.bundle_id(app) { .Some(b) => text_of(b), .None => "" }
+    let path = match Os.bundle_url(app) { .Some(u) => match Os.url_path(u) { .Some(p) => text_of(p), .None => "" }, .None => "" }
+    let low = lower(bundle_id)
+    .Some(Target { pid, bundle_id, path, terminal: listed(TERMINALS, low), whole_chord: listed(REMOTE_DESKTOPS, low) })
+}
+
+pub fn front() -> Option<Target> needs { Os } {
+    pooled(|| { match Os.front(Os.workspace(Os.ns_workspace())) { .Some(a) => describe(a), .None => .None } })
+}
+
+priv fn front_pid() -> i32 needs { Os } { pooled(|| { match Os.front(Os.workspace(Os.ns_workspace())) { .Some(a) => Os.pid(a), .None => 0 } }) }
+
+priv fn wait_front(pid: i32, tries: u32) -> bool needs { Os } {
+    for _ in 0..tries { if front_pid() == pid { return true }; let _ = Os.usleep(10000) }
+    front_pid() == pid
+}
+
+/// Not on the main thread: macOS updates "the app in front" from the main loop.
+pub fn ensure_foreground(pid: i32) -> bool needs { Os } {
+    if pid == 0 || front_pid() == pid { return true }
+    let there = pooled(|| {
+        let .Some(app) = Os.app_with_pid(Os.ns_app(), pid) else { return false }
+        if Os.is_terminated(app) { return false }
+        if Os.is_hidden(app) { let _ = Os.unhide(app) }
+        let _ = Os.activate(app, 0)
+        true
+    })
+    there && wait_front(pid, 30)
+}

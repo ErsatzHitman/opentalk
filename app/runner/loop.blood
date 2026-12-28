@@ -1,0 +1,207 @@
+/// The app loop. It owns all state; nothing here waits for a disk, a network or another program.
+namespace runner
+
+pub bundle System = { plat.Keys, plat.Board, plat.Host, plat.Shell, plat.Consent, plat.Secrets, plat.Login, plat.Apps }
+pub bundle Inside = { Queues, mic.Mic, mic.Cues, room.Room, api.Cancels, stt.Speech, local.Engine, store.Log, std.sys.Clock }
+
+priv struct Due { timer: core.Timer, turn: u64, at_ns: u64 }
+
+pub struct App {
+    pub core: core.State
+    pill: pill.Pill
+    popup: popup.Popup
+    out: tree.Ui
+    timers: Vec<Due> = []
+    /// Sound of the last recordings, by number; at most the live one and the kept one.
+    sounds: Vec<(u64, mic.Audio)> = []
+    /// Jobs whose sound has not come yet.
+    waiting: Vec<work.Job> = []
+    live: u64 = 0
+    gate: Gate = Gate {}
+    leave: bool = false
+    /// Rune is gone: trees go nowhere.
+    blind: bool = false
+}
+
+pub fn App.new(cfg: conf.Config, os: hotkey.Os, move data: page.Data) -> App {
+    App { core: core.State.new(cfg, os), pill: pill.Pill.new(cfg, os), popup: popup.Popup.new(cfg, move data), out: tree.Ui.new() }
+}
+
+/// Runs until the core says `Shutdown`, then leaves in order (`leave.blood`).
+pub fn App.run(mut a: App) needs { System, Inside, ui.Raw } {
+    let first = a.core.begin()
+    a.carry_out(first)
+    while !a.leave {
+        let now = std.sys.Clock.now()
+        let wait: u64 = 1000
+        for d in a.timers { wait = std.num.min(wait, if d.at_ns > now { (d.at_ns - now) / 1000000 + 1 } else { 0 }) }
+        if Queues.next(wait) is .Some(n) { a.hear(move n) }
+        a.ring()
+        a.send()
+    }
+    a.go()
+}
+
+pub fn App.send(mut a: App) needs { ui.Raw } { if a.blind { a.out.clear() } else { ui.send(mut a.out) } }
+priv fn App.now_ms(a: App) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+priv fn App.ring(mut a: App) needs { System, Inside } {
+    let now = std.sys.Clock.now()
+    let ready: Vec<core.Msg> = []
+    for d in a.timers { if d.at_ns <= now { ready.push(.TimerFired { timer: d.timer, turn: d.turn }) } }
+    a.timers.retain() { d => d.at_ns > now }
+    for m in ready { a.tell(m.clone()) }
+}
+
+pub fn App.tell(mut a: App, move m: core.Msg) needs { System, Inside } {
+    let cmds = core.step(mut a.core, move m)
+    a.carry_out(cmds)
+}
+
+/// A note becomes messages for the core, the pill and the popup.
+priv fn App.hear(mut a: App, move n: Note) needs { System, Inside } {
+    match move n {
+        .Core { msg } => a.tell(move msg)
+        .Key { event } => match move event {
+            .Key { event, .. } => match event {
+                .Down => a.tell(.KeyDown)
+                .Up => a.tell(.KeyUp)
+                .Interrupted => a.tell(.Interrupted)
+                .Escape => a.tell(.Escape)
+                _ => ()
+            }
+            .Front { target } => a.tell(.Front { target })
+            _ => ()
+        }
+        .Mic { event } => match move event {
+            .Live { seq, .. } => a.tell(.MicLive { seq })
+            .Failed { seq, error } => { stt.Speech.drop(seq); let (title, body) = error.card(); a.tell(.MicFailed { seq, card: core.Card { title, body } }) }
+            .Done { seq, audio, .. } => { a.sounds.push((seq, move audio)); a.start_waiting() }
+            .LevelMoved => ()
+        }
+        .Job { seq, ticket, done } => {
+            if done.keep is .Some(k) { a.sounds.push((seq, k.clone())) }
+            a.tell(.JobDone { seq, ticket, outcome: done.outcome.clone(), entry: done.entry.clone() })
+        }
+        .Host { event } => match move event {
+            .Order { order } => match order {
+                .Toggle => a.tell(.Toggle)
+                .Start => a.tell(.Start)
+                .Stop => a.tell(.Stop)
+                .Cancel => a.tell(.Cancel)
+                .Retry => a.tell(.Retry)
+                .Quit => a.quit()
+                .Press => a.tell(.KeyDown)
+                .Release => a.tell(.KeyUp)
+                _ => ()
+            }
+            .SessionEnds => a.quit()
+            _ => ()
+        }
+        .Ui { event } => if event is .QuitRequested { .. } { a.quit() }
+        .Facts { .. } => ()
+        .SecretSaved { name, why } => {
+            if why is .Some(w) { store.Log.warn("keys", "$name was not saved: $w") }
+            let (mic, orders) = a.gate.saved()
+            if mic is .Some(seq) { a.open_mic(seq) }
+            Vec.drain_with(move orders, { move o => Queues.give(move o) })
+        }
+        .UiEnded { code } => if !a.leave {
+            a.blind = true
+            store.Log.warn("ui", "the window system ended: ${code}")
+            a.quit()
+        }
+    }
+} // STUB runner
+
+/// Every way to quit comes through here: the tray, another process, log-off, macOS, a dead UI.
+pub fn App.quit(mut a: App) needs { System, Inside } {
+    // Closing commits the field being edited. It must come first: after `Quit` the core hears nothing.
+    let outs = a.popup.on(.Order { order: .Close }, a.now_ms())
+    for o in outs { if o is .Effect { effect, cfg } { a.effect(effect, cfg) } }
+    a.tell(.Quit)
+}
+
+/// What a page asked for.
+priv fn App.effect(mut a: App, e: page.Effect, cfg: Option<conf.Config>) needs { System, Inside } {
+    match e {
+        .Saved => if cfg is .Some(c) { a.tell(.Settings { cfg: c.clone(), save: true }) }
+        .SetSecret { name, value } => {
+            // First, so that the answer of a test with the old key is dropped and a new test counts.
+            a.tell(.SecretsChanged)
+            a.gate.saving()
+            Queues.give(.SetSecret { name: name.clone(), value: value.clone() })
+        }
+        .Test { kind } => a.tell(.RunTest { kind })
+        .Login { on } => Queues.give(.Login { on })
+        .Reset => Queues.give(.Reset)
+        .ClearHistory => a.tell(.ClearHistory)
+        .DeleteEntry { id } => a.tell(.DeleteEntry { id })
+        .Fetch { need } => Queues.give(.Fetch { need: need.clone() })
+        _ => ()
+    }
+} // STUB runner
+
+/// Orders that read keys wait for a key that is being saved.
+priv fn App.give_later(mut a: App, move o: Order) needs { Queues } { if a.gate.pass(move o) is .Some(now) { Queues.give(now) } }
+
+priv fn App.open_mic(mut a: App, seq: u64) needs { System, Inside } {
+    match work.ready(a.core.cfg) {
+        .Some(card) => Queues.post(.Core { msg: .Refused { seq, card } })
+        .None => mic.Mic.start(mic.Start { seq, device: a.core.cfg.mic_device_id.clone(), stream: stt.Speech.begin(seq, a.core.cfg) })
+    }
+}
+
+priv fn App.start_waiting(mut a: App) needs { Queues } {
+    let jobs = std.mem.take(mut a.waiting)
+    for j in jobs {
+        let sound = a.sounds.find() { s => s.0 == j.seq }
+        match sound {
+            .Some(s) => a.give_later(.Job { job: work.Job { audio: s.1.clone(), ..j.clone() } })
+            .None => a.waiting.push(j.clone())
+        }
+    }
+} // STUB runner
+
+/// Carries out commands in order. Every arm is short: it hands work to a lane, a layer or the bridge.
+priv fn App.carry_out(mut a: App, cmds: Vec<core.Cmd>) needs { System, Inside } {
+    for c in cmds {
+        match c {
+            .SetTimer { timer, turn, ms } => {
+                a.timers.retain() { d => d.timer != timer }
+                a.timers.push(Due { timer, turn, at_ns: std.sys.Clock.now() + ms.to_u64() * 1000000 })
+            }
+            .Phase { phase } => plat.Host.set_phase(phase.code())
+            .EscCapture { on } => plat.Keys.tell(.EscCapture { on })
+            .OpenMic { seq } => {
+                a.live = seq
+                if a.gate.may_open(seq) { a.open_mic(seq) }
+            }
+            .CloseMic { seq } => mic.Mic.stop(seq)
+            .DropMic { seq } => { a.gate.forget(seq); stt.Speech.drop(seq); mic.Mic.stop(seq); a.sounds.retain() { s => s.0 != seq } }
+            .RunJob { seq, source, ticket, target } => {
+                a.waiting.push(work.Job { seq, audio: mic.Audio.empty(), cfg: a.core.cfg.clone(), ticket, target: target.clone(), again: source is .Kept { .. } })
+                a.start_waiting()
+            }
+            .CancelJob { seq } => { api.Cancels.cancel(seq); stt.Speech.drop(seq); plat.Board.cancel(seq) }
+            .DropKept { seq } => a.sounds.retain() { s => s.0 != seq }
+            .SaveClipboard => plat.Board.prepare()
+            .ForgetClipboard => plat.Board.discard()
+            .RoomBegin { seq, cue, pause, mute } => room.Room.tell(.Begin { seq, cue, pause, mute })
+            .RoomEnd { seq, cue } => room.Room.tell(.End { seq, cue })
+            .RoomUnmute { seq } => room.Room.tell(.Unmute { seq })
+            .SetHotkey { spec } => plat.Keys.tell(.SetHotkey { spec: spec.clone() })
+            .SaveConfig => Queues.give(.SaveConfig { cfg: a.core.cfg.clone() })
+            .AddEntry { entry } => Queues.give(.AddEntry { entry: entry.clone() })
+            .ClearHistory => Queues.give(.ClearHistory)
+            .DeleteEntry { id } => Queues.give(.DeleteEntry { id })
+            .Prune { days } => Queues.give(.Prune { days })
+            .StartTest { token, kind } => a.give_later(.Probe { token, kind, cfg: a.core.cfg.clone() })
+            .Pill { mode } => { let _ = a.pill.on(.Mode { mode }, 0) }
+            .Toast { card, retry } => { let _ = a.pill.on(.Toast { card: card.clone(), retry }, 0) }
+            .ToastCopied => { let _ = a.pill.on(.Copied, 0) }
+            .PillHere | .PillApp { .. } | .Apply { .. } | .Say { .. } | .ShowTest { .. } => ()
+            .Shutdown => a.leave = true
+        }
+    }
+} // STUB runner

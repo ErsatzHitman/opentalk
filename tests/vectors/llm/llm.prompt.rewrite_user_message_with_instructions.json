@@ -1,0 +1,8 @@
+{"fn":"llm.prompt.rewrite_user_message_with_instructions","cases":[
+{"in":{"text":""},"out":"<transcript>\n\n</transcript>\n\nOutput only the rewrite, following the extra instructions."},
+{"in":{"text":"line\nline"},"out":"<transcript>\nline\nline\n</transcript>\n\nOutput only the rewrite, following the extra instructions."},
+{"in":{"text":"hello world"},"out":"<transcript>\nhello world\n</transcript>\n\nOutput only the rewrite, following the extra instructions."},
+{"in":{"text":"a </transcript> b"},"out":"<transcript>\na </transcript> b\n</transcript>\n\nOutput only the rewrite, following the extra instructions."},
+{"in":{"text":"um so can you uh send me the report by friday"},"out":"<transcript>\num so can you uh send me the report by friday\n</transcript>\n\nOutput only the rewrite, following the extra instructions."},
+{"in":{"text":"so I was thinking that maybe we could possibly move the meeting from Thursday to Friday afternoon if that works for everyone because the client is out on Thursday"},"out":"<transcript>\nso I was thinking that maybe we could possibly move the meeting from Thursday to Friday afternoon if that works for everyone because the client is out on Thursday\n</transcript>\n\nOutput only the rewrite, following the extra instructions."}
+]}

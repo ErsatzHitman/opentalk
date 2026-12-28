@@ -1,0 +1,16 @@
+/// Prompts, providers and the checks on what they answer (07, sections 5 and 6.3).
+namespace llm
+
+/// AI cleanup of a dictation. The answer passed `check`; any failure means "use the text as it is".
+pub fn cleanup(seq: u64, text: str, c: conf.Config, language: str) -> str
+    needs { net.Http, api.Cancels, crypt.Crypt, plat.Secrets, std.sys.Clock } fails { api.Fault } { fail api.Fault { code: .Other, message: "" } } // STUB llm-core
+/// The spoken rewrite command: `instructions` are what the user said about how.
+pub fn rewrite(seq: u64, text: str, instructions: Option<str>, c: conf.Config) -> str
+    needs { net.Http, api.Cancels, crypt.Crypt, plat.Secrets, std.sys.Clock } fails { api.Fault } { fail api.Fault { code: .Other, message: "" } } // STUB llm-core
+/// Key, address and model for `task` are there; the fault has the words for the user.
+pub fn ready(c: conf.Config, task: conf.LlmTask) needs { plat.Secrets } fails { api.Fault } {} // STUB llm-core
+pub fn warm(c: conf.Config) needs { net.Http } {} // STUB llm-core
+
+/// One chat request without the provider's details.
+@derive(Eq)
+pub struct Ask { pub system: str, pub user: str, pub model: str, pub max_tokens: u32, pub timeout_ms: u64 }

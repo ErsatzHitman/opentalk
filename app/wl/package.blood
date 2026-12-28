@@ -1,0 +1,13 @@
+/// Clipboard, keys and the front window on wlroots-style Wayland compositors.
+Package {
+    name: "wl"
+    deps: [
+        Dep { name: "flow" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "socket", "connect", "sendmsg", "recvmsg", "poll", "pipe2", "read", "write", "close", "malloc",
+            "memcpy", "memfd_create", "usleep",
+        ]
+    }
+}

@@ -1,0 +1,25 @@
+/// The task pool must be wide enough before anything else runs.
+namespace opentalk
+
+/// The forks of the app (ARCHITECTURE.md section 5.1) and some room.
+pub const WIDTH: u64 = 32
+
+pub extern service Posix { priv fn setenv(k: std.ffi.CStr, v: std.ffi.CStr, over: i32) -> i32 = "setenv" }
+pub extern service Crt { priv fn putenv_s(k: std.ffi.CStr, v: std.ffi.CStr) -> i32 = "_putenv_s" }
+
+/// The first statement of `main`: the runtime reads the variable once, at its first allocation.
+pub fn widen() needs { Posix } { let _ = Posix.setenv(c"BLOOD_THREADS", c"32", 1) }
+pub fn widen_windows() needs { Crt } { let _ = Crt.putenv_s(c"BLOOD_THREADS", c"32") }
+
+/// Starts the program again, once, when a thread of a library was there before `main`: the runtime
+/// then reads the environment the process was started with. Comes back when nothing had to be done.
+pub fn again(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Env, std.sys.Process, std.sys.ProcSys } {
+    if std.tasks.Tasks.width() >= WIDTH || std.sys.Env.var("OPENTALK_WIDENED") is .Some(_) { return }
+    try {
+        let path = std.sys.Process.self_path()?
+        let env = std.sys.Env.snapshot().set("BLOOD_THREADS", "$WIDTH")?.set("OPENTALK_WIDENED", "1")?
+        let argv: Vec<str> = [path.clone()]
+        for a in args { argv.push(a.clone()) }
+        std.sys.exec_replace(path, argv, env)?
+    } catch { _ => () }
+}

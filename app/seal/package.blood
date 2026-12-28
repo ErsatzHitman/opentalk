@@ -1,0 +1,11 @@
+/// XChaCha20-Poly1305 and random bytes from libsodium (macOS, Linux).
+Package {
+    name: "seal"
+    ffi: Ffi {
+        symbols: [
+            "sodium_*", "crypto_aead_*", "randombytes_buf",
+        ]
+        linux: Link { libs: ["sodium_static"], lib_dirs: ["native"] }
+        macos: Link { libs: ["sodium_static"], lib_dirs: ["native"] }
+    }
+}

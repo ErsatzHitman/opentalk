@@ -1,0 +1,48 @@
+/// Snippets, the rewrite phrase, provider hints, and the Dictionary and Snippets pages' logic.
+namespace clean
+
+/// Replaces spoken snippet triggers. Always the last step.
+pub fn expand_snippets(text: str, snippets: Vec<conf.Snippet>) -> str { text.clone() } // STUB dict
+
+@derive(Eq, Show)
+pub enum Problem { Empty, TooShort, TooLong, Fillers, FillersLeaveTooLittle }
+pub fn Problem.message(p: Problem) -> str { "" } // STUB dict
+
+/// A rewrite phrase ready for matching. The phrase went through the same filler rules as the text.
+@derive(Eq, Show)
+pub struct Trigger { pub words: Vec<str> }
+pub fn Trigger.check(phrase: str, cx: Context) -> Trigger fails { Problem } { fail .Empty } // STUB dict
+
+@derive(Eq, Show)
+pub enum Detected {
+    No
+    /// Nothing but the phrase was said.
+    OnlyPhrase
+    Yes { body: str, instructions: Option<str> }
+}
+pub fn detect(text: str, t: Trigger) -> Detected { .No } // STUB dict
+
+/// Dictionary words and snippet triggers, as hints for the speech provider.
+pub fn hint_words(dictionary: Vec<str>, snippets: Vec<conf.Snippet>) -> Vec<str> { [] } // STUB dict
+pub fn hint_prompt(words: Vec<str>, max_chars: u64) -> str { "" } // STUB dict
+/// The provider answered with our own hint prompt instead of speech.
+pub fn is_prompt_echo(text: str, prompt: str) -> bool { false } // STUB dict
+
+// --- the Dictionary and Snippets pages (`core/dictview.rs`)
+
+/// Words separated by commas or lines.
+pub fn parse_words(input: str) -> Vec<str> { [] } // STUB dict
+/// Adds what is new (ignoring case); returns how many.
+pub fn add_words(mut words: Vec<str>, more: Vec<str>) -> u64 { 0 } // STUB dict
+pub fn filter_words(words: Vec<str>, query: str) -> Vec<u64> { [] } // STUB dict
+/// The provider takes fewer words than the dictionary holds; the text for the banner.
+pub fn budget_warning(c: conf.Config) -> Option<str> { .None } // STUB dict
+pub fn prompt_chars(words: Vec<str>) -> u64 { 0 } // STUB dict
+
+@derive(Eq, Show)
+pub struct Imported { pub words: Vec<str>, pub snippets: Vec<conf.Snippet> }
+pub fn parse_import(text: str) -> Imported { Imported { words: [], snippets: [] } } // STUB dict
+pub fn export_words(words: Vec<str>) -> str { "" } // STUB dict
+pub fn export_snippets(snippets: Vec<conf.Snippet>) -> str { "" } // STUB dict
+pub fn merge_snippets(mut into: Vec<conf.Snippet>, more: Vec<conf.Snippet>) -> u64 { 0 } // STUB dict
+pub fn trigger_taken(snippets: Vec<conf.Snippet>, skip: Option<u64>, trigger: str) -> bool { false } // STUB dict

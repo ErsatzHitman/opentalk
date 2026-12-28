@@ -1,0 +1,21 @@
+/// Four protocols (OpenAI realtime, Deepgram, AssemblyAI, Gemini Live) behind one session (07, 6.2).
+namespace live
+
+/// The pure half of a protocol: what to send, and what an answer means. One enum case per provider.
+@derive(Eq, Show)
+pub enum Act {
+    Send { text: str }
+    SendBytes { bytes: Vec<u8> }
+    /// The final text; the session is over.
+    Final { t: stt.Transcript }
+    Broken { fault: api.Fault }
+}
+
+/// True when the settings ask for streaming and the model can.
+pub fn wanted(c: conf.Config) -> bool { false } // STUB stt-live
+/// Runs one session: takes packets (16 kHz) from `next` until an empty one, then waits for the final
+/// text, at most 8 s.
+pub fn session(seq: u64, c: conf.Config, o: stt.Options, l: stt.Login, next: || -> Vec<i16>) -> stt.Transcript
+    needs { net.Http, api.Cancels, std.sys.Clock } fails { api.Fault } {
+    fail api.Fault { code: .Other, message: "" }
+} // STUB stt-live

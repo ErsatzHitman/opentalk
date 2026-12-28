@@ -1,0 +1,33 @@
+namespace work
+
+priv layer NoKeys: plat.Secrets {
+    fn get(name: str) -> Option<str> { .None }
+    fn set(name: str, value: Option<str>) {}
+    fn stored() -> Vec<str> { [] }
+    fn from_env(name: str) -> bool { false }
+    fn state() -> plat.KeyState { .Ready }
+    fn ask() {}
+    fn changed(wait_ms: u64) -> bool { false }
+}
+
+test "the session lane is a fork beside the app, and a broken session falls back" {
+    provide { net.Curl, std.sys.Random.Fixed, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, NoKeys, std.tasks.PoolTasks } {
+        provide { net.Http.Live(net.Config {}), api.Cancels.Live(), crypt.Crypt.Live, Sessions.Live() } {
+            provide { local.EngineLive("/d/local") } {
+                provide { SpeechLive() } {
+                    scope {
+                        let lane = fork { stt.Speech.run() }
+                        assert Sessions.open(1, conf.Config {}) == 0
+                        stt.Speech.feed(1, [1, 2])
+                        stt.Speech.feed(1, [])
+                        // Neither the live nor the whole way is written yet; the point is that both were tried.
+                        let r = try stt.Speech.finish(1, conf.Config {}, mic.Audio.empty())
+                        assert r is .Err(_)
+                        stt.Speech.stop()
+                        std.tasks.Task.join_ok(move lane)
+                    }
+                }
+            }
+        }
+    }
+}

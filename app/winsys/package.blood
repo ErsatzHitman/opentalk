@@ -1,0 +1,29 @@
+/// Windows: DPAPI, registry, instance window and commands, mute, media, icons.
+Package {
+    name: "winsys"
+    deps: [
+        Dep { name: "kit" }
+        Dep { name: "store", caps: [.Clock, .Fs] }
+        Dep { name: "plat" }
+        Dep { name: "nav" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "@indirect", "ot_*", "CryptProtectData", "CryptUnprotectData", "LocalAlloc", "LocalFree",
+            "RtlMoveMemory", "RtlZeroMemory", "GetLastError", "RegCreateKeyExW", "RegOpenKeyExW",
+            "RegQueryValueExW", "RegSetValueExW", "RegDeleteValueW", "RegCloseKey", "CreateMutexW", "CloseHandle",
+            "CreateEventW", "SetEvent", "WaitForSingleObject", "GetModuleHandleW", "GetCurrentThreadId",
+            "RegisterClassW", "CreateWindowExW", "DestroyWindow", "DefWindowProcW", "GetMessageW",
+            "TranslateMessage", "DispatchMessageW", "PostMessageW", "PostQuitMessage", "SendMessageTimeoutW",
+            "SendMessageW", "FindWindowW", "FindWindowExW", "SetPropW", "GetPropW", "RegisterWindowMessageW",
+            "ChangeWindowMessageFilterEx", "AllowSetForegroundWindow", "GetWindowThreadProcessId", "lstrcmpW",
+            "WTSRegisterSessionNotification", "WTSUnRegisterSessionNotification", "ShellExecuteW", "SetStdHandle",
+            "CreateFileW", "SetFilePointerEx", "CoInitializeEx", "CoUninitialize", "CoCreateInstance",
+            "CoTaskMemFree", "RoGetActivationFactory", "WindowsCreateString", "WindowsDeleteString",
+            "PrivateExtractIconsW", "DestroyIcon", "SHGetFileInfoW", "CreateCompatibleDC", "DeleteDC",
+            "CreateDIBSection", "SelectObject", "DeleteObject", "DrawIconEx", "GdiFlush",
+            "GetFileVersionInfoSizeW", "GetFileVersionInfoW", "VerQueryValueW",
+        ]
+        windows: Link { libs: ["user32", "gdi32", "crypt32", "ole32", "advapi32", "shell32", "version", "wtsapi32", "runtimeobject"] }
+    }
+}

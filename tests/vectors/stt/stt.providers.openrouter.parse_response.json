@@ -1,0 +1,9 @@
+{"fn":"stt.providers.openrouter.parse_response","cases":[
+{"in":{"raw":"{\"choices\":[{\"message\":{\"content\":\"```\\nTranscript: \\\"Hello there.\\\"\\n```\"}}]}","v":{"choices":[{"message":{"content":"```\nTranscript: \"Hello there.\"\n```"}}]}},"out":{"ok":"Hello there."}},
+{"in":{"raw":"{}","v":{"choices":[]}},"out":{"err":{"code":"Other","detail":"no choices[0].message.content: {}","message":"OpenRouter returned an unexpected response.","status":null}}},
+{"in":{"raw":"","v":{"choices":[{"message":{"content":null,"reasoning":"..."}}]}},"out":{"ok":""}},
+{"in":{"raw":"{\"choices\":[{\"message\":{\"content\":\"eight\"}}]}","v":{"choices":[{"message":{"content":"eight"}}]}},"out":{"ok":"eight"}},
+{"in":{"raw":"","v":{"choices":[{"message":{"content":[{"text":"Hello ","type":"text"},{"text":"world","type":"text"}]}}]}},"out":{"ok":"Hello world"}},
+{"in":{"raw":"{\"error\":{\"code\":429,\"message\":\"Provider returned error: rate-limited upstream\"}}","v":{"error":{"code":429,"message":"Provider returned error: rate-limited upstream"}}},"out":{"err":{"code":"RateLimited","detail":"HTTP 429 in body: Provider returned error: rate-limited upstream","message":"OpenRouter rate-limited the request. Wait a moment and try again.","status":429}}},
+{"in":{"raw":"{\"id\":\"gen-1\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Hey, can you send the report?\"}}]}","v":{"choices":[{"message":{"content":"Hey, can you send the report?","role":"assistant"}}],"id":"gen-1"}},"out":{"ok":"Hey, can you send the report?"}}
+]}

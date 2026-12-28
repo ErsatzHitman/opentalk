@@ -1,0 +1,5 @@
+/// Pure hotkey logic: names, matcher, capture.
+Package {
+    name: "hotkey"
+    caps: []
+}

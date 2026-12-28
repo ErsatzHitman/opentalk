@@ -1,0 +1,119 @@
+/// `config.json`, version 3. Names, order and defaults are the Rust app's: existing files must load.
+namespace conf
+
+pub const VERSION: u32 = 3
+pub const DEFAULT_REWRITE_TRIGGER: str = "rewrite this concisely"
+pub const DEFAULT_REWRITE_TIMEOUT_MS: u64 = 30000
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "kebab-case")
+pub enum Theme { Auto, Light, Dark }
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "kebab-case")
+pub enum PanelPosition { BottomRight, BottomCenter, BottomLeft }
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "kebab-case")
+pub enum ActivationMode { Tap, Hold }
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "kebab-case")
+pub enum FillerMode { Off, Standard, Aggressive }
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "kebab-case")
+pub enum SttEngine { Cloud, Local }
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "kebab-case")
+pub enum SttProvider { Openai, Groq, Xai, Mistral, Gemini, Deepgram, Assemblyai, Corti, Tinfoil, Openrouter, Custom }
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "kebab-case")
+pub enum LlmProvider { Openai, Anthropic, Gemini, Groq, Openrouter, Custom, AzureOpenai, Bedrock, Vertex }
+
+/// What the AI provider is asked for: each has its own model.
+@derive(Copy, Eq, Show)
+pub enum LlmTask { Cleanup, Rewrite }
+
+@derive(std.Json, Eq, Show)
+pub struct Snippet { pub trigger: str, pub replacement: str }
+
+@derive(std.Json, Eq, Show)
+pub struct SttConfig {
+    pub engine: SttEngine = .Cloud
+    pub local_model: str = ""
+    pub provider: SttProvider = .Openai
+    /// Provider name -> model. Written sorted by provider order, as Rust does.
+    pub models: Map<str, str> = Map.new()
+    pub prefer_streaming: bool = false
+    pub custom_base_url: str = ""
+    pub custom_model: str = "whisper-1"
+    pub corti_environment: str = "us"
+    pub corti_tenant: str = "base"
+    pub timeout_ms: u64 = 30000
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AiConfig {
+    pub enabled: bool = false
+    pub provider: LlmProvider = .Openrouter
+    pub models: Map<str, str> = Map.new()
+    pub rewrite_models: Map<str, str> = Map.new()
+    pub rewrite_azure_deployment: str = ""
+    pub custom_base_url: str = ""
+    pub custom_prompt: str = ""
+    pub timeout_ms: u64 = 4000
+    pub rewrite_enabled: bool = true
+    /// 0 is the default, 30 s.
+    pub rewrite_timeout_ms: u64 = 30000
+    pub azure_endpoint: str = ""
+    pub azure_deployment: str = ""
+    pub azure_api_version: str = "2024-10-21"
+    pub azure_model: str = ""
+    pub bedrock_region: str = "us-east-1"
+    pub vertex_project: str = ""
+    pub vertex_location: str = "us-central1"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Config {
+    pub version: u32 = 3
+    pub theme: Theme = .Auto
+    pub audio_cues: bool = true
+    pub pause_media: bool = false
+    pub mute_system_audio: bool = true
+    pub auto_paste: bool = true
+    pub keep_in_clipboard: bool = false
+    pub smart_spacing: bool = true
+    pub floating_icon_auto_hide: bool = false
+    pub panel_position: PanelPosition = .BottomRight
+    pub show_app_bubble: bool = true
+    pub language: str = "auto"
+    pub start_minimized: bool = false
+    pub mic_device_id: Option<str> = .None
+    pub mic_device_label: Option<str> = .None
+    /// 0, 30, 60, 300, 900.
+    pub mic_warm_hold_secs: u32 = 300
+    pub hotkey: str = "Control+Super"
+    pub activation_mode: ActivationMode = .Tap
+    pub suppress_start_menu: bool = true
+    pub stt: SttConfig = SttConfig {}
+    pub filler_mode: FillerMode = .Standard
+    pub fuzzy_dictionary: bool = true
+    pub spoken_line_breaks: bool = false
+    pub ai_cleanup: AiConfig = AiConfig {}
+    pub rewrite_trigger: str = "rewrite this concisely"
+    pub dictionary: Vec<str> = []
+    pub snippets: Vec<Snippet> = []
+    pub history_enabled: bool = true
+    /// 0 keeps everything; 7, 30, 90, 365.
+    pub history_retention_days: u32 = 0
+    pub keep_failed_audio: bool = true
+    pub save_discarded: bool = false
+}
+
+/// The paste puts the user's clipboard back afterwards.
+pub fn Config.restores_clipboard(c: Config) -> bool { c.auto_paste && !c.keep_in_clipboard }
+
+/// A document that is not JSON at all: the caller moves the file to `config.json.bad`.
+@derive(Eq, Show)
+pub struct Broken { why: str }
+
+/// Reads and migrates. A field with a wrong type costs that field, not the file; `notes` says which.
+pub fn read(text: str) -> (Config, Vec<str>) fails { Broken } {
+    let c = try { std.json.decode<Config>(text)? } catch { std.json.Bad { .. } => fail Broken { why: "not readable" } }
+    (move c, [])
+} // STUB conf
+
+/// The new file content. `old` is what is on disk now: keys this version does not know stay in it.
+pub fn write(c: Config, old: str) -> str { std.json.encode_pretty(c) } // STUB conf

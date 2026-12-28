@@ -1,0 +1,16 @@
+/// Microphone, resampling, levels, silence detection, WAV and the sounds.
+Package {
+    name: "mic"
+    ffi: Ffi {
+        symbols: [
+            "@indirect", "CoIncrementMTAUsage", "CoCreateInstance", "CoTaskMemFree", "PropVariantClear",
+            "lstrlenW", "CreateEventW", "WaitForSingleObject", "CloseHandle", "AvSetMmThreadCharacteristicsW",
+            "AvRevertMmThreadCharacteristics", "PlaySoundW", "AudioObject*", "AudioDevice*", "AudioQueue*", "CF*",
+            "IO*", "objc_*", "sel_registerName", "pthread_set_qos_class_self_np", "memcpy", "calloc", "strlen",
+            "free", "pa_*", "snd_*", "mic_*",
+        ]
+        windows: Link { libs: ["ole32", "avrt", "winmm"] }
+        macos: Link { c_sources: ["native/ring.c"], frameworks: ["CoreAudio", "AudioToolbox", "AVFoundation", "Foundation", "CoreFoundation", "IOKit"] }
+        linux: Link { libs: ["pulse", "asound"] }
+    }
+}

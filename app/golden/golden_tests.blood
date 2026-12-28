@@ -1,0 +1,9 @@
+namespace golden
+
+test "a vector file can be read and compared" {
+    provide { std.sys.Host } {
+        let all = cases("core/core.histview.thousands.json")?
+        assert all.len() > 5
+        for c in all { assert c.given.starts_with("{\"n\":") && c.want.starts_with("\"") }
+    }
+}

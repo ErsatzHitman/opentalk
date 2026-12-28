@@ -1,0 +1,76 @@
+/// Sleep, lock, user switch, theme, keyboard layout, shutdown and permission changes on macOS. Every source writes a
+/// 12-byte record (code, 0) to one descriptor, so the reader is the one that reads [[macsys.ipc]]'s commands.
+namespace macsys.events
+
+pub const SCREEN_LOCKED: u32 = 0x9001
+pub const SCREEN_UNLOCKED: u32 = 0x9002
+pub const THEME: u32 = 0x9003
+pub const LAYOUT: u32 = 0x9004
+pub const WOKE: u32 = 0x9005
+pub const SESSION_AWAY: u32 = 0x9006
+pub const SESSION_BACK: u32 = 0x9007
+pub const POWER_OFF: u32 = 0x9008
+pub const SLEEPING: u32 = 0x9009
+
+pub shareable extern service N {
+    priv fn center() -> u64 = "CFNotificationCenterGetDistributedCenter"
+    priv fn observe(c: u64, observer: u64, cb: std.ffi.CFn<u64>, name: u64, object: u64, behaviour: i64) = "CFNotificationCenterAddObserver"
+    priv fn write(fd: i32, @ptr b: [u8], n: u64) -> i64 = "write"
+    priv fn notify_fd(name: std.ffi.CStr, mut fd: i32, flags: i32, mut token: i32) -> u32 = "notify_register_file_descriptor"
+}
+pub shareable extern service Entry { @c_symbol("ot_note") priv fn on_note() -> std.ffi.CFn<u64> }
+pub extern service W {
+    @objc_class("NSWorkspace") priv fn workspace_class() -> objc.ObjcClass
+    @objc("sharedWorkspace") priv fn shared(c: objc.ObjcClass) -> objc.Id<objc.AnyObj>
+    @objc("notificationCenter") priv fn center_of(w: objc.Id<objc.AnyObj>) -> objc.Id<objc.AnyObj>
+    @objc("addObserverForName:object:queue:usingBlock:") priv fn add(c: objc.Id<objc.AnyObj>, name: u64, object: u64, queue: u64, b: objc.ObjcBlock<fn(u64) -> ()>) -> objc.Id<objc.AnyObj>
+    @objc_block("repeatable") priv fn block(f: u64 -> ()) -> objc.ObjcBlock<fn(u64) -> ()>
+}
+
+pub fn post(fd: i32, code: u32) needs { N } {
+    let rec: Vec<u8> = []
+    rec.push_u32_le(code)
+    rec.push_u64_le(0)
+    let _ = N.write(fd, rec, 12)
+}
+/// The center never looks into `observer`, so it carries the descriptor and the code instead of an address.
+@target(os: "macos") @c_fn("ot_note") pub fn on_note(_center: u64, observer: u64, _name: u64, _object: u64, _info: u64) {
+    provide { N } { post((observer >> 16).to_i32(), (observer & 0xFFFF).to_u32()) }
+}
+
+/// On the main thread, once its run loop is about to run: that is where the notes arrive.
+pub fn watch(fd: i32) needs { N, Entry, W, macsys.cf.C, objc.BlockRuntime, objc.AutoreleasePool } {
+    let c = N.center()
+    for (name, code) in [
+        ("com.apple.screenIsLocked", SCREEN_LOCKED), ("com.apple.screenIsUnlocked", SCREEN_UNLOCKED)
+        ("AppleInterfaceThemeChangedNotification", THEME), ("com.apple.Carbon.TISNotifySelectedKeyboardInputSourceChanged", LAYOUT)
+    ] {
+        let n = macsys.cf.string(name)
+        N.observe(c, (fd.to_u64() << 16) | code.to_u64(), Entry.on_note(), n, 0, 4) // DeliverImmediately
+        macsys.cf.C.CFRelease(n)
+    }
+    objc.with_autorelease_pool() {
+        for (name, code) in [
+            ("NSWorkspaceDidWakeNotification", WOKE), ("NSWorkspaceWillSleepNotification", SLEEPING), ("NSWorkspaceWillPowerOffNotification", POWER_OFF)
+            ("NSWorkspaceSessionDidResignActiveNotification", SESSION_AWAY), ("NSWorkspaceSessionDidBecomeActiveNotification", SESSION_BACK)
+        ] {
+            let n = macsys.cf.string(name)
+            let b = W.block() { _ => post(fd, code) }
+            let w = W.shared(W.workspace_class())
+            let nc = W.center_of(w)
+            let token = W.add(nc, n, 0, 0, b)
+            objc.end_autoreleased(move token)
+            objc.end_autoreleased(move nc)
+            objc.end_autoreleased(move w)
+            objc.block_release(move b) // the center holds its own copy
+            macsys.cf.C.CFRelease(n)
+        }
+    }
+}
+/// A descriptor that becomes readable (4 bytes) when any privacy permission changes. Look again about 500 ms later:
+/// the note comes before the new answer. -1 when refused.
+pub fn permission_changes() -> i32 needs { N } {
+    let fd: i32 = -1
+    let token: i32 = 0
+    if N.notify_fd(c"com.apple.tcc.access.changed", mut fd, 0, mut token) == 0 { fd } else { -1 }
+}

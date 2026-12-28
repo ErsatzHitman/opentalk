@@ -1,0 +1,143 @@
+/// The app in front, and synthetic keys.
+namespace winput
+
+@derive(Eq, Show)
+pub struct Target {
+    hwnd: u64
+    pid: u32
+    class_name: str
+    exe_path: str
+    terminal: bool
+}
+
+priv const TERMINAL_CLASSES: str = "consolewindowclass cascadia_hosting_window_class mintty virtualconsoleclass putty alacritty org.wezfurlong.wezterm hyper tmobaxterm kitty"
+priv const TERMINAL_EXES: str = "termius.exe tabby.exe wave.exe rio.exe windowsterminal.exe wezterm-gui.exe alacritty.exe"
+priv const TRANSIENT_CLASSES: str = "shell_traywnd shell_secondarytraywnd toplevelwindowforoverflowxamlisland notifyiconoverflowwindow xamlexplorerhostislandwindow multitaskingviewframe taskswitcherwnd taskswitcheroverlaywnd foregroundstaging shell_inputswitchtoplevelwindow dv2controlhost shell_lightdismissoverlay"
+priv const TRANSIENT_EXES: str = "startmenuexperiencehost.exe searchhost.exe searchapp.exe shellexperiencehost.exe textinputhost.exe"
+
+pub fn lower(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() { let x = s.byte(i); b.push_byte(if x >= 'A' && x <= 'Z' { x + 32 } else { x }) }
+    b.to_str() ?? ""
+}
+priv fn listed(list: str, low: str) -> bool { for w in list.split(" ") { if w == low { return true } }; false }
+
+pub fn Target.exe_name(t: Target) -> str { let parts = t.exe_path.split("\\"); parts[parts.len() - 1].clone() }
+/// The taskbar, Start, Alt-Tab...: never a target; the previous one stays.
+pub fn Target.is_transient(t: Target) -> bool { listed(TRANSIENT_CLASSES, lower(t.class_name)) || listed(TRANSIENT_EXES, lower(t.exe_name())) }
+
+priv fn class_of(hwnd: u64) -> str needs { Win } {
+    let buf: [u16; 256] = [0u16; 256]
+    let n = Win.class_name(hwnd, mut buf, 256)
+    if n <= 0 { "" } else { from_wide(buf, n.to_u64()) }
+}
+
+priv fn exe_of(pid: u32) -> str needs { Win } {
+    let h = Win.open_process(0x1000, 0, pid) // PROCESS_QUERY_LIMITED_INFORMATION
+    if h == 0 { return "" }
+    let buf: [u16; 1024] = [0u16; 1024]
+    let n: u32 = 1024
+    let ok = Win.image_name(h, 0, mut buf, mut n)
+    let _ = Win.close_handle(h)
+    if ok == 0 { "" } else { from_wide(buf, n.to_u64()) }
+}
+
+pub fn describe(hwnd: u64) -> Option<Target> needs { Win } {
+    if hwnd == 0 { return .None }
+    let class_name = class_of(hwnd)
+    let pid: u32 = 0
+    let _ = Win.window_thread(hwnd, mut pid)
+    // A store app sits in a frame of ApplicationFrameHost; its own window is the CoreWindow inside.
+    if class_name == "ApplicationFrameWindow" {
+        let core = Win.find_child(hwnd, 0, wide("Windows.UI.Core.CoreWindow"), 0)
+        if core != 0 { let _ = Win.window_thread(core, mut pid) }
+    }
+    let exe_path = exe_of(pid)
+    let t = Target { hwnd, pid, class_name, exe_path, terminal: false }
+    let term = listed(TERMINAL_CLASSES, lower(t.class_name)) || listed(TERMINAL_EXES, lower(t.exe_name()))
+    .Some(Target { terminal: term, ..t })
+}
+
+/// The integrity level of a process (0x2000 medium, 0x3000 high); `.None` = access denied.
+priv fn integrity(process: u64) -> Option<u32> needs { Win } {
+    let token: u64 = 0
+    if process == 0 || Win.open_token(process, 8, mut token) == 0 { return .None }
+    let buf: [u8; 128] = [0u8; 128]
+    let got: u32 = 0
+    let ok = Win.token_info(token, 25, mut buf, 128, mut got)
+    let _ = Win.close_handle(token)
+    if ok == 0 || got < 4 { return .None }
+    // TOKEN_MANDATORY_LABEL followed by its SID, whose last word is the level.
+    let at = got.to_u64() - 4
+    .Some(buf[at].to_u32() | (buf[at + 1].to_u32() << 8) | (buf[at + 2].to_u32() << 16) | (buf[at + 3].to_u32() << 24))
+}
+
+/// Windows drops our keys without an error when the target runs as administrator and we do not.
+pub fn is_elevated_above_us(pid: u32) -> bool needs { Win } {
+    let ours = integrity(Win.this_process()) ?? 0x2000
+    let h = Win.open_process(0x1000, 0, pid)
+    let theirs = integrity(h)
+    if h != 0 { let _ = Win.close_handle(h) }
+    match theirs { .Some(l) => l > ours, .None => ours < 0x3000 }
+}
+
+pub fn ensure_foreground(hwnd: u64) -> bool needs { Win } {
+    if hwnd == 0 || Win.foreground() == hwnd { return true }
+    if Win.is_window(hwnd) == 0 { return false }
+    if Win.is_iconic(hwnd) != 0 { let _ = Win.show_window(hwnd, 9) }
+    for attempt in 0..2 {
+        // Windows only lets the program that got the last input change the foreground: a harmless
+        // F24 tap makes that us.
+        if attempt == 1 { let _ = send([key_input(0x87, 0, 0, PASTE_MARK), key_input(0x87, 0, 2, PASTE_MARK)]) }
+        let pid: u32 = 0
+        let front = Win.window_thread(Win.foreground(), mut pid)
+        let me = Win.thread_id()
+        let joined = front != 0 && front != me && Win.attach_input(me, front, 1) != 0
+        let _ = Win.allow_foreground(0xFFFFFFFF)
+        let _ = Win.bring_to_top(hwnd)
+        let _ = Win.set_foreground(hwnd)
+        if joined { let _ = Win.attach_input(me, front, 0) }
+        for _ in 0..15 {
+            if Win.foreground() == hwnd { return true }
+            Win.sleep(10)
+        }
+    }
+    false
+}
+
+/// Wait until no modifier is down (`false`: still held after `ms`).
+pub fn wait_modifiers_up(ms: u32) -> bool needs { Win } {
+    let left = ms
+    loop {
+        let any = false
+        for (_, vk) in hotkey.MOD_KEYS { if Win.key_state(vk.to_i32()) < 0 { any = true } }
+        if !any { return true }
+        if left < 5 { return false }
+        Win.sleep(5)
+        left -= 5
+    }
+}
+
+/// Ctrl+V, or Ctrl+Shift+V for terminals, in one uninterruptible batch.
+pub fn send_paste(terminal: bool) -> bool needs { Win } {
+    let v = Win.scan_code(0x56, 0)
+    let ctrl = Win.scan_code(0xA2, 0)
+    let shift = Win.scan_code(0xA0, 0)
+    if terminal {
+        send([key_input(0xA2, ctrl, 0, PASTE_MARK), key_input(0xA0, shift, 0, PASTE_MARK), key_input(0x56, v, 0, PASTE_MARK),
+            key_input(0x56, v, 2, PASTE_MARK), key_input(0xA0, shift, 2, PASTE_MARK), key_input(0xA2, ctrl, 2, PASTE_MARK)])
+    } else {
+        send([key_input(0xA2, ctrl, 0, PASTE_MARK), key_input(0x56, v, 0, PASTE_MARK), key_input(0x56, v, 2, PASTE_MARK), key_input(0xA2, ctrl, 2, PASTE_MARK)])
+    }
+}
+
+/// Type text without the clipboard (KEYEVENTF_UNICODE = 4).
+pub fn type_text(text: str) -> bool needs { Win } {
+    let keys: Vec<KeyInput> = []
+    for u in std.utf16.utf8_to_utf16(text) {
+        if u == 10 { keys.push(key_input(0x0D, 0x1C, 0, PASTE_MARK)); keys.push(key_input(0x0D, 0x1C, 2, PASTE_MARK)); continue }
+        keys.push(key_input(0, u.to_u32(), 4, PASTE_MARK))
+        keys.push(key_input(0, u.to_u32(), 6, PASTE_MARK))
+    }
+    send(keys)
+}

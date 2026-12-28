@@ -1,0 +1,126 @@
+/// The Win32 calls OpenTalk's system services make. Handles and addresses are `u64`; every string is UTF-16
+/// with a final NUL ([[wide]]). Memory C hands out is read by copying ([[bytes_at]]), so nothing here needs `std.Unsafe`
+/// except the vtable calls in [[winsys.com]].
+namespace winsys.sys
+
+/// `CRYPT_INTEGER_BLOB`
+@derive(Copy) @repr(C) pub struct Blob { len: u32 = 0, pad: u32 = 0, data: u64 = 0 }
+/// `GUID`
+@derive(Copy) @repr(C) pub struct Guid { a: u32, b: u16, c: u16, d: u64 }
+/// `MSG`
+@derive(Copy) @repr(C) pub struct Message { hwnd: u64 = 0, id: u32 = 0, pad: u32 = 0, wparam: u64 = 0, lparam: u64 = 0, time: u32 = 0, x: i32 = 0, y: i32 = 0, private_: u32 = 0 }
+/// `WNDCLASSW`
+@derive(Copy) @repr(C) pub struct WndClass { style: u32 = 0, pad: u32 = 0, proc: u64 = 0, cls_extra: i32 = 0, wnd_extra: i32 = 0, instance: u64 = 0, icon: u64 = 0, cursor: u64 = 0, brush: u64 = 0, menu: u64 = 0, name: u64 = 0 }
+/// `BITMAPINFOHEADER`
+@derive(Copy) @repr(C) pub struct BmpHeader { size: u32 = 40, w: i32 = 0, h: i32 = 0, planes: u16 = 1, bits: u16 = 32, compression: u32 = 0, image: u32 = 0, xppm: i32 = 0, yppm: i32 = 0, used: u32 = 0, important: u32 = 0 }
+
+pub shareable extern service W {
+    fn CryptProtectData(input: Blob, @ptr descr: [u16], entropy: Blob, reserved: u64, prompt: u64, flags: u32, mut out: Blob) -> i32 = "CryptProtectData"
+    fn CryptUnprotectData(input: Blob, descr: u64, entropy: Blob, reserved: u64, prompt: u64, flags: u32, mut out: Blob) -> i32 = "CryptUnprotectData"
+    fn LocalAlloc(flags: u32, n: u64) -> u64 = "LocalAlloc"
+    fn LocalFree(p: u64) -> u64 = "LocalFree"
+    fn copy_in(to: u64, @ptr from: [u8], n: u64) = "RtlMoveMemory"
+    fn copy_out(@ptr mut to: [u8], from: u64, n: u64) = "RtlMoveMemory"
+    fn wipe(p: u64, n: u64) = "RtlZeroMemory"
+    fn GetLastError() -> u32 = "GetLastError"
+
+    fn RegCreateKeyExW(key: u64, @ptr sub: [u16], reserved: u32, class: u64, opts: u32, access: u32, sec: u64, mut out: u64, disp: u64) -> i32 = "RegCreateKeyExW"
+    fn RegOpenKeyExW(key: u64, @ptr sub: [u16], opts: u32, access: u32, mut out: u64) -> i32 = "RegOpenKeyExW"
+    fn RegQueryValueExW(key: u64, @ptr name: [u16], reserved: u64, mut kind: u32, @ptr mut data: [u8], mut size: u32) -> i32 = "RegQueryValueExW"
+    fn RegSetValueExW(key: u64, @ptr name: [u16], reserved: u32, kind: u32, @ptr data: [u8], size: u32) -> i32 = "RegSetValueExW"
+    fn RegDeleteValueW(key: u64, @ptr name: [u16]) -> i32 = "RegDeleteValueW"
+    fn RegCloseKey(key: u64) -> i32 = "RegCloseKey"
+
+    fn CreateMutexW(sec: u64, owner: i32, @ptr name: [u16]) -> u64 = "CreateMutexW"
+    fn CloseHandle(h: u64) -> i32 = "CloseHandle"
+    fn CreateEventW(sec: u64, manual: i32, on: i32, name: u64) -> u64 = "CreateEventW"
+    fn SetEvent(h: u64) -> i32 = "SetEvent"
+    fn WaitForSingleObject(h: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn GetModuleHandleW(name: u64) -> u64 = "GetModuleHandleW"
+    fn RegisterClassW(c: WndClass) -> u16 = "RegisterClassW"
+    fn CreateWindowExW(ex: u32, @ptr class: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, inst: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn DestroyWindow(h: u64) -> i32 = "DestroyWindow"
+    fn DefWindowProcW(h: u64, id: u32, w: u64, l: u64) -> u64 = "DefWindowProcW"
+    fn GetMessageW(mut m: Message, h: u64, lo: u32, hi: u32) -> i32 = "GetMessageW"
+    fn DispatchMessageW(m: Message) -> u64 = "DispatchMessageW"
+    fn PostMessageW(h: u64, id: u32, w: u64, l: u64) -> i32 = "PostMessageW"
+    fn PostQuitMessage(code: i32) = "PostQuitMessage"
+    fn SendMessageTimeoutW(h: u64, id: u32, w: u64, l: u64, flags: u32, ms: u32, mut reply: u64) -> u64 = "SendMessageTimeoutW"
+    fn SendMessageW(h: u64, id: u32, w: u64, l: u64) -> u64 = "SendMessageW"
+    fn FindWindowW(@ptr class: [u16], title: u64) -> u64 = "FindWindowW"
+    fn FindWindowExW(parent: u64, after: u64, @ptr class: [u16], title: u64) -> u64 = "FindWindowExW"
+    fn SetPropW(h: u64, @ptr name: [u16], v: u64) -> i32 = "SetPropW"
+    fn GetPropW(h: u64, @ptr name: [u16]) -> u64 = "GetPropW"
+    fn RegisterWindowMessageW(@ptr name: [u16]) -> u32 = "RegisterWindowMessageW"
+    fn ChangeWindowMessageFilterEx(h: u64, id: u32, action: u32, info: u64) -> i32 = "ChangeWindowMessageFilterEx"
+    fn AllowSetForegroundWindow(pid: u32) -> i32 = "AllowSetForegroundWindow"
+    fn GetWindowThreadProcessId(h: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId"
+    fn lstrcmpW(a: u64, @ptr b: [u16]) -> i32 = "lstrcmpW"
+    fn WTSRegisterSessionNotification(h: u64, flags: u32) -> i32 = "WTSRegisterSessionNotification"
+    fn WTSUnRegisterSessionNotification(h: u64) -> i32 = "WTSUnRegisterSessionNotification"
+    fn ShellExecuteW(h: u64, @ptr verb: [u16], @ptr file: [u16], args: u64, dir: u64, show: i32) -> u64 = "ShellExecuteW"
+    fn CreateFileW(@ptr path: [u16], access: u32, share: u32, sec: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn SetStdHandle(which: u32, h: u64) -> i32 = "SetStdHandle"
+
+    fn CoInitializeEx(reserved: u64, kind: u32) -> i32 = "CoInitializeEx"
+    fn CoCreateInstance(class: Guid, outer: u64, ctx: u32, iid: Guid, mut out: u64) -> i32 = "CoCreateInstance"
+    fn CoTaskMemFree(p: u64) = "CoTaskMemFree"
+    fn RoGetActivationFactory(name: u64, iid: Guid, mut out: u64) -> i32 = "RoGetActivationFactory"
+    fn WindowsCreateString(@ptr s: [u16], n: u32, mut out: u64) -> i32 = "WindowsCreateString"
+    fn WindowsDeleteString(s: u64) -> i32 = "WindowsDeleteString"
+
+    fn PrivateExtractIconsW(@ptr path: [u16], index: i32, cx: i32, cy: i32, mut icon: u64, id: u64, n: u32, flags: u32) -> u32 = "PrivateExtractIconsW"
+    fn DestroyIcon(i: u64) -> i32 = "DestroyIcon"
+    fn SHGetFileInfoW(@ptr path: [u16], attr: u32, @ptr mut info: [u8], size: u32, flags: u32) -> u64 = "SHGetFileInfoW"
+    fn CreateCompatibleDC(dc: u64) -> u64 = "CreateCompatibleDC"
+    fn DeleteDC(dc: u64) -> i32 = "DeleteDC"
+    fn CreateDIBSection(dc: u64, h: BmpHeader, usage: u32, mut bits: u64, section: u64, off: u32) -> u64 = "CreateDIBSection"
+    fn SelectObject(dc: u64, o: u64) -> u64 = "SelectObject"
+    fn DeleteObject(o: u64) -> i32 = "DeleteObject"
+    fn DrawIconEx(dc: u64, x: i32, y: i32, icon: u64, w: i32, h: i32, step: u32, brush: u64, flags: u32) -> i32 = "DrawIconEx"
+    fn GdiFlush() -> i32 = "GdiFlush"
+    fn GetFileVersionInfoSizeW(@ptr path: [u16], h: u64) -> u32 = "GetFileVersionInfoSizeW"
+    fn GetFileVersionInfoW(@ptr path: [u16], h: u32, n: u32, data: u64) -> i32 = "GetFileVersionInfoW"
+    fn VerQueryValueW(data: u64, @ptr sub: [u16], mut p: u64, mut n: u32) -> i32 = "VerQueryValueW"
+}
+
+pub fn wide(s: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(s) }
+/// The UTF-16LE bytes of `s` with its NUL (a REG_SZ value).
+pub fn wide_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for u in wide(s) { out.push((u & 255).to_u8()); out.push((u >> 8).to_u8()) }
+    out
+}
+pub fn text_of(b: [u8]) -> str {
+    let u: Vec<u16> = []
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        let x = b[i].to_u16() | (b[i + 1].to_u16() << 8)
+        if x == 0 { break }
+        u.push(x)
+        i += 2
+    }
+    std.utf16.utf16_to_utf8_lossy(u)
+}
+pub fn bytes_at(p: u64, n: u64) -> Vec<u8> needs { W } {
+    let v = Vec.filled<u8>(n, 0)
+    if p != 0 && n > 0 { W.copy_out(mut v, p, n) }
+    v
+}
+/// The NUL-terminated UTF-16 text at `p`, read unit by unit: never past the end of the block.
+pub fn wide_at(p: u64) -> str needs { W } {
+    let b: Vec<u8> = []
+    let at = p
+    while p != 0 {
+        let u = bytes_at(at, 2)
+        if u[0] == 0 && u[1] == 0 { break }
+        b.push(u[0])
+        b.push(u[1])
+        at += 2
+    }
+    text_of(b)
+}
+pub fn word_at(p: u64) -> u64 needs { W } { std.bytes.load_u64_le(bytes_at(p, 8), 0) }
+/// A failed call: the API's name and its error code (Win32 code or HRESULT).
+@derive(Show) pub struct Failed { what: str, code: u32 }
+pub fn last(what: str) -> Failed needs { W } { let code = W.GetLastError(); Failed { what: what.clone(), code } }

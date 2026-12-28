@@ -1,0 +1,502 @@
+/// The engine: one task runs every request and socket of the app over one libcurl "multi" handle.
+///
+/// Why one task: a task that sits in a C call keeps a `PoolTasks` slot (there are only as many as
+/// CPUs), so blocking transfers in many tasks would starve the app. Here one slot covers all of the
+/// network, callers wait on channels (which lend their slot back), all requests share one pool of
+/// warm connections, and an idle engine sleeps in `poll` without waking up.
+namespace net
+
+/// Unread body bytes a request may pile up before the engine stops reading its socket.
+priv const HIGH_WATER: u64 = 4_194_304
+/// A kept connection idle for longer is not reused (`IDLE_REUSE_MAX` in the Rust app): a router or a
+/// sleep may have dropped it silently, and a POST written to it would wait out its whole timeout.
+priv const IDLE_REUSE_S: i64 = 30
+priv const IDLE_POLL_MS: u64 = 60_000
+
+/// All HTTP and WebSocket traffic. `Http.Live` is the real one; a test provides its own layer.
+pub shareable service Http {
+    /// Starts a request at once, in the background.
+    fn start(move req: Request) -> Call
+    /// Starts a WebSocket (`ws://` or `wss://`). Sub-protocols go in `Sec-WebSocket-Protocol`.
+    /// `timeout_ms` covers connect, TLS and upgrade.
+    fn connect(move req: Request) -> Call
+    /// Opens a connection to `url`'s origin in the background, so that a request soon after finds
+    /// it warm (DNS, TCP and TLS done). Failures are ignored.
+    fn prewarm(url: str)
+    /// The next event, or `None` after `timeout_ms` (0 = no limit).
+    fn next(c: Call, timeout_ms: u64) -> Option<Event> from {}
+    /// Queues a message. Never blocks.
+    fn say(c: Call, move m: Message)
+    /// Starts the WebSocket closing handshake; `Closed` follows.
+    fn bye(c: Call, code: u16, reason: str)
+    /// Done with it. Cancels at once if it still runs: the socket is closed, not drained.
+    fn close(move c: Call)
+    /// The engine. Fork it once, next to the app; it returns after `stop`.
+    fn run()
+    /// Cancels everything and ends `run`.
+    fn stop()
+}
+
+priv enum Cmd {
+    Start { id: u64, req: Request, ws: bool, out: std.sync.Sink<Event>, queued: std.sync.Shared<std.sync.Atomic<u64>> },
+    Say { id: u64, m: Message },
+    Bye { id: u64, code: u16, reason: str },
+    Cancel { id: u64 },
+    Stop,
+}
+
+pub layer Http.Live(cfg: Config): Http needs { Curl, std.sys.Random } {
+    let multi: u64 = multi_open()
+    defer multi_close(multi)
+    let cmds: std.sync.Channel<Cmd> = std.sync.Channel.unbounded<Cmd>()
+    defer cmds_close(move cmds)
+    let ids: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+    fn start(move req: Request) -> Call { enqueue(multi, cmds, ids, move req, false) }
+    fn connect(move req: Request) -> Call { enqueue(multi, cmds, ids, move req, true) }
+    fn prewarm(url: str) {
+        let o = origin(url)
+        if o != "" { forget(enqueue(multi, cmds, ids, Request { method: "HEAD", url: "$o/", timeout_ms: 5_000 }, false)) }
+    }
+    fn next(c: Call, timeout_ms: u64) -> Option<Event> { take_event(multi, c, timeout_ms) }
+    fn say(c: Call, move m: Message) { post(multi, cmds, .Say { id: c.id, m }) }
+    fn bye(c: Call, code: u16, reason: str) { post(multi, cmds, .Bye { id: c.id, code, reason: reason.clone() }) }
+    fn close(move c: Call) {
+        let id = c.id
+        forget(move c)
+        post(multi, cmds, .Cancel { id })
+    }
+    fn run() { engine(multi, cmds, cfg) }
+    fn stop() { post(multi, cmds, .Stop) }
+}
+
+/// `None` = nothing within the time.
+priv fn receive(c: Call, timeout_ms: u64) -> Option<Event> {
+    // The engine always sends a last event, so a closed channel means this task is cancelled.
+    if timeout_ms == 0 { return .Some(c.rx.recv() ?? Event.Failed { why: .Cancelled }) }
+    let got = c.rx.recv_timeout(timeout_ms * 1_000_000)
+    match move got {
+        .Ok(e) => .Some(move e)
+        .Err(why) => if why == .Timeout { .None } else { .Some(.Failed { why: .Cancelled }) }
+    }
+}
+
+priv fn take_event(multi: u64, c: Call, timeout_ms: u64) -> Option<Event> needs { Curl } {
+    let got = receive(c, timeout_ms)
+    if got is .Some(.Data { bytes }) {
+        let n = bytes.len()
+        let before = c.queued.with { q => q.fetch_sub(n, .AcqRel) }
+        if before >= HIGH_WATER && before - n < HIGH_WATER { let _ = Curl.multi_wakeup(multi) }
+    }
+    got
+}
+
+priv fn multi_open() -> u64 needs { Curl } {
+    let _ = Curl.global_init(std.ffi.CLong.from_i64(3))
+    let m = Curl.multi_init()
+    // Without a limit curl keeps 4 idle connections per running transfer.
+    let _ = Curl.multi_setopt(m, MOPT_MAXCONNECTS, 16)
+    m
+}
+priv fn multi_close(m: u64) needs { Curl } { let _ = Curl.multi_cleanup(m) }
+
+/// Stops listening without cancelling.
+priv fn forget(move c: Call) {
+    let Call { id: _, rx, queued } = move c
+    rx.close()
+    std.sync.Channel.release(move rx)
+    std.sync.Shared.release_atomic(move queued)
+}
+
+priv fn cmds_close(move ch: std.sync.Channel<Cmd>) { std.sync.Channel.close_drain(move ch) { move c => drop_cmd(move c) } }
+priv fn drop_cmd(move c: Cmd) {
+    match move c {
+        .Start { id: _, req: _, ws: _, out, queued } => {
+            let _ = out.try_send(.Failed { why: .Cancelled })
+            std.sync.Sink.release(move out)
+            std.sync.Shared.release_atomic(move queued)
+        }
+        .Say { .. } | .Bye { .. } | .Cancel { .. } | .Stop => {}
+    }
+}
+
+priv fn post(multi: u64, cmds: std.sync.Channel<Cmd>, move c: Cmd) needs { Curl } {
+    match cmds.try_send(move c) {
+        .Ok(_) => { let _ = Curl.multi_wakeup(multi) }
+        .Err(.Full { item }) => drop_cmd(move item)
+        .Err(.Closed { item }) => drop_cmd(move item)
+    }
+}
+
+priv fn enqueue(multi: u64, cmds: std.sync.Channel<Cmd>, ids: std.sync.Atomic<u64>, move req: Request, ws: bool) -> Call needs { Curl } {
+    let id = ids.fetch_add(1, .Relaxed)
+    let rx = std.sync.Channel.unbounded<Event>()
+    let queued = std.sync.Shared.new_atomic<u64>(0)
+    post(multi, cmds, .Start { id, req, ws, out: rx.sink(), queued: queued.share() })
+    Call { id, rx, queued }
+}
+
+/// What the C callbacks fill. It lives in a `std.hot` box, whose handle is curl's `userdata`.
+priv struct Inbox {
+    body: Vec<u8> = [],
+    /// Raw header lines of the current response.
+    head: Vec<u8> = [],
+    /// The blank line after the headers arrived.
+    head_done: bool = false,
+    paused: bool = false,
+}
+
+@c_fn("ot_net_on_body")
+pub fn on_body(data: std.ffi.Ptr<u8>, size: std.ffi.CSize, n: std.ffi.CSize, user: u64) -> std.ffi.CSize needs { Curl } {
+    let len = size.to_u64() * n.to_u64()
+    let took = std.hot.try_with_box_mut<Inbox, u64>(user) { mut b =>
+        if b.body.len() + len > HIGH_WATER && b.body.len() > 0 {
+            b.paused = true
+            WRITE_PAUSE
+        } else {
+            append(mut b.body, data, len)
+            len
+        }
+    }
+    std.ffi.CSize.from_u64(took ?? 0)
+}
+
+@c_fn("ot_net_on_header")
+pub fn on_header(data: std.ffi.Ptr<u8>, size: std.ffi.CSize, n: std.ffi.CSize, user: u64) -> std.ffi.CSize needs { Curl } {
+    let len = size.to_u64() * n.to_u64()
+    let took = std.hot.try_with_box_mut<Inbox, u64>(user) { mut b =>
+        if b.head_done { b.head.clear(); b.head_done = false }
+        if b.head.len() + len > 262_144 { return 0u64 }
+        append(mut b.head, data, len)
+        if len <= 2 { b.head_done = true }
+        len
+    }
+    std.ffi.CSize.from_u64(took ?? 0)
+}
+
+priv fn append(mut to: Vec<u8>, data: std.ffi.Ptr<u8>, len: u64) needs { Curl } {
+    if len == 0 { return }
+    let at = to.len()
+    to.resize_u8(at + len, 0)
+    let room = to.items.slice_mut(at, at + len)
+    let _ = Curl.memcpy(mut room, data, std.ffi.CSize.from_u64(len))
+}
+
+/// One running request or socket, inside the engine.
+priv linear struct Transfer {
+    id: u64,
+    h: u64,
+    list: u64,
+    inbox: u64,
+    redirects: u32,
+    head_sent: bool = false,
+    uploading: bool = false,
+    /// libcurl finished it with this code.
+    result: Option<i32> = .None,
+    ws: Option<Ws>,
+    out: std.sync.Sink<Event>,
+    queued: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+priv fn engine(multi: u64, cmds: std.sync.Channel<Cmd>, cfg: Config) needs { Curl, std.sys.Random } {
+    let live = Vec.new_linear<Transfer>()
+    let going = true
+    while going {
+        while going {
+            match cmds.try_recv() {
+                .Ok(c) => { going = apply(multi, cfg, mut live, move c) }
+                .Err(_) => break
+            }
+        }
+        let running: i32 = 0
+        let _ = Curl.multi_perform(multi, mut running)
+        reap(multi, mut live)
+        let wait = IDLE_POLL_MS
+        let fds: Vec<u64> = []
+        let i = 0u64
+        while i < live.len_linear() {
+            if pump(mut live[i], mut fds, mut wait) { i += 1 } else { drop_at(multi, mut live, i) }
+        }
+        if !going { break }
+        let ready: i32 = 0
+        let words = if std.os.target_os() == 2 { 2u64 } else { 1u64 }
+        let n = (fds.len() / words).to_u32()
+        let _ = Curl.multi_poll(multi, mut fds.view_of_mut(), n, wait.to_i32(), mut ready)
+    }
+    live.drain_with { move t => { emit(t, .Failed { why: .Cancelled }); drop_transfer(multi, move t) } }
+}
+
+/// False = stop.
+priv fn apply(multi: u64, cfg: Config, mut live: Vec<Transfer>, move c: Cmd) -> bool needs { Curl, std.sys.Random } {
+    match move c {
+        .Start { id, req, ws, out, queued } => begin(multi, cfg, mut live, id, move req, ws, move out, move queued)
+        .Say { id, m } => if find(live, id) is .Some(i) { on_socket(mut live[i]) { mut w => ws_say(mut w, m) } }
+        .Bye { id, code, reason } => if find(live, id) is .Some(i) { on_socket(mut live[i]) { mut w => ws_bye(mut w, code, reason) } }
+        .Cancel { id } => if find(live, id) is .Some(i) { drop_at(multi, mut live, i) }
+        .Stop => return false
+    }
+    true
+}
+
+priv fn on_socket(mut t: Transfer, f: |mut Ws| -> () from { f }) {
+    let w = std.mem.replace(mut t.ws, .None) ?? return
+    f(mut w)
+    t.ws = .Some(move w)
+}
+
+priv fn find(live: Vec<Transfer>, id: u64) -> Option<u64> {
+    for i in 0..live.len_linear() { if live[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn drop_at(multi: u64, mut live: Vec<Transfer>, i: u64) needs { Curl } {
+    try { drop_transfer(multi, live.remove(i)?) } catch { std.NotFound { .. } => {} }
+}
+
+priv fn drop_transfer(multi: u64, move t: Transfer) needs { Curl } {
+    let Transfer { h, list, inbox, out, queued, .. } = move t
+    let _ = Curl.multi_remove(multi, h)
+    Curl.easy_cleanup(h)
+    Curl.slist_free(list)
+    let _ = std.hot.try_box_drop<Inbox>(inbox)
+    std.sync.Sink.release(move out)
+    std.sync.Shared.release_atomic(move queued)
+}
+
+priv fn emit(t: Transfer, move e: Event) {
+    if e is .Data { bytes } {
+        let n = bytes.len()
+        t.queued.with { q => { let _ = q.fetch_add(n, .AcqRel) } }
+    }
+    let _ = t.out.try_send(move e)
+}
+
+priv fn begin(multi: u64, cfg: Config, mut live: Vec<Transfer>, id: u64, move req: Request, ws: bool, move out: std.sync.Sink<Event>, move queued: std.sync.Shared<std.sync.Atomic<u64>>) needs { Curl, std.sys.Random } {
+    let h = Curl.easy_init()
+    let inbox = std.hot.box_new_shared<Inbox>(Inbox {})
+    let t = Transfer { id, h, list: 0, inbox, redirects: req.redirects, uploading: req.body.len() > 65_536, ws: .None, out, queued }
+    match configure(h, inbox, cfg, req, ws) {
+        .Ok(list) => {
+            t.list = list
+            if ws { t.ws = .Some(ws_new(req, cfg.user_agent)) }
+            let _ = Curl.multi_add(multi, h)
+            live.push_linear(move t)
+        }
+        .Err(why) => {
+            emit(t, .Failed { why })
+            drop_transfer(multi, move t)
+        }
+    }
+}
+
+priv fn bad(msg: str) -> Result<u64, NetError> { .Err(.BadRequest { msg: msg.clone() }) }
+
+priv fn printable(s: str) -> bool {
+    for i in 0..s.len() { let b = s.byte(i); if b == 10 || b == 13 || b == 0 { return false } }
+    true
+}
+
+/// `setopt` with a string; curl copies it.
+priv fn put(h: u64, opt: i32, s: str) needs { Curl } {
+    provide { std.mem.Arena } {
+        try { let _ = Curl.set_str(h, opt, std.ffi.CStr.from_str(s)?) } catch { std.Malformed { .. } => {} }
+    }
+}
+
+priv fn add_header(list: u64, line: str) -> u64 needs { Curl } {
+    provide { std.mem.Arena } {
+        try { Curl.slist_append(list, std.ffi.CStr.from_str(line)?) } catch { std.Malformed { .. } => list }
+    }
+}
+
+/// Sets every option. Returns the header list, which must outlive the transfer.
+priv fn configure(h: u64, inbox: u64, cfg: Config, req: Request, ws: bool) -> Result<u64, NetError> needs { Curl } {
+    if !printable(req.url) || !printable(req.method) { return bad("line break in the URL") }
+    for x in req.headers { if !printable(x.name) || !printable(x.value) || x.name.contains(":") { return bad("line break in a header") } }
+    let url = if ws { http_url(req.url) } else { req.url.clone() }
+    let https = has_prefix(url, "https://")
+    if !https && !has_prefix(url, "http://") { return bad("the URL needs http:// or https://") }
+
+    put(h, OPT_URL, url)
+    let _ = Curl.set_long(h, OPT_NOSIGNAL, 1)
+    let _ = Curl.set_long(h, OPT_PATH_AS_IS, 1)
+    let _ = Curl.set_long(h, OPT_HTTP_VERSION, HTTP_1_1)
+    let _ = Curl.set_long(h, OPT_PROTOCOLS, PROTO_HTTP | PROTO_HTTPS)
+    // A redirect never leaves https.
+    let _ = Curl.set_long(h, OPT_REDIR_PROTOCOLS, if https { PROTO_HTTPS } else { PROTO_HTTP | PROTO_HTTPS })
+    let _ = Curl.set_long(h, OPT_FOLLOWLOCATION, if req.redirects > 0 { 1 } else { 0 })
+    let _ = Curl.set_long(h, OPT_MAXREDIRS, req.redirects.to_i64())
+    let _ = Curl.set_long(h, OPT_CONNECTTIMEOUT_MS, req.connect_ms.to_i64())
+    let _ = Curl.set_long(h, OPT_TIMEOUT_MS, req.timeout_ms.to_i64())
+    if req.stall_ms > 0 {
+        let _ = Curl.set_long(h, OPT_LOW_SPEED_LIMIT, 1)
+        let _ = Curl.set_long(h, OPT_LOW_SPEED_TIME, ((req.stall_ms + 999) / 1000).to_i64())
+    }
+    let _ = Curl.set_long(h, OPT_MAXAGE_CONN, IDLE_REUSE_S)
+
+    // The first two are curl's defaults, said here so that nobody turns them off by accident.
+    // A libcurl that refuses one of these is not used at all.
+    let no = Curl.set_long(h, OPT_SSL_VERIFYPEER, 1) | Curl.set_long(h, OPT_SSL_VERIFYHOST, 2) | Curl.set_long(h, OPT_SSLVERSION, TLS_1_2)
+    if std.os.target_os() == 2 {
+        // With a test CA libcurl checks the chain itself; Wine knows only the older form of that call.
+        let no_partial = if cfg.ca_file is .Some { 4 } else { 0 }
+        no = no | Curl.set_long(h, OPT_SSL_OPTIONS, SSLOPT_REVOKE_BEST_EFFORT + no_partial)
+    }
+    if no != 0 { return bad("this libcurl cannot check certificates") }
+    if cfg.ca_file is .Some(f) { put(h, OPT_CAINFO, f) }
+    if cfg.proxy is .Some(p) { put(h, OPT_PROXY, p) }
+    // Local servers (custom endpoints, the local speech model) never go through a proxy.
+    if is_loopback(url) { put(h, OPT_NOPROXY, "*") }
+
+    if ws {
+        // Connect and do TLS, then leave the byte stream to us (through a proxy: with CONNECT).
+        let _ = Curl.set_long(h, OPT_CONNECT_ONLY, 1)
+        let _ = Curl.set_long(h, OPT_HTTPPROXYTUNNEL, 1)
+        return .Ok(0)
+    }
+
+    put(h, OPT_USERAGENT, cfg.user_agent)
+    if req.method == "HEAD" { let _ = Curl.set_long(h, OPT_NOBODY, 1) }
+    else if req.method == "GET" { let _ = Curl.set_long(h, OPT_HTTPGET, 1) }
+    else {
+        if req.method == "POST" || req.body.len() > 0 {
+            let _ = Curl.set_long(h, OPT_POST, 1)
+            let _ = Curl.set_long(h, OPT_POSTFIELDSIZE_LARGE, req.body.len().to_i64())
+            let _ = Curl.set_body(h, OPT_COPYPOSTFIELDS, req.body)
+        }
+        if req.method != "POST" { put(h, OPT_CUSTOMREQUEST, req.method) }
+    }
+    if req.resume_from > 0 { let _ = Curl.set_long(h, OPT_RESUME_FROM_LARGE, req.resume_from.to_i64()) }
+
+    // Without this curl waits up to a second for "100 Continue" before a body over 1 MB.
+    let list = add_header(0, "Expect:")
+    if find_header(req.headers, "Content-Type") is .None { list = add_header(list, "Content-Type:") }
+    for x in req.headers {
+        // "Name;" is curl's spelling of a header with an empty value; "Name:" would drop it.
+        list = add_header(list, if x.value.is_empty() { "${x.name};" } else { "${x.name}: ${x.value}" })
+    }
+    let _ = Curl.set_ptr(h, OPT_HTTPHEADER, list)
+
+    let _ = Curl.set_long(h, OPT_SUPPRESS_CONNECT_HEADERS, 1)
+    let _ = Curl.set_cb(h, OPT_WRITEFUNCTION, Curl.on_body_fn())
+    let _ = Curl.set_ptr(h, OPT_WRITEDATA, inbox)
+    let _ = Curl.set_cb(h, OPT_HEADERFUNCTION, Curl.on_header_fn())
+    let _ = Curl.set_ptr(h, OPT_HEADERDATA, inbox)
+    .Ok(list)
+}
+
+/// Reads libcurl's "this transfer ended" messages.
+priv fn reap(multi: u64, mut live: Vec<Transfer>) needs { Curl } {
+    loop {
+        let left: i32 = 0
+        let .Some(p) = Curl.multi_info(multi, mut left) else { return }
+        // struct CURLMsg { int msg; CURL *easy; union { void *; CURLcode result } data; }, and the
+        // only message there is means "done".
+        let raw: [u8; 24] = [0; 24]
+        let _ = Curl.memcpy(mut raw, p, std.ffi.CSize.from_u64(24))
+        let r = std.bytes.Reader.new(raw)
+        let _ = r.skip(8)
+        let h = r.u64_le() ?? 0
+        let code = (r.u32_le() ?? 0).to_i32()
+        for i in 0..live.len_linear() { if live[i].h == h { live[i].result = .Some(code) } }
+    }
+}
+
+/// Moves what arrived to the caller. False = over, remove it.
+priv fn pump(mut t: Transfer, mut fds: Vec<u64>, mut wait: u64) -> bool needs { Curl, std.sys.Random } {
+    if t.ws is .Some { return pump_ws(mut t, mut fds, mut wait) }
+    let room = t.queued.with { q => q.load(.Acquire) } < HIGH_WATER
+    let got = std.hot.try_with_box_mut<Inbox, (Vec<u8>, Option<Vec<u8>>, bool)>(t.inbox) { mut b =>
+        let head = if b.head_done && b.head.len() > 0 { Option.Some(std.mem.take(mut b.head)) } else { Option<Vec<u8>>.None }
+        if room || t.result is .Some {
+            let was = b.paused
+            b.paused = false
+            (std.mem.take(mut b.body), move head, was)
+        } else { ([], move head, false) }
+    }
+    let .Some(parts) = move got else { return false }
+    let (body, head, unpause) = move parts
+    if head is .Some(raw) {
+        let (status, headers) = parse_head(raw)
+        let follows = t.redirects > 0 && status >= 301 && status <= 308 && find_header(headers, "Location") is .Some
+        if status >= 200 && !follows { emit(t, .Head { status, headers }); t.head_sent = true }
+        // More redirects than allowed end in an error from curl.
+    }
+    if body.len() > 0 { emit(t, .Data { bytes: move body }) }
+    if t.result is .Some(code) {
+        emit(t, if code == E_OK { .Done } else { .Failed { why: explain(t.h, code) } })
+        return false
+    }
+    // Winsock reports "you may write again" only once per full buffer, and libcurl can miss it (seen
+    // under Wine: a 3 MB upload stood still until the timeout). Look again now and then.
+    if t.uploading && !t.head_sent && std.os.target_os() == 2 { wait = std.num.min(wait, 20) }
+    if unpause { let _ = Curl.easy_pause(t.h, 0); wait = 0 }
+    true
+}
+
+priv fn explain(h: u64, code: i32) -> NetError needs { Curl } {
+    let text = Curl.easy_strerror(code).to_str() ?? "unknown error"
+    let os: i64 = 0
+    let _ = Curl.info_i64(h, INFO_OS_ERRNO, mut os)
+    let msg = if os != 0 { "$text (os error $os)" } else { text }
+    match code {
+        28 => .Timeout
+        1 | 3 => .BadRequest { msg }
+        35 | 51 | 53 | 54 | 58 | 59 | 60 | 64 | 66 | 77 | 80 | 82 | 83 | 90 | 91 | 98 => .Tls { msg }
+        _ => .Network { msg }
+    }
+}
+
+/// `HTTP/1.1 200 OK` and the header lines after it.
+priv fn parse_head(raw: [u8]) -> (u32, Vec<Header>) {
+    let headers: Vec<Header> = []
+    let status = 0u32
+    let at: u64 = 0
+    let first = true
+    while at < raw.len {
+        let start = at
+        let end = std.bytes.next_line(raw, mut at)
+        let line = std.text.from_utf8_lossy(raw[start..end])
+        if first {
+            first = false
+            let sp = line.find(" ") ?? line.len()
+            if sp + 4 <= line.len() { status = (std.num.parse_u64(line[sp + 1..sp + 4]) ?? 0).to_u32() }
+            continue
+        }
+        let colon = line.find(":") ?? continue
+        headers.push(Header { name: line[..colon].trim(), value: line[colon + 1..].trim() })
+    }
+    (status, headers)
+}
+
+priv fn has_prefix(s: str, prefix: str) -> bool {
+    s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) && eq_ignore_case(s[..prefix.len()], prefix)
+}
+
+/// `ws` -> `http`, `wss` -> `https`; anything else unchanged.
+priv fn http_url(url: str) -> str {
+    if has_prefix(url, "ws://") { "http${url[2..]}" }
+    else if has_prefix(url, "wss://") { "https${url[3..]}" }
+    else { url.clone() }
+}
+
+/// `host[:port]` of an absolute URL.
+pub fn authority(url: str) -> str {
+    let from = (url.find("://") ?? return "") + 3
+    let to = from
+    while to < url.len() && !(url.byte(to) is '/' | '?' | '#') { to += 1 }
+    url[from..to].clone()
+}
+
+/// `scheme://host[:port]`, lower case: what connections are pooled by.
+pub fn origin(url: str) -> str {
+    let i = url.find("://") ?? return ""
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str("${url[..i]}://${authority(url)}") { out.push_byte(lower(b)) }
+    out.to_str() ?? ""
+}
+
+priv fn is_loopback(url: str) -> bool {
+    let a = authority(url)
+    let host = if a.starts_with("[") { a[..(a.find("]") ?? return false) + 1].clone() } else { a[..a.find(":") ?? a.len()].clone() }
+    eq_ignore_case(host, "localhost") || host.starts_with("127.") || host == "[::1]"
+}

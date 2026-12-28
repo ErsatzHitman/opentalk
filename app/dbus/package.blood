@@ -1,0 +1,10 @@
+/// One small D-Bus client over libdbus-1.
+Package {
+    name: "dbus"
+    ffi: Ffi {
+        symbols: [
+            "dbus_*", "memmove",
+        ]
+        linux: Link { libs: ["dbus-1"] }
+    }
+}

@@ -1,0 +1,20 @@
+/// What the command line asks for (08, section 1). Unknown words are an error, as in Rust.
+namespace cmd
+
+@derive(Eq, Show)
+pub enum Run {
+    App { page: Option<str> }
+    /// To the running app; `start` launches it when there is none (`--toggle`, `--start`, `--press`).
+    Tell { order: nav.Order, start: bool }
+    Background, Help, Version, Licences
+    TranscribeFile { path: str }
+    Bench { args: Vec<str> }
+    MockStt { port: u16 }
+    RenderPill { args: Vec<str> }
+    RenderPopup { args: Vec<str> }
+    SelfTest
+}
+@derive(Eq, Show)
+pub struct Bad { why: str }
+pub fn parse(args: Vec<str>) -> Run fails { Bad } { .App { page: .None } } // STUB cmd
+pub fn help() -> str { "" } // STUB cmd

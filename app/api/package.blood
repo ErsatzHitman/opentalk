@@ -1,0 +1,9 @@
+/// What every provider call shares: errors and their words, cancelling, one HTTP call with a deadline.
+Package {
+    name: "api"
+    deps: [
+        Dep { name: "crypt", allow_ffi: true }
+        Dep { name: "net", allow_ffi: true }
+        Dep { name: "plat" }
+    ]
+}

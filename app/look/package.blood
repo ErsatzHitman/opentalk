@@ -1,0 +1,12 @@
+/// Colours, type and widgets over the bridge. Pure.
+Package {
+    name: "look"
+    caps: []
+    deps: [
+        Dep { name: "assets" }
+        Dep { name: "hotkey" }
+        Dep { name: "kit" }
+        Dep { name: "page" }
+        Dep { name: "tree" }
+    ]
+}

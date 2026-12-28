@@ -1,0 +1,68 @@
+/// Calling COM and WinRT objects through their vtables. An object is its address; 0 is null.
+namespace winsys.com
+
+pub shareable extern service V {
+    @indirect priv fn m0(f: u64, me: u64) -> i32
+    @indirect priv fn m1(f: u64, me: u64, a: u64) -> i32
+    @indirect priv fn m1o(f: u64, me: u64, mut out: u64) -> i32
+    @indirect priv fn m1o32(f: u64, me: u64, mut out: i32) -> i32
+    @indirect priv fn m1o8(f: u64, me: u64, mut out: u8) -> i32
+    @indirect priv fn m2o(f: u64, me: u64, a: u64, mut out: u64) -> i32
+    @indirect priv fn m2(f: u64, me: u64, a: i32, b: u64) -> i32
+    @indirect priv fn m3o(f: u64, me: u64, a: u32, b: u32, mut out: u64) -> i32
+    @indirect priv fn wo(f: u64, me: u64, @ptr a: [u16], mut out: u64) -> i32
+    @indirect priv fn qi(f: u64, me: u64, iid: winsys.sys.Guid, mut out: u64) -> i32
+    @indirect priv fn activate(f: u64, me: u64, iid: winsys.sys.Guid, ctx: u32, params: u64, mut out: u64) -> i32
+}
+
+/// The address in slot `n` of `me`'s vtable. `IUnknown` is 0 to 2; a WinRT interface's own methods start at 6.
+priv fn slot(me: u64, n: u64) -> u64 needs { winsys.sys.W } { winsys.sys.word_at(winsys.sys.word_at(me) + 8 * n) }
+priv fn check(hr: i32, what: str) fails { winsys.sys.Failed } { if hr < 0 { fail winsys.sys.Failed { what: what.clone(), code: hr.to_u32() } } }
+
+pub fn release(me: u64) needs { winsys.sys.W, V, std.Unsafe } { if me != 0 { let _ = V.m0(slot(me, 2), me) } }
+/// A getter that returns an object or a handle.
+pub fn get(me: u64, n: u64, what: str) -> u64 needs { winsys.sys.W, V, std.Unsafe } fails { winsys.sys.Failed } {
+    let out: u64 = 0
+    check(V.m1o(slot(me, n), me, mut out), what)?
+    out
+}
+pub fn get_i32(me: u64, n: u64, what: str) -> i32 needs { winsys.sys.W, V, std.Unsafe } fails { winsys.sys.Failed } {
+    let out: i32 = 0
+    check(V.m1o32(slot(me, n), me, mut out), what)?
+    out
+}
+/// A WinRT `boolean` getter (one byte).
+pub fn get_bool(me: u64, n: u64, what: str) -> bool needs { winsys.sys.W, V, std.Unsafe } fails { winsys.sys.Failed } {
+    let out: u8 = 0
+    check(V.m1o8(slot(me, n), me, mut out), what)?
+    out != 0
+}
+pub fn get_at(me: u64, n: u64, i: u64, what: str) -> u64 needs { winsys.sys.W, V, std.Unsafe } fails { winsys.sys.Failed } {
+    let out: u64 = 0
+    check(V.m2o(slot(me, n), me, i, mut out), what)?
+    out
+}
+pub fn get_pair(me: u64, n: u64, a: u32, b: u32, what: str) -> u64 needs { winsys.sys.W, V, std.Unsafe } fails { winsys.sys.Failed } {
+    let out: u64 = 0
+    check(V.m3o(slot(me, n), me, a, b, mut out), what)?
+    out
+}
+pub fn get_named(me: u64, n: u64, s: str, what: str) -> u64 needs { winsys.sys.W, V, std.Unsafe } fails { winsys.sys.Failed } {
+    let out: u64 = 0
+    check(V.wo(slot(me, n), me, winsys.sys.wide(s), mut out), what)?
+    out
+}
+pub fn set(me: u64, n: u64, a: i32, b: u64, what: str) needs { winsys.sys.W, V, std.Unsafe } fails { winsys.sys.Failed } { check(V.m2(slot(me, n), me, a, b), what)? }
+pub fn query(me: u64, iid: winsys.sys.Guid, what: str) -> u64 needs { winsys.sys.W, V, std.Unsafe } fails { winsys.sys.Failed } {
+    let out: u64 = 0
+    check(V.qi(slot(me, 0), me, iid, mut out), what)?
+    out
+}
+/// `IMMDevice::Activate`.
+pub fn activate(me: u64, iid: winsys.sys.Guid, what: str) -> u64 needs { winsys.sys.W, V, std.Unsafe } fails { winsys.sys.Failed } {
+    let out: u64 = 0
+    check(V.activate(slot(me, 3), me, iid, 23, 0, mut out), what)?
+    out
+}
+/// Per thread, before anything else here. MTA: these objects are used from worker threads without a message loop.
+pub fn start() needs { winsys.sys.W } { let _ = winsys.sys.W.CoInitializeEx(0, 0) }

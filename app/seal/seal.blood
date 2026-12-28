@@ -1,0 +1,74 @@
+/// The sealed value format of macOS and Linux: `1 | nonce (24) | XChaCha20-Poly1305 ciphertext + tag (16)`,
+/// associated data `OpenTalk`, under one 32-byte master key. Same bytes as the Rust app's `secrets/mac.rs`.
+/// The cipher is libsodium's (audited); Blood's own `std.crypto` must not be used for this.
+namespace seal
+
+pub shareable extern service Sys {
+    priv fn init() -> i32 = "sodium_init"
+    priv fn random(@ptr mut out: [u8], n: std.ffi.CSize) = "randombytes_buf"
+    priv fn encrypt(@ptr mut c: [u8], mut clen: u64, @ptr m: [u8], mlen: u64, @ptr ad: [u8], adlen: u64, @ptr nsec: Option<[u8]>, @ptr npub: [u8], @ptr k: [u8]) -> i32 = "crypto_aead_xchacha20poly1305_ietf_encrypt"
+    priv fn decrypt(@ptr mut m: [u8], mut mlen: u64, @ptr nsec: Option<[u8]>, @ptr c: [u8], clen: u64, @ptr ad: [u8], adlen: u64, @ptr npub: [u8], @ptr k: [u8]) -> i32 = "crypto_aead_xchacha20poly1305_ietf_decrypt"
+}
+
+pub const KEY_LEN: u64 = 32
+priv const NONCE_LEN: u64 = 24
+priv const TAG_LEN: u64 = 16
+priv const HEAD: u64 = 25
+
+/// The blob is no value sealed with this key (wrong key, changed, cut, or an unknown version).
+@derive(Copy, Show) pub struct NotOurs {}
+
+/// Once per process, before anything else here.
+pub fn start() -> bool needs { Sys } { Sys.init() >= 0 }
+
+pub fn random_bytes(n: u64) -> Vec<u8> needs { Sys } {
+    let v = Vec.filled<u8>(n, 0)
+    if n > 0 { Sys.random(mut v, std.ffi.CSize.from_u64(n)) }
+    v
+}
+
+pub fn seal(key: [u8], data: [u8]) -> Vec<u8> needs { Sys } requires key.len == 32 {
+    let nonce = random_bytes(NONCE_LEN)
+    let out: Vec<u8> = [1]
+    for b in nonce { out.push(b) }
+    let body = Vec.filled<u8>(data.len() + TAG_LEN, 0)
+    let n: u64 = 0
+    let ad = std.bytes.of_str("OpenTalk")
+    let _ = Sys.encrypt(mut body, mut n, data, data.len(), ad, 8, .None, nonce, key)
+    for b in body { out.push(b) }
+    out
+}
+
+pub fn unseal(key: [u8], blob: [u8]) -> Vec<u8> needs { Sys } fails { NotOurs } {
+    if key.len() != KEY_LEN || blob.len() < HEAD + TAG_LEN || blob[0] != 1 { fail NotOurs {} }
+    // libsodium wants a real pointer even for an empty message, so keep the tag's room.
+    let out = Vec.filled<u8>(blob.len() - HEAD, 0)
+    let n: u64 = 0
+    let ad = std.bytes.of_str("OpenTalk")
+    let rc = Sys.decrypt(mut out, mut n, .None, blob[HEAD..blob.len()], blob.len() - HEAD, ad, 8, blob[1..HEAD], key)
+    if rc != 0 { fail NotOurs {} }
+    out.truncate(n)
+    out
+}
+
+test "sealed values open only with their key and unchanged" {
+    provide { Sys } {
+        assert start()
+        let key = random_bytes(32)
+        let a = seal(key, std.bytes.of_str("sk-test-123"))
+        assert a.len() == 1 + 24 + 11 + 16
+        assert unseal(key, a)? == std.bytes.of_str("sk-test-123")
+        assert (try unseal(random_bytes(32), a)).is_err()
+        for i in 0..a.len() {
+            let b = a.clone()
+            b[i] = b[i] ^ 1
+            let opened = try unseal(key, b)
+            assert opened.is_err()
+        }
+        for n in 0..a.len() {
+            let opened = try unseal(key, a[0..n])
+            assert opened.is_err()
+        }
+        assert unseal(key, seal(key, []))?.len() == 0
+    }
+}

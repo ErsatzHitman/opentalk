@@ -1,0 +1,408 @@
+/// The hotkey state machine, shared by every system. The shell feeds it one physical key event at a
+/// time together with the keys the system says are down right now, and does what the outcome says.
+/// Plain fixed-size data: `step` allocates nothing, so it may run inside a keyboard hook.
+namespace hotkey
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    Down,
+    Up,
+    Escape,
+    /// Capture: the combination typed so far changed ([[Matcher.capture_preview]]).
+    CaptureUpdate,
+    /// Capture: all keys were released ([[Matcher.capture_result]]).
+    CaptureDone,
+    /// Capture: Esc alone, or it timed out. Capture is over.
+    CaptureCancel,
+    /// macOS and Linux: another key joined a modifier-only hotkey right after the press, so the keys
+    /// belong to somebody else's shortcut (Ctrl+Cmd+Q). The app discards the recording.
+    Interrupted,
+}
+
+pub fn Event.code(e: Event) -> u32 {
+    match e { .Down => 1, .Up => 2, .Escape => 3, .CaptureUpdate => 4, .CaptureDone => 5, .CaptureCancel => 6, .Interrupted => 7 }
+}
+
+pub fn Event.from_code(c: u32) -> Option<Event> {
+    if c == 1 { .Some(.Down) } else if c == 2 { .Some(.Up) } else if c == 3 { .Some(.Escape) }
+    else if c == 4 { .Some(.CaptureUpdate) } else if c == 5 { .Some(.CaptureDone) }
+    else if c == 6 { .Some(.CaptureCancel) } else if c == 7 { .Some(.Interrupted) } else { .None }
+}
+
+pub const M_LCTRL: u32 = 1
+pub const M_RCTRL: u32 = 2
+pub const M_LALT: u32 = 4
+pub const M_RALT: u32 = 8
+pub const M_LSHIFT: u32 = 16
+pub const M_RSHIFT: u32 = 32
+pub const M_LWIN: u32 = 64
+pub const M_RWIN: u32 = 128
+pub const CTRL_MASK: u32 = 3
+pub const ALT_MASK: u32 = 12
+pub const SHIFT_MASK: u32 = 48
+pub const WIN_MASK: u32 = 192
+
+/// (bit, side-specific key): what a shell asks the system about to fill [[Held.mods]].
+pub const MOD_KEYS: [(u32, u32); 8] = [
+    (M_LCTRL, VK_LCONTROL), (M_RCTRL, VK_RCONTROL), (M_LALT, VK_LMENU), (M_RALT, VK_RMENU),
+    (M_LSHIFT, VK_LSHIFT), (M_RSHIFT, VK_RSHIFT), (M_LWIN, VK_LWIN), (M_RWIN, VK_RWIN),
+]
+
+/// Modifier bit of a key (the generic Ctrl/Alt/Shift count as the left one), else 0.
+pub fn mod_bit(vk: u32) -> u32 {
+    if vk == VK_CONTROL || vk == VK_LCONTROL { M_LCTRL }
+    else if vk == VK_RCONTROL { M_RCTRL }
+    else if vk == VK_MENU || vk == VK_LMENU { M_LALT }
+    else if vk == VK_RMENU { M_RALT }
+    else if vk == VK_SHIFT || vk == VK_LSHIFT { M_LSHIFT }
+    else if vk == VK_RSHIFT { M_RSHIFT }
+    else if vk == VK_LWIN { M_LWIN }
+    else if vk == VK_RWIN { M_RWIN }
+    else { 0 }
+}
+
+/// What the system says is physically down at the moment of an event.
+@derive(Copy, Eq, Show)
+pub struct Held {
+    /// `M_*` bits.
+    mods: u32 = 0
+    /// The hotkey's main key ([[Matcher.main_key]]).
+    main: bool = false
+}
+
+/// What the shell must do for one key event.
+@derive(Copy, Eq, Show)
+pub struct Outcome {
+    /// Up to two events in order; 0 = none ([[Event.from_code]]).
+    first: u32 = 0
+    second: u32 = 0
+    /// Keep the key from the focused app.
+    swallow: bool = false
+    /// Tap a mask key before this Win or Alt release goes through, or it opens the Start menu / the
+    /// menu bar.
+    mask: bool = false
+}
+
+pub fn Outcome.push(mut o: Outcome, e: Event) { if o.first == 0 { o.first = e.code() } else { o.second = e.code() } }
+
+pub fn Outcome.events(o: Outcome) -> Vec<Event> {
+    let v: Vec<Event> = []
+    if Event.from_code(o.first) is .Some(e) { v.push(e) }
+    if Event.from_code(o.second) is .Some(e) { v.push(e) }
+    v
+}
+
+/// How long a capture may stay on if nobody ends it: it must not eat the keyboard for good.
+pub const CAPTURE_LIMIT_MS: f64 = 120000.0
+/// A key joining a modifier-only hotkey later than this is a slip while talking, not a shortcut.
+pub const INTERRUPT_MS: f64 = 1000.0
+
+/// Virtual keys 0..=255.
+@derive(Copy, Eq, Show)
+pub struct KeySet { a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0 }
+
+priv fn KeySet.word(s: KeySet, vk: u32) -> u64 {
+    let w = vk >> 6
+    if w == 0 { s.a } else if w == 1 { s.b } else if w == 2 { s.c } else if w == 3 { s.d } else { 0 }
+}
+priv fn KeySet.has(s: KeySet, vk: u32) -> bool { s.word(vk) & (1u64 << (vk & 63).to_u64()) != 0 }
+priv fn KeySet.put(mut s: KeySet, vk: u32, on: bool) {
+    let bit = 1u64 << (vk & 63).to_u64()
+    let old = s.word(vk)
+    let new = if on { old | bit } else { old & ~bit }
+    let w = vk >> 6
+    if w == 0 { s.a = new } else if w == 1 { s.b = new } else if w == 2 { s.c = new } else if w == 3 { s.d = new }
+}
+priv fn KeySet.is_empty(s: KeySet) -> bool { (s.a | s.b | s.c | s.d) == 0 }
+
+@derive(Copy, Eq, Show)
+pub enum CapDone { Open, Cancelled, Combo }
+
+@derive(Copy, Eq, Show)
+priv struct Capture {
+    active: bool = false
+    /// Keys whose press was swallowed and whose release has not come yet (sides merged).
+    held: KeySet = KeySet {}
+    /// Every key since the capture began or was re-armed.
+    seen: KeySet = KeySet {}
+    last_main: u32 = 0
+    done: CapDone = .Open
+    /// The capture ends by itself after this (0 = never).
+    deadline_ms: f64 = 0.0
+}
+
+/// Left and right of a modifier collapse to one code.
+priv fn norm(vk: u32) -> u32 {
+    let b = mod_bit(vk)
+    if b & CTRL_MASK != 0 { VK_CONTROL } else if b & ALT_MASK != 0 { VK_MENU } else if b & SHIFT_MASK != 0 { VK_SHIFT }
+    else if b & WIN_MASK != 0 { VK_LWIN } else { vk }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Matcher {
+    os: Os
+    spec: Spec = Spec {}
+    priv mods: u32 = 0
+    /// A press is in flight (Down sent, Up not yet).
+    priv active: bool = false
+    /// Report and swallow Esc.
+    pub esc_capture: bool = false
+    /// Hold back the Start menu after a combination with Win.
+    pub mask_enabled: bool = true
+    /// Let synthetic keys of other programs through (tests, benchmarks).
+    pub allow_injected: bool = false
+    /// Report [[Event.Interrupted]]. Off on Windows, which has few Ctrl+Win shortcuts.
+    pub interrupts: bool = false
+    priv win_used: bool = false
+    priv alt_used: bool = false
+    /// The main key's press was swallowed: its repeats and release must be too.
+    priv main_swallowed: bool = false
+    priv esc_swallowed: bool = false
+    /// Most recent non-modifier key pressed: only that one auto-repeats.
+    priv last_down: u32 = 0
+    priv cap: Capture = Capture {}
+    priv interrupt_until: f64 = 0.0
+}
+
+pub fn Matcher.new(os: Os, spec: Spec) -> Matcher { Matcher { os, spec, interrupts: !(os is .Windows) } }
+pub fn Matcher.is_active(m: Matcher) -> bool { m.active }
+pub fn Matcher.capture_active(m: Matcher) -> bool { m.cap.active }
+/// Does the recorder still need every key? (No longer once it has its answer and all keys are up.)
+pub fn Matcher.capture_busy(m: Matcher) -> bool { m.cap.active && (m.cap.done is .Open || !m.cap.held.is_empty()) }
+/// The key a shell must look up for [[Held.main]] (0 = none).
+pub fn Matcher.main_key(m: Matcher) -> u32 { m.spec.vk }
+
+/// Forget a press in flight and take the modifiers from the system (the screen was locked, the hook
+/// was off, the hotkey changed). Returns the `Up` a cut press is owed: the shell must send it.
+pub fn Matcher.reset(mut m: Matcher, held: Held) -> Option<Event> {
+    let was = m.active
+    m.active = false
+    m.interrupt_until = 0.0
+    m.win_used = false
+    m.alt_used = false
+    m.main_swallowed = false
+    m.esc_swallowed = false
+    m.last_down = 0
+    m.mods = held.mods
+    if was { .Some(.Up) } else { .None }
+}
+
+pub fn Matcher.set_spec(mut m: Matcher, spec: Spec, held: Held) -> Option<Event> {
+    m.spec = spec
+    m.reset(held)
+}
+
+pub fn Matcher.begin_capture(mut m: Matcher, held: Held, now_ms: f64) -> Option<Event> {
+    let cut = m.reset(held)
+    m.cap = Capture { active: true, deadline_ms: now_ms + CAPTURE_LIMIT_MS }
+    cut
+}
+
+/// Leave capture mode; keys still down stay swallowed until released.
+pub fn Matcher.end_capture(mut m: Matcher, held: Held) -> Option<Event> {
+    m.cap.active = false
+    m.cap.deadline_ms = 0.0
+    m.reset(held)
+}
+
+/// Record again after the app refused a combination.
+pub fn Matcher.capture_rearm(mut m: Matcher) {
+    m.cap.seen = KeySet {}
+    m.cap.last_main = 0
+    m.cap.done = .Open
+}
+
+/// The accelerator typed so far ("" = nothing usable yet).
+pub fn Matcher.capture_preview(m: Matcher) -> str {
+    let parts: Vec<str> = []
+    if m.cap.seen.has(VK_CONTROL) { parts.push("Control") }
+    if m.cap.seen.has(VK_MENU) { parts.push("Alt") }
+    if m.cap.seen.has(VK_SHIFT) { parts.push("Shift") }
+    if m.cap.seen.has(VK_LWIN) { parts.push("Super") }
+    if m.cap.last_main != 0 {
+        let .Some(n) = key_name(m.cap.last_main, m.os) else { return "" }
+        parts.push(n.clone())
+    }
+    std.text.join(parts, "+")
+}
+
+/// The finished combination (not validated); `.None` while open or when cancelled.
+pub fn Matcher.capture_result(m: Matcher) -> Option<str> {
+    if m.cap.done is .Combo { .Some(m.capture_preview()) } else { .None }
+}
+
+/// Does Fn belong to us right now, whatever else is held? Its Globe action, a separate key event on
+/// macOS 26+, must then not reach the system.
+pub fn Matcher.claims_fn(m: Matcher, injected: bool) -> bool {
+    (m.cap.active || (m.spec.vk == VK_FN && !m.spec.has_modifiers())) && (m.allow_injected || !injected)
+}
+
+/// `vk` went down and is certainly not repeating (macOS and X11 can tell). A press still remembered
+/// lost its release: end it, so this one counts. Call before [[Matcher.step]].
+pub fn Matcher.new_press(mut m: Matcher, vk: u32) -> Option<Event> {
+    if m.spec.vk != vk || m.cap.active { return .None }
+    m.main_swallowed = false
+    if !m.active { return .None }
+    m.active = false
+    .Some(.Up)
+}
+
+priv fn Matcher.required_ok(m: Matcher) -> bool {
+    (!m.spec.ctrl || m.mods & CTRL_MASK != 0) && (!m.spec.alt || m.mods & ALT_MASK != 0) &&
+        (!m.spec.shift || m.mods & SHIFT_MASK != 0) && (!m.spec.win || m.mods & WIN_MASK != 0)
+}
+
+priv fn Matcher.press(mut m: Matcher, mut out: Outcome, now_ms: f64) {
+    m.active = true
+    if m.interrupts && (m.spec.vk == 0 || m.spec.vk == VK_FN) { m.interrupt_until = now_ms + INTERRUPT_MS }
+    out.push(.Down)
+}
+
+priv fn Matcher.step_capture(mut m: Matcher, raw_vk: u32, down: bool, now_ms: f64) -> Outcome {
+    let out = Outcome {}
+    if m.cap.deadline_ms > 0.0 && now_ms > m.cap.deadline_ms {
+        m.cap = Capture {}
+        out.push(.CaptureCancel)
+        return out
+    }
+    let vk = norm(raw_vk)
+    let known = m.cap.held.has(vk)
+    if !(m.cap.done is .Open) {
+        // Decided already: keep swallowing this gesture's keys until they are released.
+        out.swallow = down || known
+        m.cap.held.put(vk, down)
+        return out
+    }
+    if down {
+        out.swallow = true
+        let alone = m.cap.held.is_empty() && m.cap.seen.is_empty()
+        m.cap.held.put(vk, true)
+        if vk == VK_ESCAPE && alone {
+            m.cap.done = .Cancelled
+            out.push(.CaptureCancel)
+            return out
+        }
+        let changed = !m.cap.seen.has(vk)
+        m.cap.seen.put(vk, true)
+        if mod_bit(vk) == 0 && m.cap.last_main != vk { m.cap.last_main = vk; changed = true }
+        if changed { out.push(.CaptureUpdate) }
+        return out
+    }
+    // Only swallow the release of a key whose press was swallowed, or the system sees a stuck key.
+    out.swallow = known
+    m.cap.held.put(vk, false)
+    if known && m.cap.held.is_empty() {
+        let any_mod = m.cap.seen.has(VK_CONTROL) || m.cap.seen.has(VK_MENU) || m.cap.seen.has(VK_SHIFT) || m.cap.seen.has(VK_LWIN)
+        if if m.cap.last_main != 0 { is_nameable(m.cap.last_main, m.os) } else { any_mod } {
+            m.cap.done = .Combo
+            out.push(.CaptureDone)
+        } else {
+            m.cap.seen = KeySet {}
+            m.cap.last_main = 0
+        }
+    }
+    out
+}
+
+/// One key event. `injected`: made by another program, not by a keyboard. O(1), allocation-free.
+pub fn Matcher.step(mut m: Matcher, vk: u32, down: bool, injected: bool, held: Held, now_ms: f64) -> Outcome {
+    let out = Outcome {}
+    if m.cap.active {
+        return if injected && !m.allow_injected { out } else { m.step_capture(vk, down, now_ms) }
+    }
+    // The release of a key whose press capture swallowed is eaten too.
+    if !down && m.cap.held.has(norm(vk)) {
+        m.cap.held.put(norm(vk), false)
+        out.swallow = true
+        return out
+    }
+    if injected && !m.allow_injected { return out }
+    let main = m.spec.vk
+    let bit = mod_bit(vk)
+    let prev_down = m.last_down
+    let real_key_down = down && bit == 0 && vk != VK_FN
+    if real_key_down || (down && main == vk) { m.last_down = vk }
+
+    // Esc: the release of a swallowed Esc is always eaten, even if capture was turned off since.
+    if vk == VK_ESCAPE && main != VK_ESCAPE {
+        if down && m.esc_capture {
+            if !m.esc_swallowed { out.push(.Escape) }
+            m.esc_swallowed = true
+            out.swallow = true
+            return out
+        }
+        if !down && m.esc_swallowed {
+            m.esc_swallowed = false
+            out.swallow = true
+            return out
+        }
+    }
+
+    // This event decides its own modifier; the system decides the others (heals missed releases).
+    if bit != 0 || m.active || m.spec.has_modifiers() {
+        let own = if bit == 0 { 0u32 } else if down { bit } else { 0u32 }
+        m.mods = (held.mods & ~bit) | own
+    }
+
+    if !m.spec.is_empty() {
+        if m.active && !m.required_ok() {
+            m.active = false
+            out.push(.Up)
+        }
+        // A missed release of the main key. A swallowed key never reaches the key state of Windows
+        // and macOS, so there only another real key proves it (Fn excepted: every event tells).
+        if m.active && main != 0 && vk != main {
+            let lost = if m.main_swallowed && main != VK_FN && !(m.os is .Linux) { real_key_down } else { !held.main }
+            if lost {
+                m.active = false
+                m.main_swallowed = m.main_swallowed && !(m.os is .Linux)
+                out.push(.Up)
+            }
+        }
+        if m.active && m.interrupt_until > 0.0 && real_key_down && main != vk {
+            if now_ms < m.interrupt_until { out.push(.Interrupted) }
+            m.interrupt_until = 0.0
+        }
+        if main == 0 {
+            // Any key down with all modifiers held; where interruptions count, only a modifier's own.
+            if down && !m.active && (bit != 0 || !m.interrupts) && m.required_ok() { m.press(mut out, now_ms) }
+        } else if vk == main {
+            // A modifier as the main key must reach the system or every app's state goes wrong.
+            let eatable = bit == 0
+            if down {
+                if m.main_swallowed && prev_down != main { m.main_swallowed = false }
+                let repeat_of_swallowed = m.main_swallowed
+                // Active although another key went down since: the release was missed.
+                if m.active && prev_down != main {
+                    m.active = false
+                    out.push(.Up)
+                }
+                if !m.active && m.required_ok() { m.press(mut out, now_ms) }
+                if eatable && (m.active || repeat_of_swallowed) {
+                    out.swallow = true
+                    m.main_swallowed = true
+                }
+            } else {
+                if m.active {
+                    m.active = false
+                    out.push(.Up)
+                }
+                out.swallow = m.main_swallowed
+                m.main_swallowed = false
+            }
+        }
+        let has_win = m.spec.win || main == VK_LWIN || main == VK_RWIN
+        if m.active && has_win && m.mods & WIN_MASK != 0 { m.win_used = true }
+        // A swallowed key makes a held Win or Alt look like a lone tap on release.
+        if out.swallow || m.main_swallowed {
+            if m.mods & WIN_MASK != 0 { m.win_used = true }
+            if m.mods & ALT_MASK != 0 { m.alt_used = true }
+        }
+    }
+    if !down {
+        out.mask = (m.mask_enabled && bit & WIN_MASK != 0 && m.win_used) || (bit & ALT_MASK != 0 && m.alt_used)
+    }
+    if m.mods & WIN_MASK == 0 { m.win_used = false }
+    if m.mods & ALT_MASK == 0 { m.alt_used = false }
+    out
+}

@@ -1,0 +1,123 @@
+/// Streaming polyphase windowed-sinc resampler (mono f32 -> mono f32), for devices that do not
+/// deliver 16 kHz themselves and for injected WAVs at other rates.
+///
+/// Output sample `n` is centred on input position `n * in/out`. With `g = gcd(in, out)` the
+/// fractional position takes only `out/g` distinct phases, so each phase gets a precomputed,
+/// DC-normalised Blackman-windowed sinc kernel and the hot loop is a plain dot product.
+namespace mic
+
+/// Zero crossings of the sinc kept on each side of the centre tap.
+priv const ZERO_CROSSINGS: f64 = 8.0
+/// Cutoff (cycles per input sample) is this fraction of the lower Nyquist rate.
+priv const CUTOFF: f64 = 0.45
+
+pub struct Resampler {
+    priv phases: u64
+    priv step: u64
+    /// Kernel reaches `half - 1` samples before and `half` after the centre sample.
+    priv half: u64
+    priv taps: u64
+    /// `phases * taps` kernel coefficients, one row per phase.
+    priv table: Vec<f32>
+    /// Input history; `hist[0]` is the oldest sample still needed.
+    priv hist: Vec<f32>
+    /// Next output centre, in 1/`phases` input samples relative to `hist[0]`.
+    priv pos: u64
+}
+
+priv fn gcd(a: u64, b: u64) -> u64 {
+    loop (x: u64 = a, y: u64 = b) {
+        if y == 0 { break x }
+        continue(y, x % y)
+    }
+}
+
+/// `x` in -1..=1.
+priv fn blackman(x: f64) -> f64 {
+    0.42 + 0.5 * std.f64.cos(std.f64.PI * x) + 0.08 * std.f64.cos(2.0 * std.f64.PI * x)
+}
+
+priv fn sinc(x: f64) -> f64 {
+    if x.abs() < 1e-12 { 1.0 } else { std.f64.sin(std.f64.PI * x) / (std.f64.PI * x) }
+}
+
+/// Passes samples through unchanged when the rates are equal or one is zero. (An `Option` would
+/// read better, but a pattern cannot lend its payload for writing.)
+pub fn Resampler.new(rate_in: u32, rate_out: u32) -> Resampler {
+    if rate_in == 0 || rate_out == 0 || rate_in == rate_out {
+        return Resampler { phases: 0, step: 0, half: 0, taps: 0, table: [], hist: [], pos: 0 }
+    }
+    let g = gcd(rate_in.to_u64(), rate_out.to_u64())
+    let phases = rate_out.to_u64() / g
+    let step = rate_in.to_u64() / g
+    let fc = CUTOFF * std.f64.min(rate_out.to_f64() / rate_in.to_f64(), 1.0)
+    let half = std.num.max(std.f64.ceil(ZERO_CROSSINGS / (2.0 * fc)).to_u64(), 2)
+    let taps = 2 * half
+    let table: Vec<f32> = Vec.with_capacity(phases * taps)
+    let row: Vec<f64> = Vec.with_capacity(taps)
+    for p in 0..phases {
+        let frac = p.to_f64() / phases.to_f64()
+        let sum: f64 = 0.0
+        row.clear()
+        for k in 0..taps {
+            let t = k.to_f64() - (half.to_f64() - 1.0) - frac
+            let v = if t.abs() >= half.to_f64() { 0.0 } else { 2.0 * fc * sinc(2.0 * fc * t) * blackman(t / half.to_f64()) }
+            row.push(v)
+            sum += v
+        }
+        let norm = if sum.abs() > 1e-12 { 1.0 / sum } else { 1.0 }
+        for v in row { table.push((v * norm).to_f32()) }
+    }
+    // Primed with silence, so the first outputs see zeros before t = 0.
+    let lead = half - 1
+    Resampler { phases, step, half, taps, table, hist: Vec.filled(lead, 0.0), pos: lead * phases }
+}
+
+/// Back to the state of [[Resampler.new]] without computing the kernels again.
+pub fn Resampler.reset(mut r: Resampler) {
+    if r.phases == 0 { return }
+    r.hist.clear()
+    for _i in 0..r.half - 1 { r.hist.push(0.0) }
+    r.pos = (r.half - 1) * r.phases
+}
+
+/// Append a slice (`std` only appends whole `Vec`s).
+pub fn append(mut v: Vec<f32>, xs: [f32]) {
+    v.reserve(xs.len())
+    for x in xs { v.push(x) }
+}
+
+/// Feed input samples, appending every output sample that is now computable to `out`.
+pub fn Resampler.process(mut r: Resampler, input: [f32], mut out: Vec<f32>) {
+    if r.phases == 0 {
+        append(mut out, input)
+        return
+    }
+    append(mut r.hist, input)
+    while true {
+        let i = r.pos / r.phases
+        if i + r.half >= r.hist.len() { break }
+        let p = r.pos % r.phases
+        let window = r.hist.view_of()[i + 1 - r.half..i + 1 + r.half]
+        let row = r.table.view_of()[p * r.taps..(p + 1) * r.taps]
+        let acc: f32 = 0.0
+        for k in 0..r.taps { acc += window[k] * row[k] }
+        out.push(acc)
+        r.pos += r.step
+    }
+    // Drop history that no future output can reach.
+    let next = r.pos / r.phases + 1
+    let keep_from = std.num.min(if next > r.half { next - r.half } else { 0 }, r.hist.len())
+    if keep_from > 0 {
+        let left = r.hist.len() - keep_from
+        r.hist.copy_within(0, keep_from, left)
+        r.hist.truncate(left)
+        r.pos -= keep_from * r.phases
+    }
+}
+
+/// Flush the tail by feeding silence, so the last input samples are fully represented.
+pub fn Resampler.finish(mut r: Resampler, mut out: Vec<f32>) {
+    let zeros: Vec<f32> = Vec.filled(r.half, 0.0)
+    r.process(zeros, mut out)
+}

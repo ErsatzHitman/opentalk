@@ -1,0 +1,37 @@
+/// One job at a time per number; everything it needs comes in, everything it decides goes out
+/// (`run_job` in `daemon/app/dictation.rs`, order of steps in 07 section 4).
+namespace work
+
+@derive(Eq)
+pub struct Job {
+    pub seq: u64
+    pub audio: mic.Audio
+    pub vad: Option<mic.VadInfo> = .None
+    /// The settings when the recording stopped.
+    pub cfg: conf.Config
+    pub ticket: core.Ticket
+    pub target: Option<plat.Target> = .None
+    /// The recording was kept from a failed job.
+    pub again: bool = false
+    pub stopped_at_ns: u64 = 0
+}
+
+@derive(Eq)
+pub struct Done {
+    pub outcome: core.Outcome
+    pub entry: Option<hist.Entry> = .None
+    /// The sound to keep for "Retry" when `outcome` is `Failed { kept: true }`.
+    pub keep: Option<mic.Audio> = .None
+    /// The latency line for the log.
+    pub latency: str = ""
+}
+
+pub bundle Net = { net.Http, api.Cancels, crypt.Crypt, plat.Secrets, std.sys.Clock, std.sys.Random }
+
+pub fn run(move job: Job) -> Done needs { stt.Speech, plat.Board, plat.Apps, Net } { Done { outcome: .Nothing } } // STUB work
+/// May a recording start? The card says what is missing.
+pub fn ready(c: conf.Config) -> Option<core.Card> needs { plat.Secrets, plat.Consent, local.Engine } { .None } // STUB work
+/// The "Test" buttons.
+pub fn probe(kind: core.TestKind, c: conf.Config, sample: mic.Audio) -> core.TestResult needs { stt.Speech, Net } {
+    core.TestResult { kind, ok: false, badge: "", text: "" }
+} // STUB work

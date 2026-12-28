@@ -1,0 +1,18 @@
+/// Linux: folders, keyring, launch at login, instance and commands, mute, media, power, app icons.
+Package {
+    name: "linsys"
+    deps: [
+        Dep { name: "kit" }
+        Dep { name: "store", caps: [.Clock, .Fs] }
+        Dep { name: "plat" }
+        Dep { name: "nav" }
+        Dep { name: "dbus", allow_ffi: true }
+        Dep { name: "seal", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "pa_*", "ot_*", "memmove", "calloc", "free", "strncpy", "getuid", "dup2",
+        ]
+        linux: Link { libs: ["pulse"] }
+    }
+}

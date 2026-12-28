@@ -1,0 +1,5 @@
+/// The language of the bridge: writes trees and commands, reads events. Pure.
+Package {
+    name: "tree"
+    caps: []
+}

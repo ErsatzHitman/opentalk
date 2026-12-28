@@ -1,0 +1,257 @@
+/// The clipboard and the PRIMARY selection. X has no clipboard store: the program that copied is
+/// asked for the data each time. So a paste takes ownership with our text, and "restoring" means
+/// owning the selection again with the bytes we saved. All of it happens on one thread with a
+/// connection of its own; [[Board.pump]] must keep running while we own a selection.
+namespace x11
+
+pub struct Rep { target: str, data: Vec<u8> }
+
+pub struct Snapshot { reps: Vec<Rep> }
+
+pub enum ClipRead {
+    Data { snap: Snapshot },
+    /// More than the cap: it cannot be put back.
+    TooBig,
+    /// The owner did not answer.
+    Failed,
+}
+
+/// A large answer on its way in pieces (INCR).
+priv struct Transfer { to: u32, prop: u32, ty: u32, rep: Vec<u8>, at: u64 }
+
+pub struct Board {
+    d: Display
+    win: u32
+    clipboard: u32
+    primary: u32
+    priv a_targets: u32
+    priv a_timestamp: u32
+    priv a_incr: u32
+    priv a_utf8: u32
+    priv a_atom: u32
+    priv a_slot: u32
+    /// What we serve, by target atom.
+    priv offer: Vec<(u32, u32, Vec<u8>)>
+    priv transfers: Vec<Transfer>
+    owns_clipboard: bool
+    owns_primary: bool
+    /// When a program last took the text (0 = not since [[Board.arm]]).
+    read_ns: u64
+    /// Counts owner changes of the clipboard: the counterpart of GetClipboardSequenceNumber.
+    seq: u64
+    priv xfixes: u32
+    priv max_part: u64
+}
+
+pub fn Board.open() -> Board needs { Xcb } fails { XError } {
+    let d = Display.open()?
+    let xfixes = d.extension("XFIXES")?
+    let _ = take_reply(Xcb.xfixes_version_reply(d.c, Xcb.xfixes_version(d.c, 5, 0), .None))
+    let win = d.hidden_window(0x400000)
+    let b = Board {
+        d, win, clipboard: d.atom("CLIPBOARD"), primary: 1, a_targets: d.atom("TARGETS"), a_timestamp: d.atom("TIMESTAMP"),
+        a_incr: d.atom("INCR"), a_utf8: d.atom("UTF8_STRING"), a_atom: 4, a_slot: d.atom("_OPENTALK_CLIP"), offer: [], transfers: [],
+        owns_clipboard: false, owns_primary: false, read_ns: 0, seq: 0, xfixes: xfixes & 255,
+        max_part: std.num.min(Xcb.max_request_length(d.c).to_u64() * 4 - 64, 1000000),
+    }
+    let _ = Xcb.watch_selection(d.c, win, b.clipboard, 7)
+    let _ = Xcb.flush(d.c)
+    b
+}
+
+/// The names under which programs ask for plain text.
+priv fn is_text(t: str) -> bool {
+    t == "UTF8_STRING" || t == "STRING" || t == "TEXT" || t == "COMPOUND_TEXT" || t == "text/plain" || t.starts_with("text/plain;")
+}
+
+/// Not data: questions of the selection protocol, and requests that would delete something.
+priv fn is_meta(t: str) -> bool {
+    t == "TARGETS" || t == "TIMESTAMP" || t == "MULTIPLE" || t == "SAVE_TARGETS" || t == "DELETE" || t == "INSERT_SELECTION" || t == "INSERT_PROPERTY" || t == "INCR"
+}
+
+/// Ask the owner of `sel` for one target. Serves our own requests meanwhile. `.None`: refused, or no
+/// answer within `ms`, or more than `cap` bytes (then the second value is true).
+priv fn Board.fetch(mut b: Board, sel: u32, target: u32, cap: u64, ms: u64) -> (Option<Vec<u8>>, bool) needs { Xcb } {
+    let _ = Xcb.delete_property(b.d.c, b.win, b.a_slot)
+    let _ = Xcb.convert(b.d.c, b.win, sel, target, b.a_slot, 0)
+    let deadline = std.perf.now_ns() + ms * 1000000
+    let got: Vec<u8> = []
+    let incr = false
+    while std.perf.now_ns() < deadline {
+        let left = ((deadline - std.perf.now_ns()) / 1000000 + 1).to_i32()
+        let .Some(e) = b.d.next(left) else { continue }
+        let ty = e[0] & 127
+        if ty == 31 && u32_at(e, 8) == b.win && u32_at(e, 16) == target {
+            if u32_at(e, 20) == 0 { return (.None, false) }
+            let .Some(p) = b.d.prop(b.win, b.a_slot, 0x7FFFFFFC, false) else { return (.None, false) }
+            incr = p.ty == b.a_incr
+            if !incr && p.data.len() > cap { return (.None, true) }
+            // Deleting the property tells an INCR owner to go on.
+            let _ = Xcb.delete_property(b.d.c, b.win, b.a_slot)
+            if !incr { return (.Some(p.data.clone()), false) }
+        } else if incr && ty == 28 && u32_at(e, 4) == b.win && u32_at(e, 8) == b.a_slot && e[16] == 0 {
+            let .Some(p) = b.d.prop(b.win, b.a_slot, 0x7FFFFFFC, true) else { continue }
+            if p.data.is_empty() { return (.Some(move got), false) }
+            if got.len() + p.data.len() > cap { return (.None, true) }
+            got.append_copy(p.data)
+            deadline = std.perf.now_ns() + ms * 1000000
+        } else { b.handle(e) }
+    }
+    (.None, false)
+}
+
+/// Copy everything on the clipboard that can be put back.
+pub fn Board.snapshot(mut b: Board, cap: u64) -> ClipRead needs { Xcb } {
+    let snap = Snapshot { reps: [] }
+    let .Some(r) = take_reply(Xcb.get_owner_reply(b.d.c, Xcb.get_owner(b.d.c, b.clipboard), .None)) else { return .Failed }
+    if u32_at(r, 8) == 0 { return .Data(move snap) }
+    let sel = b.clipboard
+    let ask = b.a_targets
+    let (list, _) = b.fetch(sel, ask, 65536, 1000)
+    let .Some(atoms) = list else { return .Failed }
+    let names: Vec<(u32, str)> = []
+    let has_text = false
+    let has_png = false
+    for i in 0..atoms.len() / 4 {
+        let a = u32_at(atoms, i * 4)
+        let n = b.d.atom_name(a)
+        if n == "UTF8_STRING" { has_text = true }
+        if n == "image/png" { has_png = true }
+        names.push((a, move n))
+    }
+    let total: u64 = 0
+    for (a, n) in names {
+        // The other spellings of text and the other encodings of one picture are conversions the
+        // owner makes on request (each may take long): we offer them again from what we keep.
+        if is_meta(n) || (has_text && is_text(n) && n != "UTF8_STRING") || (has_png && n.starts_with("image/") && n != "image/png") { continue }
+        let (data, big) = b.fetch(sel, a, cap - total, 1000)
+        if big { return .TooBig }
+        if data is .Some(bytes) {
+            total += bytes.len()
+            snap.reps.push(Rep { target: n.clone(), data: bytes.clone() })
+        }
+    }
+    if snap.reps.is_empty() { .Failed } else { .Data(move snap) }
+}
+
+priv fn Board.fill(mut b: Board, reps: Vec<Rep>) needs { Xcb } {
+    b.offer = []
+    for r in reps {
+        if r.target == "UTF8_STRING" {
+            for alias in ["UTF8_STRING", "text/plain;charset=utf-8", "text/plain", "TEXT", "STRING"] {
+                let ty = if alias == "TEXT" { b.a_utf8 } else { b.d.atom(alias) }
+                b.offer.push((b.d.atom(alias), ty, r.data.clone()))
+            }
+        } else {
+            let a = b.d.atom(r.target)
+            b.offer.push((a, a, r.data.clone()))
+        }
+    }
+}
+
+priv fn Board.own(mut b: Board, primary: bool) needs { Xcb } {
+    let _ = Xcb.set_owner(b.d.c, b.win, b.clipboard, 0)
+    if primary { let _ = Xcb.set_owner(b.d.c, b.win, b.primary, 0) }
+    b.owns_clipboard = true
+    if primary { b.owns_primary = true }
+    // Wait for our own owner-change notice, so that `seq` counts only other programs from here on.
+    let deadline = std.perf.now_ns() + 200000000
+    let before = b.seq
+    while b.seq == before && std.perf.now_ns() < deadline { b.pump(20) }
+}
+
+/// Offer `text`. Clipboard histories are asked to skip it. `primary`: also as the PRIMARY selection,
+/// which is what Shift+Insert pastes in xterm, urxvt and st.
+pub fn Board.put_text(mut b: Board, text: str, primary: bool) needs { Xcb } {
+    let hint = Rep { target: "x-kde-passwordManagerHint", data: std.bytes.of_str("secret") }
+    b.fill([Rep { target: "UTF8_STRING", data: std.bytes.of_str(text) }, move hint])
+    b.own(primary)
+}
+
+/// Serve the user's data again.
+pub fn Board.restore(mut b: Board, snap: Snapshot) needs { Xcb } {
+    b.fill(snap.reps)
+    if snap.reps.is_empty() {
+        let _ = Xcb.set_owner(b.d.c, 0, b.clipboard, 0)
+        let _ = Xcb.flush(b.d.c)
+        b.owns_clipboard = false
+        return
+    }
+    b.own(false)
+}
+
+/// From now on a read is the target's.
+pub fn Board.arm(mut b: Board) { b.read_ns = 0 }
+
+/// Handle what arrives within `ms`.
+pub fn Board.pump(mut b: Board, ms: i32) needs { Xcb } {
+    if b.d.next(ms) is .Some(e) { b.handle(e) }
+    while take_event(Xcb.poll_event(b.d.c)) is .Some(e) { b.handle(e) }
+}
+
+priv fn Board.handle(mut b: Board, e: [u8; 32]) needs { Xcb } {
+    let ty = (e[0] & 127).to_u32()
+    if ty == 30 { b.serve(e) }
+    else if ty == 29 {
+        if u32_at(e, 12) == b.clipboard { b.owns_clipboard = false }
+        if u32_at(e, 12) == b.primary { b.owns_primary = false }
+    } else if ty == b.xfixes && u32_at(e, 12) == b.clipboard { b.seq += 1 }
+    else if ty == 28 && e[16] == 1 { b.next_part(u32_at(e, 4), u32_at(e, 8)) }
+}
+
+/// The requestor took a piece: send the next one; an empty piece ends the transfer.
+priv fn Board.next_part(mut b: Board, win: u32, prop: u32) needs { Xcb } {
+    let done: Option<u64> = .None
+    for i in 0..b.transfers.len() {
+        if b.transfers[i].to == win && b.transfers[i].prop == prop {
+            let t = b.transfers[i].at
+            let end = std.num.min(t + b.max_part, b.transfers[i].rep.len())
+            let _ = Xcb.change_property(b.d.c, 0, win, prop, b.transfers[i].ty, 8, (end - t).to_u32(), b.transfers[i].rep.view_of()[t..end])
+            let _ = Xcb.flush(b.d.c)
+            if end == t { done = .Some(i) }
+            b.transfers[i].at = end
+        }
+    }
+    if done is .Some(i) { let _ = b.transfers.remove(i) ?? Transfer { to: 0, prop: 0, ty: 0, rep: [], at: 0 } }
+}
+
+priv fn Board.serve(mut b: Board, e: [u8; 32]) needs { Xcb } {
+    let to = u32_at(e, 12)
+    let target = u32_at(e, 20)
+    let prop = if u32_at(e, 24) == 0 { target } else { u32_at(e, 24) }
+    let answered = false
+    if target == b.a_targets {
+        let list: Vec<u8> = []
+        put_u32(mut list, b.a_targets)
+        put_u32(mut list, b.a_timestamp)
+        for (a, _, _) in b.offer { put_u32(mut list, a) }
+        let _ = Xcb.change_property(b.d.c, 0, to, prop, b.a_atom, 32, (list.len() / 4).to_u32(), list)
+        answered = true
+    } else if target == b.a_timestamp {
+        let t: Vec<u8> = []
+        put_u32(mut t, 0)
+        let _ = Xcb.change_property(b.d.c, 0, to, prop, 19, 32, 1, t)
+        answered = true
+    } else {
+        for i in 0..b.offer.len() {
+            if b.offer[i].0 != target || answered { continue }
+            answered = true
+            let ty = b.offer[i].1
+            let n = b.offer[i].2.len()
+            if n <= b.max_part {
+                let _ = Xcb.change_property(b.d.c, 0, to, prop, ty, 8, n.to_u32(), b.offer[i].2)
+            } else {
+                let size: Vec<u8> = []
+                put_u32(mut size, n.to_u32())
+                let _ = Xcb.change_attributes(b.d.c, to, 0x800, [0x400000])
+                let _ = Xcb.change_property(b.d.c, 0, to, prop, b.a_incr, 32, 1, size)
+                b.transfers.push(Transfer { to, prop, ty, rep: b.offer[i].2.clone(), at: 0 })
+            }
+            b.read_ns = std.perf.now_ns()
+        }
+    }
+    let r: Vec<u8> = [31, 0, 0, 0]
+    for x in [u32_at(e, 4), to, u32_at(e, 16), target, if answered { prop } else { 0 }, 0, 0] { put_u32(mut r, x) }
+    let _ = Xcb.send_event(b.d.c, 0, to, 0, r)
+    let _ = Xcb.flush(b.d.c)
+}

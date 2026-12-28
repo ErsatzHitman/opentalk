@@ -1,0 +1,15 @@
+{"fn":"core.nav.decode","cases":[
+{"in":0,"out":null},
+{"in":1,"out":null},
+{"in":255,"out":null},
+{"in":256,"out":"Home"},
+{"in":257,"out":"History"},
+{"in":261,"out":"SnippetEdit(None)"},
+{"in":267,"out":null},
+{"in":511,"out":null},
+{"in":768,"out":null},
+{"in":65792,"out":null},
+{"in":65797,"out":"SnippetEdit(Some(0))"},
+{"in":524552,"out":null},
+{"in":6488327,"out":null}
+]}

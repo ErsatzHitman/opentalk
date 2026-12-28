@@ -1,0 +1,93 @@
+/// The cue player: one task plays every cue, in the order asked for; a new one cuts off the one that
+/// still plays.
+namespace mic
+
+/// A cue that is sounding; the handles belong to the layer.
+pub struct Playing { h: [u64; 4] }
+
+/// The longest cue is 220 ms; Bluetooth speakers are up to about 300 ms late.
+priv const CUE_TIME_NS: u64 = 700_000_000
+
+pub shareable service Speaker {
+    /// Start playing a WAV image (16-bit mono) on the default output of this moment. `.None`: it cannot be
+    /// played. The image must live until `end`.
+    fn begin(wav: [u8]) -> Option<Playing>
+    /// Attend to it for about 10 ms.
+    fn step(mut p: Playing)
+    /// Stop it if it still sounds, and free it.
+    fn end(move p: Playing)
+}
+
+pub shareable service Cues {
+    fn play(c: Cue)
+    fn quit()
+    // For the player task only.
+    fn next() -> Option<Cue>
+    fn waiting() -> bool
+}
+
+priv fn drop_cues(move c: std.sync.Channel<Cue>) { std.sync.Channel.release(move c) }
+
+pub layer Cues.Live(): Cues {
+    let asked: std.sync.Channel<Cue> = std.sync.Channel.new(0)
+    defer drop_cues(move asked)
+    fn play(c: Cue) { let _ = asked.send(c) }
+    fn quit() { std.sync.Channel.close(asked) }
+    fn next() -> Option<Cue> { let c = asked.recv() catch { _ => { return .None } }; .Some(c) }
+    fn waiting() -> bool { asked.len() > 0 || asked.is_closed() }
+}
+
+/// The player task: runs until `Cues.quit`. The images are rendered here, once.
+pub fn run_cues() needs { Cues, Speaker } {
+    let warm = wav_bytes(Cue.Warm.samples(), CUE_RATE)
+    let start = wav_bytes(Cue.Start.samples(), CUE_RATE)
+    let stop = wav_bytes(Cue.Stop.samples(), CUE_RATE)
+    while Cues.next() is .Some(c) {
+        let begun = match c {
+            .Warm => Speaker.begin(warm)
+            .Start => Speaker.begin(start)
+            .Stop => Speaker.begin(stop)
+        }
+        // By the clock: PulseAudio does not always report the end of so short a stream, and Windows
+        // never does.
+        let until = std.perf.now_ns() + CUE_TIME_NS
+        if move begun is .Some(p) {
+            while !Cues.waiting() && std.perf.now_ns() < until { Speaker.step(mut p) }
+            Speaker.end(move p)
+        }
+    }
+}
+
+/// Handles: 0 main loop, 1 context, 2 stream.
+pub layer Speaker.Pulse: Speaker needs { PulseSys } {
+    fn begin(wav: [u8]) -> Option<Playing> {
+        let (m, c) = pa_connect() catch { _ => { return .None } }
+        let st = Pulse.stream_new(c, c"Dictation cue", PaSpec { format: PA_S16LE, rate: u32_at(wav, 24), channels: 1 }, 0)
+        // By default the output may run up to 2 s behind. Start only when all of it has arrived, or
+        // there is a hole after the first packet.
+        let size = (wav.len() - 44).to_u32()
+        let attr = PaAttr { maxlength: PA_NO_VALUE, tlength: size, prebuf: size, minreq: PA_NO_VALUE, fragsize: PA_NO_VALUE }
+        let ok = st != 0 && Pulse.stream_play(st, 0, attr, PA_ADJUST_LATENCY, 0, 0) >= 0
+        let t0 = std.perf.now_ns()
+        while ok && Pulse.stream_state(st) != PA_STREAM_READY {
+            ok = Pulse.stream_state(st) < PA_STREAM_FAILED && std.perf.now_ns() - t0 < PA_PATIENCE_NS && pump(m, 100)
+        }
+        // The server buffers the whole cue; it copies the bytes at once.
+        let pcm = wav[44..wav.len()]
+        if ok && Pulse.stream_write(st, pcm, 0, 0, 0) >= 0 {
+            return .Some(Playing { h: [m, c, st, 0] })
+        }
+        pa_silence(m, c, st)
+        .None
+    }
+    fn step(mut p: Playing) { if !pump(p.h[0], 10) { nap(10) } }
+    fn end(move p: Playing) { pa_silence(p.h[0], p.h[1], p.h[2]) }
+}
+
+priv fn pa_silence(m: u64, c: u64, st: u64) needs { Pulse } {
+    if st != 0 {
+        let _ = Pulse.stream_disconnect(st)
+        Pulse.stream_unref(st)
+    }
+    pa_close(m, c)
+}

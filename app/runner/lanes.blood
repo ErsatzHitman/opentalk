@@ -1,0 +1,81 @@
+/// The pumps and lanes; each is one fork of `main` (ARCHITECTURE.md section 5.1).
+namespace runner
+
+pub fn pump_keys() needs { Queues, plat.Keys } { while !Queues.stopped() { if plat.Keys.next(500) is .Some(event) { Queues.post(.Key { event }) } } }
+pub fn pump_host() needs { Queues, plat.Host } { while !Queues.stopped() { if plat.Host.next(500) is .Some(event) { Queues.post(.Host { event }) } } }
+pub fn pump_mic() needs { Queues, mic.Mic } { while !Queues.stopped() { if mic.Mic.event(500) is .Some(event) { Queues.post(.Mic { event }) } } }
+/// Sound of a streamed recording, straight to its session: the app loop has no part in it.
+pub fn pump_packets() needs { Queues, mic.Mic, stt.Speech } {
+    while !Queues.stopped() { if mic.Mic.packet(500) is .Some((seq, pcm)) { stt.Speech.feed(seq, pcm) } }
+}
+pub fn pump_ui() needs { Queues, ui.Raw } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        match move ui.next(mut buf, -1) {
+            .Closed => { Queues.post(.UiEnded { code: .None }); return }
+            event => Queues.post(.Ui { event })
+        }
+    }
+}
+/// Runs Rune on the main thread, and tells the loop when it is over. The loop may still have to
+/// restore speakers and clipboard, so `main` waits for `Queues.wait_finish` afterwards.
+pub fn run_ui(headless: bool, app_id: str, name: str) -> i32 needs { Queues, ui.Raw } {
+    let code = ui.run(headless, app_id, name)
+    Queues.post(.UiEnded { code: .Some(code) })
+    code
+}
+
+pub fn lane_jobs() needs { Queues, work.Net, stt.Speech, plat.Board, plat.Apps } {
+    defer Queues.left(.Jobs)
+    loop {
+        match move Queues.take(.Jobs) {
+            .Job { job } => { let (seq, ticket) = (job.seq, job.ticket); let done = work.run(move job); Queues.post(.Job { seq, ticket, done }) }
+            .Probe { token, kind, cfg } => {
+                let sample = mic.Audio.from_wav(assets.sample_wav()) ?? mic.Audio.empty()
+                Queues.post(.Core { msg: .TestDone { token, result: work.probe(kind, cfg, sample) } })
+            }
+            .Stop => return
+            _ => ()
+        }
+    }
+}
+
+/// `dir` is the data folder.
+pub fn lane_files(dir: str) needs { Queues, plat.Secrets, plat.Login, store.Guard, store.Log, std.sys.Fs } {
+    defer Queues.left(.Files)
+    loop {
+        match move Queues.take(.Files) {
+            .SaveConfig { cfg } => note_failure("config", try store.save_config(dir, cfg))
+            .AddEntry { entry } => try { let _ = store.append(dir, move entry)? } catch { e => store.Log.warn("history", "$e") }
+            .DeleteEntry { id } => note_failure("history", try store.delete(dir, id))
+            .ClearHistory => note_failure("history", try store.clear(dir))
+            .SetSecret { name, value } => {
+                let why: Option<str> = try { plat.Secrets.set(name, value)?; .None } catch { e => .Some(e.what.clone()) }
+                Queues.post(.SecretSaved { name, why })
+            }
+            .Login { on } => {
+                try { plat.Login.set(on)? } catch { e => store.Log.warn("login", e.what) }
+                Queues.post(.Facts { facts: .Login { state: plat.Login.state() } })
+            }
+            .Reset => {
+                note_failure("reset", try store.wipe(dir))
+                try { plat.Login.set(false)? } catch { e => store.Log.warn("login", e.what) }
+                Queues.post(.Core { msg: .WasReset })
+            }
+            .Stop => return
+            _ => ()
+        }
+    }
+} // STUB runner
+
+priv fn note_failure(area: str, r: Result<(), std.sys.IoError>) needs { store.Log } { if r is .Err(e) { store.Log.warn(area, "$e") } }
+
+pub fn lane_system() needs { Queues, mic.Capture, plat.Apps, plat.Login, plat.Board, plat.Secrets } {
+    defer Queues.left(.System)
+    loop {
+        match move Queues.take(.System) {
+            .Stop => return
+            _ => ()
+        }
+    }
+} // STUB runner

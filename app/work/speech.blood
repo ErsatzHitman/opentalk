@@ -1,0 +1,37 @@
+/// Which engine hears a recording: cloud, live or local, by the settings.
+namespace work
+
+/// A session has at most 8 s after the last packet; this is for one that does not keep to it.
+priv const ANSWER_MS: u64 = 9000
+
+priv fn local_streams(c: conf.Config) -> bool { false } // STUB work
+
+pub layer SpeechLive(): stt.Speech needs { Net, local.Engine, Sessions } {
+    fn begin(seq: u64, c: conf.Config) -> bool {
+        if !(live.wanted(c) || local_streams(c)) { return false }
+        let before = Sessions.open(seq, c)
+        if before != 0 { api.Cancels.cancel(before) }
+        true
+    }
+    fn feed(seq: u64, move pcm: Vec<i16>) { Sessions.feed(seq, move pcm) }
+    fn finish(seq: u64, c: conf.Config, audio: mic.Audio) -> (stt.Transcript, bool) fails { api.Fault } {
+        if Sessions.wait(seq, ANSWER_MS) is .Text { t } { return (t.clone(), true) }
+        if c.stt.engine is .Local { (local.Engine.transcribe(seq, audio, stt.options(c))?, false) }
+        else { (stt.transcribe(seq, audio, c, stt.options(c), stt.login(c)?)?, false) }
+    }
+    fn drop(seq: u64) { api.Cancels.cancel(seq); Sessions.drop(seq) }
+    fn warm(c: conf.Config) {} // STUB work
+    fn run() {
+        while Sessions.next() is .Some(talk) {
+            let seq = talk.seq
+            let c = talk.cfg.clone()
+            let h: Heard = try {
+                let t = if c.stt.engine is .Local { local.Engine.stream(seq, stt.options(c), { || Sessions.packet(seq) })? }
+                    else { live.session(seq, c, stt.options(c), stt.login(c)?, { || Sessions.packet(seq) })? }
+                .Text { t }
+            } catch { fault => .Broken { fault } }
+            Sessions.answer(seq, move h)
+        }
+    }
+    fn stop() { Sessions.stop() }
+}

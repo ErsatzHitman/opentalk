@@ -1,0 +1,5 @@
+{"fn":"core.dictview.prompt_chars","cases":[
+{"in":{"words":[]},"out":0},
+{"in":{"words":["ab"]},"out":2},
+{"in":{"words":["ab","cd","e"]},"out":9}
+]}

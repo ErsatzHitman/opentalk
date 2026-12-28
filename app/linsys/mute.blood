@@ -1,0 +1,136 @@
+/// The default output's mute switch over libpulse (PulseAudio, or PipeWire through its pulse server).
+/// One short-lived connection per call; call it from a task that may wait.
+namespace linsys.mute
+
+@derive(Copy) @repr(transparent) priv struct Loop { priv raw: u64 }
+@derive(Copy) @repr(transparent) priv struct Ctx { priv raw: u64 }
+@derive(Copy) @repr(transparent) priv struct Op { priv raw: u64 }
+
+pub shareable extern service Sys {
+    priv fn loop_new() -> Option<Loop> = "pa_mainloop_new"
+    priv fn loop_api(l: Loop) -> u64 = "pa_mainloop_get_api"
+    priv fn loop_free(l: Loop) = "pa_mainloop_free"
+    priv fn prepare(l: Loop, timeout_us: i32) -> i32 = "pa_mainloop_prepare"
+    priv fn poll(l: Loop) -> i32 = "pa_mainloop_poll"
+    priv fn dispatch(l: Loop) -> i32 = "pa_mainloop_dispatch"
+    priv fn ctx_new(api: u64, name: std.ffi.CStr) -> Option<Ctx> = "pa_context_new"
+    priv fn ctx_connect(c: Ctx, server: Option<std.ffi.CStr>, flags: u32, spawn: u64) -> i32 = "pa_context_connect"
+    priv fn ctx_state(c: Ctx) -> i32 = "pa_context_get_state"
+    priv fn ctx_disconnect(c: Ctx) = "pa_context_disconnect"
+    priv fn ctx_unref(c: Ctx) = "pa_context_unref"
+    priv fn op_state(o: Op) -> i32 = "pa_operation_get_state"
+    priv fn op_unref(o: Op) = "pa_operation_unref"
+    priv fn server_info(c: Ctx, cb: std.ffi.CFn<u64>, data: u64) -> Option<Op> = "pa_context_get_server_info"
+    priv fn sink_info(c: Ctx, name: std.ffi.CStr, cb: std.ffi.CFn<u64>, data: u64) -> Option<Op> = "pa_context_get_sink_info_by_name"
+    priv fn sink_mute(c: Ctx, name: std.ffi.CStr, on: i32, cb: u64, data: u64) -> Option<Op> = "pa_context_set_sink_mute_by_name"
+    priv fn alloc(n: std.ffi.CSize, size: std.ffi.CSize) -> u64 = "calloc"
+    priv fn free(p: u64) = "free"
+    priv fn copy(to: u64, from: u64, n: std.ffi.CSize) -> u64 = "memmove"
+    priv fn copy_str(to: u64, from: u64, n: std.ffi.CSize) -> u64 = "strncpy"
+    priv fn fetch(@ptr mut to: [u8], from: u64, n: std.ffi.CSize) -> u64 = "memmove"
+}
+/// The callbacks' addresses. `main` must also contain `if false { linsys.mute.on_server(0, 0, 0); linsys.mute.on_sink(0, 0, 0, 0) }`,
+/// or their symbols are dropped and the link fails.
+pub shareable extern service Entry {
+    @c_symbol("ot_pa_server") priv fn on_server() -> std.ffi.CFn<u64>
+    @c_symbol("ot_pa_sink") priv fn on_sink() -> std.ffi.CFn<u64>
+}
+
+// The callbacks copy what they were given into a zeroed 520-byte cell: 512 bytes of name, then `mute`.
+priv const CELL: u64 = 520
+@target(os: "linux") @c_fn("ot_pa_server") pub fn on_server(_c: u64, info: u64, cell: u64) {
+    if info == 0 { return }
+    provide { Sys } {
+        // pa_server_info.default_sink_name is at 48.
+        let b = Vec.filled<u8>(8, 0)
+        let _ = Sys.fetch(mut b, info + 48, std.ffi.CSize.from_u64(8))
+        let name = std.bytes.load_u64_le(b, 0)
+        if name != 0 { let _ = Sys.copy_str(cell, name, std.ffi.CSize.from_u64(511)) }
+    }
+}
+@target(os: "linux") @c_fn("ot_pa_sink") pub fn on_sink(_c: u64, info: u64, _eol: i32, cell: u64) {
+    if info == 0 { return }
+    // pa_sink_info.mute is at 304; stored as mute + 1 so that 0 means "no answer".
+    provide { Sys } {
+        let b = Vec.filled<u8>(4, 0)
+        let _ = Sys.fetch(mut b, info + 304, std.ffi.CSize.from_u64(4))
+        let one = if std.bytes.load_u32_le(b, 0) != 0 { c"\u{2}" } else { c"\u{1}" }
+        let _ = Sys.copy(cell + 512, one.as_ptr(), std.ffi.CSize.from_u64(1))
+    }
+}
+
+priv linear struct Client { l: Loop, c: Ctx }
+
+/// `None`: no sound server, or it did not answer within a second.
+priv fn connect() -> Option<Client> needs { Sys, std.sys.Clock } {
+    let .Some(l) = Sys.loop_new() else { return .None }
+    let .Some(c) = Sys.ctx_new(Sys.loop_api(l), c"OpenTalk") else { Sys.loop_free(l); return .None }
+    let me = Client { l, c }
+    if Sys.ctx_connect(c, .None, 1, 0) >= 0 { // 1: PA_CONTEXT_NOAUTOSPAWN
+        let until = std.sys.Clock.now() + 1_000_000_000
+        while std.sys.Clock.now() < until {
+            let s = Sys.ctx_state(c)
+            if s == 4 { return .Some(move me) }
+            if s == 5 || s == 6 { break }
+            if !step(l) { break }
+        }
+    }
+    close(move me)
+    .None
+}
+priv fn step(l: Loop) -> bool needs { Sys } { Sys.prepare(l, 100_000) >= 0 && Sys.poll(l) >= 0 && Sys.dispatch(l) >= 0 }
+priv fn close(move me: Client) needs { Sys } {
+    let Client { l, c } = me
+    Sys.ctx_disconnect(c)
+    Sys.ctx_unref(c)
+    Sys.loop_free(l)
+}
+priv fn finish(l: Loop, op: Option<Op>) -> bool needs { Sys, std.sys.Clock } {
+    let .Some(o) = op else { return false }
+    defer Sys.op_unref(o)
+    let until = std.sys.Clock.now() + 1_000_000_000
+    while Sys.op_state(o) == 0 && std.sys.Clock.now() < until { if !step(l) { return false } }
+    Sys.op_state(o) == 1
+}
+priv fn cell() -> u64 needs { Sys } { Sys.alloc(std.ffi.CSize.from_u64(1), std.ffi.CSize.from_u64(CELL)) }
+priv fn cell_bytes(p: u64) -> Vec<u8> needs { Sys } {
+    let b = Vec.filled<u8>(CELL, 0)
+    let _ = Sys.fetch(mut b, p, std.ffi.CSize.from_u64(CELL))
+    b
+}
+
+/// The name of the default output (its stable id: goes into `muted-device.txt`).
+pub fn default_output() -> Option<str> needs { Sys, Entry, std.sys.Clock } {
+    let .Some(me) = connect() else { return .None }
+    let p = cell()
+    let ok = finish(me.l, Sys.server_info(me.c, Entry.on_server(), p))
+    close(move me) // no callback can come after this, so the cell may go
+    let b = cell_bytes(p)
+    Sys.free(p)
+    let n: u64 = 0
+    while n < 511 && b[n] != 0 { n += 1 }
+    if !ok || n == 0 { return .None }
+    .Some(std.text.from_utf8(b[0..n].to_vec()) catch { _ => return .None })
+}
+
+/// `None`: the device is gone or the server does not answer.
+pub fn is_muted(name: str) -> Option<bool> needs { Sys, Entry, std.sys.Clock } {
+    let .Some(me) = connect() else { return .None }
+    let p = cell()
+    let _ = provide { std.mem.Arena } {
+        match try std.ffi.CStr.from_str(name) { .Ok(n) => finish(me.l, Sys.sink_info(me.c, n, Entry.on_sink(), p)), .Err(_) => false }
+    }
+    close(move me)
+    let b = cell_bytes(p)
+    Sys.free(p)
+    if b[512] == 0 { .None } else { .Some(b[512] == 2) }
+}
+
+pub fn set_muted(name: str, on: bool) -> bool needs { Sys, std.sys.Clock } {
+    let .Some(me) = connect() else { return false }
+    let ok = provide { std.mem.Arena } {
+        match try std.ffi.CStr.from_str(name) { .Ok(n) => finish(me.l, Sys.sink_mute(me.c, n, if on { 1 } else { 0 }, 0, 0)), .Err(_) => false }
+    }
+    close(move me)
+    ok
+}

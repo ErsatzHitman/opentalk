@@ -1,0 +1,7 @@
+{"fn":"stt.providers.openai.should_stream","cases":[
+{"in":{"model":"whisper-1"},"out":false},
+{"in":{"model":"gpt-transcribe"},"out":true},
+{"in":{"model":"gpt-4o-transcribe"},"out":true},
+{"in":{"model":"gpt-4o-mini-transcribe"},"out":true},
+{"in":{"model":"whisper-9"},"out":false}
+]}

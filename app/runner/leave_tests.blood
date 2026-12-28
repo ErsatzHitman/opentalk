@@ -1,0 +1,114 @@
+/// The whole loop against a system that does nothing, and against a Rune that is gone.
+namespace runner
+
+/// What the app did, in order.
+priv shareable service Diary { fn note(what: str)
+    fn read() -> Vec<str> }
+priv layer Diary.Live(): Diary {
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn note(what: str) { seen.with { mut v => v.push(what.clone()) } }
+    fn read() -> Vec<str> { seen.with { mut v => v.clone() } }
+}
+priv layer Keys0: plat.Keys needs { Diary } {
+    fn start(spec: hotkey.Spec, allow_injected: bool) {}
+    fn tell(c: plat.KeyCommand) {}
+    fn next(wait_ms: u64) -> Option<plat.KeyEvent> { .None }
+    fn front() -> Option<plat.Target> { .None }
+    fn route() -> plat.KeyRoute { .Direct }
+    fn stop() { Diary.note("keys stop") }
+}
+priv layer Board0: plat.Board needs { Diary } {
+    fn prepare() {}
+    fn discard() {}
+    fn paste(job: plat.PasteJob) -> flow.Outcome { .CopiedOnly { reason: "" } }
+    fn cancel(seq: u64) {}
+    fn copy(text: str) -> bool { true }
+    fn read() -> Option<str> { .None }
+    fn finish() { Diary.note("board finish") }
+}
+priv layer Host0: plat.Host needs { Diary } {
+    fn claim() -> plat.Claim { .First }
+    fn next(wait_ms: u64) -> Option<plat.HostEvent> { .None }
+    fn set_phase(code: u64) {}
+    fn send(order: nav.Order, wait_ms: u64) -> Option<u64> { .None }
+    fn release() { Diary.note("host release") }
+}
+priv layer Shell0: plat.Shell {
+    fn open(target: str) -> bool { false }
+    fn utc_offset(ts_ms: i64) -> i64 { 0 }
+    fn stderr_to(path: str) -> bool { true }
+    fn data_dir() -> str { "/d" }
+}
+priv layer Apps0: plat.Apps { fn icon(target: plat.Target, size: u32) -> Option<plat.Icon> { .None } }
+priv layer Speech0: stt.Speech {
+    fn begin(seq: u64, c: conf.Config) -> bool { false }
+    fn feed(seq: u64, move pcm: Vec<i16>) {}
+    fn finish(seq: u64, c: conf.Config, audio: mic.Audio) -> (stt.Transcript, bool) fails { api.Fault } { fail api.Fault { code: .Other, message: "" } }
+    fn drop(seq: u64) {}
+    fn warm(c: conf.Config) {}
+    fn run() {}
+    fn stop() {}
+}
+priv layer Engine0: local.Engine needs { Diary } {
+    fn installed() -> Vec<str> { [] }
+    fn progress() -> Vec<catalog.Progress> { [] }
+    fn install(model: str) {}
+    fn cancel_install(model: str) {}
+    fn remove(model: str) {}
+    fn changed(wait_ms: u64) -> bool { false }
+    fn warm(model: str) {}
+    fn transcribe(seq: u64, audio: mic.Audio, o: stt.Options) -> stt.Transcript fails { api.Fault } { fail api.Fault { code: .Other, message: "" } }
+    fn stream(seq: u64, o: stt.Options, next: || -> Vec<i16>) -> stt.Transcript fails { api.Fault } { fail api.Fault { code: .Other, message: "" } }
+    fn run() {}
+    fn shutdown() { Diary.note("engine shutdown") }
+}
+/// The room lane, only what it was told.
+priv fn room_lane() needs { room.Room, Diary } {
+    loop {
+        match room.Room.next() {
+            .Begin { .. } => Diary.note("mute")
+            .End { .. } => Diary.note("unmute")
+            .Close => { Diary.note("room close"); room.Room.finished(); return }
+            _ => ()
+        }
+    }
+}
+/// All workers of all lanes, one after the other: they have nothing to do but to leave.
+priv fn idle_lanes() needs { Queues } {
+    for l in [Lane.Jobs, Lane.Files, Lane.System] {
+        for _ in 0..l.workers() { while !(Queues.take(l) is .Stop) {}; Queues.left(l) }
+    }
+}
+
+priv fn blank() -> page.Data {
+    page.Data { os: .Linux, version: "", now_ms: 0, utc_offset: 0, paths: page.Paths { data: "", config: "", history: "", logs: "", models: "" } }
+}
+
+priv fn idle_app() needs { System, Inside, ui.Raw } {
+    let a = App.new(conf.Config {}, .Linux, blank())
+    a.run()
+}
+
+test "a Rune that cannot start ends the app in order, with exit code 1" {
+    provide { ui.Raw, Diary.Live(), SlowSecrets(), fake.NoLogin, fake.Granted, Shell0, Apps0, Speech0, QuietLog, std.tasks.PoolTasks, std.sys.Clock.Live,
+        Queues.Live(), mic.Mic.Live(), mic.Cues.Live(), room.Room.Live(), api.Cancels.Live() } {
+        provide { Keys0, Board0, Host0, Engine0 } {
+            scope {
+                let speakers = fork { room_lane() }
+                let lanes = fork { idle_lanes() }
+                let app = fork { idle_app() }
+                room.Room.tell(.Begin { seq: 1, cue: false, pause: false, mute: true })
+                // What `run_ui` does when `ui.run` comes back with an error.
+                Queues.post(.UiEnded { code: .Some(1) })
+                Queues.post(.UiEnded { code: .None })
+                assert Queues.wait_finish(5000) == .Some(1)
+                let did = Diary.read()
+                assert did.contains("room close") && did.contains("board finish") && did.contains("engine shutdown") && did.contains("keys stop")
+                assert did[did.len() - 1] == "host release"
+                std.tasks.Task.join_ok(move app)
+                std.tasks.Task.join_ok(move speakers)
+                std.tasks.Task.join_ok(move lanes)
+            }
+        }
+    }
+}

@@ -1,0 +1,26 @@
+/// Windows: keyboard hook, clipboard, keys, front window.
+Package {
+    name: "winput"
+    deps: [
+        Dep { name: "plat" }
+        Dep { name: "hotkey" }
+        Dep { name: "flow" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "otk_*", "SetWindowsHookExW", "UnhookWindowsHookEx", "CallNextHookEx", "GetMessageW", "PeekMessageW",
+            "DispatchMessageW", "PostThreadMessageW", "PostQuitMessage", "GetCurrentThreadId",
+            "GetCurrentProcessId", "GetCurrentProcess", "GetAsyncKeyState", "SendInput", "MapVirtualKeyW",
+            "SetWinEventHook", "UnhookWinEvent", "SetTimer", "CreateWindowExW", "DestroyWindow", "OpenClipboard",
+            "CloseClipboard", "EmptyClipboard", "EnumClipboardFormats", "GetClipboardData", "SetClipboardData",
+            "GetClipboardFormatNameW", "RegisterClipboardFormatW", "GetClipboardSequenceNumber", "GlobalAlloc",
+            "GlobalFree", "GlobalLock", "GlobalUnlock", "GlobalSize", "RtlMoveMemory", "GetEnhMetaFileBits",
+            "SetEnhMetaFileBits", "DeleteEnhMetaFile", "GetForegroundWindow", "SetForegroundWindow",
+            "BringWindowToTop", "AllowSetForegroundWindow", "AttachThreadInput", "IsWindow", "IsIconic",
+            "ShowWindow", "GetWindowThreadProcessId", "GetClassNameW", "FindWindowExW", "OpenProcess",
+            "CloseHandle", "QueryFullProcessImageNameW", "OpenProcessToken", "GetTokenInformation",
+            "GetGUIThreadInfo", "Sleep", "GetLastError",
+        ]
+        windows: Link { c_sources: ["cell.c"], libs: ["user32", "kernel32", "gdi32", "advapi32"] }
+    }
+}

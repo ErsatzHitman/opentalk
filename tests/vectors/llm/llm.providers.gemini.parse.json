@@ -1,0 +1,11 @@
+{"fn":"llm.providers.gemini.parse","cases":[
+{"in":{"key":"sk-test-key-12345","v":{}},"out":{"err":{"InvalidOutput":"empty completion (no text in response)"}}},
+{"in":{"key":"sk-test-key-12345","v":{"error":{"code":404,"message":"No endpoints"}}},"out":{"err":{"Http":{"detail":"No endpoints","status":404}}}},
+{"in":{"key":"sk-test-key-12345","v":{"candidates":[{"content":{"parts":[{"text":"hmm","thought":true},{"text":"Can you send me the report by Friday?"}]},"finishReason":"STOP"}]}},"out":{"ok":"Can you send me the report by Friday?"}},
+{"in":{"key":"k","v":{"promptFeedback":{"blockReason":"SAFETY"}}},"out":{"err":{"InvalidOutput":"prompt blocked (SAFETY)"}}},
+{"in":{"key":"k","v":{"candidates":[{"finishReason":"MAX_TOKENS"}]}},"out":{"err":{"InvalidOutput":"empty completion (MAX_TOKENS)"}}},
+{"in":{"key":"AIza-test-key-123","v":{"candidates":[{"content":{"parts":[{"text":"Clean."}]}}]}},"out":{"ok":"Clean."}},
+{"in":{"key":"k","v":{"candidates":[{"content":{"parts":[{"text":"hmm","thought":true},{"text":"Hello."}]},"finishReason":"STOP"}]}},"out":{"ok":"Hello."}},
+{"in":{"key":"AIza-test-key-123","v":{"candidates":[{"content":{"parts":[{"text":"Here is the cleaned transcript:\nCan you send me the report by Friday?"}]}}]}},"out":{"ok":"Here is the cleaned transcript:\nCan you send me the report by Friday?"}},
+{"in":{"key":"AIza-test-key-123","v":{"candidates":[{"content":{"parts":[{"text":"Here is the concise version:\nCan we move the meeting from Thursday to Friday afternoon? The client is out on Thursday."}]}}]}},"out":{"ok":"Here is the concise version:\nCan we move the meeting from Thursday to Friday afternoon? The client is out on Thursday."}}
+]}

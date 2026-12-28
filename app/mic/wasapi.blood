@@ -1,0 +1,360 @@
+/// Windows: capture through WASAPI, cues through `PlaySoundW`. COM objects are plain addresses, and a
+/// method call is a call through the object's table of functions.
+namespace mic
+
+pub shareable extern service Com {
+    @indirect fn get(f: u64, this: u64) -> i32
+    @indirect fn get_u32(f: u64, this: u64, mut out: u32) -> i32
+    @indirect fn get_u64(f: u64, this: u64, mut out: u64) -> i32
+    @indirect fn put_u32(f: u64, this: u64, a: u32) -> i32
+    @indirect fn put_u64(f: u64, this: u64, a: u64) -> i32
+    @indirect fn at_u32(f: u64, this: u64, a: u32, mut out: u64) -> i32
+    @indirect fn two_u32(f: u64, this: u64, a: u32, b: u32, mut out: u64) -> i32
+    @indirect fn by_name(f: u64, this: u64, @ptr name: [u16], mut out: u64) -> i32
+    @indirect fn by_iid(f: u64, this: u64, @ptr iid: [u8], mut out: u64) -> i32
+    @indirect fn activate(f: u64, this: u64, @ptr iid: [u8], ctx: u32, params: u64, mut out: u64) -> i32
+    @indirect fn value(f: u64, this: u64, @ptr key: [u8], @ptr mut variant: [u8]) -> i32
+    @indirect fn initialize(f: u64, this: u64, mode: u32, flags: u32, buffer: i64, period: i64, @ptr format: [u8], session: u64) -> i32
+    @indirect fn buffer(f: u64, this: u64, mut data: u64, mut frames: u32, mut flags: u32, device_at: u64, qpc_at: u64) -> i32
+}
+
+pub shareable extern service Win {
+    @target(os: "windows") fn mta(mut cookie: u64) -> i32 = "CoIncrementMTAUsage"
+    @target(os: "windows") fn create(@ptr clsid: [u8], outer: u64, ctx: u32, @ptr iid: [u8], mut out: u64) -> i32 = "CoCreateInstance"
+    @target(os: "windows") fn free(p: u64) = "CoTaskMemFree"
+    @target(os: "windows") fn clear(@ptr mut variant: [u8]) -> i32 = "PropVariantClear"
+    @target(os: "windows") fn wlen(s: u64) -> i32 = "lstrlenW"
+    @target(os: "windows") fn new_event(security: u64, manual: i32, set: i32, name: u64) -> u64 = "CreateEventW"
+    @target(os: "windows") fn wait(h: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    @target(os: "windows") fn close(h: u64) -> i32 = "CloseHandle"
+    @target(os: "windows") fn boost(@ptr task: [u16], mut index: u32) -> u64 = "AvSetMmThreadCharacteristicsW"
+    @target(os: "windows") fn unboost(h: u64) -> i32 = "AvRevertMmThreadCharacteristics"
+    @target(os: "windows") fn play(@ptr wav: [u8], module: u64, flags: u32) -> i32 = "PlaySoundW"
+    @target(os: "windows") fn play_none(wav: u64, module: u64, flags: u32) -> i32 = "PlaySoundW"
+}
+
+pub bundle WinSys = { Mem, Com, Win }
+
+// Positions in the tables of functions.
+priv const RELEASE: u64 = 2
+priv const ENUM_LIST: u64 = 3
+priv const ENUM_DEFAULT: u64 = 4
+priv const ENUM_BY_ID: u64 = 5
+priv const LIST_COUNT: u64 = 3
+priv const LIST_ITEM: u64 = 4
+priv const DEV_ACTIVATE: u64 = 3
+priv const DEV_PROPS: u64 = 4
+priv const DEV_ID: u64 = 5
+priv const DEV_STATE: u64 = 6
+priv const PROPS_VALUE: u64 = 5
+priv const AC_INIT: u64 = 3
+priv const AC_PADDING: u64 = 6
+priv const AC_MIX_FORMAT: u64 = 8
+priv const AC_START: u64 = 10
+priv const AC_STOP: u64 = 11
+priv const AC_RESET: u64 = 12
+priv const AC_SET_EVENT: u64 = 13
+priv const AC_SERVICE: u64 = 14
+priv const CAP_BUFFER: u64 = 3
+priv const CAP_RELEASE: u64 = 4
+
+priv const CLSCTX_ALL: u32 = 0x17
+priv const E_CAPTURE: u32 = 1
+priv const DEVICE_ACTIVE: u32 = 1
+priv const S_BUFFER_EMPTY: i32 = 0x08890001
+/// EVENTCALLBACK, and AUTOCONVERTPCM | SRC_DEFAULT_QUALITY: Windows delivers the format we ask for.
+priv const FLAG_EVENT: u32 = 0x00040000
+priv const FLAG_CONVERT: u32 = 0x88000000
+/// In units of 100 ns.
+priv const BUFFER_20_MS: i64 = 200_000
+/// SND_ASYNC | SND_NODEFAULT | SND_MEMORY
+priv const SND_CUE: u32 = 0x0007
+
+/// `d1-d2-d3-d4` as Windows stores it.
+priv fn guid(d1: u32, d2: u32, d3: u32, d4: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(20)
+    put_u32le(mut b, d1)
+    put_u32le(mut b, d2 | (d3 << 16))
+    for x in d4 { b.push(x) }
+    b
+}
+
+priv fn clsid_enumerator() -> Vec<u8> { guid(0xBCDE0395, 0xE52F, 0x467C, [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E]) }
+priv fn iid_enumerator() -> Vec<u8> { guid(0xA95664D2, 0x9614, 0x4F35, [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6]) }
+priv fn iid_audio_client() -> Vec<u8> { guid(0x1CB9AD4C, 0xDBFA, 0x4C32, [0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2]) }
+priv fn iid_capture_client() -> Vec<u8> { guid(0xC8ADBD64, 0xE71E, 0x48A0, [0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17]) }
+/// PKEY_Device_FriendlyName: a GUID and the number 14.
+priv fn key_friendly_name() -> Vec<u8> {
+    let b = guid(0xA45C254E, 0xDF1C, 0x4EFD, [0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0])
+    put_u32le(mut b, 14)
+    b
+}
+
+/// The address of method `i` of a COM object.
+priv fn method(this: u64, i: u64) -> u64 needs { Mem } { u64_at_addr(u64_at_addr(this) + i * 8) }
+priv fn release(this: u64) needs { Mem, Com } { if this != 0 { let _ = Com.get(method(this, RELEASE), this) } }
+
+/// The UTF-16 string at `p`.
+priv fn read_wide(p: u64) -> str needs { WinSys } {
+    if p == 0 { return "" }
+    let raw: Vec<u8> = []
+    read_bytes(p, Win.wlen(p).to_u64() * 2, mut raw)
+    let units: Vec<u16> = []
+    for i in 0..raw.len() / 2 { units.push(u16_at(raw, i * 2)) }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+priv fn wide(s: str) -> Vec<u16> {
+    let v = std.utf16.utf8_to_utf16(s)
+    v.push(0)
+    v
+}
+
+priv fn need_ok(what: str, hr: i32) -> () fails { MicError } {
+    if hr >= 0 { return }
+    let code = (hr.to_i64() + 0x1_0000_0000).to_u32()
+    let bytes: Vec<u8> = []
+    for i in 0u32..4 { bytes.push(((code >> (24 - i * 8)) & 0xff).to_u8()) }
+    fail MicError.System { what: "$what: 0x${std.text.to_hex(bytes)}" }
+}
+
+/// Runs `body` with an enumerator. Creating one is cheap once the service runs.
+priv fn enumerator() -> u64 needs { WinSys } fails { MicError } {
+    let e: u64 = 0
+    need_ok("audio devices", Win.create(clsid_enumerator(), 0, CLSCTX_ALL, iid_enumerator(), mut e))?
+    e
+}
+
+priv fn device_id(dev: u64) -> str needs { WinSys } {
+    let p: u64 = 0
+    if Com.get_u64(method(dev, DEV_ID), dev, mut p) < 0 { return "" }
+    let s = read_wide(p)
+    Win.free(p)
+    s
+}
+
+priv fn device_name(dev: u64) -> str needs { WinSys } {
+    let store: u64 = 0
+    if Com.at_u32(method(dev, DEV_PROPS), dev, 0, mut store) < 0 { return "" }
+    let variant: Vec<u8> = Vec.filled(24, 0)
+    let hr = Com.value(method(store, PROPS_VALUE), store, key_friendly_name(), mut variant)
+    // VT_LPWSTR; the text's address is at offset 8.
+    let name = if hr >= 0 && u16_at(variant, 0) == 31 { read_wide(u64_at(variant, 8)) } else { "" }
+    let _ = Win.clear(mut variant)
+    release(store)
+    name
+}
+
+/// The default microphone's id; `.None` when there is none.
+priv fn default_id(e: u64) -> Option<str> needs { WinSys } {
+    let dev: u64 = 0
+    if Com.two_u32(method(e, ENUM_DEFAULT), e, E_CAPTURE, 0, mut dev) < 0 { return .None }
+    let id = device_id(dev)
+    release(dev)
+    .Some(id)
+}
+
+priv struct Mix { fmt: SampleFmt, channels: u64, rate: u32, bytes: Vec<u8> }
+
+/// The engine's own format, for the few drivers that refuse to convert.
+priv fn mix_format(client: u64) -> Option<Mix> needs { WinSys } {
+    let p: u64 = 0
+    if Com.get_u64(method(client, AC_MIX_FORMAT), client, mut p) < 0 { return .None }
+    let b: Vec<u8> = []
+    read_bytes(p, 18, mut b)
+    let extra = u16_at(b, 16).to_u64()
+    read_bytes(p + 18, extra, mut b)
+    Win.free(p)
+    // WAVE_FORMAT_EXTENSIBLE keeps the real format in the first field of its sub-format.
+    let tag = if u16_at(b, 0) == 0xFFFE && extra >= 22 { u16_at(b, 24) } else { u16_at(b, 0) }
+    let fmt = match (tag, u16_at(b, 14)) {
+        (3, 32) => SampleFmt.F32
+        (1, 16) => SampleFmt.I16
+        (1, 24) => SampleFmt.I24
+        (1, 32) => SampleFmt.I32
+        _ => { return .None }
+    }
+    .Some(Mix { fmt, channels: u16_at(b, 2).to_u64(), rate: u32_at(b, 4), bytes: b })
+}
+
+/// WAVEFORMATEX: PCM, 16 kHz, mono, 16 bits.
+priv fn our_format() -> Vec<u8> {
+    let b: Vec<u8> = []
+    put_u32le(mut b, 1 | (1 << 16))
+    put_u32le(mut b, SAMPLE_RATE)
+    put_u32le(mut b, SAMPLE_RATE * 2)
+    put_u32le(mut b, 2 | (16 << 16))
+    b.push(0)
+    b.push(0)
+    b
+}
+
+priv fn activate(dev: u64) -> u64 needs { WinSys } fails { MicError } {
+    let client: u64 = 0
+    need_ok("IMMDevice::Activate", Com.activate(method(dev, DEV_ACTIVATE), dev, iid_audio_client(), CLSCTX_ALL, 0, mut client))?
+    client
+}
+
+/// Handles in `Stream.h`: 0 IAudioClient, 1 IAudioCaptureClient, 2 the event, 3 the thread's boost,
+/// 4 bytes per frame.
+pub layer Capture.Wasapi: Capture needs { WinSys } {
+    fn enter_thread() {
+        // Every thread of the process may use COM from now on.
+        let cookie: u64 = 0
+        let _ = Win.mta(mut cookie)
+    }
+
+    fn devices() -> Vec<Device> {
+        let out: Vec<Device> = []
+        let cookie: u64 = 0
+        let _ = Win.mta(mut cookie)
+        let e = enumerator() catch { _ => { return out } }
+        let standard = default_id(e) ?? ""
+        let list: u64 = 0
+        if Com.two_u32(method(e, ENUM_LIST), e, E_CAPTURE, DEVICE_ACTIVE, mut list) >= 0 {
+            let n: u32 = 0
+            let _ = Com.get_u32(method(list, LIST_COUNT), list, mut n)
+            for i in 0..n {
+                let dev: u64 = 0
+                if Com.at_u32(method(list, LIST_ITEM), list, i, mut dev) < 0 { continue }
+                let id = device_id(dev)
+                let name = device_name(dev)
+                release(dev)
+                out.push(Device { is_default: id == standard, name: if name.is_empty() { id.clone() } else { name }, id })
+            }
+            release(list)
+        }
+        release(e)
+        out
+    }
+
+    fn resolve(requested: Option<str>) -> str fails { MicError } {
+        let e = enumerator()?
+        let id = default_id(e)
+        if requested is .Some(want) {
+            let dev: u64 = 0
+            if Com.by_name(method(e, ENUM_BY_ID), e, wide(want), mut dev) >= 0 {
+                let state: u32 = 0
+                // Unplugged or disabled: use the default until it is back.
+                if Com.get_u32(method(dev, DEV_STATE), dev, mut state) >= 0 && state == DEVICE_ACTIVE { id = .Some(want.clone()) }
+                release(dev)
+            }
+        }
+        release(e)
+        id ?? { fail .NoDevice }
+    }
+
+    fn open(id: str) -> Stream fails { MicError } {
+        let e = enumerator()?
+        let dev: u64 = 0
+        let hr = Com.by_name(method(e, ENUM_BY_ID), e, wide(id), mut dev)
+        release(e)
+        need_ok("GetDevice", hr)?
+        let r = try wasapi_open(dev, id)
+        release(dev)
+        r?
+    }
+
+    /// Also notices an unplugged device: every call then answers DEVICE_INVALIDATED.
+    fn is_stale(s: Stream) -> bool {
+        let n: u32 = 0
+        Com.get_u32(method(s.h[0], AC_PADDING), s.h[0], mut n) < 0
+    }
+
+    fn start(mut s: Stream) -> () fails { MicError } {
+        need_ok("IAudioClient::Start", Com.get(method(s.h[0], AC_START), s.h[0]))?
+        let index: u32 = 0
+        s.h[3] = Win.boost(wide("Pro Audio"), mut index)
+    }
+
+    fn read(mut s: Stream, wait_ms: u32, mut out: Vec<i16>) -> Got {
+        let got = Got {}
+        let _ = Win.wait(s.h[2], wait_ms)
+        while true {
+            let (data, frames, flags): (u64, u32, u32) = (0, 0, 0)
+            let hr = Com.buffer(method(s.h[1], CAP_BUFFER), s.h[1], mut data, mut frames, mut flags, 0, 0)
+            if hr < 0 { return Got { health: .Dead, ..got } }
+            if hr == S_BUFFER_EMPTY || frames == 0 { return got }
+            let raw: Vec<u8> = []
+            // AUDCLNT_BUFFERFLAGS_SILENT: whatever the buffer holds, it means silence.
+            let silent = flags & 2 != 0
+            if !silent { read_bytes(data, frames.to_u64() * s.h[4], mut raw) }
+            s.conv.push(raw, frames.to_u64(), silent, mut out)
+            if flags & 1 != 0 && got.packets + s.lost_frames > 0 { got.gaps += 1 }
+            // The first packet after a start is always marked as discontinuous.
+            s.lost_frames = 1
+            got.packets += 1
+            if Com.put_u32(method(s.h[1], CAP_RELEASE), s.h[1], frames) < 0 { return Got { health: .Dead, ..got } }
+        }
+        got
+    }
+
+    fn park(mut s: Stream) -> bool {
+        wasapi_calm(mut s)
+        s.lost_frames = 0
+        Com.get(method(s.h[0], AC_STOP), s.h[0]) >= 0 && Com.get(method(s.h[0], AC_RESET), s.h[0]) >= 0
+    }
+
+    fn close(move s: Stream) {
+        wasapi_calm(mut s)
+        let _ = Com.get(method(s.h[0], AC_STOP), s.h[0])
+        release(s.h[1])
+        release(s.h[0])
+        let _ = Win.close(s.h[2])
+    }
+
+    fn silence_reason(_id: str) -> str {
+        "The microphone sent no sound at all. Check that it is not muted and that Windows lets apps use the microphone (Settings > Privacy & security > Microphone)."
+    }
+}
+
+priv fn wasapi_calm(mut s: Stream) needs { Win } {
+    if s.h[3] != 0 { let _ = Win.unboost(s.h[3]) }
+    s.h[3] = 0
+}
+
+priv fn wasapi_open(dev: u64, id: str) -> Stream needs { WinSys } fails { MicError } {
+    let client = activate(dev)?
+    let desc = "16000 Hz mono s16 (converted by Windows)"
+    let conv = Converter.new(.I16, 1, SAMPLE_RATE)
+    let (rate, frame_bytes) = (SAMPLE_RATE, 2u64)
+    let hr = Com.initialize(method(client, AC_INIT), client, 0, FLAG_EVENT | FLAG_CONVERT, BUFFER_20_MS, 0, our_format(), 0)
+    if hr < 0 {
+        // A client that failed to initialise cannot be used again.
+        release(client)
+        client = activate(dev)?
+        let .Some(mix) = mix_format(client) else {
+            release(client)
+            need_ok("IAudioClient::Initialize", hr)?
+            fail MicError.NoDevice
+        }
+        let hr = Com.initialize(method(client, AC_INIT), client, 0, FLAG_EVENT, BUFFER_20_MS, 0, mix.bytes, 0)
+        if hr < 0 {
+            release(client)
+            need_ok("IAudioClient::Initialize (mix format)", hr)?
+        }
+        conv = Converter.new(mix.fmt, mix.channels, mix.rate)
+        rate = mix.rate
+        frame_bytes = mix.channels * mix.fmt.bytes()
+        desc = "${mix.rate} Hz ${mix.channels} ch ${mix.fmt} (mix format)"
+    }
+    let capture: u64 = 0
+    let event = Win.new_event(0, 0, 0, 0)
+    let hr = Com.put_u64(method(client, AC_SET_EVENT), client, event)
+    if hr >= 0 { hr = Com.by_iid(method(client, AC_SERVICE), client, iid_capture_client(), mut capture) }
+    if hr < 0 {
+        release(client)
+        let _ = Win.close(event)
+        need_ok("IAudioClient::GetService", hr)?
+    }
+    Stream { h: [client, capture, event, 0, frame_bytes, 0], id: id.clone(), desc, rate, conv, live_at_start: false, slow: false, lost_frames: 0 }
+}
+
+/// `PlaySoundW` plays on the default output and needs no attention. The next one cuts it off.
+pub layer Speaker.PlaySound: Speaker needs { Win } {
+    fn begin(wav: [u8]) -> Option<Playing> {
+        if Win.play(wav, 0, SND_CUE) == 0 { return .None }
+        .Some(Playing { h: [0, 0, 0, 0] })
+    }
+    fn step(mut _p: Playing) { nap(10) }
+    fn end(move _p: Playing) { let _ = Win.play_none(0, 0, 0) }
+}

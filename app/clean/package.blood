@@ -1,0 +1,9 @@
+/// The text path without a network: cleanup, dictionary, snippets, rewrite phrase. Pure.
+Package {
+    name: "clean"
+    caps: []
+    deps: [
+        Dep { name: "conf" }
+        Dep { name: "kit" }
+    ]
+}

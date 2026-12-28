@@ -1,0 +1,102 @@
+/// One running instance, and commands from a second launch, on Linux: a locked file decides who is
+/// first, a Unix socket carries the commands. Both live in the runtime folder.
+namespace linsys.instance
+
+pub extern service Sys { priv fn getuid() -> u32 = "getuid" }
+pub fn my_uid() -> u32 needs { Sys } { Sys.getuid() }
+
+/// `dir` holds `daemon.lock` and `daemon.sock`; see [[linsys.place.runtime_dir]].
+pub linear struct Held { priv lock: std.os.Fd, listener: std.os.Fd, priv sock: str }
+pub enum First { Mine(Held), Taken, Failed(std.sys.IoError) }
+
+/// Become the instance. The kernel drops the lock when the process ends in any way, so nothing stale can block.
+pub fn acquire(dir: str) -> First needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let lock_path = std.path.join(dir, "daemon.lock")
+    let sock = std.path.join(dir, "daemon.sock")
+    let lock = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow) catch { e => return .Failed(e) }
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(e) {
+        std.sys.Fs.close_quiet(move lock)
+        return if e.kind is .WouldBlock { .Taken } else { .Failed(e) }
+    }
+    // We hold the lock, so a socket file here is a dead instance's.
+    let _ = try std.sys.Fs.remove(sock)
+    match try std.sys.Unix.listen_with_mode(sock, 16, 384) {
+        .Ok(listener) => .Mine(Held { lock, listener, sock })
+        .Err(e) => { std.sys.Fs.close_quiet(move lock); .Failed(e) }
+    }
+}
+
+pub fn release(move h: Held) needs { std.sys.Fs, std.sys.Net } {
+    let Held { lock, listener, sock } = h
+    let _ = try std.sys.Fs.remove(sock)
+    let _ = try std.sys.Net.close(move listener)
+    std.sys.Fs.close_quiet(move lock)
+}
+
+/// `id`: the `WM_OT_*` number; `word`: its parameter; `token`: `XDG_ACTIVATION_TOKEN` of the sender, so that
+/// the window may come to the front on Wayland.
+pub struct Command { id: u32, word: u64, token: str }
+
+priv const MAX_TOKEN: u64 = 512
+
+/// The next command. `answer` gives the reply word (only the phase question uses it) and must return fast.
+pub fn serve_one(h: Held, uid: u32, answer: |Command| -> u64) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.accept(h.listener)?
+    defer { let _ = try std.sys.Net.close(move fd) }
+    // The socket is 0600 in a 0700 folder; this also covers a folder somebody loosened.
+    if std.sys.Unix.peer(fd)?.uid() != uid { return }
+    let rx = std.bytes.Bytes.new()
+    if !read_full(fd, mut rx, 16)? { return }
+    let id = std.bytes.load_u32_le(rx, 0)
+    let word = std.bytes.load_u64_le(rx, 4)
+    let n = std.bytes.load_u32_le(rx, 12).to_u64()
+    if n > MAX_TOKEN || !read_full(fd, mut rx, 16 + n)? { return }
+    let raw: Vec<u8> = []
+    for i in 16..16 + n { raw.push(rx.byte(i)) }
+    let token = std.text.from_utf8(raw) catch { _ => "" }
+    let out: Vec<u8> = []
+    out.push_u64_le(answer(Command { id, word, token }))
+    std.sys.Net.send(fd, out)?
+}
+
+/// Two seconds for all `want` bytes, so one stuck client cannot block the others for ever.
+priv fn read_full(fd: std.os.Fd, mut rx: std.bytes.Bytes, want: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + 2_000_000_000
+    std.sys.Net.set_nonblocking(fd, true)?
+    while rx.len() < want {
+        match try std.sys.Net.recv_upto(fd, mut rx, want - rx.len()) {
+            .Ok(0) => return false
+            .Ok(_) => {}
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail e.clone() }
+                if std.sys.Clock.now() > until { return false }
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+        }
+    }
+    std.sys.Net.set_nonblocking(fd, false)?
+    true
+}
+
+/// Send one command to the running instance. `None`: nothing runs. A starting instance may hold the lock
+/// before it listens, so a refused connection is retried for `wait_ms`.
+pub fn send(dir: str, c: Command, wait_ms: u64) -> Option<u64> needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let sock = std.path.join(dir, "daemon.sock")
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    while true {
+        if (try std.sys.Unix.connect(sock)) is .Ok(fd) {
+            defer { let _ = try std.sys.Net.close(move fd) }
+            let out: Vec<u8> = []
+            out.push_u32_le(c.id)
+            out.push_u64_le(c.word)
+            out.push_u32_le(c.token.len().to_u32())
+            for b in std.bytes.of_str(c.token) { out.push(b) }
+            let rx = std.bytes.Bytes.new()
+            let ok = try { std.sys.Net.send(fd, out)?; read_full(fd, mut rx, 8)? } catch { _ => false }
+            return if ok { .Some(std.bytes.load_u64_le(rx, 0)) } else { .None }
+        }
+        if std.sys.Clock.now() >= until { return .None }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    .None
+}

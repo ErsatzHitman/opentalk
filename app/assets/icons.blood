@@ -1,0 +1,18 @@
+/// The icons of `popup_draw.rs`, as SVG for Rune. `tools/gen/assets.py` writes the bodies.
+namespace assets
+
+@derive(Copy, Eq, Show)
+pub enum Icon {
+    Mic, Stop, Close, Check, Copy, Trash, Plus, Pencil, Search, Settings, History, Book, Snippet, Keyboard, Speech
+    Sparkle, Shield, Info, Download, Upload, Link, Folder, Refresh, Play, ChevronRight, ChevronLeft, ChevronDown
+    Power, Warning, Eye, Clipboard, Speaker, App
+}
+pub fn Icon.svg(i: Icon) -> str { "" } // STUB assets
+/// The number under which the app tells Rune about it.
+pub fn Icon.number(i: Icon) -> u32 { 0 } // STUB assets
+/// "Test" sample: 16 kHz mono WAV.
+pub fn sample_wav() -> Vec<u8> { [] } // STUB assets
+/// The app icon, `size` pixels square, RGBA; sizes 16, 32, 64, 128, 256.
+pub fn app_icon(size: u32) -> Vec<u8> { [] } // STUB assets
+/// Texts of the licences, for `--licenses` and the About page.
+pub fn licences() -> str { "" } // STUB assets

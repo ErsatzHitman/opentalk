@@ -1,0 +1,4 @@
+#!/bin/sh
+# Tests with an emptied environment ignore LD_LIBRARY_PATH: put the vendored library folder into the program.
+for a in "$@"; do case $a in -c|-S|-E) exec "${OPENTALK_CLANG:-/usr/bin/clang}" "$@";; esac; done
+exec "${OPENTALK_CLANG:-/usr/bin/clang}" "$@" "-Wl,-rpath,$OPENTALK_TEST_LIBS"

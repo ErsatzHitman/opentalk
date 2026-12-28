@@ -1,0 +1,529 @@
+/// Property tests on tear's own runner: tear generates, shrinks, writes replay tokens and keeps
+/// `.tear-failures`; Blood draws the values and runs the property.
+///
+/// The test program starts a copy of itself for the trials. A Blood trap ends a process and
+/// cannot be caught, so a trap or a hang in the code under test ends only that copy, and shrinks
+/// like any other failure.
+namespace tearkit.pbt
+
+/// The properties of a test program, provided by the program's `main`:
+///
+/// ```blood
+/// layer Props: tearkit.pbt.Suite needs { std.sys.Stdio } { .. }
+/// pub fn main() -> u8 {
+///     provide { std.sys.Host, Props, tearkit.abi.Tear } { tearkit.pbt.run() }
+/// }
+/// ```
+pub service Suite {
+    /// The properties, in the order they run.
+    fn props() -> Vec<Prop>;
+    /// One trial of `name`. Draws come from `d` only; the state must be new on every call.
+    fn trial(name: str, mut d: Draw) fails { Stop };
+}
+
+pub struct Prop {
+    pub name: str,
+    /// Trials to run, when that is more than the profile's number.
+    pub runs: u64 = 0,
+    /// Labels some trials must carry, with the least percentage that must.
+    pub cover: Vec<Cover> = [],
+    /// A trial that takes longer is killed and fails as `timeout`.
+    pub timeout_ms: u64 = 5_000,
+}
+
+pub struct Cover { pub label: str, pub min_percent: u64 }
+
+// The argument that turns the test program into its own worker.
+const WORKER: str = "--tear-worker"
+
+/// Runs the properties named on the command line, or all of them. Returns the exit code: 0 all
+/// passed, 1 a property failed, 3 the run could not start.
+///
+/// `PBT_REPLAY=<token>` runs one failing case again (name the property), `PBT_SEED`,
+/// `PBT_MAX_RUNS` and `PBT_PROFILE` (`pr`, `nightly`) change the run, and `PBT_FAILURE_DIR`
+/// moves `.tear-failures`.
+pub fn run() -> u8 needs {
+    Suite, tearkit.abi.Tear, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock,
+} {
+    if std.sys.Env.arg(0) is .Some(a) && a == WORKER {
+        work()
+        return 0
+    }
+    if tearkit.abi.Tear.abi_version() != tearkit.abi.VERSION {
+        std.sys.Stdio.eprintln("the linked tear_pbt_ffi has ABI ${tearkit.abi.Tear.abi_version()}, tearkit needs ${tearkit.abi.VERSION}")
+        return 3
+    }
+    let wanted: Vec<str> = []
+    while std.sys.Env.arg(wanted.len()) is .Some(a) { wanted.push(a) }
+    let props = Suite.props()
+    for w in wanted {
+        if !props.any({ p => p.name == w }) {
+            std.sys.Stdio.eprintln("no property '$w'")
+            return 3
+        }
+    }
+    let code: u8 = 0
+    for p in props {
+        if wanted.len() > 0 && !wanted.contains(p.name) { continue }
+        let one = try { check(p)? } catch { Broken.At(why) => {
+            std.sys.Stdio.eprintln("${p.name}: $why")
+            3
+        } }
+        if one > code { code = one }
+    }
+    code
+}
+
+// ---- The worker: runs one trial after another until its input ends. ----
+
+// A request is `u32` length, then: name, u8 exploring, u8 fallback, u64 state, u32 atoms * 3, words.
+// It answers with records: A atom, S span start, E span end, N note, L label, R the outcome.
+
+priv fn work() needs { Suite, std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        while buf.len() < 4 || buf.len() < 4 + length(buf) {
+            let n = std.sys.Stdio.read_in(mut buf) ?? 0
+            if n == 0 { return }
+        }
+        let end = 4 + length(buf)
+        let r = tearkit.abi.Reader.new(buf.view_range(4, end).to_vec())
+        buf = std.bytes.Bytes.from_vec(buf.view_range(end, buf.len()).to_vec())
+        let name = r.str()
+        let exploring = r.bool()
+        let fallback = r.bool()
+        let state = r.u64()
+        let tape: Vec<u64> = []
+        for _i in 0..r.u32() { tape.push(r.u64()) }
+        let d = Draw.of(exploring, fallback, state, move tape)
+        let end_record = std.bytes.Bytes.new()
+        end_record.push_byte('R')
+        try {
+            Suite.trial(name, mut d)?
+            end_record.push_byte(0)
+        } catch {
+            Stop.Reject => end_record.push_byte(1),
+            Stop.TooLarge => end_record.push_byte(5),
+            Stop.Fail { name: what, message } => {
+                end_record.push_byte(3)
+                tearkit.abi.push_text(mut end_record, what)
+                tearkit.abi.push_text(mut end_record, message)
+            },
+        }
+        d.flush()
+        std.sys.Stdio.write_out(end_record) ?? ()
+    }
+}
+
+priv fn length(b: std.bytes.Bytes) -> u64 {
+    b.byte(0).to_u64() | b.byte(1).to_u64() << 8 | b.byte(2).to_u64() << 16 | b.byte(3).to_u64() << 24
+}
+
+// ---- The parent: tear's core decides, the worker runs. ----
+
+/// The run itself is broken, not the property.
+priv enum Broken { At(str) }
+
+/// What the parent keeps of one trial.
+priv struct Trial {
+    words: std.bytes.Bytes,
+    atoms: u32,
+    spans: Vec<Span>,
+    open: Vec<u64>,
+    labels: Vec<str>,
+    notes: std.bytes.Bytes,
+    end: End,
+}
+
+@derive(Copy) priv struct Span { kind: u8, start: u32, end: u32 }
+
+priv enum End { Passed, Rejected, TooLarge, Failed { name: str, message: str, defect: bool } }
+
+priv fn check(p: Prop) -> u8 needs {
+    tearkit.abi.Tear, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock,
+} fails { Broken } {
+    let config = configure(p)?
+    tearkit.abi.put([], config)
+    let handle = tearkit.abi.Tear.run_new(config.len().to_u32())
+    if handle == 0 { fail Broken.At(tearkit.abi.take_str()) }
+    defer tearkit.abi.Tear.run_free(handle)
+    let worker: Option<Worker> = .None
+    let code = try { drive(p, handle, mut worker)? } catch { broken => {
+        if move worker is .Some(w) { Worker.stop(move w) }
+        fail broken
+    } }
+    if move worker is .Some(w) { Worker.stop(move w) }
+    code
+}
+
+/// Answers what the run asks for until it has a result.
+priv fn drive(p: Prop, handle: u32, mut worker: Option<Worker>) -> u8 needs {
+    tearkit.abi.Tear, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock,
+} fails { Broken } {
+    let path = failure_file(p.name)
+    let shown: Vec<str> = []
+    loop {
+        let need = tearkit.abi.Tear.run_next(handle)
+        let got = tearkit.abi.take()
+        let r = tearkit.abi.Reader.new(got.msg.clone())
+        let words = std.bytes.Bytes.new()
+        let msg = std.bytes.Bytes.new()
+        if need == 0 {
+            return report(p.name, mut r, shown)
+        } else if need == 1 {
+            let started = std.sys.Clock.now() / 1_000_000
+            let t = run_trial(mut worker, p, mut r, got.words)?
+            let ended = std.sys.Clock.now() / 1_000_000
+            words.push_bytes(t.words)
+            encode_trial(mut msg, p.name, t, shown.len(), started, ended)
+            if t.end is .Failed { .. } { shown.push(std.text.from_utf8_lossy(t.notes)) }
+        } else if need == 2 {
+            load(path, mut msg)
+        } else if need == 3 {
+            save(path, mut r, mut msg)
+        } else if need == 4 {
+            tearkit.abi.push_text(mut msg, std.time.format_rfc3339(std.sys.Clock.wall()))
+        } else if need == 5 || need == 6 {
+            std.sys.Stdio.eprintln("${p.name}: ${r.str()}")
+        } else {
+            fail Broken.At(r.str())
+        }
+        tearkit.abi.put(words, msg)
+        let status = tearkit.abi.Tear.run_report(handle, (words.len() / 8).to_u32(), msg.len().to_u32())
+        if status != 0 { fail Broken.At("tear refused an answer: ${tearkit.abi.take_str()}") }
+    }
+}
+
+priv fn configure(p: Prop) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Clock } fails { Broken } {
+    let replay = std.sys.Env.var("PBT_REPLAY")
+    let profile = if replay.is_some() { "replay" } else { std.sys.Env.var("PBT_PROFILE") ?? "pr" }
+    // runs, target steps, shrink trials, shrink stalls, slow case ms, generation timeout ms (0: none)
+    let n: [u32; 6] = if profile == "pr" { [100, 50, 1000, 200, 2000, 30000] }
+        else if profile == "nightly" { [1000, 250, 5000, 500, 10000, 0] }
+        else if profile == "replay" { [1, 0, 0, 0, 0, 0] }
+        else { fail Broken.At("PBT_PROFILE is '$profile', not pr or nightly") }
+    let runs = if p.runs > n[0].to_u64() { p.runs.to_u32() } else { n[0] }
+    if std.sys.Env.var("PBT_MAX_RUNS") is .Some(s) { runs = number("PBT_MAX_RUNS", s)?.to_u32() }
+    if replay.is_some() { runs = 1 }
+    let seed = if std.sys.Env.var("PBT_SEED") is .Some(s) { number("PBT_SEED", s)? } else { std.rand.splitmix_mix(std.sys.Clock.wall().ns.to_u64()) }
+    let b = std.bytes.Bytes.new()
+    tearkit.abi.push_text(mut b, p.name)
+    b.push_byte(0)
+    tearkit.abi.push_text(mut b, profile)
+    b.push_u32_le(runs)
+    for i in 1..4 { b.push_u32_le(n[i]) }
+    for i in 4..6 {
+        tearkit.abi.push_flag(mut b, n[i] > 0)
+        if n[i] > 0 { b.push_u64_le(n[i].to_u64()) }
+    }
+    b.push_u64_le(seed)
+    tearkit.abi.push_flag(mut b, replay.is_some())
+    if replay is .Some(token) { tearkit.abi.push_text(mut b, token) }
+    b.push_u32_le(0) // no written examples: use plain tests for those
+    b.push_u32_le(p.cover.len().to_u32())
+    for i in 0..p.cover.len() {
+        tearkit.abi.push_text(mut b, p.cover[i].label)
+        b.push_u64_le(std.f64.to_bits(p.cover[i].min_percent.to_f64()))
+    }
+    b.push_u32_le(0) // no suppressed health checks
+    b.push_byte(0)
+    b
+}
+
+priv fn number(name: str, s: str) -> u64 fails { Broken } {
+    std.num.parse_u64(s) ?? { fail Broken.At("$name is '$s', not a number") }
+}
+
+/// The copy of this program that runs the trials.
+priv linear struct Worker { child: std.sys.IoChild, got: std.bytes.Bytes, at: u64 }
+
+@derive(Copy) priv enum Died { Gone, Hung }
+
+priv fn Worker.start() -> Worker needs { std.sys.Process } fails { Broken } {
+    try {
+        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        cmd.args.push(WORKER.clone())
+        Worker { child: std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?, got: std.bytes.Bytes.new(), at: 0 }
+    } catch { e => { fail Broken.At("starting the worker: $e") } }
+}
+
+priv fn Worker.stop(move w: Worker) needs { std.sys.Process } {
+    let Worker { child, .. } = move w
+    std.sys.IoChild.abort(move child)
+}
+
+/// Makes the next `n` bytes of the worker's answer readable at `w.at`.
+priv fn Worker.fill(mut w: Worker, n: u64, deadline: u64) needs { std.sys.Clock } fails { Died } {
+    while w.got.len() - w.at < n {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail Died.Hung }
+        let read = try { w.child.read_stdout_within(mut w.got, deadline - now)? } catch {
+            e => { fail if e.kind is .TimedOut { Died.Hung } else { Died.Gone } },
+        }
+        if read == 0 { fail Died.Gone }
+    }
+}
+
+priv fn Worker.byte(mut w: Worker, deadline: u64) -> u8 needs { std.sys.Clock } fails { Died } {
+    w.fill(1, deadline)?
+    w.at += 1
+    w.got.byte(w.at - 1)
+}
+
+/// One length-prefixed string.
+priv fn Worker.text(mut w: Worker, deadline: u64) -> str needs { std.sys.Clock } fails { Died } {
+    w.fill(4, deadline)?
+    let head = tearkit.abi.Reader.new(w.got.view_range(w.at, w.at + 4).to_vec())
+    let n = head.u32().to_u64()
+    w.at += 4
+    w.fill(n, deadline)?
+    w.at += n
+    std.text.from_utf8_lossy(w.got.view_range(w.at - n, w.at))
+}
+
+priv fn run_trial(mut worker: Option<Worker>, p: Prop, mut case: tearkit.abi.Reader, tape: [u8]) -> Trial needs {
+    std.sys.Process, std.sys.Clock,
+} fails { Broken } {
+    let w = match std.mem.replace(mut worker, .None) { .Some(old) => old, .None => Worker.start()? }
+    let exploring = case.u8() == 1
+    // Exploring: the seed, then the state after the first words. Replaying: a flag and a state.
+    let fallback = !exploring && case.bool()
+    let state = case.u64()
+    let request = std.bytes.Bytes.new()
+    tearkit.abi.push_text(mut request, p.name)
+    tearkit.abi.push_flag(mut request, exploring)
+    tearkit.abi.push_flag(mut request, fallback)
+    request.push_u64_le(state)
+    if exploring { request.push_u32_le(0) } else {
+        request.push_u32_le((tape.len() / 8).to_u32())
+        request.push_bytes(tape)
+    }
+    let framed = std.bytes.Bytes.new()
+    framed.push_u32_le(request.len().to_u32())
+    framed.push_bytes(request)
+    w.got.clear()
+    w.at = 0
+    let t = Trial { words: std.bytes.Bytes.new(), atoms: 0, spans: [], open: [], labels: [], notes: std.bytes.Bytes.new(), end: .Passed }
+    let sent = try { w.child.write_all(framed)?; true } catch { std.sys.IoError { .. } => false }
+    let deadline = std.sys.Clock.now() + p.timeout_ms * 1_000_000
+    try {
+        if !sent { fail Died.Gone }
+        t.end = collect(mut w, mut t, deadline)?
+        if std.mem.replace(mut worker, .Some(w)) is .Some(extra) { Worker.stop(move extra) }
+    } catch { died => {
+        let Worker { child, .. } = move w
+        match died {
+            .Hung => {
+                std.sys.IoChild.abort(move child)
+                t.end = .Failed { name: "timeout", message: "no end after ${p.timeout_ms} ms", defect: true }
+            },
+            .Gone => {
+                let out = std.sys.IoChild.close(move child) ?? { fail Broken.At("the worker is gone") }
+                t.end = crash(out)
+            },
+        }
+    } }
+    // The records may have stopped anywhere: every open span ends where they did.
+    for i in t.open { t.spans[i].end = t.atoms }
+    t
+}
+
+priv fn collect(mut w: Worker, mut t: Trial, deadline: u64) -> End needs { std.sys.Clock } fails { Died } {
+    loop {
+        let kind = w.byte(deadline)?
+        if kind == 'A' {
+            w.fill(24, deadline)?
+            t.words.push_bytes(w.got.view_range(w.at, w.at + 24))
+            w.at += 24
+            t.atoms += 1
+        } else if kind == 'S' {
+            let span_kind = w.byte(deadline)?
+            let start = t.atoms - w.byte(deadline)?.to_u32()
+            t.open.push(t.spans.len())
+            t.spans.push(Span { kind: span_kind, start, end: start })
+        } else if kind == 'E' {
+            let i = t.open.pop() ?? { continue }
+            t.spans[i].end = t.atoms
+        } else if kind == 'N' {
+            t.notes.push_str("  ")
+            t.notes.push_str(w.text(deadline)?)
+            t.notes.push_str(" = ")
+            t.notes.push_str(w.text(deadline)?)
+            t.notes.push_byte('\n')
+        } else if kind == 'L' {
+            t.labels.push(w.text(deadline)?)
+        } else if kind == 'R' {
+            let how = w.byte(deadline)?
+            if how == 0 { return .Passed }
+            if how == 1 { return .Rejected }
+            if how == 5 { return .TooLarge }
+            let name = w.text(deadline)?
+            return .Failed { name, message: w.text(deadline)?, defect: false }
+        } else {
+            return .Failed { name: "stdout", message: "the code under test wrote to standard output, which carries the trial", defect: true }
+        }
+    }
+}
+
+/// A dead worker as a failure named after its trap, so shrinking keeps to the same one.
+priv fn crash(out: std.sys.Output) -> End {
+    let text = out.stderr
+    let at = text.find("blood trap: ") ?? {
+        return .Failed { name: "exit", message: "the process ended: ${out.status} $text", defect: true }
+    }
+    let rest = text[at + 12..text.len()]
+    let line = rest[0..rest.find("\n") ?? rest.len()]
+    .Failed { name: "trap:${line[0..line.find(" ") ?? line.len()]}", message: line.clone(), defect: true }
+}
+
+priv fn encode_trial(mut b: std.bytes.Bytes, property: str, t: Trial, handle: u64, started: u64, ended: u64) {
+    match t.end {
+        .Passed => b.push_byte(0),
+        .Rejected => b.push_byte(1),
+        .TooLarge => b.push_byte(5),
+        .Failed { name, message, defect } => {
+            b.push_byte(3)
+            tearkit.abi.push_text(mut b, property)
+            tearkit.abi.push_text(mut b, name)
+            tearkit.abi.push_text(mut b, if defect { "defect" } else { "assertionFailed" })
+            tearkit.abi.push_text(mut b, message)
+            b.push_u32_le(handle.to_u32())
+        },
+    }
+    b.push_u32_le(t.spans.len().to_u32())
+    for s in t.spans {
+        b.push_byte(s.kind)
+        b.push_u32_le(s.start)
+        b.push_u32_le(s.end)
+    }
+    b.push_u32_le(t.labels.len().to_u32())
+    for l in t.labels { tearkit.abi.push_text(mut b, l) }
+    b.push_u32_le(0) // events
+    b.push_u32_le(0) // targets
+    b.push_u64_le(started)
+    b.push_u64_le(ended)
+}
+
+// ---- The failure file, in the format every tear runner shares. ----
+
+priv fn failure_file(name: str) -> str needs { tearkit.abi.Tear, std.sys.Env } {
+    let msg = std.bytes.Bytes.new()
+    tearkit.abi.push_text(mut msg, name)
+    tearkit.abi.put([], msg)
+    tearkit.abi.Tear.sanitize_test_id(msg.len().to_u32())
+    let stem = tearkit.abi.take_str()
+    let dir = std.sys.Env.var("PBT_FAILURE_DIR") ?? ".tear-failures"
+    "$dir/$stem.jsonl"
+}
+
+priv fn load(path: str, mut msg: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } {
+    msg.push_byte(1)
+    let count: u32 = 0
+    let entries = std.bytes.Bytes.new()
+    for line in (std.sys.Fs.read_text(path) ?? "").split("\n") {
+        if line.trim().is_empty() { continue }
+        let one = std.bytes.Bytes.new()
+        try { load_line(line, mut one)? } catch { _ => {
+            std.sys.Stdio.eprintln("$path: skipping a malformed line")
+            continue
+        } }
+        entries.push_bytes(one)
+        count += 1
+    }
+    msg.push_u32_le(count)
+    msg.push_bytes(entries)
+}
+
+priv fn load_line(line: str, mut b: std.bytes.Bytes) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(line))
+    let origin = c.field("origin")?
+    tearkit.abi.push_text(mut b, c.field("testId")?.as_str()?)
+    tearkit.abi.push_text(mut b, origin.field("property")?.as_str()?)
+    tearkit.abi.push_text(mut b, origin.field("operator")?.as_str()?)
+    tearkit.abi.push_text(mut b, origin.field("verdict")?.as_str()?)
+    tearkit.abi.push_text(mut b, c.field("token")?.as_str()?)
+    tearkit.abi.push_flag(mut b, c.field("flaky")?.as_bool()?)
+    tearkit.abi.push_text(mut b, c.field("recordedAt")?.as_str()?)
+}
+
+/// Replaces the file with the entries in `r` (no entries: no file) and answers with where they went.
+priv fn save(path: str, mut r: tearkit.abi.Reader, mut msg: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let count = r.u32()
+    if count == 0 {
+        std.sys.Fs.remove(path) ?? ()
+        msg.push_byte(0)
+        return
+    }
+    for _i in 0..count {
+        let keys: [str; 5] = ["{\"v\":1,\"testId\":", ",\"origin\":{\"property\":", ",\"operator\":", ",\"verdict\":", "},\"token\":"]
+        for k in keys {
+            out.push_str(k)
+            std.json.push_str(mut out, r.str())
+        }
+        out.push_str(if r.bool() { ",\"flaky\":true" } else { ",\"flaky\":false" })
+        out.push_str(",\"recordedAt\":")
+        std.json.push_str(mut out, r.str())
+        out.push_str("}\n")
+    }
+    let saved = try {
+        std.sys.Fs.make_dir_all(path[0..path.rfind("/") ?? 0])?
+        std.sys.Fs.write_atomic(path, out)?
+        true
+    } catch { _ => {
+        std.sys.Stdio.eprintln("the failure was not saved to $path")
+        false
+    } }
+    tearkit.abi.push_flag(mut msg, saved)
+    if saved { tearkit.abi.push_text(mut msg, path) }
+}
+
+/// Prints the verdict from tear's result message.
+priv fn report(name: str, mut r: tearkit.abi.Reader, shown: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process } {
+    let seed = r.u64()
+    let runs = r.u32()
+    let rejected = r.u32()
+    for _i in 0..r.u32() {
+        r.str()
+        r.str()
+        r.u64()
+    }
+    for _i in 0..r.u32() {
+        r.str()
+        r.f64()
+    }
+    let coverage = ""
+    for _i in 0..r.u32() {
+        let label = r.str()
+        let least = r.f64()
+        r.u32()
+        coverage.push("\n  $label: ${r.f64().to_u64()}% of trials, at least ${least.to_u64()}% wanted: ${r.str()}")
+    }
+    let out = std.bytes.Bytes.new()
+    if !r.bool() {
+        out.push_str("PASS $name: $runs runs, $rejected rejected, seed $seed$coverage\n")
+        std.sys.Stdio.write_out(out) ?? ()
+        return 0
+    }
+    r.u8()
+    if r.bool() { r.u32() }
+    let label = r.str()
+    out.push_str("FAIL $name: $label: ${r.str()}\n")
+    r.u64()
+    if r.bool() { out.push_str("  property ${r.str()}, failed as ${r.str()} (${r.str()})\n") }
+    if r.bool() { out.push_str(shown[r.u32().to_u64()]) }
+    out.push_str("  after $runs runs from seed $seed, shrunk from ${r.u32()} to ${r.u32()} choices in ${r.u32()} trials$coverage\n")
+    r.u64()
+    if r.opt_str() is .Some(token) {
+        out.push_str("  replay: PBT_REPLAY=$token ${std.sys.Process.self_path() ?? "<this program>"} '$name'\n")
+    }
+    for _i in 0..r.u32() {
+        out.push_str("  also failed: ${r.str()} ${r.str()} (${r.str()})")
+        out.push_str(": ${r.str()}")
+        r.u32()
+        out.push_str(", token ${r.str()}\n")
+    }
+    if r.opt_str() is .Some(at) { out.push_str("  saved to $at\n") }
+    std.sys.Stdio.write_out(out) ?? ()
+    1
+}

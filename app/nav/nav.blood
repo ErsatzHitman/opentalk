@@ -1,0 +1,73 @@
+/// Views of the tray popup, their names on the command line and their number in a message.
+namespace nav
+
+@derive(Copy, Eq, Show)
+pub enum Section { Preferences, Hotkeys, SpeechToText, Cleanup, Privacy, About }
+@derive(Copy, Eq, Show)
+pub enum Picker { Language, InputDevice, MicWarm, Retention, SttProvider, LlmProvider, LlmModel, LlmRewriteModel }
+
+/// `Home` is the menu; every other route is a page.
+@derive(Copy, Eq, Show)
+pub enum Route {
+    Home
+    History
+    /// `id` is `hist.Entry.id`.
+    HistoryEntry { id: i64 }
+    Dictionary
+    Snippets
+    /// `.None` makes a new one.
+    SnippetEdit { index: Option<u64> }
+    SettingsIndex
+    Settings { section: Section }
+    Pick { picker: Picker }
+    SttCloud
+    SttLocal
+    /// macOS permissions; elsewhere it falls back to Home.
+    Setup
+}
+
+/// `--settings [page]`; anything unknown is Home, `settings:<unknown>` the index.
+pub fn Route.parse(page: Option<str>) -> Route { .Home } // STUB nav
+/// The word of the "open page" message: `0x100 | tag | payload << 16`, same as the Rust app.
+pub fn Route.encode(r: Route) -> u64 { 0x100 } // STUB nav
+pub fn Route.decode(word: u64) -> Option<Route> { .None } // STUB nav
+pub fn Section.label(s: Section) -> str { "" } // STUB nav
+
+/// Messages from another process; the same numbers on every system.
+@derive(Copy, Eq, Show)
+pub enum Order { Reload, OpenHome, Toggle, Cancel, Retry, Quit, Start, Stop, QueryPhase, OpenPage { route: Route }, Press, Release }
+
+/// `.None`: not one of ours, or not allowed from outside.
+pub fn Order.decode(id: u32, word: u64) -> Option<Order> {
+    match id {
+        0x8001 => .Some(.Reload)
+        0x8003 => .Some(.OpenHome)
+        0x8004 => .Some(.Toggle)
+        0x8005 => .Some(.Cancel)
+        0x8006 => .Some(.Retry)
+        0x8007 => .Some(.Quit)
+        0x8008 => .Some(.Start)
+        0x8009 => .Some(.Stop)
+        0x800A => .Some(.QueryPhase)
+        0x800B => Route.decode(word).map() { move route => Order.OpenPage { route } }
+        0x800C => .Some(.Press)
+        0x800D => .Some(.Release)
+        _ => .None
+    }
+}
+pub fn Order.encode(o: Order) -> (u32, u64) {
+    match o {
+        .Reload => (0x8001, 0)
+        .OpenHome => (0x8003, 0)
+        .Toggle => (0x8004, 0)
+        .Cancel => (0x8005, 0)
+        .Retry => (0x8006, 0)
+        .Quit => (0x8007, 0)
+        .Start => (0x8008, 0)
+        .Stop => (0x8009, 0)
+        .QueryPhase => (0x800A, 0)
+        .OpenPage { route } => (0x800B, route.encode())
+        .Press => (0x800C, 0)
+        .Release => (0x800D, 0)
+    }
+}

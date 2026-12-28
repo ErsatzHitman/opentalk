@@ -1,0 +1,75 @@
+/// AWS Signature Version 4 and the JWT that Google's token endpoint takes.
+namespace crypt
+
+pub fn hex(d: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(d.len * 2)
+    for x in d { b.push_hex(x.to_u64(), 2, .Lower) }
+    b.to_str() ?? ""
+}
+
+@derive(Eq, Show)
+pub struct Signed { canonical: str, to_sign: str, signature: str, signed_headers: str, authorization: str }
+
+/// Signs one request. `headers`: `(name, value)` of everything to sign, at least `host` and
+/// `x-amz-date` (and `x-amz-security-token` with temporary credentials). `path` is the path exactly
+/// as sent: every service but S3 encodes it once more. `query`: already canonical (sorted, encoded).
+pub fn sigv4(method: str, path: str, query: str, headers: [(str, str)], body: [u8], area: str, service_: str, amz_date: str, access_key: str, secret_key: str) -> Signed needs { Crypt } {
+    let hs: Vec<(str, str)> = []
+    for h in headers {
+        let words: Vec<str> = []
+        for w in h.1.split(" ") { if w != "" { words.push(w.trim()) } }
+        hs.push((ascii_lower(h.0), std.text.join(words, " ")))
+    }
+    hs.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+    let lines = ""
+    let names: Vec<str> = []
+    for h in hs { lines.push("${h.0}:${h.1}\n"); names.push(h.0.clone()) }
+    let signed_headers = std.text.join(names, ";")
+    let parts: Vec<str> = []
+    for p in path.split("/") { parts.push(encode(p)) }
+    let uri = if path == "" { "/" } else { std.text.join(parts, "/") }
+    let canonical = "$method\n$uri\n$query\n$lines\n$signed_headers\n${hex(Crypt.sha256(body))}"
+    let day = amz_date[..std.num.min(amz_date.len(), 8)].clone()
+    let scope_ = "$day/$area/$service_/aws4_request"
+    let to_sign = "AWS4-HMAC-SHA256\n$amz_date\n$scope_\n${hex(Crypt.sha256(canonical))}"
+    let k = Crypt.hmac_sha256("AWS4$secret_key", day)
+    k = Crypt.hmac_sha256(k, area)
+    k = Crypt.hmac_sha256(k, service_)
+    k = Crypt.hmac_sha256(k, "aws4_request")
+    let signature = hex(Crypt.hmac_sha256(k, to_sign))
+    let authorization = "AWS4-HMAC-SHA256 Credential=$access_key/$scope_, SignedHeaders=$signed_headers, Signature=$signature"
+    Signed { canonical, to_sign, signature, signed_headers, authorization }
+}
+
+/// `header.claims.signature` with RS256; `claims` is the JSON text. `None`: unusable key.
+pub fn jwt_rs256(pem: str, claims: str) -> Option<str> needs { Crypt } {
+    let head = std.enc.base64_str("{\"alg\":\"RS256\",\"typ\":\"JWT\"}", .UrlNoPad)
+    let input = "$head.${std.enc.base64_str(claims, .UrlNoPad)}"
+    let .Some(sig) = Crypt.rs256(pem, input) else { return .None }
+    .Some("$input.${std.enc.base64_str(sig, .UrlNoPad)}")
+}
+
+/// `YYYYMMDDTHHMMSSZ` for a Unix time in seconds.
+pub fn amz_date(unix: u64) -> str {
+    let s = std.time.format_rfc3339(std.time.Timestamp { ns: unix.to_i64() * 1_000_000_000 })
+    let out = std.bytes.Bytes.new()
+    for i in 0..19u64 { let b = s.byte(i); if b != '-' && b != ':' { out.push_byte(b) } }
+    out.push_byte('Z')
+    out.to_str() ?? ""
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() { let b = s.byte(i); out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    out.to_str() ?? ""
+}
+
+priv fn encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~' { out.push_byte(b) }
+        else { out.push_byte('%'); out.push_hex(b.to_u64(), 2, .Upper) }
+    }
+    out.to_str() ?? ""
+}

@@ -1,0 +1,12 @@
+{"fn":"llm.providers.openai.is_reasoning","cases":[
+{"in":{"model":"gpt-4o"},"out":false},
+{"in":{"model":"o3-mini"},"out":true},
+{"in":{"model":"gpt-5-mini"},"out":true},
+{"in":{"model":"gpt-5-nano"},"out":true},
+{"in":{"model":"gpt-6-astra"},"out":true},
+{"in":{"model":"gpt-4.1-nano"},"out":false},
+{"in":{"model":"gpt-5.6-luna"},"out":true},
+{"in":{"model":"gpt-5"},"out":true},
+{"in":{"model":"gpt-4.1"},"out":false},
+{"in":{"model":"gpt-5.2"},"out":true}
+]}

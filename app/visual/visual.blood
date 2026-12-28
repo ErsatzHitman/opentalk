@@ -1,0 +1,6 @@
+/// `--render-pill` and `--render-tray-popup`, with the arguments of the Rust app (08, section 6).
+namespace visual
+
+/// Writes one PNG; the exit code. Runs Rune itself, so call it on the main thread.
+pub fn render_pill(args: Vec<str>) -> i32 needs { ui.Raw, std.sys.Fs, std.sys.Stdio } { 1 } // STUB visual
+pub fn render_popup(args: Vec<str>) -> i32 needs { ui.Raw, std.sys.Fs, std.sys.Stdio } { 1 } // STUB visual

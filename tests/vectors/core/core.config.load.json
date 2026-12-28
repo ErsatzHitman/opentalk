@@ -1,0 +1,21 @@
+{"fn":"core.config.load","cases":[
+{"in":{"file":""},"out":"invalid: renamed to config.json.bad, defaults used"},
+{"in":{"file":"[]"},"out":{"ok":{}}},
+{"in":{"file":"{}"},"out":{"ok":{}}},
+{"in":{"file":"not json"},"out":"invalid: renamed to config.json.bad, defaults used"},
+{"in":{"file":"{\"theme\":\"purple\"}"},"out":"invalid: renamed to config.json.bad, defaults used"},
+{"in":{"file":"{\"mic_warm_hold_secs\":-1}"},"out":"invalid: renamed to config.json.bad, defaults used"},
+{"in":{"file":"{\"stt\":{\"provider\":\"nope\"}}"},"out":"invalid: renamed to config.json.bad, defaults used"},
+{"in":{"file":"{\"version\":1,\"theme\":\"dark\"}"},"out":{"ok":{"theme":"dark"}}},
+{"in":{"file":"{\"ai_cleanup\":{\"provider\":\"azure-openai\"}}"},"out":{"ok":{"ai_cleanup":{"provider":"azure-openai"}}}},
+{"in":{"file":"{\"version\":9,\"unknown\":{\"a\":1},\"hotkey\":\"F8\"}"},"out":{"ok":{"hotkey":"F8","version":9}}},
+{"in":{"file":"{\"version\":2,\"ai_cleanup\":{\"rewrite_timeout_ms\":10000}}"},"out":{"ok":{"ai_cleanup":{"rewrite_timeout_ms":0}}}},
+{"in":{"file":"{\"version\":3,\"ai_cleanup\":{\"rewrite_timeout_ms\":10000}}"},"out":{"ok":{"ai_cleanup":{"rewrite_timeout_ms":10000}}}},
+{"in":{"file":"{\"snippets\":[{\"trigger\":\"a\",\"replacement\":\"b\"},{\"trigger\":\"c\"}]}"},"out":"invalid: renamed to config.json.bad, defaults used"},
+{"in":{"file":"{\"dictionary\":[\"a\",\"b\"],\"history_retention_days\":30,\"mic_device_id\":null}"},"out":{"ok":{"dictionary":["a","b"],"history_retention_days":30}}},
+{"in":{"file":"{\"version\":2,\"ai_cleanup\":{\"rewrite_timeout_ms\":45000,\"models\":{\"openai\":\"x\"}}}"},"out":{"ok":{"ai_cleanup":{"models":{"openai":"x"},"rewrite_timeout_ms":45000}}}},
+{"in":{"file":"{\"panel_position\":\"bottom-left\",\"activation_mode\":\"hold\",\"filler_mode\":\"aggressive\"}"},"out":{"ok":{"activation_mode":"hold","filler_mode":"aggressive","panel_position":"bottom-left"}}},
+{"in":{"file":"{\"stt\":{\"provider\":\"deepgram\",\"models\":{\"deepgram\":\"nova-2\"},\"prefer_streaming\":true}}"},"out":{"ok":{"stt":{"models":{"deepgram":"nova-2"},"prefer_streaming":true,"provider":"deepgram"}}}},
+{"in":{"file":"{\"version\":1,\"ai_cleanup\":{\"models\":{\"openai\":\"x\"},\"rewrite_models\":{\"openai\":\"y\"}}}"},"out":{"ok":{"ai_cleanup":{"models":{"openai":"x"},"rewrite_models":{"openai":"y"}}}}},
+{"in":{"file":"{\"version\":1,\"ai_cleanup\":{\"enabled\":true,\"provider\":\"groq\",\"models\":{\"groq\":\"m1\"},\"azure_deployment\":\"dep\",\"rewrite_timeout_ms\":10000}}"},"out":{"ok":{"ai_cleanup":{"azure_deployment":"dep","enabled":true,"models":{"groq":"m1"},"provider":"groq","rewrite_azure_deployment":"dep","rewrite_models":{"groq":"m1"},"rewrite_timeout_ms":0}}}}
+]}

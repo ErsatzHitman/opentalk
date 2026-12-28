@@ -1,0 +1,88 @@
+/// X keycodes <-> the app's virtual keys, from the server's current keymap.
+namespace x11
+
+/// The virtual key of a keysym (0 = none).
+pub fn vk_of_sym(s: u32) -> u32 {
+    if s >= 0x61 && s <= 0x7A { return s - 32 }
+    if s >= 0x41 && s <= 0x5A || s >= 0x30 && s <= 0x39 { return s }
+    if s >= 0xFFBE && s <= 0xFFD5 { return hotkey.VK_F1 + s - 0xFFBE }
+    if s >= 0xFFB0 && s <= 0xFFB9 { return hotkey.VK_NUMPAD0 + s - 0xFFB0 }
+    for (sym, vk) in SYMS { if sym == s { return vk } }
+    0
+}
+
+priv const SYMS: [(u32, u32); 63] = [
+    (0x20, 0x20), (0xFF1B, 0x1B), (0xFF0D, 0x0D), (0xFF8D, 0x0D), (0xFF09, 0x09), (0xFF08, 0x08), (0xFF13, 0x13), (0xFFE5, 0x14),
+    (0xFF55, 0x21), (0xFF56, 0x22), (0xFF57, 0x23), (0xFF50, 0x24), (0xFF51, 0x25), (0xFF52, 0x26), (0xFF53, 0x27), (0xFF54, 0x28),
+    (0xFF61, 0x2C), (0xFF63, 0x2D), (0xFFFF, 0x2E), (0xFF67, 0x5D), (0xFFAA, 0x6A), (0xFFAB, 0x6B), (0xFFAD, 0x6D), (0xFFAE, 0x6E),
+    (0xFFAF, 0x6F), (0xFF7F, 0x90), (0xFF14, 0x91),
+    // keypad without NumLock: 7 4 8 6 2 9 3 1 5 0 .
+    (0xFF95, 0x67), (0xFF96, 0x64), (0xFF97, 0x68), (0xFF98, 0x66), (0xFF99, 0x62), (0xFF9A, 0x69), (0xFF9B, 0x63), (0xFF9C, 0x61),
+    (0xFF9D, 0x65), (0xFF9E, 0x60), (0xFF9F, 0x6E),
+    // Shift Ctrl Alt/Meta Super, left and right; ISO_Level3_Shift is AltGr
+    (0xFFE1, 0xA0), (0xFFE2, 0xA1), (0xFFE3, 0xA2), (0xFFE4, 0xA3), (0xFFE9, 0xA4), (0xFFEA, 0xA5), (0xFFE7, 0xA4), (0xFFE8, 0xA5),
+    (0xFE03, 0xA5), (0xFFEB, 0x5B), (0xFFEC, 0x5C),
+    (0x3B, 0xBA), (0x3D, 0xBB), (0x2C, 0xBC), (0x2D, 0xBD), (0x2E, 0xBE), (0x2F, 0xBF), (0x60, 0xC0), (0x5B, 0xDB), (0x5C, 0xDC), (0x5D, 0xDD),
+    (0x27, 0xDE), (0x1008FF11, 0xAE), (0x1008FF12, 0xAD), (0x1008FF13, 0xAF),
+]
+
+pub struct Keymap {
+    /// Virtual key per keycode (0 = none).
+    vk: Vec<u32>
+    /// X modifier bits (Shift 1, Lock 2, Control 4, Mod1..5) that a keycode acts as.
+    mods: Vec<u32>
+    syms: Vec<u32>
+    per: u64
+    min_key: u32
+}
+
+pub fn Keymap.load(d: Display) -> Keymap needs { Xcb } {
+    let km = Keymap { vk: Vec.filled<u32>(256, 0), mods: Vec.filled<u32>(256, 0), syms: [], per: 0, min_key: d.min_key }
+    let count = d.max_key - d.min_key + 1
+    if take_reply(Xcb.mapping_reply(d.c, Xcb.mapping(d.c, d.min_key.to_u8(), count.to_u8()), .None)) is .Some(r) {
+        km.per = r[1].to_u64()
+        for i in 0..(count.to_u64() * km.per) { km.syms.push(u32_at(r, 32 + 4 * i)) }
+        for k in 0..count.to_u64() {
+            // Unshifted first; a layout without Latin letters gives them in a later group.
+            for col in 0..km.per {
+                let vk = vk_of_sym(km.syms[k * km.per + col])
+                if vk != 0 && km.vk[k + d.min_key.to_u64()] == 0 { km.vk[k + d.min_key.to_u64()] = vk }
+            }
+        }
+    }
+    if take_reply(Xcb.modifiers_reply(d.c, Xcb.modifiers(d.c), .None)) is .Some(r) {
+        let n = r[1].to_u64()
+        for m in 0..8 { for i in 0..n {
+            let kc = r[32 + m * n + i].to_u64()
+            if kc != 0 { km.mods[kc] = km.mods[kc] | (1u32 << m.to_u32()) }
+        } }
+    }
+    km
+}
+
+pub fn Keymap.codes(k: Keymap, vk: u32) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for i in 0..256 { if k.vk[i] == vk && vk != 0 { v.push(i.to_u32()) } }
+    v
+}
+
+pub fn Keymap.code_of(k: Keymap, vk: u32) -> u32 { let v = k.codes(vk); if v.len() > 0 { v[0] } else { 0 } }
+
+/// The X modifier bits of a virtual key (left or right).
+pub fn Keymap.mod_bits(k: Keymap, vk: u32) -> u32 {
+    let m: u32 = 0
+    for c in k.codes(vk) { m = m | k.mods[c.to_u64()] }
+    m
+}
+
+/// A keycode without any keysym: safe to tap, and free to be remapped while typing.
+pub fn Keymap.spare(k: Keymap) -> u32 {
+    let n = if k.per == 0 { 0u64 } else { k.syms.len() / k.per }
+    for back in 0..n {
+        let i = n - 1 - back
+        let used = false
+        for c in 0..k.per { if k.syms[i * k.per + c] != 0 { used = true } }
+        if !used && k.mods[i + k.min_key.to_u64()] == 0 { return i.to_u32() + k.min_key }
+    }
+    0
+}

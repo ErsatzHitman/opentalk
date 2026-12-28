@@ -1,0 +1,13 @@
+{"fn":"stt.local.install.wanted_repo_file","cases":[
+{"in":{"path":"LICENSE"},"out":false},
+{"in":{"path":"README.md"},"out":false},
+{"in":{"path":"export.py"},"out":false},
+{"in":{"path":".gitattributes"},"out":false},
+{"in":{"path":"test_wavs/en.wav"},"out":false},
+{"in":{"path":"encoder.int8.onnx"},"out":true},
+{"in":{"path":"sub/test_wavs/x.txt"},"out":false},
+{"in":{"path":"tokenizer/merges.txt"},"out":true},
+{"in":{"path":"tokenizer/vocab.json"},"out":true},
+{"in":{"path":"decoder.int8.onnx.data"},"out":true},
+{"in":{"path":"tokenizer/tokenizer_config.json"},"out":true}
+]}

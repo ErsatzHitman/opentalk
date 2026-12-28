@@ -1,0 +1,123 @@
+/// Muting an output device: Core Audio's mute switch, else its volume (saved and put back).
+namespace macsys.mute
+
+/// `AudioObjectPropertyAddress`
+@derive(Copy) @repr(C) pub struct Addr { selector: u32, scope: u32, element: u32 = 0 }
+pub shareable extern service A {
+    priv fn get_u32(o: u32, a: Addr, qn: u32, q: u64, mut size: u32, mut out: u32) -> i32 = "AudioObjectGetPropertyData"
+    priv fn get_f32(o: u32, a: Addr, qn: u32, q: u64, mut size: u32, mut out: f32) -> i32 = "AudioObjectGetPropertyData"
+    priv fn get_ref(o: u32, a: Addr, qn: u32, q: u64, mut size: u32, mut out: u64) -> i32 = "AudioObjectGetPropertyData"
+    priv fn by_ref(o: u32, a: Addr, qn: u32, @ptr q: [u64], mut size: u32, mut out: u32) -> i32 = "AudioObjectGetPropertyData"
+    priv fn set_u32(o: u32, a: Addr, qn: u32, q: u64, size: u32, @ptr v: [u32]) -> i32 = "AudioObjectSetPropertyData"
+    priv fn set_f32(o: u32, a: Addr, qn: u32, q: u64, size: u32, @ptr v: [f32]) -> i32 = "AudioObjectSetPropertyData"
+    priv fn settable(o: u32, a: Addr, mut out: u8) -> i32 = "AudioObjectIsPropertySettable"
+}
+priv const SYSTEM: u32 = 1
+priv const GLOBAL: u32 = 0x676c6f62 // 'glob'
+priv const OUTPUT: u32 = 0x6f757470 // 'outp'
+priv const MUTE: u32 = 0x6d757465 // 'mute'
+priv const MAIN_VOLUME: u32 = 0x766d7663 // 'vmvc'
+priv const VOLUME: u32 = 0x766f6c6d // 'volm'
+
+pub enum Control { Switch(Vec<u32>), Volume { selector: u32, elements: Vec<u32> } }
+
+pub fn default_output() -> Option<u32> needs { A } {
+    let n: u32 = 4
+    let d: u32 = 0
+    if A.get_u32(SYSTEM, Addr { selector: 0x644f7574, scope: GLOBAL }, 0, 0, mut n, mut d) != 0 || d == 0 { return .None } // 'dOut'
+    .Some(d)
+}
+pub fn uid(dev: u32) -> str needs { A, macsys.cf.C } {
+    let n: u32 = 8
+    let s: u64 = 0
+    if A.get_ref(dev, Addr { selector: 0x75696420, scope: GLOBAL }, 0, 0, mut n, mut s) != 0 || s == 0 { return "" } // 'uid '
+    let t = macsys.cf.text(s)
+    macsys.cf.C.CFRelease(s)
+    t
+}
+pub fn by_uid(id: str) -> Option<u32> needs { A, macsys.cf.C } {
+    let s = macsys.cf.string(id)
+    let n: u32 = 4
+    let d: u32 = 0
+    let st = A.by_ref(SYSTEM, Addr { selector: 0x75696464, scope: GLOBAL }, 8, [s], mut n, mut d) // 'uidd'
+    macsys.cf.C.CFRelease(s)
+    if st != 0 || d == 0 { .None } else { .Some(d) }
+}
+priv fn elements(dev: u32, selector: u32) -> Vec<u32> needs { A } {
+    let out: Vec<u32> = []
+    for e in 0..9u32 {
+        let ok: u8 = 0
+        if A.settable(dev, Addr { selector, scope: OUTPUT, element: e }, mut ok) == 0 && ok != 0 {
+            out.push(e)
+            if e == 0 { break } // the main element covers all channels
+        }
+    }
+    out
+}
+pub fn control(dev: u32) -> Option<Control> needs { A } {
+    let s = elements(dev, MUTE)
+    if s.len() > 0 { return .Some(.Switch(s)) }
+    for selector in [MAIN_VOLUME, VOLUME] {
+        let v = elements(dev, selector)
+        if v.len() > 0 { return .Some(.Volume { selector, elements: v }) }
+    }
+    .None
+}
+/// The volumes now, for the marker file; empty for a switch.
+pub fn saved(dev: u32, c: Control) -> Vec<f32> needs { A } {
+    let out: Vec<f32> = []
+    if c is .Volume { selector, elements } {
+        for e in elements {
+            let n: u32 = 4
+            let v: f32 = 0.0
+            if A.get_f32(dev, Addr { selector, scope: OUTPUT, element: e }, 0, 0, mut n, mut v) != 0 { return [] }
+            out.push(v)
+        }
+    }
+    out
+}
+pub fn is_muted(dev: u32, c: Control) -> bool needs { A } {
+    match c {
+        .Switch(els) => {
+            for e in els {
+                let n: u32 = 4
+                let v: u32 = 0
+                if A.get_u32(dev, Addr { selector: MUTE, scope: OUTPUT, element: e }, 0, 0, mut n, mut v) != 0 || v == 0 { return false }
+            }
+            true
+        }
+        .Volume { .. } => {
+            let v = saved(dev, c)
+            for x in v { if x > 0.001 { return false } }
+            v.len() > 0
+        }
+    }
+}
+/// `back`: the saved volumes when unmuting. `false` when a volume device's old volumes are unknown: never guess one.
+pub fn apply(dev: u32, c: Control, on: bool, back: [f32]) -> bool needs { A } {
+    match c {
+        .Switch(els) => {
+            for e in els { if A.set_u32(dev, Addr { selector: MUTE, scope: OUTPUT, element: e }, 0, 0, 4, [if on { 1u32 } else { 0u32 }]) != 0 { return false } }
+            true
+        }
+        .Volume { selector, elements } => {
+            if !on && back.len() != elements.len() { return false }
+            for i in 0..elements.len() {
+                if A.set_f32(dev, Addr { selector, scope: OUTPUT, element: elements[i] }, 0, 0, 4, [if on { 0.0 } else { back[i] }]) != 0 { return false }
+            }
+            true
+        }
+    }
+}
+/// Core Audio applies changes later: wait up to 250 ms until the device follows, else put everything back.
+pub fn mute(dev: u32, c: Control, back: [f32]) -> bool needs { A, std.sys.Clock } {
+    if apply(dev, c, true, back) {
+        let until = std.sys.Clock.now() + 250_000_000
+        while std.sys.Clock.now() < until {
+            if is_muted(dev, c) { return true }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+    let _ = apply(dev, c, false, back)
+    false
+}

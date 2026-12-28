@@ -1,0 +1,16 @@
+/// History, one entry, dictionary, snippets and their editor.
+namespace datapages
+
+/// The state of one open page; one case per page.
+pub enum Page { Closed } // STUB datapages
+
+/// `.None`: not a route of this package.
+pub fn open(r: nav.Route, c: conf.Config, d: page.Data) -> Option<(Page, Vec<page.Effect>)> { .None } // STUB datapages
+pub fn Page.title(p: Page) -> str { "" } // STUB datapages
+pub fn Page.body(p: Page, c: conf.Config, d: page.Data) -> page.Body { page.Body { head: [] } } // STUB datapages
+pub fn Page.row(p: Page, i: u32, c: conf.Config, d: page.Data) -> page.Row { page.Row { id: 0, primary: "" } } // STUB datapages
+pub fn Page.on(mut p: Page, mut c: conf.Config, d: page.Data, id: u32, e: page.Event) -> Vec<page.Effect> { [] } // STUB datapages
+/// The user accepted.
+pub fn Page.confirmed(mut p: Page, mut c: conf.Config, d: page.Data, what: page.Confirm) -> Vec<page.Effect> { [] } // STUB datapages
+/// `Data` changed.
+pub fn Page.fresh(mut p: Page, c: conf.Config, d: page.Data) -> Vec<page.Effect> { [] } // STUB datapages

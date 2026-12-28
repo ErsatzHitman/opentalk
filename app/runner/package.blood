@@ -1,0 +1,32 @@
+/// The app loop: takes notes from every source, asks the core, carries out its commands.
+Package {
+    name: "runner"
+    deps: [
+        Dep { name: "catalog" }
+        Dep { name: "api", allow_ffi: true }
+        Dep { name: "assets" }
+        Dep { name: "conf" }
+        Dep { name: "core" }
+        Dep { name: "crypt", allow_ffi: true }
+        Dep { name: "flow" }
+        Dep { name: "hist" }
+        Dep { name: "hotkey" }
+        Dep { name: "local", allow_ffi: true }
+        Dep { name: "mic", allow_ffi: true }
+        Dep { name: "nav" }
+        Dep { name: "net", allow_ffi: true }
+        Dep { name: "page" }
+        Dep { name: "pill" }
+        Dep { name: "plat" }
+        Dep { name: "popup" }
+        Dep { name: "room", allow_ffi: true }
+        Dep { name: "store", caps: [.Clock, .Fs] }
+        Dep { name: "stt", allow_ffi: true }
+        Dep { name: "tree" }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "work", allow_ffi: true }
+    ]
+    test_deps: [
+        Dep { name: "fake" }
+    ]
+}

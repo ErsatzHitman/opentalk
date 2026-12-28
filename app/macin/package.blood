@@ -1,0 +1,29 @@
+/// macOS: event tap, pasteboard, keys, front app.
+Package {
+    name: "macin"
+    deps: [
+        Dep { name: "objc", allow_ffi: true }
+        Dep { name: "plat" }
+        Dep { name: "hotkey" }
+        Dep { name: "flow" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "otk_*", "CG*", "CF*", "TIS*", "UCKeyTranslate", "LMGetKbdType", "IsSecureEventInputEnabled", "AX*",
+            "pthread_set_qos_class_self_np", "dlsym", "memcpy", "usleep", "getpid", "objc_autoreleasePoolPush",
+            "objc_autoreleasePoolPop", "objc_retain", "objc_release", "objc_allocateClassPair",
+            "objc_registerClassPair", "objc_getClass", "sel_registerName", "objc_getProtocol", "class_addMethod",
+            "class_addProtocol", "class_createInstance", "object_getIndexedIvars", "NSObject", "NSString",
+            "NSData", "NSMutableArray", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSRunningApplication",
+            "generalPasteboard", "pasteboardItems", "types", "count", "objectAtIndex:", "dataForType:", "length",
+            "getBytes:length:", "UTF8String", "lengthOfBytesUsingEncoding:", "initWithBytes:length:encoding:",
+            "dataWithBytes:length:", "alloc", "new", "autorelease", "setData:forType:", "setString:forType:",
+            "setDataProvider:forTypes:", "addObject:", "array", "changeCount", "clearContents",
+            "prepareForNewContentsWithOptions:", "writeObjects:", "respondsToSelector:", "accessBehavior",
+            "pasteboard:item:provideDataForType:", "sharedWorkspace", "frontmostApplication", "processIdentifier",
+            "bundleIdentifier", "bundleURL", "path", "runningApplicationWithProcessIdentifier:",
+            "activateWithOptions:", "isTerminated", "isHidden", "unhide",
+        ]
+        macos: Link { frameworks: ["AppKit", "ApplicationServices", "Carbon", "CoreFoundation", "Foundation"] }
+    }
+}

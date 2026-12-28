@@ -1,0 +1,70 @@
+/// Lookups over the generated tables. The tables come from `tests/vectors/registry/*.json`
+/// (`tools/gen/catalog.py`), so they are the Rust app's.
+namespace catalog
+
+@derive(Eq, Show)
+pub struct SttModel { pub id: str, pub name: str, pub remark: str, pub streams: bool, pub streams_only: bool }
+@derive(Eq, Show)
+pub struct SttInfo { pub provider: conf.SttProvider, pub id: str, pub name: str, pub key_url: str, pub secret: str, pub models: Vec<SttModel>, pub note: str }
+@derive(Eq, Show)
+pub struct LlmInfo { pub provider: conf.LlmProvider, pub id: str, pub name: str, pub base_url: str, pub key_url: str, pub secret: str, pub models: Vec<str>, pub enterprise: bool }
+@derive(Eq, Show)
+pub struct Language { pub code: str, pub name: str }
+
+/// Which flags and which sherpa-onnx server a local model needs.
+@derive(Copy, Eq, Show)
+pub enum LocalKind { Whisper, Moonshine, NemoTransducer, Qwen3Asr, StreamingTransducer }
+/// One file of a model repository. `size` in bytes; what arrives must have this size and hash.
+@derive(Eq, Show)
+pub struct LocalFile { pub path: str, pub sha256: str, pub size: u64 }
+/// Where a model comes from, with the SHA-256 of everything that is fetched (new: the Rust app did
+/// not check models). A source without a hash is never installed; a test keeps them complete.
+@derive(Eq, Show)
+pub enum LocalSource {
+    Release { archive: str, dir: str, sha256: str, size: u64 }
+    /// `revision` is a commit, never a branch: a branch can change under the hashes.
+    HuggingFace { repo: str, revision: str, files: Vec<LocalFile> }
+}
+@derive(Eq, Show)
+pub struct LocalModel {
+    pub id: str
+    pub name: str
+    pub kind: LocalKind
+    pub source: LocalSource
+    pub size_mb: u32
+    pub installed_mb: u32
+    pub languages: str
+    pub tags: Vec<str>
+    pub recommended: bool
+    pub community: bool
+}
+
+pub fn stt_providers() -> Vec<SttInfo> { [] } // STUB catalog
+pub fn stt(p: conf.SttProvider) -> SttInfo { SttInfo { provider: p, id: "", name: "", key_url: "", secret: "", models: [], note: "" } } // STUB catalog
+pub fn llm_providers() -> Vec<LlmInfo> { [] } // STUB catalog
+pub fn llm(p: conf.LlmProvider) -> LlmInfo { LlmInfo { provider: p, id: "", name: "", base_url: "", key_url: "", secret: "", models: [], enterprise: false } } // STUB catalog
+pub fn languages() -> Vec<Language> { [] } // STUB catalog
+pub fn local_models() -> Vec<LocalModel> { [] } // STUB catalog
+pub fn local_model(id: str) -> Option<LocalModel> { .None } // STUB catalog
+
+/// The model in use: the user's choice, else the provider's first.
+pub fn stt_model(c: conf.Config) -> str { "" } // STUB catalog
+pub fn llm_model(c: conf.Config, task: conf.LlmTask) -> str { "" } // STUB catalog
+/// Sets or (empty) clears the model of the active AI provider.
+pub fn set_llm_model(mut c: conf.Config, task: conf.LlmTask, model: str) {} // STUB catalog
+pub fn azure_deployment(c: conf.Config, task: conf.LlmTask) -> str { "" } // STUB catalog
+/// "OpenAI", or the local model's name: what history and the pill show.
+pub fn engine_name(c: conf.Config) -> str { "" } // STUB catalog
+
+/// Every name `secrets.json` may hold, `aws_session_token` included.
+pub const SECRETS: [str; 19] = [
+    "openai", "groq", "xai", "mistral", "gemini", "deepgram", "assemblyai", "tinfoil", "openrouter", "anthropic",
+    "custom_stt", "custom_llm", "corti_client_id", "corti_client_secret", "azure_openai", "aws_access_key_id",
+    "aws_secret_access_key", "aws_session_token", "vertex_service_account_json",
+]
+
+/// How the install of a local model stands.
+@derive(Copy, Eq, Show)
+pub enum Stage { Runtime, Downloading, Unpacking, Done, Failed }
+@derive(Eq, Show)
+pub struct Progress { pub model: str, pub stage: Stage, pub done: u64 = 0, pub total: Option<u64> = .None, pub why: str = "" }

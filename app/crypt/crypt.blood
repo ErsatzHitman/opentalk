@@ -1,0 +1,233 @@
+namespace crypt
+
+/// Hashing and signing with the system's audited library.
+pub shareable service Crypt {
+    fn sha256(data: [u8]) -> [u8; 32]
+    fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32]
+    /// RSASSA-PKCS1-v1_5 with SHA-256 over `data`. `pem` is a PKCS#8 private key ("BEGIN PRIVATE
+    /// KEY", what Google hands out). `None`: not a usable RSA key.
+    fn rs256(pem: str, data: [u8]) -> Option<Vec<u8>>
+    /// A running SHA-256, for files. Give it back to `sha_finish` exactly once.
+    fn sha_begin() -> Sha
+    fn sha_add(mut s: Sha, data: [u8])
+    fn sha_finish(move s: Sha) -> [u8; 32]
+}
+
+/// Linux, Windows: the library's handle. macOS: the `CC_SHA256_CTX` itself (104 bytes).
+pub linear struct Sha { priv h: u64, priv ctx: [u64; 13] }
+
+pub bundle Crypt.Os = { OpenSsl, Apple, Cng, Mem }
+
+pub layer Crypt.Live: Crypt needs { Crypt.Os } {
+    fn sha256(data: [u8]) -> [u8; 32] {
+        let out: [u8; 32] = [0; 32]
+        if std.os.target_os() == 0 { let _ = OpenSsl.sha256(data, mut out) }
+        if std.os.target_os() == 1 {
+            let s: [u64; 13] = [0; 13]
+            let _ = Apple.cc_init(mut s)
+            apple_add(mut s, data)
+            let _ = Apple.cc_final(mut out, mut s)
+        }
+        if std.os.target_os() == 2 { let _ = Cng.hash(ALG_SHA256, [], 0, data, data.len.to_u32(), mut out, 32) }
+        out
+    }
+    fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] {
+        let out: [u8; 32] = [0; 32]
+        if std.os.target_os() == 0 {
+            let n = 0u32
+            let _ = OpenSsl.hmac(OpenSsl.evp_sha256(), key, key.len.to_i32(), data, mut out, mut n)
+        }
+        if std.os.target_os() == 1 { Apple.cc_hmac(2, key, data, mut out) }
+        if std.os.target_os() == 2 { let _ = Cng.hash(ALG_HMAC_SHA256, key, key.len.to_u32(), data, data.len.to_u32(), mut out, 32) }
+        out
+    }
+    fn rs256(pem: str, data: [u8]) -> Option<Vec<u8>> {
+        if std.os.target_os() == 0 { return openssl_rs256(pem, data) }
+        if std.os.target_os() == 1 { return apple_rs256(pem, data) }
+        if std.os.target_os() == 2 { return cng_rs256(pem, data) }
+        .None
+    }
+    fn sha_begin() -> Sha {
+        let s = Sha { h: 0, ctx: [0; 13] }
+        if std.os.target_os() == 0 {
+            s.h = OpenSsl.ctx_new()
+            let _ = OpenSsl.digest_init(s.h, OpenSsl.evp_sha256(), 0)
+        }
+        if std.os.target_os() == 1 { let _ = Apple.cc_init(mut s.ctx) }
+        if std.os.target_os() == 2 { let _ = Cng.create(ALG_SHA256, mut s.h, 0, 0, 0, 0, 0) }
+        s
+    }
+    fn sha_add(mut s: Sha, data: [u8]) {
+        if std.os.target_os() == 0 { let _ = OpenSsl.digest_update(s.h, data) }
+        if std.os.target_os() == 1 { apple_add(mut s.ctx, data) }
+        if std.os.target_os() == 2 { let _ = Cng.update(s.h, data, data.len.to_u32(), 0) }
+    }
+    fn sha_finish(move s: Sha) -> [u8; 32] {
+        let Sha { h, ctx } = move s
+        let out: [u8; 32] = [0; 32]
+        if std.os.target_os() == 0 {
+            let n = 0u32
+            let _ = OpenSsl.digest_final(h, mut out, mut n)
+            OpenSsl.ctx_free(h)
+        }
+        if std.os.target_os() == 1 { let _ = Apple.cc_final(mut out, mut ctx) }
+        if std.os.target_os() == 2 { let _ = Cng.finish(h, mut out, 32, 0); let _ = Cng.destroy(h) }
+        out
+    }
+}
+
+/// CNG pseudo-handles (bcrypt.h, Windows 10+).
+priv const ALG_SHA256: u64 = 0x41
+priv const ALG_HMAC_SHA256: u64 = 0xb1
+priv const ALG_RSA: u64 = 0xe1
+
+/// `CC_LONG` is 32 bits.
+priv fn apple_add(mut ctx: [u64; 13], data: [u8]) needs { Apple } {
+    let at = 0u64
+    while at < data.len {
+        let to = std.num.min(at + 0x4000_0000, data.len)
+        let _ = Apple.cc_update(mut ctx, data[at..to], (to - at).to_u32())
+        at = to
+    }
+}
+
+priv fn openssl_rs256(pem: str, data: [u8]) -> Option<Vec<u8>> needs { OpenSsl } {
+    let bio = OpenSsl.bio_new(pem, pem.len().to_i32())
+    if bio == 0 { return .None }
+    let key = OpenSsl.pem_key(bio, 0, 0, 0)
+    let _ = OpenSsl.bio_free(bio)
+    if key == 0 { return .None }
+    defer OpenSsl.key_free(key)
+    let sig = Vec.filled<u8>(OpenSsl.key_bits(key).to_u64() / 8 + 1, 0)
+    let n = sig.len()
+    let c = OpenSsl.ctx_new()
+    defer OpenSsl.ctx_free(c)
+    if OpenSsl.sign_init(c, 0, OpenSsl.evp_sha256(), 0, key) != 1 { return .None }
+    if OpenSsl.sign(c, mut sig, mut n, data) != 1 { return .None }
+    sig.truncate(n)
+    .Some(sig)
+}
+
+/// The value behind the address of an exported `const CFStringRef`.
+priv fn constant(p: std.ffi.Ptr<u8>) -> u64 needs { Mem } {
+    let raw: [u8; 8] = [0; 8]
+    let _ = Mem.memcpy(mut raw, p, std.ffi.CSize.from_u64(8))
+    let r = std.bytes.Reader.new(raw)
+    r.u64_le() ?? 0
+}
+
+priv fn apple_rs256(pem: str, data: [u8]) -> Option<Vec<u8>> needs { Apple, Mem } {
+    let der = pkcs1(pem)?
+    let key_data = Apple.cf_data(0, der, der.len().to_i64())
+    if key_data == 0 { return .None }
+    defer Apple.cf_release(key_data)
+    let keys = [constant(Apple.attr_type()), constant(Apple.attr_class())]
+    let values = [constant(Apple.type_rsa()), constant(Apple.class_private())]
+    let attrs = Apple.cf_dict(0, keys, values, 2, Apple.key_cbs(), Apple.value_cbs())
+    if attrs == 0 { return .None }
+    defer Apple.cf_release(attrs)
+    let key = Apple.key_from_der(key_data, attrs, 0)
+    if key == 0 { return .None }
+    defer Apple.cf_release(key)
+    let msg = Apple.cf_data(0, data, data.len.to_i64())
+    if msg == 0 { return .None }
+    defer Apple.cf_release(msg)
+    let sig = Apple.key_sign(key, constant(Apple.alg_rs256()), msg, 0)
+    if sig == 0 { return .None }
+    defer Apple.cf_release(sig)
+    let n = Apple.cf_data_len(sig).to_u64()
+    let out = Vec.filled<u8>(n, 0)
+    let _ = Mem.memcpy(mut out, Apple.cf_data_ptr(sig), std.ffi.CSize.from_u64(n))
+    .Some(out)
+}
+
+priv fn keep<T>(_v: T) {}
+
+priv fn wide(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for i in 0..s.len() { out.push(s.byte(i).to_u16()) }
+    out.push(0)
+    out
+}
+
+priv fn cng_rs256(pem: str, data: [u8]) -> Option<Vec<u8>> needs { Cng, Mem } {
+    let der = pkcs1(pem)?
+    let blob = rsa_blob(der)?
+    let key = 0u64
+    if Cng.import_key(ALG_RSA, 0, wide("RSAPRIVATEBLOB"), mut key, blob, blob.len().to_u32(), 0) != 0 { return .None }
+    defer { let _ = Cng.destroy_key(key) }
+    let digest: [u8; 32] = [0; 32]
+    if Cng.hash(ALG_SHA256, [], 0, data, data.len.to_u32(), mut digest, 32) != 0 { return .None }
+    let name = wide("SHA256")
+    defer keep(name)
+    let pad = PadInfo { name: Mem.address(mut name, [], std.ffi.CSize.from_u64(0)) }
+    let sig = Vec.filled<u8>(1024, 0)
+    let n = 0u32
+    // 2 = BCRYPT_PAD_PKCS1
+    if Cng.sign(key, pad, digest, 32, mut sig, 1024, mut n, 2) != 0 { return .None }
+    sig.truncate(n.to_u64())
+    .Some(sig)
+}
+
+/// One DER element at `at`: `(tag, start of its content)`; `at` moves behind it.
+priv fn der_next(d: [u8], mut at: u64) -> Option<(u8, u64)> {
+    if d.len < at + 2 { return .None }
+    let tag = d[at]
+    let len = d[at + 1].to_u64()
+    let from = at + 2
+    if len >= 0x80 {
+        let n = len & 0x7f
+        if n == 0 || n > 4 || d.len < from + n { return .None }
+        len = 0
+        for i in 0..n { len = len << 8 | d[from + i].to_u64() }
+        from += n
+    }
+    if d.len - from < len { return .None }
+    at = from + len
+    .Some((tag, from))
+}
+
+/// The `RSAPrivateKey` (PKCS#1) inside a PKCS#8 PEM: SEQUENCE { INTEGER 0, SEQUENCE { rsaEncryption
+/// .. }, OCTET STRING { RSAPrivateKey } }.
+priv fn pkcs1(pem: str) -> Option<Vec<u8>> {
+    let text = std.bytes.Bytes.new()
+    for line in pem.lines() { if !line.starts_with("-----") { text.push_str(line.trim()) } }
+    let der = std.enc.base64_decode_vec(text, .Standard) ?? return .None
+    let at = 0u64
+    let (tag, inner) = der_next(der, mut at)?
+    if tag != 0x30 { return .None }
+    at = inner
+    let (version, _) = der_next(der, mut at)?
+    let (alg, alg_at) = der_next(der, mut at)?
+    // OID 1.2.840.113549.1.1.1
+    let oid = b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01"
+    if version != 0x02 || alg != 0x30 || der.len() < alg_at + 11 || !std.bytes.eq(der.view_of()[alg_at..alg_at + 11], oid) { return .None }
+    let (octets, from) = der_next(der, mut at)?
+    if octets != 0x04 { return .None }
+    .Some(der.slice(from, at))
+}
+
+/// `BCRYPT_RSAPRIVATE_BLOB`: six little-endian words, then e, n, p, q without leading zeros.
+priv fn rsa_blob(der: [u8]) -> Option<Vec<u8>> {
+    let at = 0u64
+    let (tag, inner) = der_next(der, mut at)?
+    if tag != 0x30 { return .None }
+    at = inner
+    // version, n, e, d, p, q, ...
+    let parts: Vec<Vec<u8>> = []
+    for _ in 0..6u64 {
+        let (t, from) = der_next(der, mut at)?
+        if t != 0x02 { return .None }
+        while from + 1 < at && der[from] == 0 { from += 1 }
+        parts.push(der[from..at].to_vec())
+    }
+    let out: Vec<u8> = []
+    out.push_u32_le(0x32415352)
+    out.push_u32_le((parts[1].len() * 8).to_u32())
+    out.push_u32_le(parts[2].len().to_u32())
+    out.push_u32_le(parts[1].len().to_u32())
+    out.push_u32_le(parts[4].len().to_u32())
+    out.push_u32_le(parts[5].len().to_u32())
+    for i in [2u64, 1, 4, 5] { out.push_bytes(parts[i]) }
+    .Some(out)
+}

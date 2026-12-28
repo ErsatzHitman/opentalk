@@ -1,0 +1,13 @@
+/// The app's decisions: one pure function from what happened to what must be done. No system, no
+/// clock, no threads, so Tear can drive all of it.
+Package {
+    name: "core"
+    caps: []
+    deps: [
+        Dep { name: "conf" }
+        Dep { name: "hist" }
+        Dep { name: "hotkey" }
+        Dep { name: "nav" }
+        Dep { name: "plat" }
+    ]
+}

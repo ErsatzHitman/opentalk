@@ -1,0 +1,93 @@
+/// The way of a live session between four tasks: the app loop opens and drops it, the packet pump
+/// feeds it, the session lane runs it, and the job waits for its answer. Only the newest is live.
+namespace work
+
+pub struct Talk { pub seq: u64, pub cfg: conf.Config }
+
+@derive(Eq, Show)
+pub enum Heard {
+    Text { t: stt.Transcript }
+    Broken { fault: api.Fault }
+    /// Dropped, replaced, never opened, or no answer in time.
+    Nothing
+}
+
+pub shareable service Sessions {
+    /// The number of the session it replaced, 0 for none.
+    fn open(seq: u64, c: conf.Config) -> u64
+    fn feed(seq: u64, move pcm: Vec<i16>)
+    fn drop(seq: u64)
+    fn stop()
+    /// The job: the answer of `seq`, at most `ms`; at once when it is not live.
+    fn wait(seq: u64, ms: u64) -> Heard
+
+    // For the session lane only.
+    fn next() -> Option<Talk>
+    /// Waits for the next packet of `seq`; empty at its end, or as soon as it is not live any more.
+    fn packet(seq: u64) -> Vec<i16>
+    fn answer(seq: u64, move h: Heard)
+}
+
+priv fn drop_talks(move c: std.sync.Channel<Option<Talk>>) { std.sync.Channel.release(move c) }
+priv fn drop_packets(move c: std.sync.Channel<(u64, Vec<i16>)>) { std.sync.Channel.release(move c) }
+priv fn drop_answers(move c: std.sync.Channel<(u64, Heard)>) { std.sync.Channel.release(move c) }
+
+pub layer Sessions.Live(): Sessions {
+    let talks: std.sync.Channel<Option<Talk>> = std.sync.Channel.new(0)
+    defer drop_talks(move talks)
+    let packets: std.sync.Channel<(u64, Vec<i16>)> = std.sync.Channel.new(0)
+    defer drop_packets(move packets)
+    let answers: std.sync.Channel<(u64, Heard)> = std.sync.Channel.new(0)
+    defer drop_answers(move answers)
+    /// The live session, 0 for none.
+    let live: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn open(seq: u64, c: conf.Config) -> u64 {
+        let before = live.swap(seq, .AcqRel)
+        // Packet 0 belongs to nobody: it wakes a lane that still waits for the old session. It is sent
+        // before any packet of the new one, so the lane leaves without taking one of those.
+        let _ = packets.send((0, []))
+        let _ = talks.send(.Some(Talk { seq, cfg: c.clone() }))
+        before
+    }
+    fn feed(seq: u64, move pcm: Vec<i16>) { if live.load(.Acquire) == seq { let _ = packets.send((seq, move pcm)) } }
+    fn drop(seq: u64) {
+        let (_, was) = live.compare_exchange(seq, 0, .AcqRel, .Acquire)
+        if was { let _ = packets.send((0, [])) }
+    }
+    fn stop() {
+        live.store(0, .Release)
+        let _ = packets.send((0, []))
+        let _ = talks.send(.None)
+    }
+    fn wait(seq: u64, ms: u64) -> Heard {
+        let left = ms
+        while live.load(.Acquire) == seq && left > 0 {
+            let slice = std.num.min(left, 50)
+            left -= slice
+            if answers.recv_timeout(slice * 1000000) is .Ok((n, h)) {
+                if n == seq { return h.clone() }
+                // The answer of a newer session: this one was cancelled.
+                if n > seq { let _ = answers.send((n, h.clone())); return .Nothing }
+            }
+        }
+        .Nothing
+    }
+    fn next() -> Option<Talk> {
+        loop {
+            let got: Option<Talk> = try { talks.recv()? } catch { _ => .None }
+            match move got {
+                .Some(t) => if live.load(.Acquire) == t.seq { return .Some(move t) }
+                .None => return .None
+            }
+        }
+    }
+    fn packet(seq: u64) -> Vec<i16> {
+        while live.load(.Acquire) == seq {
+            let (n, pcm) = packets.recv() ?? (0, [])
+            if n == seq { return pcm }
+        }
+        []
+    }
+    fn answer(seq: u64, move h: Heard) { if live.load(.Acquire) == seq { let _ = answers.send((seq, move h)) } }
+}

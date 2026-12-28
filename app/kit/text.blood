@@ -1,0 +1,20 @@
+/// Unicode helpers with Rust's results. `std.text.lower`, `.trim()`, `split_whitespace` and
+/// `.upper()` differ from Rust outside ASCII; ported code calls these instead (07, section 2).
+namespace kit
+
+/// `str::to_lowercase`, with final sigma and dotted İ.
+pub fn lower(s: str) -> str { s.lower() } // STUB kit
+/// `str::to_uppercase`, one-to-many mappings included (ß -> SS).
+pub fn upper(s: str) -> str { s.upper() } // STUB kit
+/// `str::trim`: every Unicode white space.
+pub fn trim(s: str) -> str { s.trim() } // STUB kit
+/// `str::split_whitespace`.
+pub fn words(s: str) -> Vec<str> { std.text.split_whitespace(s) } // STUB kit
+/// Composition with the app's own small table (not full NFC), as `core/dictionary/nfc.rs`.
+pub fn nfc(s: str) -> str { s.clone() } // STUB kit
+/// The first `max` characters; "…" replaces what is cut.
+pub fn truncate(s: str, max: u64) -> str { s.clone() } // STUB kit
+/// One line: runs of white space become one blank.
+pub fn one_line(s: str) -> str { std.text.join(words(s), " ") }
+/// `format!("{x:.N}")`: exact decimal value, ties to even.
+pub fn fixed(x: f64, places: u32) -> str { let out = ""; out.push_f64(x, places.to_u8()); out } // STUB kit

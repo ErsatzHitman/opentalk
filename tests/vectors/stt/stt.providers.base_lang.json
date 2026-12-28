@@ -1,0 +1,15 @@
+{"fn":"stt.providers.base_lang","cases":[
+{"in":{"lang":"en"},"out":"en"},
+{"in":{"lang":"zh"},"out":"zh"},
+{"in":{"lang":"fil"},"out":"fil"},
+{"in":{"lang":"de-DE"},"out":"de"},
+{"in":{"lang":"de"},"out":"de"},
+{"in":{"lang":"es"},"out":"es"},
+{"in":{"lang":"fr"},"out":"fr"},
+{"in":{"lang":"FIL"},"out":"fil"},
+{"in":{"lang":"en-GB"},"out":"en"},
+{"in":{"lang":"en-US"},"out":"en"},
+{"in":{"lang":"fr-CA"},"out":"fr"},
+{"in":{"lang":"zh_CN"},"out":"zh"},
+{"in":{"lang":"auto-ish"},"out":"auto"}
+]}

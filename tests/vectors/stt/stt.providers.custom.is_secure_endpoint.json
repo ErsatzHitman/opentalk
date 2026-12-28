@@ -1,0 +1,15 @@
+{"fn":"stt.providers.custom.is_secure_endpoint","cases":[
+{"in":{"url":"http://127.0.0.1:1"},"out":true},
+{"in":{"url":"not a url"},"out":false},
+{"in":{"url":"ftp://example.com"},"out":false},
+{"in":{"url":"http://127.0.0.1:1/v1"},"out":true},
+{"in":{"url":"http://192.168.1.5/v1"},"out":true},
+{"in":{"url":"http://example.com/v1"},"out":false},
+{"in":{"url":"http://localhost:9000"},"out":true},
+{"in":{"url":"http://127.example.com"},"out":false},
+{"in":{"url":"https://example.com/v1"},"out":true},
+{"in":{"url":"http://stt.example.com/v1"},"out":false},
+{"in":{"url":"https://api.example.com/v1"},"out":true},
+{"in":{"url":"https://my-res.openai.azure.com"},"out":true},
+{"in":{"url":"https://contoso.openai.azure.com"},"out":true}
+]}

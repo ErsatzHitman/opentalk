@@ -1,0 +1,25 @@
+/// The settings file, and writing files so that a crash leaves the old one or the new one.
+namespace store
+
+/// Unique temporary file next to `path`, flushed, 0600 where modes exist, then renamed over it.
+pub fn write_file(path: str, data: view [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {} // STUB store
+
+/// Reads `config.json`. No file: defaults. Not JSON: the file is moved to `config.json.bad` and the
+/// defaults are used. `.1` are notes for the log.
+pub fn load_config(dir: str) -> (conf.Config, Vec<str>) needs { std.sys.Fs } { (conf.Config {}, []) } // STUB store
+pub fn save_config(dir: str, c: conf.Config) needs { std.sys.Fs, Guard } fails { std.sys.IoError } {} // STUB store
+/// "Reset app data": deletes `config.json`, `config.json.bad`, `history.jsonl` and `secrets.json`, and
+/// nothing else (06, section 4.1). Fails with the first error after trying all.
+pub fn wipe(dir: str) needs { std.sys.Fs, Guard } fails { std.sys.IoError } {} // STUB store
+
+/// One log line: date and time, level, area, text; `log_line` hides secrets. Rotation at 5 MB.
+pub shareable service Log { fn say(area: str, text: str)
+    fn warn(area: str, text: str)
+    fn flush() }
+
+/// `logs/<mode>.log` in `dir`; line format of 06, section 4.6.
+pub layer FileLog(dir: str, mode: str): Log needs { std.sys.Fs, std.sys.Clock } {
+    fn say(area: str, text: str) {}
+    fn warn(area: str, text: str) {}
+    fn flush() {}
+} // STUB store

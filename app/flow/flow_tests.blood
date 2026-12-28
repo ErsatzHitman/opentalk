@@ -1,0 +1,99 @@
+namespace flow
+
+/// A desktop made of words: every action is written down.
+struct World {
+    log: str = "", clip: str = "user", saved: str = "", seq: u64 = 1, now: u64 = 0
+    held_ms: u64 = 0, cancel_at: u64 = 18446744073709551615, front: bool = true, takes: Option<bool> = .None, big: bool = false
+    blocked: bool = false, types: bool = false, nobody: bool = false, denied: bool = false, sent: str = ""
+}
+
+layer Fake(h: u64): Desk {
+    fn wait(ms: u32) { std.hot.with_box_mut<World, ()>(h, { mut w => w.now += ms.to_u64() * 1000000 }) }
+    fn now_ns() -> u64 { std.hot.with_box<World, u64>(h, { w => w.now }) }
+    fn cancelled() -> bool { std.hot.with_box<World, bool>(h, { w => w.now >= w.cancel_at }) }
+    fn blocked() -> Option<str> { if std.hot.with_box<World, bool>(h, { w => w.blocked }) { .Some("admin") } else { .None } }
+    fn types_instead(_text: str, _restore: bool) -> bool { std.hot.with_box<World, bool>(h, { w => w.types }) }
+    fn sequence() -> u64 { std.hot.with_box<World, u64>(h, { w => w.seq }) }
+    fn save(_cap: u64) -> Saved {
+        std.hot.with_box_mut<World, Saved>(h, { mut w =>
+            w.log.push("save ")
+            if w.big { Saved.TooBig } else if w.denied { Saved.Denied } else { w.saved = w.clip.clone(); Saved.Kept }
+        })
+    }
+    fn forget() { std.hot.with_box_mut<World, ()>(h, { mut w => w.saved = "" }) }
+    fn restore() -> bool { std.hot.with_box_mut<World, bool>(h, { mut w => w.log.push("restore "); w.clip = w.saved.clone(); w.seq += 1; true }) }
+    fn put_text(text: str) -> bool { std.hot.with_box_mut<World, bool>(h, { mut w => w.log.push("put "); w.clip = text.clone(); w.seq += 1; true }) }
+    fn keep_text() { std.hot.with_box_mut<World, ()>(h, { mut w => w.log.push("keep ") }) }
+    fn modifiers_held() -> bool { std.hot.with_box<World, bool>(h, { w => w.now < w.held_ms * 1000000 }) }
+    fn to_front() -> bool { std.hot.with_box<World, bool>(h, { w => w.front }) }
+    fn takes_text() -> Option<bool> { std.hot.with_box<World, Option<bool>>(h, { w => w.takes }) }
+    fn send_paste() -> bool { std.hot.with_box_mut<World, bool>(h, { mut w => w.log.push("send "); let c = w.clip.clone(); w.sent.push(c); true }) }
+    fn type_text(text: str) -> bool { std.hot.with_box_mut<World, bool>(h, { mut w => w.log.push("type "); w.sent.push(text); true }) }
+    fn delivered() -> Delivery { let (no, now) = std.hot.with_box<World, (bool, u64)>(h, { w => (w.nobody, w.now) }); if no { .Nowhere } else { .At { ns: now + 500000000 } } }
+}
+
+/// Paste "hi" into `w`; then half a second passes. Returns the outcome and "log|clipboard|sent".
+priv fn go(w: World, restore: bool) -> (Outcome, str) {
+    let h = std.hot.box_new_shared<World>(w.clone())
+    let p = Paster {}
+    let o = provide { Fake(h) } {
+        p.prepare()
+        let o = p.paste("hi", true, restore)
+        Desk.wait(500)
+        p.tick()
+        assert p.due() == 0
+        o
+    }
+    let s = std.hot.with_box<World, str>(h, { w => "${w.log}|${w.clip}|${w.sent}" })
+    std.hot.box_drop<World>(h)
+    (o, s)
+}
+
+test "the text arrives and the clipboard comes back" {
+    assert go(World {}, true) == (Outcome.Pasted, "save put send restore |user|hi ")
+    assert go(World { held_ms: 200 }, true) == (Outcome.Pasted, "save put send restore |user|hi ")
+}
+
+test "without restore the text stays" { assert go(World {}, false) == (Outcome.Pasted, "save put send keep |hi |hi ") }
+
+test "what cannot be pasted is left on the clipboard with a reason" {
+    assert go(World { held_ms: 9000 }, true) == (Outcome.CopiedOnly { reason: HELD }, "save put keep |hi |")
+    assert go(World { front: false }, true) == (Outcome.CopiedOnly { reason: NO_FOCUS }, "save put keep |hi |")
+    assert go(World { blocked: true }, true) == (Outcome.CopiedOnly { reason: "admin" }, "save put keep |hi |")
+    assert go(World { takes: .Some(false) }, true) == (Outcome.NoTextField, "save put keep |hi |")
+    assert go(World { nobody: true }, true) == (Outcome.NoTextField, "save put send keep |hi |hi ")
+    assert go(World { denied: true }, true) == (Outcome.CopiedOnly { reason: DENIED }, "save save put keep |hi |")
+}
+
+test "a clipboard that cannot be saved is never replaced" { assert go(World { big: true }, true) == (Outcome.ClipboardPreserved, "save save |user|") }
+
+test "cancelling while a key is held puts the clipboard back" {
+    assert go(World { held_ms: 9000, cancel_at: 100000000 }, true) == (Outcome.Cancelled, "save put restore |user|")
+}
+
+test "typing leaves the clipboard alone" { assert go(World { types: true }, true) == (Outcome.Pasted, "save type |user|hi ") }
+
+test "two pastes in a row restore the first clipboard, and a new copy is never overwritten" {
+    let h = std.hot.box_new_shared<World>(World {})
+    let p = Paster {}
+    provide { Fake(h) } {
+        assert p.paste("a", true, true) == Outcome.Pasted
+        Desk.wait(100)
+        p.tick()
+        assert p.paste("b", true, true) == Outcome.Pasted
+        Desk.wait(500)
+        p.tick()
+        assert std.hot.with_box<World, str>(h, { w => "${w.log}|${w.clip}" }) == "save put send put send restore |user"
+        assert p.paste("c", true, true) == Outcome.Pasted
+        std.hot.with_box_mut<World, ()>(h, { mut w => w.clip = "new"; w.seq += 1 })
+        Desk.wait(500)
+        p.tick()
+        assert std.hot.with_box<World, str>(h, { w => w.clip.clone() }) == "new"
+    }
+    std.hot.box_drop<World>(h)
+}
+
+test "smart spacing" {
+    assert spaced("hello") == "hello " && spaced("한국어") == "한국어 " && spaced("café") == "café "
+    assert spaced("") == "" && spaced("hi\n") == "hi\n" && spaced("日本語") == "日本語" && spaced("です。") == "です。"
+}

@@ -1,0 +1,8 @@
+{"fn":"llm.enterprise.azure.normalize_endpoint","cases":[
+{"in":{"raw":""},"out":null},
+{"in":{"raw":"  "},"out":null},
+{"in":{"raw":"https://"},"out":null},
+{"in":{"raw":"r.openai.azure.com"},"out":"https://r.openai.azure.com"},
+{"in":{"raw":"http://r.openai.azure.com"},"out":null},
+{"in":{"raw":" https://r.openai.azure.com/ "},"out":"https://r.openai.azure.com"}
+]}

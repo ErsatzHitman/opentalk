@@ -1,0 +1,20 @@
+{"fn":"llm.enterprise.azure.shape_switch","cases":[
+{"in":{"body":"slow down","status":429,"tried_reasoning":false},"out":null},
+{"in":{"body":"<html>x</html>","status":500,"tried_reasoning":false},"out":null},
+{"in":{"body":"{\"error\":{\"message\":\"bad key sk-test-key-12345\"}}","status":401,"tried_reasoning":false},"out":null},
+{"in":{"body":"temperature","status":500,"tried_reasoning":false},"out":null},
+{"in":{"body":"{\"error\":{\"message\":\"content filter\"}}","status":400,"tried_reasoning":false},"out":null},
+{"in":{"body":"Unrecognized request argument supplied: temperature","status":400,"tried_reasoning":false},"out":true},
+{"in":{"body":"{\"error\":{\"message\":\"max_tokens is too large\"}}","status":400,"tried_reasoning":false},"out":true},
+{"in":{"body":"{\"error\":{\"code\":\"401\",\"message\":\"Access denied\"}}","status":401,"tried_reasoning":false},"out":null},
+{"in":{"body":"{\"error\":{\"code\":\"unsupported_value\",\"param\":\"top_p\",\"message\":\"x\"}}","status":400,"tried_reasoning":false},"out":null},
+{"in":{"body":"{\"error\":{\"message\":\"Unrecognized request argument supplied: reasoning_effort\"}}","status":400,"tried_reasoning":true},"out":null},
+{"in":{"body":"{\"error\":{\"code\":\"unsupported_value\",\"param\":\"temperature\",\"message\":\"x\"}}","status":400,"tried_reasoning":true},"out":null},
+{"in":{"body":"{\"error\":{\"code\":\"unsupported_value\",\"param\":\"temperature\",\"message\":\"x\"}}","status":400,"tried_reasoning":false},"out":true},
+{"in":{"body":"{\"error\":{\"message\":\"Unrecognized request argument supplied: max_completion_tokens\"}}","status":400,"tried_reasoning":true},"out":false},
+{"in":{"body":"{\"error\":{\"code\":\"unsupported_value\",\"param\":\"max_completion_tokens\",\"message\":\"x\"}}","status":400,"tried_reasoning":true},"out":false},
+{"in":{"body":"{\"error\":{\"code\":\"unsupported_parameter\",\"param\":\"reasoning_effort\",\"message\":\"nope\"}}","status":400,"tried_reasoning":true},"out":null},
+{"in":{"body":"{\"error\":{\"code\":\"invalid_value\",\"message\":\"max_tokens is too large\",\"param\":\"max_tokens\"}}","status":400,"tried_reasoning":false},"out":null},
+{"in":{"body":"{\"error\":{\"code\":\"unsupported_parameter\",\"message\":\"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.\"}}","status":400,"tried_reasoning":false},"out":true},
+{"in":{"body":"{\"error\":{\"code\":\"unsupported_parameter\",\"message\":\"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.\"}}","status":429,"tried_reasoning":false},"out":null}
+]}

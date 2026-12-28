@@ -1,0 +1,47 @@
+/// Batch transcription. Requests and answers are those of the Rust app (07, section 6.1).
+namespace stt
+
+@derive(Eq, Show)
+pub struct Options {
+    pub model: str
+    /// `.None` lets the provider detect it.
+    pub language: Option<str> = .None
+    /// Dictionary words and snippet triggers; each provider applies its own limit.
+    pub hints: Vec<str> = []
+    pub timeout_ms: u64 = 30000
+}
+@derive(Eq, Show)
+pub struct Transcript { pub text: str, pub language: Option<str> = .None }
+
+/// What a call needs to log in; `.key` is empty for local and keyless custom servers.
+@derive(Eq)
+pub struct Login { pub key: str = "", pub base_url: str = "", pub extra: Vec<(str, str)> = [] }
+
+pub fn options(c: conf.Config) -> Options { Options { model: catalog.stt_model(c) } } // STUB stt-batch
+/// Fails with `NotConfigured` and the words for the pill when a key or address is missing.
+pub fn login(c: conf.Config) -> Login needs { plat.Secrets } fails { api.Fault } { Login {} } // STUB stt-batch
+/// One transcription with the provider of `c`. `StreamingOnly` for models without a batch interface.
+pub fn transcribe(seq: u64, audio: mic.Audio, c: conf.Config, o: Options, l: Login) -> Transcript
+    needs { net.Http, api.Cancels, std.sys.Random, std.sys.Clock } fails { api.Fault } {
+    fail api.Fault { code: .Other, message: "" }
+} // STUB stt-batch
+
+/// Speech to text as the jobs see it: cloud or local, streamed or whole. The layer is in `work`.
+/// `begin`, `feed`, `drop` and `stop` only leave an order for the session lane and return at once.
+pub shareable service Speech {
+    /// Recording `seq` starts, and replaces an earlier live session. True: start the microphone with
+    /// `stream` and hand its packets to `feed`.
+    fn begin(seq: u64, c: conf.Config) -> bool
+    /// A packet as `Mic.packet` gave it; an empty one ends the sound.
+    fn feed(seq: u64, move pcm: Vec<i16>)
+    /// The recording is over. A streamed session answers from what it heard (then `.1` is true);
+    /// when it failed, was dropped or never opened, `audio` is sent whole.
+    fn finish(seq: u64, c: conf.Config, audio: mic.Audio) -> (Transcript, bool) fails { api.Fault }
+    /// Cancelled, no microphone, or a sound that `Mic.salvage` had to save.
+    fn drop(seq: u64)
+    /// Connect ahead: DNS, TLS, or the local model.
+    fn warm(c: conf.Config)
+    /// The session lane, a fork of `main`: runs one live session after the other until `stop`.
+    fn run()
+    fn stop()
+}

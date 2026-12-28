@@ -1,0 +1,151 @@
+/// Single instance, commands from a second launch, and power, session, theme and logoff news on Windows.
+/// Names and message numbers are the Rust app's, so an old version still running during an update understands us.
+namespace winsys.host
+
+priv const MUTEX: str = "Local\\OpenTalk.Daemon"
+priv const CLASS: str = "OpenTalkDaemon"
+pub const RELOAD: u32 = 0x8001
+pub const QUIT: u32 = 0x8007
+pub const QUERY_PHASE: u32 = 0x800A
+pub const OPEN_PAGE: u32 = 0x800B
+/// Our window procedure posts what was *sent* to it under these, so that the message loop sees everything in one place.
+priv const FORWARD: u32 = 0x8100
+priv const TASKBAR: u32 = 0x8101
+priv const PHASE: str = "OpenTalk.Phase"
+priv const LEAVE: str = "OpenTalk.Leave"
+priv const LEFT: str = "OpenTalk.Left"
+
+pub enum Event {
+    /// The window is there: what [[set_phase]] and [[stop]] need.
+    Ready(u64)
+    /// A `WM_OT_*` number and its word.
+    Command { id: u32, word: u64 }
+    Woke, Locked, Unlocked, ThemeChanged
+    /// Explorer restarted: add the tray icon again.
+    TaskbarCreated
+    /// Windows logs off. Save everything, then call [[left]]: the system waits about four seconds for it.
+    LoggingOff
+    /// The window could not be made: run without second-launch commands and system news.
+    Failed(winsys.sys.Failed)
+    Ended
+}
+
+pub enum First { Mine(u64), Taken }
+/// The handle stays open until the process ends. Access denied: an elevated instance holds it. Any other error
+/// starts anyway, so a broken session never locks the user out.
+pub fn acquire(name: str) -> First needs { winsys.sys.W } {
+    let h = winsys.sys.W.CreateMutexW(0, 0, winsys.sys.wide(name))
+    let e = winsys.sys.W.GetLastError()
+    if h == 0 { return if e == 5 { .Taken } else { .Mine(0) } }
+    if e == 183 { let _ = winsys.sys.W.CloseHandle(h); return .Taken }
+    .Mine(h)
+}
+pub fn acquire_app() -> First needs { winsys.sys.W } { acquire(MUTEX) }
+
+pub shareable extern service Entry { @c_symbol("ot_wnd_proc") priv fn wnd_proc() -> std.ffi.CFn<u64> }
+
+/// Runs on the window's thread, also for messages sent from other processes. Never blocks except at logoff.
+@target(os: "windows") @c_fn("ot_wnd_proc") pub fn wnd_proc(h: u64, id: u32, w: u64, l: u64) -> u64 {
+    provide { winsys.sys.W } {
+        if id == QUERY_PHASE { return winsys.sys.W.GetPropW(h, winsys.sys.wide(PHASE)) }
+        if id == 0x11 { return 1 } // WM_QUERYENDSESSION: yes
+        if id == 0x16 { // WM_ENDSESSION: once we return, the process may be gone at any moment
+            if w != 0 {
+                let _ = winsys.sys.W.SetEvent(winsys.sys.W.GetPropW(h, winsys.sys.wide(LEAVE)))
+                let _ = winsys.sys.W.WaitForSingleObject(winsys.sys.W.GetPropW(h, winsys.sys.wide(LEFT)), 4000)
+            }
+            return 0
+        }
+        if id == 0x218 || id == 0x2B1 { let _ = winsys.sys.W.PostMessageW(h, FORWARD, id.to_u64(), w); return 1 }
+        if id == 0x1A && l != 0 {
+            if winsys.sys.W.lstrcmpW(l, winsys.sys.wide("ImmersiveColorSet")) == 0 { let _ = winsys.sys.W.PostMessageW(h, FORWARD, 0x1A, 0) }
+        }
+        winsys.sys.W.DefWindowProcW(h, id, w, l)
+    }
+}
+
+/// Make the hidden window and run its message loop until [[stop]]. Blocks: give it a thread of its own.
+pub fn run(out: std.sync.Sink<Event>, class: str) needs { winsys.sys.W, Entry } fails { winsys.sys.Failed } {
+    let inst = winsys.sys.W.GetModuleHandleW(0)
+    let name = winsys.sys.wide_bytes(class)
+    let p = winsys.sys.W.LocalAlloc(0x40, name.len()) // the class keeps no pointer to it, but the struct needs one
+    winsys.sys.W.copy_in(p, name, name.len())
+    defer { let _ = winsys.sys.W.LocalFree(p) }
+    if winsys.sys.W.RegisterClassW(winsys.sys.WndClass { proc: Entry.wnd_proc().raw(), instance: inst, name: p }) == 0 { fail winsys.sys.last("RegisterClassW") }
+    // Top-level and never shown: only such a window hears about sleep, the theme and the task bar. WS_POPUP.
+    let h = winsys.sys.W.CreateWindowExW(0, winsys.sys.wide(class), winsys.sys.wide("OpenTalk Daemon"), 0x80000000, 0, 0, 0, 0, 0, 0, inst, 0)
+    if h == 0 { fail winsys.sys.last("CreateWindowExW") }
+    let _ = winsys.sys.W.SetPropW(h, winsys.sys.wide(LEAVE), winsys.sys.W.CreateEventW(0, 1, 0, 0))
+    let _ = winsys.sys.W.SetPropW(h, winsys.sys.wide(LEFT), winsys.sys.W.CreateEventW(0, 1, 0, 0))
+    let taskbar = winsys.sys.W.RegisterWindowMessageW(winsys.sys.wide("TaskbarCreated"))
+    // An elevated instance still gets commands from a normal one, and Explorer's broadcast.
+    for id in RELOAD..OPEN_PAGE + 1 { let _ = winsys.sys.W.ChangeWindowMessageFilterEx(h, id, 1, 0) }
+    let _ = winsys.sys.W.ChangeWindowMessageFilterEx(h, taskbar, 1, 0)
+    let _ = winsys.sys.W.WTSRegisterSessionNotification(h, 0) // NOTIFY_FOR_THIS_SESSION
+    let _ = out.send(.Ready(h))
+    let m = winsys.sys.Message {}
+    while winsys.sys.W.GetMessageW(mut m, 0, 0, 0) > 0 {
+        let news: Option<Event> = if m.hwnd != h { .None }
+            else if m.id >= RELOAD && m.id <= OPEN_PAGE { .Some(.Command { id: m.id, word: m.wparam }) }
+            else if m.id == taskbar { .Some(.TaskbarCreated) }
+            else if m.id == 0x2B1 { session(m.wparam) }                          // WM_WTSSESSION_CHANGE may also be posted
+            else if m.id == FORWARD {
+                if m.wparam == 0x218 { if m.lparam == 0x12 { .Some(.Woke) } else { .None } } // PBT_APMRESUMEAUTOMATIC
+                else if m.wparam == 0x2B1 { session(m.lparam) }
+                else { .Some(.ThemeChanged) }
+            }
+            else if m.id == STOP { winsys.sys.W.PostQuitMessage(0); .None }
+            else { let _ = winsys.sys.W.DispatchMessageW(m); .None }
+        if news is .Some(n) { let _ = out.send(move n) }
+    }
+    let _ = winsys.sys.W.WTSUnRegisterSessionNotification(h)
+    let _ = winsys.sys.W.DestroyWindow(h)
+    let _ = out.send(.Ended)
+}
+/// [[run]] for a thread: a failure becomes news too, or the reader would wait for ever.
+pub fn run_app(out: std.sync.Sink<Event>) needs { winsys.sys.W, Entry } {
+    match try run(out, CLASS) { .Ok(_) => {}, .Err(e) => { let _ = out.send(.Failed(e.clone())); let _ = out.send(.Ended) } }
+}
+priv const STOP: u32 = 0x8102
+priv fn session(what: u64) -> Option<Event> {
+    match what { 7 => .Some(.Locked), 8 => .Some(.Unlocked), _ => .None }
+}
+
+/// Tells of a logoff. Blocks until one, or until [[stop]]: its own (small) thread as well.
+pub fn wait_logoff(h: u64, out: std.sync.Sink<Event>) needs { winsys.sys.W } {
+    let _ = winsys.sys.W.WaitForSingleObject(winsys.sys.W.GetPropW(h, winsys.sys.wide(LEAVE)), 0xFFFFFFFF)
+    let _ = out.send(.LoggingOff)
+}
+/// Everything is saved: Windows may end the process.
+pub fn left(h: u64) needs { winsys.sys.W } { let _ = winsys.sys.W.SetEvent(winsys.sys.W.GetPropW(h, winsys.sys.wide(LEFT))) }
+/// Ends both threads. A last `LoggingOff` may still arrive; ignore it once stopping.
+pub fn stop(h: u64) needs { winsys.sys.W } {
+    left(h)
+    let _ = winsys.sys.W.SetEvent(winsys.sys.W.GetPropW(h, winsys.sys.wide(LEAVE)))
+    let _ = winsys.sys.W.PostMessageW(h, STOP, 0, 0)
+}
+/// What `QUERY_PHASE` answers: 1 idle, 2 arming, 3 recording, 4 thinking.
+pub fn set_phase(h: u64, code: u64) needs { winsys.sys.W } { let _ = winsys.sys.W.SetPropW(h, winsys.sys.wide(PHASE), code) }
+
+// ---- The other side: a second launch ----------------------------------------------------------
+
+pub fn find(class: str) -> u64 needs { winsys.sys.W } {
+    let c = winsys.sys.wide(class)
+    let h = winsys.sys.W.FindWindowW(c, 0)
+    if h != 0 { return h }
+    winsys.sys.W.FindWindowExW(0xFFFFFFFFFFFFFFFD, 0, c, 0) // HWND_MESSAGE
+}
+pub fn find_app() -> u64 needs { winsys.sys.W } { find(CLASS) }
+pub fn send(h: u64, id: u32, word: u64) -> bool needs { winsys.sys.W } {
+    if id == OPEN_PAGE { // give it our right to come to the front
+        let pid: u32 = 0
+        let _ = winsys.sys.W.GetWindowThreadProcessId(h, mut pid)
+        if pid != 0 { let _ = winsys.sys.W.AllowSetForegroundWindow(pid) }
+    }
+    winsys.sys.W.PostMessageW(h, id, word, 0) != 0
+}
+pub fn ask_phase(h: u64) -> Option<u64> needs { winsys.sys.W } {
+    let reply: u64 = 0
+    if winsys.sys.W.SendMessageTimeoutW(h, QUERY_PHASE, 0, 0, 2, 2000, mut reply) == 0 { return .None } // SMTO_ABORTIFHUNG
+    .Some(reply)
+}

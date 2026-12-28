@@ -1,0 +1,15 @@
+{"fn":"llm.enterprise.azure.accepts_temperature","cases":[
+{"in":{"deployment":"dep"},"out":true},
+{"in":{"deployment":"my-dep"},"out":true},
+{"in":{"deployment":"gpt-5-mini"},"out":false},
+{"in":{"deployment":"d"},"out":true},
+{"in":{"deployment":"O4"},"out":false},
+{"in":{"deployment":"dep1"},"out":true},
+{"in":{"deployment":"my dep"},"out":true},
+{"in":{"deployment":"cleanup"},"out":true},
+{"in":{"deployment":"gpt-5.5"},"out":false},
+{"in":{"deployment":"o3-mini"},"out":false},
+{"in":{"deployment":"o3-proxy"},"out":false},
+{"in":{"deployment":"omni-prod"},"out":true},
+{"in":{"deployment":"gpt-4.1-mini"},"out":true}
+]}

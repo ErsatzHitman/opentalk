@@ -1,0 +1,81 @@
+/// What the recorder needs from an operating system: one `layer` per backend.
+namespace mic
+
+@derive(Eq, Show)
+pub struct Device {
+    /// Stable across reconnects: the endpoint id (Windows), UID (macOS), source name (Linux).
+    id: str
+    name: str
+    is_default: bool
+}
+
+@derive(Eq, Show)
+pub enum MicError {
+    /// The user said no, or was never asked (macOS).
+    NotAllowed
+    NotAsked
+    LidClosed
+    NoDevice
+    /// A system call failed: which one, and how.
+    System { what: str }
+}
+
+/// The card (title, text) that tells the user what to do about a failed start.
+pub fn MicError.card(e: MicError) -> (str, str) {
+    match e {
+        .NotAllowed => ("Microphone not allowed", "OpenTalk is not allowed to use the microphone. Turn it on in System Settings > Privacy & Security > Microphone.")
+        .NotAsked => ("Allow the microphone", "Allow the microphone in the message macOS shows, then try again.")
+        .LidClosed => ("The lid is closed", "The Mac's own microphone is off while the lid is closed. Open the lid or choose another microphone.")
+        .NoDevice | .System { .. } => ("Microphone unavailable", "Check that a microphone is connected and not in use, then try again.")
+    }
+}
+
+/// An opened capture stream, running or parked. The handles belong to the layer that opened it.
+pub struct Stream {
+    h: [u64; 6]
+    id: str
+    desc: str
+    rate: u32
+    conv: Converter
+    /// Counts as recording as soon as `start` returned; otherwise only once audio arrives.
+    live_at_start: bool
+    /// A Bluetooth headset or a phone: seconds, not milliseconds, before sound arrives.
+    slow: bool
+    /// Audio may arrive once more after the device went silent; how often it was dropped.
+    lost_frames: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Health {
+    Ok
+    /// The stream ended (unplugged, format changed, service restarted): open it again.
+    Dead
+}
+
+/// What one [[Capture.read]] found.
+@derive(Copy, Eq, Show)
+pub struct Got {
+    packets: u64 = 0
+    gaps: u64 = 0
+    health: Health = .Ok
+}
+
+pub shareable service Capture {
+    /// Once on the recorder thread, before anything else here.
+    fn enter_thread()
+    fn devices() -> Vec<Device>
+    /// The id of the device `requested` means now: itself while it is present, else the default.
+    fn resolve(requested: Option<str>) -> str fails { MicError }
+    /// Open, but do not start: nothing that lights a microphone indicator.
+    fn open(id: str) -> Stream fails { MicError }
+    /// A parked stream that must be opened again before use.
+    fn is_stale(s: Stream) -> bool
+    fn start(mut s: Stream) -> () fails { MicError }
+    /// Wait up to `wait_ms` for audio, then append all there is to `out` (16 kHz mono).
+    fn read(mut s: Stream, wait_ms: u32, mut out: Vec<i16>) -> Got
+    /// Stop and keep the stream parked. False when it cannot be reused.
+    fn park(mut s: Stream) -> bool
+    fn close(move s: Stream)
+    /// Why a recording holds nothing but digital silence, for the user.
+    fn silence_reason(id: str) -> str
+}

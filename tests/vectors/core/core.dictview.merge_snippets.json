@@ -1,0 +1,3 @@
+{"fn":"core.dictview.merge_snippets","cases":[
+{"in":{"list":[{"replacement":"someone@example.com","trigger":"my email"},{"replacement":"Best,\nSam","trigger":"sig"}],"new":[{"replacement":"new","trigger":"SIG"},{"replacement":"y","trigger":"x"},{"replacement":"y","trigger":" "}]},"out":{"changed":1,"list":[{"replacement":"someone@example.com","trigger":"my email"},{"replacement":"Best,\nSam","trigger":"sig"},{"replacement":"y","trigger":"x"}]}}
+]}

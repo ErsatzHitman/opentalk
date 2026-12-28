@@ -1,0 +1,33 @@
+/// Where OpenTalk keeps its files on Linux.
+namespace linsys.place
+
+/// The data folder, made when missing (0700). `OPENTALK_HOME` replaces it (tests, second instance).
+pub fn data_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = match std.sys.Env.var("OPENTALK_HOME") {
+        .Some(h) if h.len() > 0 => h
+        _ => std.path.join(base("XDG_DATA_HOME", ".local/share")?, "opentalk")
+    }
+    if !std.sys.Fs.exists(dir)? {
+        std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
+        try { std.sys.Fs.create_dir_mode(dir, 448)? } catch { std.sys.IoError { kind: .Exists, .. } => {}, _ => ? }
+    }
+    dir
+}
+/// `$XDG_RUNTIME_DIR/opentalk`; with `OPENTALK_HOME`, or without a runtime folder, the data folder itself.
+pub fn runtime_dir(data: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let isolated = std.sys.Env.var("OPENTALK_HOME") ?? ""
+    let run = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if isolated.len() > 0 || !run.starts_with("/") { return data.clone() }
+    let dir = std.path.join(run, "opentalk")
+    match try std.sys.Fs.create_dir_mode(dir, 448) {
+        .Ok(_) => dir
+        .Err(e) => if e.kind is .Exists { dir } else { data.clone() }
+    }
+}
+pub fn base(var: str, under_home: str) -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    let v = std.sys.Env.var(var) ?? ""
+    if v.starts_with("/") { return v } // the specification says to ignore a relative one
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { fail std.sys.io(.NotFound, "HOME") }
+    std.path.join(home, under_home)
+}

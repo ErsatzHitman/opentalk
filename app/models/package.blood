@@ -1,0 +1,21 @@
+/// The program `tear test --host` talks to: one model per state machine of the app.
+Package {
+    name: "models"
+    entry: "models.main"
+    deps: [
+        Dep { name: "clean" }
+        Dep { name: "conf" }
+        Dep { name: "core" }
+        Dep { name: "flow" }
+        Dep { name: "hist" }
+        Dep { name: "hotkey" }
+        Dep { name: "kit" }
+        Dep { name: "live", allow_ffi: true }
+        Dep { name: "nav" }
+        Dep { name: "page" }
+        Dep { name: "plat" }
+        Dep { name: "popup" }
+        Dep { name: "tearkit", allow_ffi: true }
+        Dep { name: "tree" }
+    ]
+}

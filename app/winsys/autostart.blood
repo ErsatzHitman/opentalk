@@ -1,0 +1,57 @@
+/// Launch at login on Windows: the per-user Run key, and the switch Windows' own Startup page keeps beside it.
+namespace winsys.autostart
+
+priv const HKCU: u64 = 0xFFFFFFFF80000001
+priv const RUN: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+priv const APPROVED: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+priv const NAME: str = "OpenTalk"
+
+priv fn read(sub: str) -> Option<Vec<u8>> needs { winsys.sys.W } {
+    let key: u64 = 0
+    if winsys.sys.W.RegOpenKeyExW(HKCU, winsys.sys.wide(sub), 0, 1, mut key) != 0 { return .None } // KEY_QUERY_VALUE
+    defer { let _ = winsys.sys.W.RegCloseKey(key) }
+    let kind: u32 = 0
+    let size: u32 = 4096
+    let data = Vec.filled<u8>(4096, 0)
+    if winsys.sys.W.RegQueryValueExW(key, winsys.sys.wide(NAME), 0, mut kind, mut data, mut size) != 0 { return .None }
+    data.truncate(size.to_u64())
+    .Some(data)
+}
+/// 2 (not found) is success.
+priv fn remove(sub: str) needs { winsys.sys.W } fails { winsys.sys.Failed } {
+    let key: u64 = 0
+    let e = winsys.sys.W.RegOpenKeyExW(HKCU, winsys.sys.wide(sub), 0, 2, mut key)
+    if e == 2 { return }
+    if e != 0 { fail winsys.sys.Failed { what: "RegOpenKeyExW", code: e.to_u32() } }
+    let d = winsys.sys.W.RegDeleteValueW(key, winsys.sys.wide(NAME))
+    let _ = winsys.sys.W.RegCloseKey(key)
+    if d != 0 && d != 2 { fail winsys.sys.Failed { what: "RegDeleteValueW", code: d.to_u32() } }
+}
+priv fn write(exe: str) needs { winsys.sys.W } fails { winsys.sys.Failed } {
+    let key: u64 = 0
+    let e = winsys.sys.W.RegCreateKeyExW(HKCU, winsys.sys.wide(RUN), 0, 0, 0, 2, 0, mut key, 0) // KEY_SET_VALUE
+    if e != 0 { fail winsys.sys.Failed { what: "RegCreateKeyExW", code: e.to_u32() } }
+    let v = winsys.sys.wide_bytes(command(exe))
+    let s = winsys.sys.W.RegSetValueExW(key, winsys.sys.wide(NAME), 0, 1, v, v.len().to_u32()) // REG_SZ
+    let _ = winsys.sys.W.RegCloseKey(key)
+    if s != 0 { fail winsys.sys.Failed { what: "RegSetValueExW", code: s.to_u32() } }
+}
+pub fn command(exe: str) -> str { "\"$exe\" --hidden" }
+/// Task Manager and Settings write a first byte with bit 0 set for "disabled".
+priv fn switched_off() -> bool needs { winsys.sys.W } {
+    match read(APPROVED) { .Some(b) => b.len() > 0 && (b[0] & 1) == 1, .None => false }
+}
+pub fn is_enabled() -> bool needs { winsys.sys.W } { read(RUN) is .Some(_) && !switched_off() }
+pub fn set_enabled(on: bool, exe: str) needs { winsys.sys.W } fails { winsys.sys.Failed } {
+    if on {
+        write(exe)?
+        if switched_off() { remove(APPROVED)? }
+    } else {
+        remove(RUN)?
+        remove(APPROVED)?
+    }
+}
+/// At start: re-point an existing entry only. Leaves the user's switch alone.
+pub fn sync(exe: str) needs { winsys.sys.W } fails { winsys.sys.Failed } {
+    if read(RUN) is .Some(v) { if winsys.sys.text_of(v) != command(exe) { write(exe)? } }
+}
