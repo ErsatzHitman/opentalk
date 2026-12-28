@@ -21,7 +21,7 @@
  },
  "core.cleanup.lists.in_sentences": {
   "file": "core/core.cleanup.lists.in_sentences.json",
-  "cases": 593
+  "cases": 635
  },
  "core.cleanup.lists.is_hesitation": {
   "file": "core/core.cleanup.lists.is_hesitation.json",

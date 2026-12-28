@@ -16,7 +16,8 @@ test "words are judged as in Rust" {
 
 /// The recorded words above say nothing about the lists of invented texts, notes about sounds, stutters, digits, French
 /// words and what stands before "new line". Here each of their words is in a sentence that comes out differently
-/// without it, and so are common words that are in none of them.
+/// without it, and so are common words that are in none of them. The last cases stand at the limits of the steps: how
+/// many line breaks, how long a note, a false start, an address, a loop.
 test "every word of the other lists does its work in a sentence" {
     provide { std.sys.Host } {
         assert golden.mismatches("core/core.cleanup.lists.in_sentences.json", { x =>
