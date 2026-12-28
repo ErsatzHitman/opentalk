@@ -17,14 +17,117 @@ pub struct Transcript { pub text: str, pub language: Option<str> = .None }
 @derive(Eq)
 pub struct Login { pub key: str = "", pub base_url: str = "", pub extra: Vec<(str, str)> = [] }
 
-pub fn options(c: conf.Config) -> Options { Options { model: catalog.stt_model(c) } } // STUB stt-batch
-/// Fails with `NotConfigured` and the words for the pill when a key or address is missing.
-pub fn login(c: conf.Config) -> Login needs { plat.Secrets } fails { api.Fault } { Login {} } // STUB stt-batch
-/// One transcription with the provider of `c`. `StreamingOnly` for models without a batch interface.
+pub fn options(c: conf.Config) -> Options {
+    let l = kit.trim(c.language)
+    Options {
+        model: catalog.stt_model(c)
+        language: if l == "" || net.eq_ignore_case(l, "auto") { .None } else { .Some(l.clone()) }
+        hints: clean.hint_words(c.dictionary, c.snippets)
+        timeout_ms: c.stt.timeout_ms
+    }
+}
+
+/// Fails with `NotConfigured` and the words for the pill when a key or address is missing. `server` is the value of
+/// `OPENTALK_STT_BASE_URL`: tests send every provider's requests there, whatever address the settings have.
+pub fn login(c: conf.Config, server: str = "") -> Login needs { plat.Secrets } fails { api.Fault } {
+    let info = catalog.stt(c.stt.provider)
+    let l = address(c, server)?
+    l.key = stored(info.secret)
+    let whole = l.key != "" || c.stt.provider is .Custom
+    if c.stt.provider is .Corti {
+        let secret = stored("corti_client_secret")
+        if secret == "" { whole = false } else { l.extra.push(("client_secret", secret)) }
+    }
+    if !whole { fail no_key(info.name, plat.Secrets.state()) }
+    l
+}
+
+priv fn stored(name: str) -> str needs { plat.Secrets } { kit.trim(plat.Secrets.get(name) ?? "").clone() }
+
+/// A key may be there and only out of reach; then the system's words say what to do.
+priv fn no_key(provider: str, s: plat.KeyState) -> api.Fault {
+    let f = api.not_configured(provider)
+    match s {
+        .Asking { say } => f.message = say.clone()
+        .Refused { say } => f.message = say.clone()
+        .Broken { say } => f.message = say.clone()
+        .Ready | .FileOnly => {}
+    }
+    f
+}
+
+/// What a login holds besides keys.
+priv fn address(c: conf.Config, server: str) -> Login fails { api.Fault } {
+    let l = Login { base_url: kit.trim(server).clone() }
+    if c.stt.provider is .Custom { l.base_url = api.check_base(if l.base_url == "" { c.stt.custom_base_url } else { l.base_url })? }
+    if c.stt.provider is .Corti {
+        l.extra.push(("environment", kit.lower(kit.trim(c.stt.corti_environment))))
+        l.extra.push(("tenant", kit.trim(c.stt.corti_tenant).clone()))
+    }
+    l
+}
+
+/// One transcription with the provider of `c`; the model is that of `o`. `StreamingOnly` for models without a
+/// batch interface, `NoSpeech` when nothing was heard.
 pub fn transcribe(seq: u64, audio: mic.Audio, c: conf.Config, o: Options, l: Login) -> Transcript
-    needs { net.Http, api.Cancels, std.sys.Random, std.sys.Clock } fails { api.Fault } {
-    fail api.Fault { code: .Other, message: "" }
-} // STUB stt-batch
+    needs { net.Http, api.Cancels, api.Tokens, std.sys.Random } fails { api.Fault } {
+    let p = c.stt.provider
+    let info = catalog.stt(p)
+    if p is .Assemblyai || (info.model(o.model) is .Some(m) && m.streams_only) { fail api.streaming_only(info.name, o.model) }
+    if audio.samples.is_empty() { fail api.no_speech() }
+    let t = heard(seq, audio, p, o, l)?
+    let text = kit.trim(t.text)
+    // Whisper answers near silence with the hints it was given. Corti is given none.
+    let echo = !(p is .Corti) && !o.hints.is_empty() && clean.is_prompt_echo(text, clean.hint_prompt(o.hints, clean.prompt_limit(p is .Groq, o.model)))
+    if text == "" || echo { fail api.no_speech() }
+    Transcript { text: text.clone(), language: t.language }
+}
+
+/// The answer as it came.
+priv fn heard(seq: u64, audio: mic.Audio, p: conf.SttProvider, o: Options, l: Login) -> Transcript
+    needs { net.Http, api.Cancels, api.Tokens, std.sys.Random } fails { api.Fault } {
+    match p {
+        .Openai => openai(seq, audio, o, l)?
+        .Groq => groq(seq, audio, o, l)?
+        .Tinfoil => tinfoil(seq, audio, o, l)?
+        .Custom => custom(seq, audio, o, l)?
+        .Xai => xai(seq, audio, o, l)?
+        .Mistral => mistral(seq, audio, o, l)?
+        .Deepgram => deepgram(seq, audio, o, l)?
+        .Gemini => gemini(seq, audio, o, l)?
+        .Openrouter => openrouter(seq, audio, o, l)?
+        .Corti => corti(seq, audio, o, l)?
+        .Assemblyai => { fail api.streaming_only("AssemblyAI", o.model) }
+    }
+}
+
+/// Connects ahead to the provider of `c`, so that the upload soon after finds an open connection. Reads no key.
+/// Not for a model that will stream: its session has a connection of its own. `server` as for [[login]].
+pub fn warm(c: conf.Config, server: str = "") needs { net.Http } {
+    let model = catalog.stt(c.stt.provider).model(catalog.stt_model(c))
+    if model is .Some(m) && (m.streams_only || (m.streams && c.stt.prefer_streaming)) { return }
+    if (try address(c, server)) is .Ok(l) && base_of(c.stt.provider, l) is .Some(url) { net.Http.prewarm(url) }
+}
+
+priv fn corti_base(l: Login) -> Option<str> { if (try corti_target(l)) is .Ok(t) { .Some(t.api.clone()) } else { .None } }
+
+/// Where the requests of a provider go, without a slash at the end; `.None` if it takes no recordings.
+priv fn base_of(p: conf.SttProvider, l: Login) -> Option<str> {
+    let own = match p {
+        .Openai => "https://api.openai.com/v1"
+        .Groq => "https://api.groq.com/openai/v1"
+        .Xai => "https://api.x.ai/v1"
+        .Mistral => "https://api.mistral.ai/v1"
+        .Gemini => "https://generativelanguage.googleapis.com/v1beta"
+        .Deepgram => "https://api.deepgram.com/v1"
+        .Tinfoil => "https://inference.tinfoil.sh/v1"
+        .Openrouter => "https://openrouter.ai/api/v1"
+        .Corti => return corti_base(l)
+        .Custom | .Assemblyai => ""
+    }
+    let url = without_slashes(if kit.trim(l.base_url) == "" { own } else { kit.trim(l.base_url).clone() })
+    if url == "" { .None } else { .Some(url) }
+}
 
 /// Speech to text as the jobs see it: cloud or local, streamed or whole. The layer is in `work`.
 /// `begin`, `feed`, `drop` and `stop` only leave an order for the session lane and return at once.

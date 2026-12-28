@@ -38,14 +38,17 @@ set-default-source low
     provide { std.mem.Arena } {
         let _ = TestEnv.setenv(c"PULSE_SERVER", try { std.ffi.CStr.from_str("unix:$dir/native")? } catch { std.Malformed { .. } => c"" }, 1)
     }
-    // Ends by itself when a test dies.
+    // Ends by itself when a test dies. Without a bus, because only one PulseAudio may have its name on each: another
+    // test's, or the desktop's own.
     let said = sh("export HOME=$dir XDG_RUNTIME_DIR=$dir XDG_CONFIG_HOME=$dir PULSE_SERVER=unix:$dir/native
+export DBUS_SESSION_BUS_ADDRESS=unix:path=$dir/none DBUS_SYSTEM_BUS_ADDRESS=unix:path=$dir/none
 timeout 60 pulseaudio -n -F $dir/default.pa --exit-idle-time=-1 --daemonize=no --use-pid-file=no --system=no --log-target=file:$dir/log >/dev/null 2>&1 &
 for i in $(seq 100); do pactl info >/dev/null 2>&1 && break; sleep 0.05; done
 # A null sink works 2 s ahead unless somebody is in a hurry; sound cards are not like that.
 for s in a b speaker; do timeout 60 parec --latency-msec=5 -d $$s.monitor >/dev/null 2>&1 & done
 sleep 2.2   # What it has made in advance is played first.
 pactl info >/dev/null 2>&1 && echo up || cat $dir/log")
+    if said != "up\n" { std.sys.Stdio.eprintln("our PulseAudio did not come up; it says:\n$said") }
     assert said == "up\n"
     true
 }

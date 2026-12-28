@@ -2,9 +2,6 @@
 name: native
 description: Blood and the libraries OpenTalk needs
 inputs:
-  flavour:
-    description: Kept apart in the cache. "release" in the AlmaLinux container, whose libraries need an older glibc
-    default: host
   tests:
     description: Also build what only the tests link (Tear's property tests)
     default: "false"
@@ -21,25 +18,36 @@ runs:
       shell: pwsh
       run: tools\ci\install_blood.ps1
 
+    # What is built belongs to the system it was built on: a library from Ubuntu needs a newer glibc than the packages
+    # may (tools/linux/check.sh), and one from macOS 15 has an older SDK than they must (tools/macos/check.sh).
+    - name: This system
+      id: system
+      shell: bash
+      run: |
+        case "$RUNNER_OS" in
+          macOS) name=macos$(sw_vers -productVersion | cut -d. -f1) ;;
+          Linux) name=$(. /etc/os-release; echo "$ID${VERSION_ID%%.*}") ;;
+          *) name=windows ;;
+        esac
+        echo "name=$name-$RUNNER_ARCH" >> "$GITHUB_OUTPUT"
+        printf '%s\n' 'libraries<<END' app/ui/vendor app/net/vendor/win-x64 app/seal/native build/native/loopback END >> "$GITHUB_OUTPUT"
+
+    # Saved as soon as they are built and not at the end of the job, which would keep nothing when a test fails.
+    # No restore-keys: a library from older sources must never be taken.
     - name: Built libraries
       id: vendor
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
-        path: |
-          app/ui/vendor
-          app/net/vendor/win-x64
-          app/seal/native
-          build/native/loopback
-        # No restore-keys: a library from older sources must never be taken.
-        key: native-1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.flavour }}-${{ hashFiles('tools/native/**', 'tools/loopback/**', 'bridge/**') }}
+        path: ${{ steps.system.outputs.libraries }}
+        key: native-2-${{ steps.system.outputs.name }}-${{ hashFiles('tools/native/**', 'tools/loopback/**', 'bridge/**') }}
 
     - name: Tear's property tests
       id: tear
       if: inputs.tests == 'true'
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: app/tearkit/vendor
-        key: tear-1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/native/**') }}
+        key: tear-2-${{ steps.system.outputs.name }}-${{ hashFiles('tools/native/**') }}
 
     # Everything below only when the cache has nothing. 10 to 20 minutes.
     - name: Rust
@@ -57,7 +65,21 @@ runs:
       shell: bash
       run: tools/native/build.sh
 
+    - name: Keep the libraries
+      if: steps.vendor.outputs.cache-hit != 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ${{ steps.system.outputs.libraries }}
+        key: ${{ steps.vendor.outputs.cache-primary-key }}
+
     - name: Build Tear's property tests
       if: inputs.tests == 'true' && steps.tear.outputs.cache-hit != 'true'
       shell: bash
       run: tools/native/build.sh tear
+
+    - name: Keep Tear's property tests
+      if: inputs.tests == 'true' && steps.tear.outputs.cache-hit != 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: app/tearkit/vendor
+        key: ${{ steps.tear.outputs.cache-primary-key }}

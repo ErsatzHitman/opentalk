@@ -1,0 +1,104 @@
+/// Gemini Live (`BidiGenerateContent`). The key is in the address, and errors come as close codes.
+namespace live
+
+pub struct Gemini {
+    priv url: str
+    priv key: str
+    /// The first message.
+    priv setup: str
+    priv ready: bool = false
+    priv segments: Vec<str> = []
+    /// The latest form of the turn that is being spoken.
+    priv open_partial: str = ""
+    priv finalize_sent: bool = false
+    priv turn_ended: bool = false
+    priv fault: Option<api.Fault> = .None
+}
+
+priv const GEMINI_MODEL: str = "gemini-3.5-transcribe-live"
+/// Google takes 1000 and promises quality for 100.
+priv const GEMINI_HINTS: u64 = 100
+/// The noise of a room is at 0.003 to 0.010, speech above 0.0105: only sound this loud is a new turn
+/// and not the rest of one the server has closed.
+priv const SPEECH_RMS: f32 = 0.012
+
+pub fn Gemini.new(o: stt.Options, l: stt.Login) -> Gemini fails { api.Fault } {
+    let key = key_of(l, "Gemini")?
+    let path = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${net.percent_encode(key)}"
+    Gemini { url: "${server(l, "wss://generativelanguage.googleapis.com")}$path", key, setup: setup_message(o) }
+}
+
+/// A model of another provider, left over in the settings, becomes the usual one. A language costs
+/// commas and capitals, so only a chosen one is sent.
+priv fn setup_message(o: stt.Options) -> str {
+    let model = kit.trim(o.model)
+    let id = if model.starts_with("gemini-") { model.clone() } else { GEMINI_MODEL.clone() }
+    let hearing: Vec<str> = []
+    if chosen_language(o) is .Some(l) { hearing.push("\"languageCodes\":[${std.json.encode(l)}]") }
+    let hints = hint_words(o.hints, GEMINI_HINTS)
+    if !hints.is_empty() { hearing.push("\"customVocabulary\":${std.json.encode(hints)}") }
+    let tail = r#","generationConfig":{"responseModalities":["TEXT"]},"inputAudioTranscription":{"#
+    "{\"setup\":{\"model\":${std.json.encode("models/$id")}$tail${std.text.join(hearing, ",")}}}}"
+}
+
+/// The partial text sometimes repeats the finished turns, with no blank after them ("October.Before
+/// then"); what follows them is new.
+priv fn Gemini.open_turn(g: Gemini) -> str {
+    let rest = g.open_partial.clone()
+    for s in g.segments {
+        let start = kit.trim_start(rest).clone()
+        if !start.starts_with(s) { break }
+        rest = start[s.len()..].clone()
+    }
+    kit.trim(rest).clone()
+}
+
+priv fn Gemini.content(mut g: Gemini, v: std.json.Value) -> bool {
+    let changed = false
+    let partial = words_at(v, ["interimInputTranscription", "text"])
+    if partial != "" { g.turn_ended = false; g.open_partial = partial; changed = true }
+    let whole = kit.trim(words_at(v, ["inputTranscription", "text"])).clone()
+    if whole != "" { g.segments.push(whole); g.open_partial = ""; changed = true }
+    // A turn also ends in a pause, long before the key is released; loud sound opens the next.
+    if says_yes(v, "generationComplete") { g.turn_ended = true; changed = true }
+    changed
+}
+
+impl Protocol for Gemini {
+    fn name(x: Self) -> str { "Gemini" }
+    fn secrets(x: Self) -> Vec<str> { [x.key.clone()] }
+    fn request(x: Self) -> net.Request { net.Request.get(x.url) }
+    fn opening(x: Self) -> Option<Act> { .Some(.Send { text: x.setup.clone() }) }
+    fn ready(x: Self) -> bool { x.ready }
+    fn frame(mut x: Self, pcm: [i16]) -> Act {
+        if x.turn_ended && rms(pcm) >= SPEECH_RMS { x.turn_ended = false }
+        .Send { text: "{\"realtimeInput\":{\"audio\":{\"data\":\"${std.enc.base64_str(pcm_bytes(pcm), .Standard)}\",\"mimeType\":\"audio/pcm;rate=16000\"}}}" }
+    }
+    fn heard(mut x: Self, v: std.json.Value, mut out: Vec<Act>) -> bool {
+        let changed = false
+        if v.get_view("setupComplete") is .Some { x.ready = true; changed = true }
+        if v.get_view("serverContent") is .Some(c) && x.content(c) { changed = true }
+        changed
+    }
+    fn finalize(mut x: Self) -> Act { x.finalize_sent = true; .Send { text: r#"{"realtimeInput":{"audioStreamEnd":true}}"# } }
+    // The text comes half a second after the end, but now and then two.
+    fn patience_ms(x: Self) -> u64 { 3000 }
+    fn finalized(x: Self) -> bool { x.finalize_sent }
+    fn done(x: Self) -> bool { x.finalize_sent && x.turn_ended }
+    fn pending(x: Self) -> bool { x.open_turn() != "" }
+    fn text(x: Self) -> str {
+        let all = x.segments.clone()
+        let open = x.open_turn()
+        if open != "" { all.push(open) }
+        std.text.join(all, " ")
+    }
+    fn close_means(x: Self, code: u16) -> (api.Code, str) {
+        match code {
+            1007 | 1008 => (.AuthFailed, "Gemini rejected your API key.")
+            1011 => (.Unavailable, "Gemini Live is temporarily unavailable.")
+            _ => (.Unreachable, "Gemini closed the connection.")
+        }
+    }
+    fn fault(x: Self) -> Option<api.Fault> { x.fault.clone() }
+    fn set_fault(mut x: Self, f: api.Fault) { x.fault = .Some(f.clone()) }
+}
