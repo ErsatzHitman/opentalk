@@ -80,13 +80,13 @@ object GoldenHarness {
         return bitmap
     }
 
-    fun goldenDir(repoRoot: File): File = File(repoRoot, "android/app/src/test/resources/golden/bubble")
+    fun goldenDir(androidDir: File): File = File(androidDir, "app/src/test/resources/golden/bubble")
 
     fun updating(): Boolean = System.getenv("UPDATE_GOLDENS") == "1"
 
     /** Null when [bitmap] matches the golden `name`, else a description of the difference. */
-    fun check(name: String, bitmap: Bitmap, repoRoot: File): String? {
-        val file = File(goldenDir(repoRoot), "$name.png")
+    fun check(name: String, bitmap: Bitmap, androidDir: File): String? {
+        val file = File(goldenDir(androidDir), "$name.png")
         val actual = toImage(bitmap)
         if (updating()) {
             file.parentFile.mkdirs()

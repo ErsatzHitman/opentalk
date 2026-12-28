@@ -1,116 +1,5 @@
-/// The recorder against a scripted microphone, and the small pure rules.
+/// The small rules, the levels and the injected microphone.
 namespace mic
-
-/// What the scripted microphone does; times in ms from its start.
-@derive(Copy)
-priv struct Script { first_ms: u64 = 0, dies_at: u64 = 1_000_000, comes_back: bool = false, slow: bool = false, level: i16 = 1000, start_fails: u64 = 0 }
-
-/// Handles: 0 start time, 1 samples delivered. Delivers `level`, alternating in sign.
-priv layer Capture.Scripted(p: Script): Capture {
-    let starts: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
-    fn enter_thread() {}
-    fn devices() -> Vec<Device> { [] }
-    fn resolve(_requested: Option<str>) -> str fails { MicError } {
-        if starts.load(.Relaxed) > p.start_fails && !p.comes_back && p.dies_at < 1_000_000 { fail .NoDevice }
-        "script"
-    }
-    fn open(id: str) -> Stream {
-        Stream { h: [0, 0, 0, 0, 0, 0], id: id.clone(), desc: "script", rate: 16_000, conv: Converter.new(.I16, 1, 16_000), live_at_start: false, slow: p.slow, lost_frames: 0 }
-    }
-    fn is_stale(_s: Stream) -> bool { false }
-    fn start(mut s: Stream) -> () fails { MicError } {
-        s.h[0] = std.perf.now_ns()
-        s.h[1] = 0
-        s.h[2] = starts.fetch_add(1, .Relaxed)
-        if s.h[2] < p.start_fails { fail MicError.System { what: "busy" } }
-    }
-    fn read(mut s: Stream, wait_ms: u32, mut out: Vec<i16>) -> Got {
-        if wait_ms > 0 { nap(wait_ms.to_u64()) }
-        let ms = (std.perf.now_ns() - s.h[0]) / 1_000_000
-        if ms > p.dies_at && s.h[2] == p.start_fails { return Got { health: .Dead } }
-        if ms < p.first_ms { return Got {} }
-        let to = (ms - p.first_ms) * 16
-        if to <= s.h[1] { return Got {} }
-        for i in s.h[1]..to { out.push(if i % 2 == 0 { p.level } else { -p.level }) }
-        s.h[1] = to
-        Got { packets: 1 }
-    }
-    fn park(mut _s: Stream) -> bool { true }
-    fn close(move _s: Stream) {}
-    fn silence_reason(_id: str) -> str { "silent" }
-}
-
-/// Record for `ms` after going live.
-priv fn take(p: Script, ms: u64) -> (Option<Event>, Option<Event>) needs { std.tasks.Tasks } {
-    provide { Capture.Scripted(p), Mic.Live() } {
-        scope {
-            let t = fork { run_recorder() }
-            Mic.start(Start { seq: 1, device: .None })
-            let first = Mic.event(8000)
-            nap(ms)
-            Mic.stop(1)
-            let last: Option<Event> = if first is .Some(.Live { .. }) { Mic.event(3000) } else { .None }
-            Mic.quit()
-            std.tasks.Task.join_ok(move t)
-            (first, last)
-        }
-    }
-}
-
-priv fn done(e: Option<Event>) -> (u64, Stats) {
-    match e {
-        .Some(.Done { audio, stats, .. }) => (audio.duration_ms(), stats.clone())
-        _ => (0, Stats { format: "no Done event" })
-    }
-}
-
-test "a recording holds what was said and says how it went" {
-    provide { std.tasks.PoolTasks } {
-        let (_first, last) = take(Script {}, 300)
-        let (ms, s) = done(last)
-        assert ms >= 290 && ms < 600
-        assert s.format == "script" && !s.device_lost && s.gaps == 0 && s.silence == ""
-    }
-}
-
-test "a first start that fails is tried once more, a second failure is reported" {
-    provide { std.tasks.PoolTasks } {
-        let (_f, last) = take(Script { start_fails: 1 }, 100)
-        let (ms, _s) = done(last)
-        assert ms >= 90
-        let (first, _l) = take(Script { start_fails: 5 }, 0)
-        assert first == .Some(Event.Failed { seq: 1, error: MicError.System { what: "busy" } })
-    }
-}
-
-test "an unplugged microphone keeps what was recorded" {
-    provide { std.tasks.PoolTasks } {
-        let (_f, last) = take(Script { dies_at: 200 }, 400)
-        let (ms, s) = done(last)
-        assert ms >= 150 && ms <= 260
-        assert s.device_lost
-    }
-}
-
-test "a microphone that comes back is used again" {
-    provide { std.tasks.PoolTasks } {
-        let (_f, last) = take(Script { dies_at: 200, comes_back: true }, 500)
-        let (ms, s) = done(last)
-        assert ms >= 400
-        assert !s.device_lost && s.gaps == 1
-    }
-}
-
-test "a second of pure silence has a reason, less has none" {
-    provide { std.tasks.PoolTasks } {
-        let (_f, last) = take(Script { level: 0 }, 1100)
-        let (_ms, s) = done(last)
-        assert s.silence == "silent"
-        let (_f, last) = take(Script { level: 0 }, 200)
-        let (_ms, s) = done(last)
-        assert s.silence == ""
-    }
-}
 
 test "live needs audio, and from a slow microphone audible audio or time" {
     assert !is_live(false, false, true, 5000, 5000)
@@ -168,18 +57,19 @@ test "an injected WAV comes back bit by bit, streamed and whole" {
     }
 }
 
-test "a stop that overtakes its start yields an empty recording" {
-    provide { Capture.Scripted(Script {}), Mic.Live(), std.tasks.PoolTasks } {
-        scope {
-            Mic.start(Start { seq: 4, device: .None, stream: true })
-            Mic.stop(4)
-            let t = fork { run_recorder() }
-            assert Mic.event(1000) == .Some(Event.Done { seq: 4, audio: Audio.empty(), stats: Stats {} })
-            // A live session waits for this one.
-            assert Mic.packet(1000) == .Some((4, []))
-            assert Mic.packet(0) == .None
-            Mic.quit()
-            std.tasks.Task.join_ok(move t)
-        }
+test "a silent WAV is a silent recording, not a fault to explain; a WAV without a rate is refused" {
+    provide { Capture.Inject(Vec.filled(100, 0), 0), Mic.Live(), std.tasks.PoolTasks } {
+        assert Capture.silence_reason("inject") == ""
     }
+    assert inject_samples((Audio { samples: [1, 2], sample_rate: 0 }).to_wav()) is .None
+    assert inject_samples((Audio { samples: Vec.filled(4410, 0), sample_rate: 44_100 }).to_wav()) is .Some(v) && v.len() >= 1600
+}
+
+test "every error has the words of its card" {
+    assert MicError.NotAllowed.card() == ("Microphone not allowed", "OpenTalk is not allowed to use the microphone. Turn it on in System Settings > Privacy & Security > Microphone.")
+    assert MicError.NotAsked.card() == ("Allow the microphone", "Allow the microphone in the message macOS shows, then try again.")
+    assert MicError.LidClosed.card() == ("The lid is closed", "The Mac's own microphone is off while the lid is closed. Open the lid or choose another microphone.")
+    let general = ("Microphone unavailable", "Check that a microphone is connected and not in use, then try again.")
+    assert MicError.NoDevice.card() == general
+    assert (MicError.System { what: "AudioDeviceStart: 'nope'" }).card() == general
 }

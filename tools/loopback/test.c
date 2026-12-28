@@ -2,6 +2,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 typedef int (WSAAPI *bind_fn)(SOCKET, const struct sockaddr *, int);
 #define CHECK(ok) do { if (!(ok)) { fprintf(stderr, "failed line %d, WSA %d\n", __LINE__, WSAGetLastError()); return 1; } } while (0)
@@ -38,6 +39,10 @@ int main(void) {
         CHECK(closesocket(s) == 0);
     }
     SOCKET s = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET && WSAGetLastError() == WSAEAFNOSUPPORT && !getenv("NEED_IPV6")) {
+        puts("IPv4 listeners confined to loopback; pinned-server exports available; IPv6 NOT RUN: this system has none");
+        return 0;
+    }
     CHECK(s != INVALID_SOCKET);
     struct sockaddr_in6 addr6 = {0};
     addr6.sin6_family = AF_INET6;

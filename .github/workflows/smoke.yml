@@ -1,0 +1,69 @@
+# Unpacks the finished packages on clean systems and starts them with `opentalk --selftest`, which loads every library,
+# opens the pill and the popup, uses a scratch data folder and makes one HTTPS request that succeeds and one to a
+# self-signed server that is refused. What counts as a pass is in tools/ci/selftest.sh.
+name: smoke
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix: { runner: [windows-2022, windows-2025] }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: opentalk-windows, path: dl }
+      - shell: pwsh
+        run: |
+          Expand-Archive dl\OpenTalk-windows-x64.zip app-unpacked
+          # No GPU here: Direct3D 12 draws on the processor (WARP)
+          tools\ci\selftest.ps1 app-unpacked\OpenTalk\opentalk.exe
+
+  macos:
+    strategy:
+      fail-fast: false
+      # The two Intel runners are the only place where the Intel half is ever run
+      matrix: { runner: [macos-15, macos-26, macos-15-intel, macos-26-intel] }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: opentalk-macos, path: dl }
+      - run: |
+          hdiutil attach -quiet -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg" dl/OpenTalk.dmg
+          ditto "$RUNNER_TEMP/dmg/OpenTalk.app" "$RUNNER_TEMP/OpenTalk.app"
+          tools/ci/selftest.sh "$RUNNER_TEMP/OpenTalk.app/Contents/MacOS/OpenTalk"
+
+  linux:
+    strategy:
+      fail-fast: false
+      matrix: { image: ["ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04", "debian:12", "fedora:44"] }
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: opentalk-linux-x86_64, path: dl }
+      - run: tools/linux/smoke.sh dl
+        shell: bash
+
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    container: debian:12
+    continue-on-error: true # as in build.yml: these packages are extra
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: opentalk-linux-aarch64, path: dl }
+      - run: tools/linux/smoke.sh dl
+        shell: bash

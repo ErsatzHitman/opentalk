@@ -1,16 +1,5 @@
-/// `secrets.json`: `{ "<name>": "<base64 of a protected value>" }`, on every OS. What "protected" means
-/// is the [[Vault]]'s business. Values are never logged.
+/// `secrets.json`: `{ "<name>": "<base64 of a sealed value>" }`. Values are never logged.
 namespace linsys.store
-
-/// Why a value cannot be protected or read right now.
-@derive(Show) pub struct Locked { why: str }
-
-pub service Vault {
-    fn protect(data: [u8]) -> Vec<u8> fails { Locked }
-    fn unprotect(blob: [u8]) -> Vec<u8> fails { Locked }
-}
-
-pub enum SaveError { Io(std.sys.IoError), Locked(Locked) }
 
 /// `OPENTALK_SECRET_<NAME>`: overrides a stored value (tests, benchmarks).
 pub fn env_var_name(name: str) -> str {
@@ -23,132 +12,88 @@ pub fn env_var_name(name: str) -> str {
     s
 }
 
-priv fn read_store(path: str) -> Option<Map<str, str>> needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
-    .Some(std.json.decode<Map<str, str>>(text) catch { _ => return .None })
+priv fn read_store(path: str) -> Option<Map<str, str>> needs { std.sys.Fs } { parse(std.sys.Fs.read(path) ?? return .None) }
+priv fn parse(raw: Vec<u8>) -> Option<Map<str, str>> {
+    let text = std.text.from_utf8(raw) ?? return .None
+    let found = std.json.decode<Map<str, str>>(text) ?? return .None
+    .Some(found)
 }
 
-pub fn get(path: str, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, Vault } {
-    if std.sys.Env.var(env_var_name(name)) is .Some(v) {
-        if v.trim().len() > 0 { return .Some(v.trim().clone()) }
-    }
-    let .Some(store) = read_store(path) else { return .None }
-    let .Some(b64) = store.lookup(name.clone()) else { return .None }
-    let blob = std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard) catch { _ => return .None }
-    let plain = Vault.unprotect(blob) catch { _ => return .None }
-    .Some(std.text.from_utf8(plain) catch { _ => return .None })
+/// The sealed value of `name`; `None` also when the file or the entry is damaged.
+pub fn blob(path: str, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let store = read_store(path) ?? return .None
+    decode(store.lookup(name.clone()) ?? return .None)
 }
-
-pub fn list(path: str) -> Vec<str> needs { std.sys.Fs } {
-    let names: Vec<str> = []
+priv fn decode(b64: str) -> Option<Vec<u8>> {
+    match try std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard) { .Ok(b) => .Some(b), .Err(_) => .None }
+}
+/// Everything saved, to try a key on.
+pub fn blobs(path: str) -> Vec<Vec<u8>> needs { std.sys.Fs } {
+    let out: Vec<Vec<u8>> = []
     if read_store(path) is .Some(store) {
-        for k in store.keys_view() { names.push(k.clone()) }
+        for v in store.values_view() { if decode(v) is .Some(b) { out.push(b) } }
     }
+    out
+}
+pub fn names(path: str) -> Vec<str> needs { std.sys.Fs } { match read_store(path) { .Some(s) => sorted(s), .None => [] } }
+priv fn sorted(store: Map<str, str>) -> Vec<str> {
+    let names: Vec<str> = []
+    for k in store.keys_view() { names.push(k.clone()) }
     names.sort()
     names
 }
 
-/// Encrypt and store; an empty value deletes. The caller serializes calls (one task owns the file).
-pub fn set(path: str, name: str, value: str) needs { std.sys.Fs, Vault } fails { SaveError } {
-    let v = value.trim()
+/// Store a sealed value, or remove it (`None`). The caller serializes calls.
+pub fn put(path: str, name: str, sealed: Option<Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let store: Map<str, str> = Map.new()
-    let there = std.sys.Fs.exists(path) catch { e => fail .Io(e) }
-    if there {
-        match read_store(path) {
+    if std.sys.Fs.exists(path)? {
+        // What cannot be read now may be fine; only what was read and makes no sense is damaged.
+        let raw = std.sys.Fs.read(path)?
+        match parse(raw) {
             .Some(s) => { store = s }
-            // Unreadable: keep it for inspection and start fresh.
-            .None => std.sys.Fs.rename(path, "$path.bad") catch { e => fail .Io(e) }
+            // Keep it for inspection and start fresh.
+            .None => std.sys.Fs.rename(path, "$path.bad")?
         }
     }
-    if v.len() == 0 {
-        if store.remove(name.clone()) is .None { return }
-    } else {
-        let blob = Vault.protect(std.bytes.of_str(v)) catch { e => fail .Locked(e) }
-        store.insert(name.clone(), std.enc.base64_str(blob, .Standard))
+    match sealed {
+        .None => if store.remove(name.clone()) is .None { return }
+        .Some(b) => { store.insert(name.clone(), std.enc.base64_str(b, .Standard)) }
     }
-    let names: Vec<str> = []
-    for k in store.keys_view() { names.push(k.clone()) }
-    names.sort()
     let out = "{"
-    for i in 0..names.len() {
-        if i > 0 { out.push(",") }
-        let value64 = store.lookup(names[i].clone()) ?? ""
-        out.push("\n  ${std.json.encode(names[i])}: ${std.json.encode(value64)}")
+    let first = true
+    for n in sorted(store) {
+        out.push("${if first { "" } else { "," }}\n  ${std.json.encode(n)}: ${std.json.encode(store.lookup(n.clone()) ?? "")}")
+        first = false
     }
-    out.push(if names.len() > 0 { "\n}" } else { "}" })
-    // `write`: 0600 when new, sibling temp file, fsync, rename.
-    std.sys.Fs.write(path, std.bytes.of_str(out)) catch { e => fail .Io(e) }
+    out.push(if first { "}" } else { "\n}" })
+    // Always 0600, also when the old file had more rights.
+    let f = std.sys.AtomicFile.create(path, 384)?
+    if (try f.write_all(std.bytes.of_str(out))) is .Err(e) { std.sys.AtomicFile.abort(move f); fail e.clone() }
+    std.sys.AtomicFile.commit_durable(move f, .Stable)?
 }
 
-/// "sk-...abcd" for display.
-pub fn mask(value: str) -> str {
-    let v = value.trim()
-    let cs: Vec<str> = []
-    let at: u64 = 0
-    while at < v.len() {
-        let next = at + std.text.decode_char(v, at).len
-        cs.push(v[at..next].clone())
-        at = next
-    }
-    let n = cs.len()
-    let out = ""
-    if n <= 8 {
-        for _ in 0..n { out.push("\u{2022}") }
-        return out
-    }
-    for i in 0..3 { out.push(cs[i]) }
-    out.push("...")
-    for i in (n - 4)..n { out.push(cs[i]) }
-    out
-}
-
-/// macOS and Linux: every value sealed under the one master key.
-pub layer KeyVault(move key: Vec<u8>): Vault needs { seal.Sys } {
-    fn protect(data: [u8]) -> Vec<u8> { seal.seal(key, data) }
-    fn unprotect(blob: [u8]) -> Vec<u8> fails { Locked } { seal.unseal(key, blob) catch { seal.NotOurs {} => fail Locked { why: "not a value sealed with this key" } } }
-}
-
-pub layer XorVault: Vault {
-    fn protect(data: [u8]) -> Vec<u8> {
-        let v: Vec<u8> = [7]
-        for b in data { v.push(b ^ 0x5a) }
-        v
-    }
-    fn unprotect(blob: [u8]) -> Vec<u8> fails { Locked } {
-        if blob.len() == 0 || blob[0] != 7 { fail Locked { why: "bad" } }
-        let v: Vec<u8> = []
-        for i in 1..blob.len() { v.push(blob[i] ^ 0x5a) }
-        v
-    }
-}
-
-test "set get list delete" {
-    provide { std.sys.MemFs, std.sys.Env.Empty, XorVault } {
+test "put, read, list, remove" {
+    provide { std.sys.MemFs } {
         let p = "/x/secrets.json"
         std.sys.Fs.make_dir_all("/x")?
-        assert get(p, "openai") == Option.None
-        set(p, "openai", "sk-abc")?
-        set(p, "groq", "  gsk-xyz\n")?
-        assert get(p, "openai") == Option.Some("sk-abc")
-        assert get(p, "groq") == Option.Some("gsk-xyz")
-        assert list(p) == ["groq", "openai"]
-        set(p, "openai", " \n")?
-        assert get(p, "openai") == Option.None
-        assert list(p) == ["groq"]
-        std.sys.write_text(p, "{not json")?
-        assert get(p, "groq") == Option.None
-        set(p, "openai", "sk-1")?
-        assert get(p, "openai") == Option.Some("sk-1")
-        assert std.sys.Fs.exists("$p.bad")?
+        assert blob(p, "openai") == Option.None
+        put(p, "openai", .None)?
+        assert !std.sys.Fs.exists(p)?
+        put(p, "openai", .Some([1, 2, 3]))?
+        put(p, "groq", .Some([4]))?
+        assert std.sys.Fs.read_text(p)? == "{\n  \"groq\": \"BA==\",\n  \"openai\": \"AQID\"\n}"
+        assert blob(p, "openai") == Option.Some([1, 2, 3])
+        assert names(p) == ["groq", "openai"] && blobs(p).len() == 2
+        put(p, "groq", .None)?
+        put(p, "openai", .None)?
+        assert std.sys.Fs.read_text(p)? == "{}"
+        // Damage costs what is damaged and nothing else, and is kept to look at.
         std.sys.write_text(p, "{\"openai\":\"!!!notbase64\",\"groq\":\"AAAA\"}")?
-        assert get(p, "openai") == Option.None
-        assert get(p, "groq") == Option.None
+        assert blob(p, "openai") == Option.None && blob(p, "groq") == Option.Some([0, 0, 0])
+        std.sys.write_text(p, "{not json")?
+        assert names(p) == [] && blob(p, "groq") == Option.None
+        put(p, "openai", .Some([7]))?
+        assert blob(p, "openai") == Option.Some([7])
+        assert std.sys.Fs.read_text("$p.bad")? == "{not json"
     }
-}
-test "masks and names" {
-    assert mask("  sk-1234567890abcd \n") == "sk-...abcd"
-    assert mask("short") == "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}"
-    assert mask("ééééééééééé") == "ééé...éééé"
-    assert env_var_name("aws_access_key_id") == "OPENTALK_SECRET_AWS_ACCESS_KEY_ID"
-    assert env_var_name("a-b.c") == "OPENTALK_SECRET_A_B_C"
 }

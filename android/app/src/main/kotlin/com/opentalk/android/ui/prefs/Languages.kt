@@ -4,9 +4,9 @@ package com.opentalk.android.ui.prefs
 data class Language(val code: String, val label: String)
 
 /**
- * The transcription languages of desktop `core/settings_logic.rs` `LANGUAGES` (compact copy of OpenWhispr's
- * languageRegistry: code + label). "auto" omits the language parameter. Order: Auto-detect first, then
- * alphabetical by label. The desktop table has 61 entries (the plan text says 62; the source is the truth).
+ * The transcription languages of the desktop app (compact copy of OpenWhispr's languageRegistry: code + label).
+ * "auto" omits the language parameter. Order: Auto-detect first, then alphabetical by label. `LanguagesTest` compares
+ * the 61 entries with `testdata/languages.tsv`.
  */
 object Languages {
     const val AUTO = "auto"

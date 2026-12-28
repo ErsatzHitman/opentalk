@@ -1,6 +1,8 @@
-/// Sleep, screen lock and shutdown on Linux, from systemd-logind (or elogind) and the desktop's screen saver.
+/// Sleep, screen lock and shutdown from systemd-logind (or elogind) on the system bus; the lock and the
+/// theme from the desktop on the session bus.
 namespace linsys.power
 
+@derive(Copy, Eq, Show)
 pub enum Event {
     /// About to sleep: end a recording now.
     Sleeping
@@ -10,29 +12,48 @@ pub enum Event {
     Unlocked
     /// The machine is going down: write what is unwritten and quit.
     ShuttingDown
+    /// Dark or light was chosen in the desktop's settings.
+    Theme
 }
 
 priv const LOGIND: str = "org.freedesktop.login1"
+priv const MANAGER: str = "org.freedesktop.login1.Manager"
+priv const LOGIND_PATH: str = "/org/freedesktop/login1"
 
-/// Subscribe on the system bus. Without logind nothing ever arrives, which is fine.
+/// Subscribe on the system bus. Without logind nothing ever arrives, which is fine. At most 6 s.
 pub fn watch_system(sys: dbus.Bus, pid: u32) needs { dbus.Sys } {
-    let _ = try sys.add_match("type='signal',interface='org.freedesktop.login1.Manager',path='/org/freedesktop/login1'")
-    let r = sys.call(LOGIND, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "GetSessionByPID", [.U32(pid)], 2000) catch { _ => [] }
+    let _ = try sys.add_match("type='signal',sender='$LOGIND',interface='$MANAGER',path='$LOGIND_PATH'")
+    let r = sys.call(LOGIND, LOGIND_PATH, MANAGER, "GetSessionByPID", [.U32(pid)], 2000) ?? []
     // A systemd user service is in no session: fall back to the user's display session.
     let path = if r.len() > 0 { r[0].text() ?? "" } else { "" }
     if path.len() == 0 {
-        let d = sys.property(LOGIND, "/org/freedesktop/login1/user/self", "org.freedesktop.login1.User", "Display", 2000) catch { _ => dbus.Val.Str("") }
+        let d = sys.property(LOGIND, "$LOGIND_PATH/user/self", "org.freedesktop.login1.User", "Display", 2000) ?? dbus.Val.Str("")
         let parts = d.items()
         if parts.len() > 1 { path = parts[1].text() ?? "" }
     }
-    if path.len() > 0 { let _ = try sys.add_match("type='signal',interface='org.freedesktop.login1.Session',path='$path'") }
+    if path.len() > 1 { let _ = try sys.add_match("type='signal',sender='$LOGIND',interface='org.freedesktop.login1.Session',path='$path'") }
 }
 /// Subscribe on the session bus: KDE, Xfce and Cinnamon tell the lock here, GNOME under its own name too.
 pub fn watch_session(ses: dbus.Bus) needs { dbus.Sys } {
     let _ = try ses.add_match("type='signal',interface='org.freedesktop.ScreenSaver',member='ActiveChanged'")
     let _ = try ses.add_match("type='signal',interface='org.gnome.ScreenSaver',member='ActiveChanged'")
+    let _ = try ses.add_match("type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged',arg0='org.freedesktop.appearance'")
 }
 
+/// Ask for the seconds logind gives before it goes on; `what` is `sleep` or `shutdown`. The descriptor holds the
+/// machine back until it is closed; -1 when logind refuses or is absent.
+pub fn inhibit(sys: dbus.Bus, what: str) -> i32 needs { dbus.Sys } {
+    let args: Vec<dbus.Val> = [.Str(what.clone()), .Str("OpenTalk"), .Str("Finish and save the dictation"), .Str("delay")]
+    let r = sys.call(LOGIND, LOGIND_PATH, MANAGER, "Inhibit", args, 2000) ?? []
+    if r.len() > 0 { if r[0] is .Fd(fd) { return fd } }
+    -1
+}
+
+/// Does `sender`, a unique name, belong to logind? A signal sent straight to us passes by the rules above.
+pub fn is_logind(sys: dbus.Bus, sender: str) -> bool needs { dbus.Sys } {
+    let r = sys.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner", [.Str(LOGIND)], 1000) ?? []
+    r == [dbus.Val.Str(sender.clone())]
+}
 pub fn event_of(m: dbus.Msg) -> Option<Event> {
     let on = m.args.len() > 0 && m.args[0].truth() == Option.Some(true)
     match m.member {
@@ -41,6 +62,7 @@ pub fn event_of(m: dbus.Msg) -> Option<Event> {
         "Lock" => .Some(.Locked)
         "Unlock" => .Some(.Unlocked)
         "ActiveChanged" => .Some(if on { .Locked } else { .Unlocked })
+        "SettingChanged" => if m.args.len() > 1 && m.args[1].text() == Option.Some("color-scheme") { .Some(.Theme) } else { .None }
         _ => .None
     }
 }

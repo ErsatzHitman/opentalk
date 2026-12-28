@@ -3,12 +3,15 @@
 #
 #   tools/macos/bundle.sh [--host-only] [--no-dmg]
 #
-#   --host-only   build this Mac's architecture only (faster, for local testing)
+#   --host-only   build for Apple silicon only (faster, for local testing)
 #   --no-dmg      stop after the signed app
 #
-# Output: <target dir>/macos/OpenTalk.app, OpenTalk.dmg and OpenTalk.dmg.sha256.
+# Needs tools/native/build.sh to have run. Runs on Apple silicon only: Blood has no toolchain for Intel Macs,
+# but it builds for them.
 #
-# Signing (hardened runtime, microphone entitlement):
+# Output: build/macos/OpenTalk.app, OpenTalk.dmg and OpenTalk.dmg.sha256.
+#
+# Signing (tools/macos/sign.sh):
 #   OPENTALK_SIGN_IDENTITY   hash or name of a code-signing identity in a keychain; tools/macos/import_cert.sh
 #                            sets it from the CI secrets. Unset: ad hoc, which needs no certificate but makes
 #                            macOS forget the app's permissions at every update (docs/DEVELOPMENT.md, "Signing").
@@ -16,6 +19,7 @@
 #                            App Store Connect API key: with a Developer ID identity, also notarizes and staples.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+. tools/native/config.sh
 
 host_only=0 dmg=1
 for arg in "$@"; do
@@ -26,28 +30,31 @@ for arg in "$@"; do
   esac
 done
 
-export MACOSX_DEPLOYMENT_TARGET=13.0
-bundle_id=com.opentalk.OpenTalk
-target_dir="${CARGO_TARGET_DIR:-target}"
-out="$target_dir/macos"
+out=build/macos
 app="$out/OpenTalk.app"
-version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+version="$(app_version)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 # --- executable ---
-triples=(aarch64-apple-darwin x86_64-apple-darwin)
-[ "$host_only" = 0 ] || triples=("$(rustc -vV | sed -n 's/^host: //p')")
-slices=()
-for t in "${triples[@]}"; do
-  if command -v rustup >/dev/null; then rustup target add "$t"; fi
-  cargo build --release --locked --target "$t"
-  slices+=("$target_dir/$t/release/opentalk")
+mkdir -p "$out"
+for lib in "$BRIDGE_VENDOR/mac/librunebridge.dylib" "$LOOPBACK_DIR/ot-net.dylib"; do
+  [ -f "$lib" ] || { echo "$lib is missing: run tools/native/build.sh" >&2; exit 1; }
 done
+build() { (cd "$APP_DIR" && BLOOD_CC="$OLDPWD/tools/macos/cc/clang" blood build "$APP_ENTRY" --target "$1" -o "$2"); }
+build macos-arm64 "$tmp/opentalk-arm64"
+slices=("$tmp/opentalk-arm64")
+if [ "$host_only" = 0 ]; then
+  # "generic": the CPU of this Mac says nothing about an Intel one
+  BLOOD_CPU=generic build macos-x64 "$tmp/opentalk-x64"
+  slices+=("$tmp/opentalk-x64")
+fi
 
 rm -rf "$app" "$out/OpenTalk.dmg" "$out/OpenTalk.dmg.sha256"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
 lipo -create -output "$app/Contents/MacOS/OpenTalk" "${slices[@]}"
+cp "$BRIDGE_VENDOR/mac/librunebridge.dylib" "$app/Contents/Frameworks/"
+cp "$LOOPBACK_DIR/ot-net.dylib" "$app/Contents/MacOS/" # not loaded by the app but into the local speech server
 sed "s/@VERSION@/$version/g" assets/macos/Info.plist > "$app/Contents/Info.plist"
 cp LICENSE THIRD_PARTY_NOTICES.md "$app/Contents/Resources/"
 
@@ -72,21 +79,9 @@ else
 fi
 
 # --- signature ---
-identity="${OPENTALK_SIGN_IDENTITY:-}"
-developer_id=0
-sign=(codesign --force --identifier "$bundle_id" --options runtime --entitlements assets/macos/OpenTalk.entitlements)
-if [ -z "$identity" ]; then
-  echo "signing ad hoc"
-  sign+=(--sign -)
-elif security find-identity -v -p codesigning | grep -F -- "$identity" | grep "Developer ID Application" >/dev/null; then
-  echo "signing with Developer ID"
-  developer_id=1
-  sign+=(--timestamp --sign "$identity")
-else
-  echo "signing with identity $identity"
-  sign+=(--timestamp=none --sign "$identity")
-fi
-"${sign[@]}" "$app"
+tools/macos/sign.sh "$app"
+developer_id=0 identity="${OPENTALK_SIGN_IDENTITY:-}"
+if codesign -d --verbose=2 "$app" 2>&1 | grep "^Authority=Developer ID Application" >/dev/null; then developer_id=1; fi
 
 # $1: the file to submit.
 notarize() {

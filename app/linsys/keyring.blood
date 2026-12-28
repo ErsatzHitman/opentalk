@@ -7,7 +7,7 @@ const ROOT: str = "/org/freedesktop/secrets"
 const LABEL: str = "OpenTalk"
 const PURPOSE: str = "secrets.json master key"
 
-/// What a look for the master key found. The same enum serves the macOS Keychain.
+/// What a look for the master key found.
 pub enum Found {
     Key(Vec<u8>)
     /// The store works but holds no key yet; the first saved value creates it.
@@ -22,35 +22,41 @@ pub enum Found {
     Broken(str)
 }
 
-priv fn call(b: dbus.Bus, path: str, iface: str, member: str, args: Vec<dbus.Val>) -> Vec<dbus.Val> needs { dbus.Sys } fails { dbus.Failed } {
-    b.call(SERVICE, path, "org.freedesktop.Secret.$iface", member, args, 10_000)?
+/// When a look has to be over.
+@derive(Copy) priv struct Patience { until: u64 }
+priv fn Patience.left(p: Patience) -> i32 {
+    let now = linsys.os.now_ms()
+    if now >= p.until { 0 } else { std.num.min(p.until - now, 10_000).to_i32() }
 }
 
-/// Run the service's dialog, waiting at most `ms`. `true`: the user went through with it.
-priv fn prompt(b: dbus.Bus, path: str, ms: u64) -> bool needs { dbus.Sys, std.sys.Clock } fails { dbus.Failed } {
+priv fn call(b: dbus.Bus, path: str, iface: str, member: str, args: Vec<dbus.Val>, p: Patience) -> Vec<dbus.Val> needs { dbus.Sys } fails { dbus.Failed } {
+    b.call(SERVICE, path, "org.freedesktop.Secret.$iface", member, args, p.left())?
+}
+
+/// Run the service's dialog. `true`: the user went through with it.
+priv fn prompt(b: dbus.Bus, path: str, p: Patience, wanted: || -> bool) -> bool needs { dbus.Sys } fails { dbus.Failed } {
     b.add_match("type='signal',sender='$SERVICE',path='$path',interface='org.freedesktop.Secret.Prompt',member='Completed'")?
-    let _ = call(b, path, "Prompt", "Prompt", [.Str("")])?
-    let until = std.sys.Clock.now() + ms * 1_000_000
-    while std.sys.Clock.now() < until && b.connected() {
-        if b.next(1000) is .Some(m) {
-            defer m.drop()
-            if m.member == "Completed" && m.path == path { return m.args.len() > 0 && m.args[0].truth() == Option.Some(false) }
-        }
+    let _ = call(b, path, "Prompt", "Prompt", [.Str("")], p)?
+    while p.left() > 0 && wanted() && b.connected() {
+        let .Some(m) = b.next(200) else { continue }
+        defer m.drop()
+        if m.member == "Completed" && m.path == path { return m.args.len() > 0 && m.args[0].truth() == Option.Some(false) }
     }
+    let _ = try b.call(SERVICE, path, "org.freedesktop.Secret.Prompt", "Dismiss", [], 500)
     false
 }
 
 /// Unlock `path` (an item or a collection). `Some(..)`: how it went wrong.
-priv fn unlock(b: dbus.Bus, path: str, ask: bool, ms: u64) -> Option<Found> needs { dbus.Sys, std.sys.Clock } fails { dbus.Failed } {
-    let r = call(b, ROOT, "Service", "Unlock", [.Arr { of: "o", items: [.Path(path.clone())] }])?
+priv fn unlock(b: dbus.Bus, path: str, ask: bool, p: Patience, wanted: || -> bool) -> Option<Found> needs { dbus.Sys } fails { dbus.Failed } {
+    let r = call(b, ROOT, "Service", "Unlock", [.Arr { of: "o", items: [.Path(path.clone())] }], p)?
     if r.len() < 2 { return .Some(.Broken("Unlock: unexpected answer")) }
-    let p = r[1].text() ?? "/"
-    if p == "/" { return .None }
+    let dialog = r[1].text() ?? "/"
+    if dialog == "/" { return .None }
     if !ask {
-        let _ = call(b, p, "Prompt", "Dismiss", []) ?? []
+        let _ = try call(b, dialog, "Prompt", "Dismiss", [], p)
         return .Some(.NeedsUser)
     }
-    if prompt(b, p, ms)? { .None } else { .Some(.Refused) }
+    if prompt(b, dialog, p, wanted)? { .None } else { .Some(.Refused) }
 }
 
 priv fn pair(k: str, v: str) -> dbus.Val {
@@ -61,39 +67,65 @@ priv fn attributes(app: str) -> dbus.Val {
     .Arr { of: "{ss}", items: [pair("application", app), pair("purpose", PURPOSE), pair("xdg:schema", "com.opentalk.OpenTalk")] }
 }
 
-/// The key stored for `app`; created when `create` and there is none. `ask`: dialogs are allowed, and the
-/// call may take as long as the user does (`ms` at most), so run it on a task of its own.
-pub fn read(app: str, create: bool, ask: bool, ms: u64) -> Found needs { dbus.Sys, seal.Sys, std.sys.Clock } {
-    let b = dbus.Bus.session() catch { _ => return .NoService }
+/// The key stored for `app`; created when `create` and there is none. Without `ask` no dialog comes up. In all at
+/// most `ms`; with `ask` that is the user's time, so run it on a thread of its own, which ends early when the answer is not `wanted` any more.
+pub fn read(app: str, create: bool, ask: bool, ms: u64, wanted: || -> bool) -> Found needs { dbus.Sys, seal.Sys } {
+    let p = Patience { until: linsys.os.now_ms() + ms }
+    let b = match move try dbus.Bus.session() { .Ok(b) => b, .Err(e) => return trouble(e) }
     defer b.close()
-    if !b.available(SERVICE) { return .NoService }
-    read_with(b, app, create, ask, ms) catch { e => .Broken("${e.name}: ${e.message}") }
+    let session = open_session(b, p) catch { e => return trouble(e) }
+    defer { let _ = call(b, session, "Session", "Close", [], p) ?? [] }
+    read_with(b, session, app, create, ask, p, wanted) catch { e => .Broken(said(e)) }
+}
+/// "plain": the key crosses the user's own session bus unencrypted, as every libsecret client may do.
+priv fn open_session(b: dbus.Bus, p: Patience) -> str needs { dbus.Sys } fails { dbus.Failed } {
+    if !b.find(SERVICE, p.left())? { fail dbus.Failed { name: "org.freedesktop.DBus.Error.ServiceUnknown", message: "there is no keyring service" } }
+    let s = call(b, ROOT, "Service", "OpenSession", [.Str("plain"), dbus.variant(.Str(""))], p)?
+    if s.len() > 1 { s[1].text() ?? "/" } else { "/" }
+}
+/// For the user; libdbus has four lines for a peer that is silent.
+priv fn said(e: dbus.Failed) -> str { if e.name == "org.freedesktop.DBus.Error.NoReply" { "the keyring does not answer" } else { "${e.name}: ${e.message}" } }
+/// Is there no keyring here, or did it only not answer this time? The difference counts: without a keyring the next
+/// saved value makes a key file, and a slow login must not get one.
+priv fn trouble(e: dbus.Failed) -> Found {
+    let kind = e.name.strip_prefix("org.freedesktop.DBus.Error.") ?? ""
+    let absent = kind.starts_with("Spawn.") || e.name.starts_with("org.freedesktop.systemd1.") || match kind {
+        // No bus at all.
+        "NoServer" | "FileNotFound" | "BadAddress" | "AccessDenied" | "AuthFailed" => true
+        // Installed, but it does not run.
+        "ServiceUnknown" | "NameHasNoOwner" => true
+        _ => false
+    }
+    if absent { .NoService } else { .Broken(said(e)) }
+}
+/// Is there a keyring service? `Missing` when there is one: nothing is said about a key. At most `ms`, but 2 s for
+/// a bus that hangs.
+pub fn seek(ms: u64) -> Found needs { dbus.Sys } {
+    let p = Patience { until: linsys.os.now_ms() + ms }
+    let b = match move try dbus.Bus.session() { .Ok(b) => b, .Err(e) => return trouble(e) }
+    defer b.close()
+    match try b.find(SERVICE, p.left()) { .Ok(there) => if there { .Missing } else { .NoService }, .Err(e) => trouble(e) }
 }
 
-priv fn read_with(b: dbus.Bus, app: str, create: bool, ask: bool, ms: u64) -> Found needs { dbus.Sys, seal.Sys, std.sys.Clock } fails { dbus.Failed } {
-    // "plain": the key crosses the user's own session bus unencrypted, as every libsecret client may do.
-    let s = call(b, ROOT, "Service", "OpenSession", [.Str("plain"), dbus.variant(.Str(""))])?
-    let session = if s.len() > 1 { s[1].text() ?? "/" } else { "/" }
-    defer { let _ = call(b, session, "Session", "Close", []) ?? [] }
-
-    let hits = call(b, ROOT, "Service", "SearchItems", [attributes(app)])?
+priv fn read_with(b: dbus.Bus, session: str, app: str, create: bool, ask: bool, p: Patience, wanted: || -> bool) -> Found needs { dbus.Sys, seal.Sys } fails { dbus.Failed } {
+    let hits = call(b, ROOT, "Service", "SearchItems", [attributes(app)], p)?
     if hits.len() < 2 { return .Broken("SearchItems: unexpected answer") }
     let open = hits[0].items()
     let locked = hits[1].items()
     if open.len() == 0 && locked.len() > 0 {
-        if unlock(b, locked[0].text() ?? "/", ask, ms)? is .Some(why) { return why }
+        if unlock(b, locked[0].text() ?? "/", ask, p, wanted)? is .Some(why) { return why }
         open.push(locked[0].clone())
     }
     if open.len() > 0 {
-        let r = call(b, open[0].text() ?? "/", "Item", "GetSecret", [.Path(session.clone())])?
+        let r = call(b, open[0].text() ?? "/", "Item", "GetSecret", [.Path(session.clone())], p)?
         let parts = if r.len() > 0 { r[0].items() } else { [] }
         if parts.len() < 3 { return .Broken("GetSecret: unexpected answer") }
-        let key = std.enc.base64_decode_vec(parts[2].bytes(), .Standard) catch { _ => return .Broken("the stored key is damaged") }
+        let key = std.enc.base64_decode_vec(parts[2].bytes(), .Standard) ?? return .Broken("the stored key is damaged")
         return if key.len() == 32 { .Key(key) } else { .Broken("the stored key is damaged") }
     }
     if !create { return .Missing }
 
-    let alias = call(b, ROOT, "Service", "ReadAlias", [.Str("default")])?
+    let alias = call(b, ROOT, "Service", "ReadAlias", [.Str("default")], p)?
     let col = if alias.len() > 0 { alias[0].text() ?? "/" } else { "/" }
     if col == "/" {
         // No keyring yet: the service makes one, and asks the user for its password.
@@ -101,15 +133,15 @@ priv fn read_with(b: dbus.Bus, app: str, create: bool, ask: bool, ms: u64) -> Fo
         let props: dbus.Val = .Arr { of: "{sv}", items: [.Entry {
             key: Box.new(dbus.Val.Str("org.freedesktop.Secret.Collection.Label")), value: Box.new(dbus.variant(.Str("Login")))
         }] }
-        let r = call(b, ROOT, "Service", "CreateCollection", [props, .Str("default")])?
-        let p = if r.len() > 1 { r[1].text() ?? "/" } else { "/" }
-        if p != "/" && !prompt(b, p, ms)? { return .Refused }
-        let again = call(b, ROOT, "Service", "ReadAlias", [.Str("default")])?
+        let r = call(b, ROOT, "Service", "CreateCollection", [props, .Str("default")], p)?
+        let dialog = if r.len() > 1 { r[1].text() ?? "/" } else { "/" }
+        if dialog != "/" && !prompt(b, dialog, p, wanted)? { return .Refused }
+        let again = call(b, ROOT, "Service", "ReadAlias", [.Str("default")], p)?
         col = if again.len() > 0 { again[0].text() ?? "/" } else { "/" }
         if col == "/" { return .Refused }
     }
-    if b.property(SERVICE, col, "org.freedesktop.Secret.Collection", "Locked", 10_000)?.truth() == Option.Some(true) {
-        if unlock(b, col, ask, ms)? is .Some(why) { return why }
+    if b.property(SERVICE, col, "org.freedesktop.Secret.Collection", "Locked", p.left())?.truth() == Option.Some(true) {
+        if unlock(b, col, ask, p, wanted)? is .Some(why) { return why }
     }
     let key = seal.random_bytes(32)
     let secret: dbus.Val = .Struct([
@@ -119,16 +151,38 @@ priv fn read_with(b: dbus.Bus, app: str, create: bool, ask: bool, ms: u64) -> Fo
         .Entry { key: Box.new(dbus.Val.Str("org.freedesktop.Secret.Item.Label")), value: Box.new(dbus.variant(.Str(LABEL))) }
         .Entry { key: Box.new(dbus.Val.Str("org.freedesktop.Secret.Item.Attributes")), value: Box.new(dbus.variant(attributes(app))) }
     ] }
-    let made = call(b, col, "Collection", "CreateItem", [props, secret, .Bool(false)])?
-    let p = if made.len() > 1 { made[1].text() ?? "/" } else { "/" }
-    if p != "/" {
-        if !ask { return .NeedsUser }
-        if !prompt(b, p, ms)? { return .Refused }
+    let made = call(b, col, "Collection", "CreateItem", [props, secret, .Bool(false)], p)?
+    let dialog = if made.len() > 1 { made[1].text() ?? "/" } else { "/" }
+    if dialog != "/" {
+        if !ask {
+            let _ = try call(b, dialog, "Prompt", "Dismiss", [], p)
+            return .NeedsUser
+        }
+        if !prompt(b, dialog, p, wanted)? { return .Refused }
     }
     .Key(key)
 }
 
 // ---- The key file ------------------------------------------------------------------------------
+
+/// Writes a file that must not exist yet (0600), whole or not at all: half a key would count as damaged for ever.
+priv fn publish(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 384)?
+    if (try f.write_all(data)) is .Err(e) { std.sys.AtomicFile.abort(move f); fail e.clone() }
+    let (made, fd) = std.sys.AtomicFile.into_parts(move f)
+    defer { let _ = try std.sys.Fs.remove_os(made) }
+    let flushed = try std.sys.Fs.sync(fd, .Stable)
+    std.sys.Fs.close_quiet(move fd)
+    if flushed is .Err(e) { fail e.clone() }
+    let to = std.path.OsPath.from_str(path)
+    // A link, unlike a rename, never replaces the key of somebody who was faster. Not every file system has links.
+    let linked = try std.sys.Fs.link_os(made, to)
+    if linked is .Err(e) {
+        if e.kind is .Exists || std.sys.Fs.exists(path)? { fail std.sys.io(.Exists, path) }
+        std.sys.Fs.rename_os(made, to)?
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
+}
 
 /// `master.key` in `dir`: 32 raw bytes, readable by the user only. Also what an isolated home
 /// (`OPENTALK_HOME`) uses on macOS and Linux. Never replaced once it exists.
@@ -139,11 +193,7 @@ pub fn file_key(dir: str, create: bool) -> Found needs { std.sys.Fs, seal.Sys } 
         if !create { return .Missing }
         let key = seal.random_bytes(32)
         try {
-            // Permission bits at creation, not afterwards: no moment when others can read it.
-            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
-            defer std.sys.Fs.close_quiet(move fd)
-            std.sys.Fs.write_all(fd, key)?
-            std.sys.Fs.sync(fd, .Stable)?
+            publish(path, key)?
             return .Key(key)
         } catch {
             std.sys.IoError { kind: .Exists, .. } => {}

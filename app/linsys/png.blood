@@ -1,0 +1,150 @@
+/// PNG files of other programs as pixels: every colour type, depth and interlacing, with limits, because the files
+/// are not ours. Checksums are not looked at: a damaged picture is no harm. Pure.
+namespace linsys.png
+
+/// Not premultiplied RGBA, eight bits each.
+@derive(Eq) pub struct Image { pub w: u64, pub h: u64, pub rgba: Vec<u8> }
+
+/// Icons are 512, rarely 1024 pixels wide.
+priv const MAX_SIDE: u64 = 1024
+
+priv struct Head { w: u64, h: u64, depth: u64, kind: u8, laced: bool, colors: Vec<u8> = [], clear: Vec<u8> = [] }
+
+pub fn decode(file: [u8]) -> Option<Image> {
+    if file.len() < 33 || std.bytes.load_u32_be(file, 0) != 0x89504E47 || std.bytes.load_u32_be(file, 12) != 0x49484452 { return .None }
+    let h = Head {
+        w: std.bytes.load_u32_be(file, 16).to_u64(), h: std.bytes.load_u32_be(file, 20).to_u64()
+        depth: file[24].to_u64(), kind: file[25], laced: file[28] == 1
+    }
+    let full = h.depth == 8 || h.depth == 16
+    let small = h.depth == 1 || h.depth == 2 || h.depth == 4
+    let depth_ok = match h.kind { 0 => small || full, 3 => small || h.depth == 8, 2 | 4 | 6 => full, _ => false }
+    if h.w == 0 || h.h == 0 || h.w > MAX_SIDE || h.h > MAX_SIDE || !depth_ok || file[26] != 0 || file[27] != 0 || file[28] > 1 { return .None }
+    let packed: Vec<u8> = []
+    let at: u64 = 8
+    while at + 12 <= file.len() {
+        let n = std.bytes.load_u32_be(file, at).to_u64()
+        if n > file.len() - at - 12 { return .None }
+        let body = file[at + 8..at + 8 + n]
+        match std.bytes.load_u32_be(file, at + 4) {
+            0x504C5445 => { h.colors = body.to_vec() } // PLTE
+            0x74524E53 => { h.clear = body.to_vec() } // tRNS
+            0x49444154 => for b in body { packed.push(b) } // IDAT
+            0x49454E44 => break // IEND
+            _ => {}
+        }
+        at += 12 + n
+    }
+    let most = (MAX_SIDE * 8 + 1) * (MAX_SIDE + 8) * 2
+    let raw = std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: most }) ?? return .None
+    unpack(h, mut raw)
+}
+
+/// Bits of one pixel.
+priv fn Head.bits(h: Head) -> u64 { h.depth * (match h.kind { 2 => 3u64, 4 => 2, 6 => 4, _ => 1 }) }
+
+/// Each pass is a small picture of its own: first pixel, step (x, y).
+priv fn unpack(h: Head, mut raw: Vec<u8>) -> Option<Image> {
+    let out = Image { w: h.w, h: h.h, rgba: Vec.filled<u8>(h.w * h.h * 4, 0) }
+    let passes: Vec<(u64, u64, u64, u64)> = if h.laced { [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)] } else { [(0, 0, 1, 1)] }
+    let at: u64 = 0
+    for (x0, y0, dx, dy) in passes {
+        if x0 >= h.w || y0 >= h.h { continue }
+        let (w, rows) = ((h.w - x0 + dx - 1) / dx, (h.h - y0 + dy - 1) / dy)
+        let line = (w * h.bits() + 7) / 8
+        if raw.len() - at < (line + 1) * rows { return .None }
+        for r in 0..rows {
+            if !unfilter(mut raw, at, line, std.num.max(h.bits() / 8, 1), r == 0) { return .None }
+            for x in 0..w { put(h, raw, at + 1, x, mut out, x0 + x * dx, y0 + r * dy) }
+            at += line + 1
+        }
+    }
+    .Some(out)
+}
+/// The row at `at` (its filter, then `line` bytes) in place; the row above lies directly before it.
+priv fn unfilter(mut raw: Vec<u8>, at: u64, line: u64, bpp: u64, top: bool) -> bool {
+    let kind = raw[at]
+    if kind > 4 { return false }
+    if kind == 0 { return true }
+    for i in 0..line {
+        let p = at + 1 + i
+        let a: i32 = if i >= bpp { raw[p - bpp].to_i32() } else { 0 }
+        let b: i32 = if top { 0 } else { raw[p - line - 1].to_i32() }
+        let c: i32 = if top || i < bpp { 0 } else { raw[p - line - 1 - bpp].to_i32() }
+        let add: i32 = match kind { 1 => a, 2 => b, 3 => (a + b) / 2, _ => paeth(a, b, c) }
+        raw[p] = ((raw[p].to_i32() + add) & 255).to_u8()
+    }
+    true
+}
+priv fn paeth(a: i32, b: i32, c: i32) -> i32 {
+    let (pa, pb, pc) = (std.i32.abs(b - c), std.i32.abs(a - c), std.i32.abs(a + b - 2 * c))
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// The `i`th number of a row that starts at `at`, as stored.
+priv fn sample(h: Head, raw: [u8], at: u64, i: u64) -> u64 {
+    if h.depth == 16 { return std.bytes.load_u16_be(raw, at + i * 2).to_u64() }
+    if h.depth == 8 { return raw[at + i].to_u64() }
+    let bit = i * h.depth
+    (raw[at + bit / 8].to_u64() >> (8 - h.depth - bit % 8)) & ((1 << h.depth) - 1)
+}
+priv fn put(h: Head, raw: [u8], at: u64, x: u64, mut out: Image, ox: u64, oy: u64) {
+    let to = (oy * out.w + ox) * 4
+    let top: u64 = (1 << h.depth) - 1
+    let n: u64 = match h.kind { 2 => 3, 4 => 2, 6 => 4, _ => 1 }
+    let v: [u64; 4] = [0; 4]
+    for i in 0..n { v[i] = sample(h, raw, at, x * n + i) }
+    if h.kind == 3 {
+        let p = v[0] * 3
+        if p + 3 > h.colors.len() { return }
+        for i in 0..3u64 { out.rgba[to + i] = h.colors[p + i] }
+        out.rgba[to + 3] = if v[0] < h.clear.len() { h.clear[v[0]] } else { 255 }
+        return
+    }
+    let gray = n < 3
+    for i in 0..3u64 { out.rgba[to + i] = (v[if gray { 0 } else { i }] * 255 / top).to_u8() }
+    // One colour may be named as the clear one.
+    let hidden = (n == 1 || n == 3) && h.clear.len() == n * 2
+    if hidden { for i in 0..n { if std.bytes.load_u16_be(h.clear, i * 2).to_u64() != v[i] { hidden = false } } }
+    let alpha = if n == 2 { v[1] * 255 / top } else if n == 4 { v[3] * 255 / top } else if hidden { 0 } else { 255 }
+    out.rgba[to + 3] = alpha.to_u8()
+}
+
+/// A square of at most `side` pixels: larger pictures are averaged, smaller ones keep their size, and what is not
+/// square is centred.
+pub fn fit(p: Image, side: u64) -> Image {
+    let from = std.num.max(p.w, p.h)
+    let to = std.num.min(from, std.num.max(side, 1))
+    // Premultiplied, so that the colour of clear pixels does not shine through.
+    let wide = Vec.filled<f64>(to * p.h * 4, 0.0)
+    let (left, top) = ((from - p.w) / 2, (from - p.h) / 2)
+    let scale = from.to_f64() / to.to_f64()
+    for y in 0..p.h { for x in 0..p.w {
+        let a = p.rgba[(y * p.w + x) * 4 + 3].to_f64()
+        for (t, part) in shares(x + left, to, scale) {
+            let o = (y * to + t) * 4
+            for c in 0..3u64 { wide[o + c] += p.rgba[(y * p.w + x) * 4 + c].to_f64() * a / 255.0 * part }
+            wide[o + 3] += a * part
+        }
+    } }
+    let sums = Vec.filled<f64>(to * to * 4, 0.0)
+    for y in 0..p.h { for (t, part) in shares(y + top, to, scale) { for i in 0..to * 4 { sums[t * to * 4 + i] += wide[y * to * 4 + i] * part } } }
+    let out = Image { w: to, h: to, rgba: Vec.filled<u8>(to * to * 4, 0) }
+    for i in 0..to * to {
+        let a = sums[i * 4 + 3]
+        if a <= 0.0 { continue }
+        for c in 0..3u64 { out.rgba[i * 4 + c] = std.num.clamp(sums[i * 4 + c] * 255.0 / a + 0.5, 0.0, 255.0).to_u8() }
+        out.rgba[i * 4 + 3] = std.num.clamp(a + 0.5, 0.0, 255.0).to_u8()
+    }
+    out
+}
+/// Where source pixel `i` goes: the one or two target pixels it covers, and how much of each it fills.
+priv fn shares(i: u64, to: u64, scale: f64) -> Vec<(u64, f64)> {
+    let (a, b) = (i.to_f64() / scale, (i + 1).to_f64() / scale)
+    let first = a.to_u64()
+    let out: Vec<(u64, f64)> = []
+    let edge = (first + 1).to_f64()
+    if first < to { out.push((first, std.num.min(b, edge) - a)) }
+    if b > edge && first + 1 < to { out.push((first + 1, b - edge)) }
+    out
+}

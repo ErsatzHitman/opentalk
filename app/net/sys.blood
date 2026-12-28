@@ -1,5 +1,6 @@
 /// The part of libcurl's C API this package uses (curl/curl.h, curl/multi.h). Every option and
-/// constant here exists since curl 7.68 (2020) or earlier.
+/// constant here exists since curl 7.68 (2020) or earlier, but for
+/// `OPT_QUICK_EXIT` (7.87) and `MOPT_QUICK_EXIT` (8.20), which older ones refuse.
 ///
 /// `curl_easy_setopt` and `curl_easy_getinfo` are variadic in C. `...` marks the variadic argument,
 /// so the call is right on arm64 macOS too, where variadic arguments go on the stack. One Blood name
@@ -17,9 +18,9 @@ pub shareable extern service Curl {
     priv fn set_str(h: u64, opt: i32, ...v: std.ffi.CStr) -> i32 = "curl_easy_setopt"
     priv fn set_ptr(h: u64, opt: i32, ...v: u64) -> i32 = "curl_easy_setopt"
     priv fn set_cb(h: u64, opt: i32, ...v: std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.CSize, std.ffi.CSize, u64) -> std.ffi.CSize>) -> i32 = "curl_easy_setopt"
-    /// Only with `COPYPOSTFIELDS`, after `POSTFIELDSIZE_LARGE`: curl copies the bytes at once.
-    priv fn set_body(h: u64, opt: i32, ...@ptr v: [u8]) -> i32 = "curl_easy_setopt"
     priv fn info_i64(h: u64, info: i32, ...mut v: i64) -> i32 = "curl_easy_getinfo"
+    /// The string it points to belongs to the handle.
+    priv fn info_ptr(h: u64, info: i32, ...mut v: u64) -> i32 = "curl_easy_getinfo"
     priv fn easy_pause(h: u64, mask: i32) -> i32 = "curl_easy_pause"
     priv fn easy_send(h: u64, data: [u8], mut n: u64) -> i32 = "curl_easy_send"
     priv fn easy_recv(h: u64, mut data: [u8], mut n: u64) -> i32 = "curl_easy_recv"
@@ -31,13 +32,61 @@ pub shareable extern service Curl {
     priv fn multi_add(m: u64, h: u64) -> i32 = "curl_multi_add_handle"
     priv fn multi_remove(m: u64, h: u64) -> i32 = "curl_multi_remove_handle"
     priv fn multi_perform(m: u64, mut running: i32) -> i32 = "curl_multi_perform"
-    /// `fds` holds packed `struct curl_waitfd`s (see [[wait_words]]); `n` is how many.
+    /// `fds` holds packed `struct curl_waitfd`s; `n` is how many.
     priv fn multi_poll(m: u64, @ptr mut fds: [u64], n: u32, ms: i32, mut ready: i32) -> i32 = "curl_multi_poll"
     priv fn multi_wakeup(m: u64) -> i32 = "curl_multi_wakeup"
     priv fn multi_info(m: u64, mut left: i32) -> Option<std.ffi.Ptr<u8>> = "curl_multi_info_read"
+    /// An environment variable as curl sees it. The caller frees it.
+    priv fn getenv(name: std.ffi.CStr) -> u64 = "curl_getenv"
+    priv fn curl_free(p: u64) = "curl_free"
     priv fn memcpy(@ptr mut dst: [u8], src: std.ffi.Ptr<u8>, n: std.ffi.CSize) -> u64 = "memcpy"
+    priv fn fill(dst: std.ffi.Ptr<u8>, @ptr src: [u8], n: std.ffi.CSize) -> u64 = "memcpy"
+    priv fn copy(@ptr mut dst: [u8], from: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    /// `memcpy` of nothing, for its return value: the address of `dst`. Keep `dst` alive while C uses it.
+    priv fn address(@ptr mut dst: [u16], @ptr src: [u8], n: std.ffi.CSize) -> u64 = "memcpy"
+    priv fn strlen(p: u64) -> std.ffi.CSize = "strlen"
+    priv fn calloc(n: std.ffi.CSize, size: std.ffi.CSize) -> u64 = "calloc"
+    priv fn free(p: u64) = "free"
+    @target(os: "windows") priv fn time64(out: u64) -> i64 = "_time64"
+    @target(os: "linux", os: "macos") priv fn time(out: u64) -> i64 = "time"
     @c_symbol("ot_net_on_body") priv fn on_body_fn() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.CSize, std.ffi.CSize, u64) -> std.ffi.CSize>
+    @c_symbol("ot_net_on_read") priv fn on_read_fn() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.CSize, std.ffi.CSize, u64) -> std.ffi.CSize>
     @c_symbol("ot_net_on_header") priv fn on_header_fn() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.CSize, std.ffi.CSize, u64) -> std.ffi.CSize>
+
+    // Windows: the proxy settings of the user, and WinHTTP's engine for proxy scripts.
+    /// `out`: WINHTTP_CURRENT_USER_IE_PROXY_CONFIG { BOOL detect; wchar_t *script, *proxy, *bypass }
+    @target(os: "windows") priv fn user_proxy(@ptr mut out: [u64]) -> i32 = "WinHttpGetIEProxyConfigForCurrentUser"
+    @target(os: "windows") priv fn global_free(p: u64) -> u64 = "GlobalFree"
+    @target(os: "windows") priv fn wide_len(p: u64) -> i32 = "lstrlenW"
+    @target(os: "windows") priv fn http_open(agent: u64, access: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen"
+    @target(os: "windows") priv fn http_close(h: u64) -> i32 = "WinHttpCloseHandle"
+    @target(os: "windows") priv fn http_callback(h: u64, f: std.ffi.CFn<fn(u64, u64, u32, u64, u32) -> ()>, flags: u32, zero: u64) -> i64 = "WinHttpSetStatusCallback"
+    @target(os: "windows") priv fn resolver_open(session: u64, mut out: u64) -> u32 = "WinHttpCreateProxyResolver"
+    @target(os: "windows") priv fn resolver_ask(r: u64, @ptr url: [u16], @ptr options: [u64], context: u64) -> u32 = "WinHttpGetProxyForUrlEx"
+    @target(os: "windows") priv fn resolver_result(r: u64, @ptr mut out: [u64]) -> u32 = "WinHttpGetProxyResult"
+    @target(os: "windows") priv fn result_free(@ptr mut out: [u64]) = "WinHttpFreeProxyResult"
+    @target(os: "windows") @c_symbol("ot_net_on_proxy") priv fn on_proxy_fn() -> std.ffi.CFn<fn(u64, u64, u32, u64, u32) -> ()>
+
+    // macOS: the same from CFNetwork. A reference is its address.
+    @target(os: "macos") priv fn cf_release(o: u64) = "CFRelease"
+    @target(os: "macos") priv fn cf_type(o: u64) -> u64 = "CFGetTypeID"
+    @target(os: "macos") priv fn cf_string_type() -> u64 = "CFStringGetTypeID"
+    @target(os: "macos") priv fn cf_number_type() -> u64 = "CFNumberGetTypeID"
+    @target(os: "macos") priv fn cf_array_type() -> u64 = "CFArrayGetTypeID"
+    @target(os: "macos") priv fn cf_string(alloc: u64, @ptr b: [u8], n: i64, encoding: u32, bom: u8) -> u64 = "CFStringCreateWithBytes"
+    @target(os: "macos") priv fn cf_url(alloc: u64, @ptr b: [u8], n: i64, encoding: u32, base: u64) -> u64 = "CFURLCreateWithBytes"
+    @target(os: "macos") priv fn cf_string_len(s: u64) -> i64 = "CFStringGetLength"
+    @target(os: "macos") priv fn cf_string_get(s: u64, @ptr mut b: [u8], n: i64, encoding: u32) -> u8 = "CFStringGetCString"
+    /// Kind 4: a signed 64-bit integer.
+    @target(os: "macos") priv fn cf_number_get(n: u64, kind: i64, mut out: i64) -> u8 = "CFNumberGetValue"
+    @target(os: "macos") priv fn cf_dict_get(d: u64, key: u64) -> u64 = "CFDictionaryGetValue"
+    @target(os: "macos") priv fn cf_array_len(a: u64) -> i64 = "CFArrayGetCount"
+    @target(os: "macos") priv fn cf_array_get(a: u64, i: i64) -> u64 = "CFArrayGetValueAtIndex"
+    @target(os: "macos") priv fn cf_proxy_settings() -> u64 = "CFNetworkCopySystemProxySettings"
+    @target(os: "macos") priv fn cf_run_script(script: u64, url: u64, error: u64) -> u64 = "CFNetworkCopyProxiesForAutoConfigurationScript"
+    @target(os: "macos") @c_symbol("kCFProxyTypeKey") priv fn key_type() -> std.ffi.Ptr<u8>
+    @target(os: "macos") @c_symbol("kCFProxyHostNameKey") priv fn key_host() -> std.ffi.Ptr<u8>
+    @target(os: "macos") @c_symbol("kCFProxyPortNumberKey") priv fn key_port() -> std.ffi.Ptr<u8>
 }
 
 /// Values from curl/curl.h, printed by a C program compiled against it (they never change: libcurl's
@@ -52,24 +101,21 @@ priv const OPT_HTTPGET: i32 = 80
 priv const OPT_NOBODY: i32 = 44
 priv const OPT_POST: i32 = 47
 priv const OPT_POSTFIELDSIZE_LARGE: i32 = 30120
-priv const OPT_COPYPOSTFIELDS: i32 = 10165
+priv const OPT_READFUNCTION: i32 = 20012
+priv const OPT_READDATA: i32 = 10009
 priv const OPT_WRITEFUNCTION: i32 = 20011
 priv const OPT_WRITEDATA: i32 = 10001
 priv const OPT_HEADERFUNCTION: i32 = 20079
 priv const OPT_HEADERDATA: i32 = 10029
 priv const OPT_SUPPRESS_CONNECT_HEADERS: i32 = 265
 priv const OPT_PATH_AS_IS: i32 = 234
-priv const OPT_FOLLOWLOCATION: i32 = 52
-priv const OPT_MAXREDIRS: i32 = 68
 priv const OPT_PROTOCOLS: i32 = 181
-priv const OPT_REDIR_PROTOCOLS: i32 = 182
 priv const OPT_HTTP_VERSION: i32 = 84
 priv const OPT_NOSIGNAL: i32 = 99
 priv const OPT_TIMEOUT_MS: i32 = 155
 priv const OPT_CONNECTTIMEOUT_MS: i32 = 156
 priv const OPT_LOW_SPEED_LIMIT: i32 = 19
 priv const OPT_LOW_SPEED_TIME: i32 = 20
-priv const OPT_RESUME_FROM_LARGE: i32 = 30116
 priv const OPT_MAXAGE_CONN: i32 = 288
 priv const OPT_CONNECT_ONLY: i32 = 141
 priv const OPT_HTTPPROXYTUNNEL: i32 = 61
@@ -78,13 +124,19 @@ priv const OPT_SSL_VERIFYHOST: i32 = 81
 priv const OPT_SSLVERSION: i32 = 32
 priv const OPT_CAINFO: i32 = 10065
 priv const OPT_SSL_OPTIONS: i32 = 216
+priv const OPT_QUICK_EXIT: i32 = 322
+priv const OPT_FRESH_CONNECT: i32 = 74
+priv const OPT_ERRORBUFFER: i32 = 10010
+priv const ERROR_SIZE: u64 = 256
+priv const INFO_REDIRECT_URL: i32 = 1048607
 priv const INFO_ACTIVESOCKET: i32 = 5242924
 priv const INFO_RESPONSE_CODE: i32 = 2097154
 priv const INFO_OS_ERRNO: i32 = 2097177
 priv const INFO_NUM_CONNECTS: i32 = 2097178
 priv const MOPT_MAXCONNECTS: i32 = 6
+priv const MOPT_QUICK_EXIT: i32 = 21
 priv const E_OK: i32 = 0
-priv const E_WRITE: i32 = 23
+priv const E_CONNECT: i32 = 7
 priv const E_TIMEOUT: i32 = 28
 priv const E_AGAIN: i32 = 81
 /// `CURL_WRITEFUNC_PAUSE`: "keep this data, stop reading, I will call curl_easy_pause".
@@ -98,3 +150,17 @@ priv const TLS_1_2: i64 = 6
 priv const SSLOPT_REVOKE_BEST_EFFORT: i64 = 8
 priv const POLL_IN: u64 = 1
 priv const POLL_OUT: u64 = 4
+
+/// The text at a C address, "" for NULL.
+priv fn c_text(p: u64) -> str needs { Curl } {
+    if p == 0 { return "" }
+    let n = Curl.strlen(p).to_u64()
+    let b = Vec.filled<u8>(n, 0)
+    if n > 0 { let _ = Curl.copy(mut b, p, std.ffi.CSize.from_u64(n)) }
+    std.text.from_utf8_lossy(b)
+}
+
+/// Seconds since 1970, by the clock on the wall.
+priv fn wall_seconds() -> i64 needs { Curl } {
+    if std.os.target() is .Windows { Curl.time64(0) } else { Curl.time(0) }
+}

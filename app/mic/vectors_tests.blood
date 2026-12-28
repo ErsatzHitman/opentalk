@@ -1,0 +1,60 @@
+/// The same results as the Rust app, from `tests/vectors/audio`.
+namespace mic
+
+@derive(std.Json)
+priv struct Hexed { hex: str }
+@derive(std.Json)
+priv struct Pcm { sample_rate: u32, samples: Vec<i16> }
+@derive(std.Json)
+priv struct Read { duration_ms: u64, sample_rate: u32, samples: Vec<i16> }
+@derive(std.Json)
+priv struct Padded { pad_ms: u64, sample_rate: u32, samples: Vec<i16> }
+@derive(std.Json)
+priv struct Judged { first_speech_ms: Option<u64>, last_speech_ms: Option<u64>, peak_rms: f64, silent: bool, speech_ms: u64, trimmed_len: u64 }
+
+test "audio.from_wav" {
+    provide { std.sys.Host } {
+        let n: u64 = 0
+        for c in golden.cases("audio/audio.from_wav.json")? {
+            let raw = std.text.from_hex(std.json.decode<Hexed>(c.given)?.hex)?
+            let want = std.json.decode<Option<Read>>(c.want)?
+            match Audio.from_wav(raw) {
+                .Some(a) => assert want is .Some(w) && a.samples == w.samples && a.sample_rate == w.sample_rate && a.duration_ms() == w.duration_ms
+                .None => assert want is .None
+            }
+            n += 1
+        }
+        assert n == 9
+    }
+}
+
+test "audio.to_wav" {
+    provide { std.sys.Host } {
+        let n: u64 = 0
+        for c in golden.cases("audio/audio.to_wav.json")? {
+            let p = std.json.decode<Pcm>(c.given)?
+            let wav = (Audio { samples: p.samples.clone(), sample_rate: p.sample_rate }).to_wav()
+            assert std.text.to_hex(wav) == std.json.decode<str>(c.want)?
+            n += 1
+        }
+        assert n == 3
+    }
+}
+
+test "audio.vad" {
+    provide { std.sys.Host } {
+        let n: u64 = 0
+        for c in golden.cases("audio/audio.vad.json")? {
+            let p = std.json.decode<Padded>(c.given)?
+            let want = std.json.decode<Judged>(c.want)?
+            let a = Audio { samples: p.samples.clone(), sample_rate: p.sample_rate }
+            let i = analyze(a)
+            assert (i.speech_ms, i.first_speech_ms, i.last_speech_ms) == (want.speech_ms, want.first_speech_ms, want.last_speech_ms)
+            // The file has the shortest digits of a 32-bit number.
+            assert i.peak_rms == want.peak_rms.to_f32() && i.is_silent() == want.silent
+            assert trim(move a, p.pad_ms).samples.len() == want.trimmed_len
+            n += 1
+        }
+        assert n == 61
+    }
+}
