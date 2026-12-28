@@ -19,7 +19,5 @@ lint unused_local	mic.Capture.CoreAudio
 lint unwired_export	local.options
 lint unwired_export	local.problem
 text	app/crypt/crypt.blood	for line in pem.lines() { if !line.starts_with("-----") { text.push_str(line.trim()) } }
-text	app/tearkit/host.blood	let r = std.num.parse_u64(parts[0].trim()) ?? 0
-text	app/tearkit/host.blood	let w = std.num.parse_u64(parts[1].trim()) ?? 0
 text	app/tearkit/pbt.blood	if line.trim().is_empty() { continue }
 text	app/work/work.blood	job.audio = mic.trim(std.mem.replace(mut job.audio, mic.Audio.empty()), PAD_MS)

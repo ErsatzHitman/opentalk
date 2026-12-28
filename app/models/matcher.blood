@@ -184,6 +184,8 @@ priv fn Board.event(mut b: Board, vk: u32, down: bool, foreign: bool, mut t: tea
     else if !b.recording {
         let known = (held.mods & ~bit) | (if down { bit } else { 0u32 })
         b.answers(vk, down, known, o, was, mut c)
+        // Where the system tells a new press from a repeat, an earlier one whose release nobody saw is over
+        if first && vk == b.m.spec.vk && !(b.m.os is .Windows) && b.pressed { c.that(o.events().any({ e => e is .Down }), "each-press-counts", "the press of ${name_of(vk)} was taken for a repeat") }
         b.masks(vk, down, known, o, mut c)
     } else { b.records(vk, down, o, mut c) }
     if !foreign { b.pairs(at, vk, down, first, o, mut c) }

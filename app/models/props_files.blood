@@ -193,6 +193,8 @@ priv fn known_only(mut c: conf.Config) {
     let _ = c.ai_cleanup.rewrite_models.remove(STRANGE)
 }
 
+priv fn word_at(place: std.json.Value, name: str) -> str { if place.get_view(name) is .Some(x) { x.encode() } else { "missing" } }
+
 /// Settings of a newer version survive that this one changes others.
 priv fn settings_unknown(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
     let before = draw_config(mut d)?
@@ -210,9 +212,7 @@ priv fn settings_unknown(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Std
         store.save_config(DIR, c) catch { e => fail disk(e) }
         let after = std.json.Value.parse(if bug { conf.write(c, "") } else { slurp(CONFIG) }) ?? .Null
         for (path, name, value) in added {
-            let place = if path == "" { after.clone() } else { after.get(path) ?? .Null }
-            let there = if place.get_view(name) is .Some(x) { x.encode() } else { "missing" }
-            d.same("the new key stays", value, there)?
+            d.same("the new key stays", value, if path == "" { word_at(after, name) } else { word_at(after.get(path) ?? .Null, name) })?
         }
         let (back, _) = store.load_config(DIR)
         d.same("the settings are saved", conf.write(c, ""), conf.write(back, ""))?

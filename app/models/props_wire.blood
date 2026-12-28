@@ -280,7 +280,7 @@ priv fn orders_noise(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio }
         d.label("understood")
         let (id2, word2) = o.encode()
         d.expect(nav.Order.decode(id2, word2) == .Some(o), "reads the same again", "$o")?
-        if o is .OpenPage { .. } { d.expect(word2 == word || bug && word > 0x200, "one number for a page", "$word2")? }
+        if o is .OpenPage { .. } { d.expect((word2 == word) != (bug && word > 0x1000), "one number for a page", "$word2")? }
     }
     let _ = nav.Route.parse(.Some(d.text(0, 6)?))
 }

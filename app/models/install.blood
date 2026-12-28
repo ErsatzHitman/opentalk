@@ -23,6 +23,8 @@ priv struct Shelf {
     /// A wrong byte is among them, at `bad_at` of its file.
     bad: bool = false
     bad_at: u64 = 0
+    /// Wrong bytes were thrown away, but perhaps not before the app died.
+    doubt: bool = false
     /// Why it may fail.
     trouble: str = ""
     installed: bool = false
@@ -195,26 +197,27 @@ priv fn Yard.serves(mut y: Yard, a: tearkit.host.Action) -> Option<net.Event> {
 }
 
 priv fn Yard.offer(y: Yard, asking: bool, mut out: tearkit.host.Choices) {
+    // Few ends of a running download: it looks only ten times in a second of the real clock whether it shall go on
     for m in 0..WARES.len {
-        out.with(if y.shelves[m].installed || y.queue.contains(m) { 1 } else { 4 }, "Install", "m", m)
+        out.with(if y.shelves[m].installed || y.queue.contains(m) { 2 } else { 10 }, "Install", "m", m)
         out.with(if y.listed.contains(m) { 1 } else { 0 }, "Cancel", "m", m)
         out.with(if y.shelves[m].installed || y.listed.contains(m) { 1 } else { 0 }, "Remove", "m", m)
     }
-    out.op(1, "App ends")
-    if y.dies_in is .None { out.upto(1, "Dies", "n", 12) }
+    out.op(2, "App ends")
+    if y.dies_in is .None { out.upto(2, "Dies", "n", 12) }
     if !asking { return }
     let left = WARES[y.m].1[y.i].1 - y.shelves[y.m].have[y.i]
     if !y.headed {
-        out.op(8, "All")
-        out.op(5, "Answers")
-        if y.shelves[y.m].have[y.i] > 0 { out.op(2, "Answers from the start") }
-        out.op(1, "Not found")
+        out.op(20, "All")
+        out.op(13, "Answers")
+        if y.shelves[y.m].have[y.i] > 0 { out.op(5, "Answers from the start") }
+        out.op(3, "Not found")
     } else {
-        out.op(6, "Rest")
-        if left > 0 { out.op(8, "Half"); out.op(1, "Wrong byte"); out.op(1, "Cut short") }
+        out.op(15, "Rest")
+        if left > 0 { out.op(20, "Half"); out.op(3, "Wrong byte"); out.op(3, "Cut short") }
     }
-    out.op(3, "Breaks")
-    out.op(1, "Silence")
+    out.op(8, "Breaks")
+    out.op(2, "Silence")
 }
 
 /// Waits until the lane asks for an event or has nothing to do; true: it asks.
@@ -272,7 +275,7 @@ priv fn Yard.follow(mut y: Yard, notes: Vec<catalog.Progress>) {
             y.labels.push("installed")
         } else if p.stage is .Failed {
             let s = y.shelves[m].clone()
-            y.wants(s.trouble != "" || s.bad, "fails-for-a-reason", p.why)
+            y.wants(s.trouble != "" || s.bad || s.doubt, "fails-for-a-reason", p.why)
             y.labels.push("failed")
             // What failed its check is thrown away; after a break nobody has looked at the bytes yet
             y.shelves[m] = if s.bad && s.trouble != "network" { Shelf { installed: s.installed } } else { Shelf { clean: false, ..s } }
@@ -285,7 +288,7 @@ priv fn Yard.drops(mut y: Yard, m: u64) {
     if !y.queue.is_empty() && y.queue[0] == m { y.ending = .Some(m); y.labels.push("cancelled at work") }
     y.queue.retain { x => x != m }
     y.listed.retain { x => x != m }
-    y.shelves[m] = Shelf { installed: y.shelves[m].installed }
+    y.shelves[m] = Shelf { installed: y.shelves[m].installed, doubt: y.shelves[m].bad || y.shelves[m].doubt }
 }
 
 /// The app from its start to its end, or until it dies.
@@ -335,6 +338,7 @@ priv fn Yard.starts(mut y: Yard, here: Vec<str>) {
         let now = here.contains(WARES[m].0)
         // It may have died between the last step of an installation or a removal and our knowledge of it
         if y.dead && (s.unsure[0] || !s.clean || y.ending == .Some(m) || s.installed != now) { y.shelves[m].installed = now }
+        if !y.dead { y.shelves[m].doubt = false }
         if y.dead { y.shelves[m].unsure = [true, true, true] }
         if y.dead { y.shelves[m].clean = false }
     }

@@ -8,7 +8,8 @@
 #   bugs    plants every bug that the models and properties know, and wants each found within 1,000 runs
 #
 # NAME is a model of `models list`, or `props` for all properties. RUNS sets another number of runs, SEED makes them the
-# same each time, JOBS says how many tests run at once, MODELS names a program that is built already.
+# same each time, JOBS says how many tests run at once, TIME=5h starts no new run of a model after that time, and
+# MODELS names a program that is built already.
 #
 # A failure prints its smallest case and the command that plays it again. The output of each test is kept in
 # build/tear/out, and failing cases of properties in .tear-failures, from where the next run tries them first.
@@ -42,6 +43,7 @@ if [ ${#names[@]} = 0 ]; then for line in "${known[@]}"; do names+=("${line%% *}
 play() {
   local args=(test --host "\"$models\" $1" --runs "$runs")
   [ -z "$seed" ] || args+=(--seed "$seed")
+  [ -z "${TIME:-}" ] || args+=(--time "$TIME")
   [ -z "${2:-}" ] || args+=(--bug-name "$2")
   "$tear" "${args[@]}"
 }

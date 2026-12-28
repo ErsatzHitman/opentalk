@@ -112,7 +112,7 @@ priv fn trim_part(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fa
     let pad = d.index(400)?
     d.note("quiet, all, speech", "$quiet, ${samples.len()}, ${i.speech_ms} from ${i.first_speech_ms}")
     d.expect(i.speech_ms <= a.duration_ms() + 100, "no more speech than sound", "${i.speech_ms} ms")?
-    let part = mic.trim(a, pad)
+    let part = mic.trim(a, pad) // ascii
     if bug && part.samples.len() > 9000 { part.samples[5] = 7 }
     d.expect(part.sample_rate == 16000 && part.samples.len() <= samples.len(), "not longer", "${part.samples.len()}")?
     let fits = false
