@@ -239,13 +239,15 @@ priv fn Popup.told(mut p: Popup, mut t: Todo, cfg: conf.Config, move data: page.
     p.d = move data
     p.phase = phase
     p.dark = dark
+    // The providers' fields for a key have the same numbers
+    let elsewhere = if p.route() is .SttCloud { cfg.stt.provider != p.c.stt.provider } else { cfg.ai_cleanup.provider != p.c.ai_cleanup.provider }
     if cfg != p.c { p.c = cfg.clone() }
     p.recall()
     let late = p.awaited && p.d.query.is_empty() && p.d.history_limit > 0
     if late { p.awaited = false }
     if !p.is_open() { return }
     t.draw = true
-    if !p.stack.is_empty() { p.page_told(mut t); return }
+    if !p.stack.is_empty() { p.page_told(mut t, elsewhere); return }
     // The user has just given or taken a permission: that row comes and goes in place.
     let same = p.home().len() == rows || p.needs_setup() != setup && p.home().len() == (if setup { rows - 1 } else { rows + 1 })
     // The menu would jump away under the pointer. What comes at once, or was asked for, is only late.
@@ -254,12 +256,13 @@ priv fn Popup.told(mut p: Popup, mut t: Todo, cfg: conf.Config, move data: page.
     p.resized(mut t)
 }
 /// The page in sight hears the news. What is being typed stays, and where its field is gone it counts at once.
-priv fn Popup.page_told(mut p: Popup, mut t: Todo) {
+/// `elsewhere`: a key would now go to another provider than the one it was typed for, so it does not stay.
+priv fn Popup.page_told(mut p: Popup, mut t: Todo, elsewhere: bool) {
     let top = p.stack.len() - 1
     let fx = p.stack[top].sheet.fresh(mut p.c, p.d)
     if p.stack[top].edit is .Some(e) {
         let id = e.id
-        if p.rev_of(id) is .Some(rev) {
+        if elsewhere && p.text_field(id) is .Some(.Secret) { p.stack[top].texts.retain({ x => x.id != id }) } else if p.rev_of(id) is .Some(rev) {
             for i in 0..p.stack[top].texts.len() { if p.stack[top].texts[i].id == id { p.stack[top].texts[i].seen = rev } }
         } else { fx.append_move(p.end_edit()) }
     }

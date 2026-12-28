@@ -178,6 +178,20 @@ test "what a page saves by itself while a field is edited contains the newest se
     assert x.p.editing() && x.field(WORD).0 == "half a wor"
 }
 
+test "a key that is being typed does not move to another provider" {
+    let x = Desk.at(.SttCloud)
+    let _ = x.typed(100, "sk-half")
+    // Any other news leave it alone
+    let _ = x.fresh(conf.Config { audio_cues: false })
+    assert x.field(100).0 == "sk-half"
+    let c = conf.Config {}
+    c.stt.provider = .Groq
+    let _ = x.fresh(c)
+    assert x.field(100).0 == "" && x.p.spot() == (Spot.Item { id: 100 })
+    // The page knows nothing of it either, so there is nothing to save
+    assert effects(x.press(101)).all({ e => !(e is .SetSecret { .. }) })
+}
+
 test "news that change what stands in a field do not touch the text that is typed there" {
     let c = conf.Config {}
     c.ai_cleanup.enabled = true

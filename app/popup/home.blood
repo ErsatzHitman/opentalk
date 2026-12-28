@@ -205,7 +205,11 @@ pub fn Popup.row(p: Popup, mut u: tree.Ui, c: look.Palette, to: Target, name: st
         u.w(p.home_w() - 12.0); u.margin(6.0, 0.0, 6.0, 0.0); u.h(h); u.radius(6.0); u.items(.Center); u.press_bg(c.press)
         if marked { u.bg(c.hover) }
         f(mut u)
-        if marked && p.menu.by_keys { look.ring(mut u, c, 5.0) }
+        // Not `look.ringed`, which lets Rune draw one too, at the focus
+        if marked && p.menu.by_keys {
+            let at: Option<f32> = .Some(-look.RING - look.RING_AT)
+            u.box { mut u => u.pin(at, at, at, at); u.inert(); u.radius(6.0); u.border(look.RING, c.accent) }
+        }
     }
 }
 priv fn Popup.main_row(p: Popup, mut u: tree.Ui, c: look.Palette, label: str, enabled: bool) {
