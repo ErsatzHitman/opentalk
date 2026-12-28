@@ -19,8 +19,8 @@ import org.robolectric.RobolectricTestRunner
 class BubbleGoldenTest {
     private fun run(cases: List<GoldenCase>) {
         assumeTrue("Robolectric native graphics unavailable", NativeGraphics.available)
-        val root = Fixtures.repoRoot()
-        val failures = cases.mapNotNull { GoldenHarness.check(it.name, GoldenHarness.render(it), root) }
+        val androidDir = Fixtures.androidDir()
+        val failures = cases.mapNotNull { GoldenHarness.check(it.name, GoldenHarness.render(it), androidDir) }
         assertTrue(failures.joinToString("\n"), failures.isEmpty())
     }
 

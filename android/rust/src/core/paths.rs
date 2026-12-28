@@ -1,4 +1,4 @@
-//! Android shim for the desktop `src/core/paths.rs`: `config.rs` calls `super::paths::config_file()`
+//! Android shim for the desktop `core/paths.rs`: `config.rs` calls `super::paths::config_file()`
 //! from its `load()` / `save()`, which the Android bridge never uses but which must still compile.
 use std::path::PathBuf;
 use std::sync::OnceLock;

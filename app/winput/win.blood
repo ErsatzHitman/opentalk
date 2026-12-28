@@ -1,0 +1,199 @@
+/// The Windows calls of this package. Handles are plain words: 0 is a valid answer of almost every one
+/// of these calls, and none of them leaves the package.
+namespace winput
+
+@repr(C) @derive(Copy) pub struct KbdHook { vk: u32, scan: u32, flags: u32, time: u32, extra: u64 }
+@repr(C) @derive(Copy) pub struct Msg { hwnd: u64 = 0, message: u32 = 0, pad: u32 = 0, wparam: u64 = 0, lparam: i64 = 0, time: u32 = 0, x: i32 = 0, y: i32 = 0, private: u32 = 0 }
+/// INPUT with its keyboard member (40 bytes on 64-bit Windows).
+@repr(C) @derive(Copy) pub struct KeyInput { ty: u32, pad0: u32, vk: u16, scan: u16, flags: u32, time: u32, pad1: u32, extra: u64, pad2: u64 }
+@repr(C) @derive(Copy) pub struct GuiThread { size: u32 = 72, flags: u32 = 0, active: u64 = 0, focus: u64 = 0, capture: u64 = 0, menu_owner: u64 = 0, move_size: u64 = 0, caret: u64 = 0, l: i32 = 0, t: i32 = 0, r: i32 = 0, b: i32 = 0 }
+@repr(C) @derive(Copy) pub struct LastInput { size: u32 = 8, tick: u32 = 0 }
+@repr(C) @derive(Copy) pub struct Bitmap { ty: i32 = 0, w: i32 = 0, h: i32 = 0, stride: i32 = 0, planes: u16 = 0, bpp: u16 = 0, pad: u32 = 0, bits: u64 = 0 }
+/// BITMAPINFO: the header and one entry of its colour table. 32 bits a pixel, uncompressed.
+@repr(C) @derive(Copy) pub struct BitmapInfo { size: u32 = 40, w: i32, h: i32, planes: u16 = 1, bpp: u16 = 32, compression: u32 = 0, bytes: u32 = 0, xppm: i32 = 0, yppm: i32 = 0, used: u32 = 0, important: u32 = 0, colour: u32 = 0 }
+@repr(C) @derive(Copy) pub struct MetafilePict { mode: i32 = 0, w: i32 = 0, h: i32 = 0, pad: u32 = 0, mf: u64 = 0 }
+/// What [[Win.each_child]] fills; more windows than this are not looked at.
+@repr(C) @derive(Copy) pub struct Children { n: u64 = 0, at: [u64; 256] = [0u64; 256] }
+@repr(C) @derive(Copy) pub struct Guid { a: u32, b: u16, c: u16, d: [u8; 8] }
+
+pub shareable extern service Win {
+    @target(os: "windows") fn cell_set(v: u64) = "otk_cell_set"
+    @target(os: "windows") fn cell_get() -> u64 = "otk_cell_get"
+    @target(os: "windows") @c_symbol("otk_keyboard_proc") fn keyboard_proc() -> std.ffi.CFn<fn(i32, u64, KbdHook) -> i64>
+    @target(os: "windows") @c_symbol("otk_event_proc") fn event_proc() -> std.ffi.CFn<fn(u64, u32, u64, i32, i32, u32, u32) -> ()>
+
+    @target(os: "windows") fn set_hook(id: i32, f: std.ffi.CFn<fn(i32, u64, KbdHook) -> i64>, module: u64, thread: u32) -> u64 = "SetWindowsHookExW"
+    @target(os: "windows") fn unhook(h: u64) -> i32 = "UnhookWindowsHookEx"
+    @target(os: "windows") fn next_hook(h: u64, code: i32, w: u64, ev: KbdHook) -> i64 = "CallNextHookEx"
+    @target(os: "windows") fn peek_message(mut m: Msg, hwnd: u64, lo: u32, hi: u32, remove: u32) -> i32 = "PeekMessageW"
+    @target(os: "windows") fn dispatch(m: Msg) -> i64 = "DispatchMessageW"
+    @target(os: "windows") fn post_thread(tid: u32, msg: u32, w: u64, l: i64) -> i32 = "PostThreadMessageW"
+    @target(os: "windows") fn msg_wait(n: u32, @ptr handles: [u64], ms: u32, wake: u32, flags: u32) -> u32 = "MsgWaitForMultipleObjectsEx"
+    @target(os: "windows") fn create_event(security: u64, manual: i32, set: i32, name: u64) -> u64 = "CreateEventW"
+    @target(os: "windows") fn set_event(h: u64) -> i32 = "SetEvent"
+    @target(os: "windows") fn thread_id() -> u32 = "GetCurrentThreadId"
+    @target(os: "windows") fn process_id() -> u32 = "GetCurrentProcessId"
+    @target(os: "windows") fn this_process() -> u64 = "GetCurrentProcess"
+    @target(os: "windows") fn key_state(vk: i32) -> i16 = "GetAsyncKeyState"
+    @target(os: "windows") fn last_input(mut i: LastInput) -> i32 = "GetLastInputInfo"
+    @target(os: "windows") fn send_input(n: u32, @ptr inputs: [KeyInput], size: i32) -> u32 = "SendInput"
+    @target(os: "windows") fn scan_code(vk: u32, kind: u32) -> u32 = "MapVirtualKeyW"
+    @target(os: "windows") fn set_event_hook(lo: u32, hi: u32, module: u64, f: std.ffi.CFn<fn(u64, u32, u64, i32, i32, u32, u32) -> ()>, pid: u32, tid: u32, flags: u32) -> u64 = "SetWinEventHook"
+    @target(os: "windows") fn unhook_event(h: u64) -> i32 = "UnhookWinEvent"
+    @target(os: "windows") fn sleep(ms: u32) = "Sleep"
+    @target(os: "windows") fn last_error() -> u32 = "GetLastError"
+
+    @target(os: "windows") fn create_window(ex: u32, @ptr class: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: i64, menu: u64, inst: u64, param: u64) -> u64 = "CreateWindowExW"
+    @target(os: "windows") fn destroy_window(h: u64) -> i32 = "DestroyWindow"
+    @target(os: "windows") fn open_clipboard(owner: u64) -> i32 = "OpenClipboard"
+    @target(os: "windows") fn close_clipboard() -> i32 = "CloseClipboard"
+    @target(os: "windows") fn empty_clipboard() -> i32 = "EmptyClipboard"
+    @target(os: "windows") fn next_format(f: u32) -> u32 = "EnumClipboardFormats"
+    @target(os: "windows") fn get_data(f: u32) -> u64 = "GetClipboardData"
+    @target(os: "windows") fn set_data(f: u32, h: u64) -> u64 = "SetClipboardData"
+    @target(os: "windows") fn format_name(f: u32, @ptr mut buf: [u16], n: i32) -> i32 = "GetClipboardFormatNameW"
+    @target(os: "windows") fn register_format(@ptr name: [u16]) -> u32 = "RegisterClipboardFormatW"
+    @target(os: "windows") fn sequence() -> u32 = "GetClipboardSequenceNumber"
+    @target(os: "windows") fn clipboard_owner() -> u64 = "GetClipboardOwner"
+    @target(os: "windows") fn global_alloc(flags: u32, n: u64) -> u64 = "GlobalAlloc"
+    @target(os: "windows") fn global_free(h: u64) -> u64 = "GlobalFree"
+    @target(os: "windows") fn global_lock(h: u64) -> u64 = "GlobalLock"
+    @target(os: "windows") fn global_unlock(h: u64) -> i32 = "GlobalUnlock"
+    @target(os: "windows") fn global_size(h: u64) -> u64 = "GlobalSize"
+    @target(os: "windows") fn copy_in(@ptr mut dst: [u8], src: u64, n: u64) = "RtlMoveMemory"
+    @target(os: "windows") fn copy_out(dst: u64, @ptr src: [u8], n: u64) = "RtlMoveMemory"
+    @target(os: "windows") fn read_word(mut dst: u64, src: u64, n: u64) = "RtlMoveMemory"
+    @target(os: "windows") fn read_pict(mut dst: MetafilePict, src: u64, n: u64) = "RtlMoveMemory"
+    @target(os: "windows") fn write_pict(dst: u64, src: MetafilePict, n: u64) = "RtlMoveMemory"
+
+    @target(os: "windows") fn emf_size(h: u64, n: u32, to: u64) -> u32 = "GetEnhMetaFileBits"
+    @target(os: "windows") fn emf_bits(h: u64, n: u32, @ptr mut to: [u8]) -> u32 = "GetEnhMetaFileBits"
+    @target(os: "windows") fn emf_make(n: u32, @ptr buf: [u8]) -> u64 = "SetEnhMetaFileBits"
+    @target(os: "windows") fn emf_delete(h: u64) -> i32 = "DeleteEnhMetaFile"
+    @target(os: "windows") fn wmf_size(h: u64, n: u32, to: u64) -> u32 = "GetMetaFileBitsEx"
+    @target(os: "windows") fn wmf_bits(h: u64, n: u32, @ptr mut to: [u8]) -> u32 = "GetMetaFileBitsEx"
+    @target(os: "windows") fn wmf_make(n: u32, @ptr buf: [u8]) -> u64 = "SetMetaFileBitsEx"
+    @target(os: "windows") fn wmf_delete(h: u64) -> i32 = "DeleteMetaFile"
+    @target(os: "windows") fn bitmap(h: u64, n: i32, mut b: Bitmap) -> i32 = "GetObjectW"
+    @target(os: "windows") fn screen_dc(hwnd: u64) -> u64 = "GetDC"
+    @target(os: "windows") fn free_dc(hwnd: u64, dc: u64) -> i32 = "ReleaseDC"
+    @target(os: "windows") fn dib_bits(dc: u64, h: u64, start: u32, rows: u32, @ptr mut to: [u8], mut info: BitmapInfo, usage: u32) -> i32 = "GetDIBits"
+    @target(os: "windows") fn bitmap_make(dc: u64, header: BitmapInfo, init: u32, @ptr bits: [u8], info: BitmapInfo, usage: u32) -> u64 = "CreateDIBitmap"
+    @target(os: "windows") fn palette_size(h: u64, start: u32, n: u32, to: u64) -> u32 = "GetPaletteEntries"
+    @target(os: "windows") fn palette_entries(h: u64, start: u32, n: u32, @ptr mut to: [u32]) -> u32 = "GetPaletteEntries"
+    @target(os: "windows") fn palette_make(@ptr log: [u32]) -> u64 = "CreatePalette"
+    @target(os: "windows") fn delete_object(h: u64) -> i32 = "DeleteObject"
+
+    @target(os: "windows") fn foreground() -> u64 = "GetForegroundWindow"
+    @target(os: "windows") fn set_foreground(h: u64) -> i32 = "SetForegroundWindow"
+    @target(os: "windows") fn bring_to_top(h: u64) -> i32 = "BringWindowToTop"
+    @target(os: "windows") fn allow_foreground(pid: u32) -> i32 = "AllowSetForegroundWindow"
+    @target(os: "windows") fn attach_input(a: u32, b: u32, on: i32) -> i32 = "AttachThreadInput"
+    @target(os: "windows") fn is_window(h: u64) -> i32 = "IsWindow"
+    @target(os: "windows") fn is_iconic(h: u64) -> i32 = "IsIconic"
+    @target(os: "windows") fn is_hung(h: u64) -> i32 = "IsHungAppWindow"
+    @target(os: "windows") fn show_window(h: u64, cmd: i32) -> i32 = "ShowWindowAsync"
+    @target(os: "windows") fn ancestor(h: u64, kind: u32) -> u64 = "GetAncestor"
+    @target(os: "windows") fn window_thread(h: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId"
+    @target(os: "windows") fn class_name(h: u64, @ptr mut buf: [u16], n: i32) -> i32 = "GetClassNameW"
+    @target(os: "windows") fn each_child(parent: u64, visit: fn(u64, mut Children) -> i32, mut into: Children) -> i32 = "EnumChildWindows"
+    @target(os: "windows") fn gui_thread(tid: u32, mut info: GuiThread) -> i32 = "GetGUIThreadInfo"
+    @target(os: "windows") fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
+    @target(os: "windows") fn close_handle(h: u64) -> i32 = "CloseHandle"
+    @target(os: "windows") fn image_name(h: u64, flags: u32, @ptr mut buf: [u16], mut n: u32) -> i32 = "QueryFullProcessImageNameW"
+    @target(os: "windows") fn open_token(h: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken"
+    @target(os: "windows") fn token_info(token: u64, class: i32, @ptr mut buf: [u8], n: u32, mut got: u32) -> i32 = "GetTokenInformation"
+
+    @target(os: "windows") fn com_begin(reserved: u64, model: u32) -> i32 = "CoInitializeEx"
+    @target(os: "windows") fn com_end() = "CoUninitialize"
+    @target(os: "windows") fn com_create(class: Guid, outer: u64, context: u32, iid: Guid, mut out: u64) -> i32 = "CoCreateInstance"
+}
+
+/// Calls through an object's table of functions; an object is its address. Whoever provides this stands
+/// inside `provide { std.Unsafe }`.
+pub shareable extern service Com {
+    @indirect priv fn call(f: u64, me: u64) -> i32
+    @indirect priv fn put(f: u64, me: u64, v: u32) -> i32
+    @indirect priv fn get_word(f: u64, me: u64, mut out: u64) -> i32
+    @indirect priv fn get_int(f: u64, me: u64, mut out: i32) -> i32
+    @indirect priv fn query(f: u64, me: u64, iid: Guid, mut out: u64) -> i32
+    @indirect priv fn pattern(f: u64, me: u64, id: i32, mut out: u64) -> i32
+    @indirect priv fn pattern_as(f: u64, me: u64, id: i32, iid: Guid, mut out: u64) -> i32
+}
+
+/// Everything the layers of this package need from Windows.
+pub bundle Windows = { Win, Com }
+
+/// NUL-terminated UTF-16.
+pub fn wide(s: str) -> Vec<u16> {
+    let v = std.utf16.utf8_to_utf16(s)
+    v.push(0)
+    v
+}
+/// The first `n` units, or up to the first NUL.
+pub fn from_wide(buf: [u16], n: u64) -> str {
+    let end: u64 = 0
+    while end < n && end < buf.len() && buf[end] != 0 { end += 1 }
+    std.utf16.utf16_to_utf8_lossy(buf[0..end])
+}
+
+priv const WAIT_FAILED: u32 = 0xFFFFFFFF
+/// QS_ALLINPUT, with MWMO_INPUTAVAILABLE: messages that were seen but not taken count too.
+priv const ANY_INPUT: u32 = 0x04FF
+
+/// Wakes a thread that sleeps in [[Bell.sleep]]: an event that goes out by itself.
+@derive(Copy)
+pub struct Bell { priv event: u64 }
+pub fn Bell.new() -> Bell needs { Win } { Bell { event: Win.create_event(0, 0, 0, 0) } }
+pub fn Bell.ring(b: Bell) needs { Win } { let _ = Win.set_event(b.event) }
+pub fn Bell.close(b: Bell) needs { Win } { let _ = Win.close_handle(b.event) }
+/// Until the bell rings or a message waits, `ms` at most. A thread with a window or a hook must never
+/// sleep in another way: programs that talk to it would wait as long.
+pub fn Bell.sleep(b: Bell, ms: u32) needs { Win } { if Win.msg_wait(1, [b.event], ms, ANY_INPUT, 4) == WAIT_FAILED { pause(5) } }
+
+priv fn pause(ms: u32) needs { Win } { Win.sleep(ms) }
+
+/// Handles all waiting messages of this thread's windows.
+priv fn answer_messages() needs { Win } {
+    let m = Msg {}
+    while Win.peek_message(mut m, 0, 0, 0, 1) != 0 { let _ = Win.dispatch(m) }
+}
+
+/// Waits `ms` and answers messages meanwhile.
+priv fn pump(ms: u32) needs { Win } {
+    let end = std.perf.now_ns() + ms.to_u64() * 1000000
+    loop {
+        answer_messages()
+        let now = std.perf.now_ns()
+        if now >= end { return }
+        if Win.msg_wait(0, [0u64], ((end - now) / 1000000 + 1).to_u32(), ANY_INPUT, 4) == WAIT_FAILED { pause(1) }
+    }
+}
+
+/// A thread of ours with its orders. The handle lies in a channel because a layer's state must be
+/// something that several threads may look at. Gives the job back when the system has no thread for it.
+priv fn start_thread<A: ?Discard + std.Portable>(name: str, crew: std.sync.Channel<std.sys.Thread<()>>, move job: A, entry: (move A) -> ()) -> Option<A> needs { std.sys.Threads } {
+    match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some(name.clone()) }, entry) {
+        .Ok(t) => {
+            // The channel has room for it and is open.
+            match move crew.send(move t) { .Ok(_) => (), .Err(e) => match move e { .Full { item } | .Closed { item } => std.sys.Thread.join(move item) } }
+            .None
+        }
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; .Some(move arg) }
+    }
+}
+priv fn join_all(move crew: std.sync.Channel<std.sys.Thread<()>>) { std.sync.Channel.close_drain(move crew) { move t => std.sys.Thread.join(move t) } }
+
+// --- keys we press
+
+/// Our own keystrokes carry one of these in `dwExtraInfo`; the hook does not take them for the user's.
+pub const MASK_MARK: u64 = 0x4F544B31
+pub const PASTE_MARK: u64 = 0x4F545053
+/// The hook answers this one and keeps it, see [[Watch]].
+pub const PROBE_MARK: u64 = 0x4F544B32
+
+pub fn key_input(vk: u32, scan: u32, flags: u32, mark: u64) -> KeyInput {
+    KeyInput { ty: 1, pad0: 0, vk: vk.to_u16(), scan: scan.to_u16(), flags, time: 0, pad1: 0, extra: mark, pad2: 0 }
+}
+/// How many of `keys` the system took.
+pub fn send(keys: [KeyInput]) -> u64 needs { Win } { Win.send_input(keys.len().to_u32(), keys, 40).to_u64() }

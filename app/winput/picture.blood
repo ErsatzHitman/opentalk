@@ -1,0 +1,140 @@
+/// Clipboard formats that are drawing objects of Windows and not blocks of memory. A backup never holds
+/// on to such an object, because it dies with the clipboard: it is taken apart, and made anew.
+namespace winput
+
+priv const CF_BITMAP: u32 = 2
+priv const CF_METAFILE: u32 = 3
+priv const CF_PALETTE: u32 = 9
+priv const CF_EMF: u32 = 14
+priv const CF_DSP_BITMAP: u32 = 0x82
+priv const CF_DSP_METAFILE: u32 = 0x83
+priv const CF_DSP_EMF: u32 = 0x8E
+
+/// One format of the clipboard, taken apart.
+@derive(Eq)
+pub enum Body {
+    Block { bytes: Vec<u8> }
+    /// 32 bits a pixel, bottom row first.
+    Bitmap { w: i32, h: i32, bits: Vec<u8> }
+    Emf { bits: Vec<u8> }
+    Wmf { mode: i32, w: i32, h: i32, bits: Vec<u8> }
+    /// PALETTEENTRY values.
+    Palette { colours: Vec<u32> }
+}
+
+pub fn is_object(format: u32) -> bool {
+    format == CF_BITMAP || format == CF_DSP_BITMAP || format == CF_METAFILE || format == CF_DSP_METAFILE || format == CF_EMF ||
+        format == CF_DSP_EMF || format == CF_PALETTE
+}
+
+priv fn pict_of(h: u64) -> Option<MetafilePict> needs { Win } {
+    if Win.global_size(h) < 24 { return .None }
+    let at = Win.global_lock(h)
+    if at == 0 { return .None }
+    let p = MetafilePict {}
+    Win.read_pict(mut p, at, 24)
+    let _ = Win.global_unlock(h)
+    .Some(p)
+}
+
+/// How many bytes [[read_object]] will take; `.None`: it cannot be read.
+priv fn object_size(format: u32, h: u64) -> Option<u64> needs { Win } {
+    let n: u64 = 0
+    if format == CF_BITMAP || format == CF_DSP_BITMAP {
+        let b = Bitmap {}
+        if Win.bitmap(h, 32, mut b) == 0 || b.w <= 0 || b.h <= 0 { return .None }
+        // Two numbers below 2^31 and a factor of 4: 2^64 is not reached.
+        n = b.w.to_u64() * b.h.to_u64() * 4
+    } else if format == CF_EMF || format == CF_DSP_EMF { n = Win.emf_size(h, 0, 0).to_u64() }
+    else if format == CF_PALETTE { n = Win.palette_size(h, 0, 0, 0).to_u64() * 4 }
+    else { let .Some(p) = pict_of(h) else { return .None }; n = Win.wmf_size(p.mf, 0, 0).to_u64() }
+    if n == 0 { .None } else { .Some(n) }
+}
+
+/// `size` is what [[object_size]] said.
+priv fn read_object(format: u32, h: u64, size: u64) -> Option<Body> needs { Win } {
+    let n = size.to_u32()
+    if format == CF_PALETTE {
+        let colours = Vec.filled<u32>(size / 4, 0)
+        return if Win.palette_entries(h, 0, n / 4, mut colours) * 4 == n { .Some(.Palette { colours: move colours }) } else { .None }
+    }
+    let bits = Vec.filled<u8>(size, 0)
+    if format == CF_BITMAP || format == CF_DSP_BITMAP {
+        let b = Bitmap {}
+        if Win.bitmap(h, 32, mut b) == 0 || b.w.to_u64() * b.h.to_u64() * 4 != size { return .None }
+        let dc = Win.screen_dc(0)
+        if dc == 0 { return .None }
+        let info = BitmapInfo { w: b.w, h: b.h }
+        let rows = Win.dib_bits(dc, h, 0, b.h.to_u32(), mut bits, mut info, 0)
+        let _ = Win.free_dc(0, dc)
+        return if rows == b.h { .Some(.Bitmap { w: b.w, h: b.h, bits: move bits }) } else { .None }
+    }
+    if format == CF_EMF || format == CF_DSP_EMF { return if Win.emf_bits(h, n, mut bits) == n { .Some(.Emf { bits: move bits }) } else { .None } }
+    let .Some(p) = pict_of(h) else { return .None }
+    if Win.wmf_bits(p.mf, n, mut bits) == n { .Some(.Wmf { mode: p.mode, w: p.w, h: p.h, bits: move bits }) } else { .None }
+}
+
+/// Puts one format on the open clipboard, which owns what it is handed when it takes it.
+pub fn put(format: u32, body: Body) -> bool needs { Win } {
+    match body {
+        .Block { bytes } => put_block(format, bytes)
+        .Bitmap { w, h, bits } => {
+            let dc = Win.screen_dc(0)
+            if dc == 0 { return false }
+            let info = BitmapInfo { w, h }
+            let made = Win.bitmap_make(dc, info, 4, bits, info, 0) // CBM_INIT
+            let _ = Win.free_dc(0, dc)
+            if made == 0 { return false }
+            if Win.set_data(format, made) != 0 { return true }
+            let _ = Win.delete_object(made)
+            false
+        }
+        .Emf { bits } => {
+            let made = Win.emf_make(bits.len().to_u32(), bits)
+            if made == 0 { return false }
+            if Win.set_data(format, made) != 0 { return true }
+            let _ = Win.emf_delete(made)
+            false
+        }
+        .Wmf { mode, w, h, bits } => put_metafile(format, mode, w, h, bits)
+        .Palette { colours } => {
+            // LOGPALETTE: version 0x300 and the number of entries come first.
+            let log: Vec<u32> = [0x300 | (colours.len().to_u32() << 16)]
+            for c in colours { log.push(c) }
+            let made = Win.palette_make(log)
+            if made == 0 { return false }
+            if Win.set_data(format, made) != 0 { return true }
+            let _ = Win.delete_object(made)
+            false
+        }
+    }
+}
+
+priv fn put_metafile(format: u32, mode: i32, w: i32, h: i32, bits: [u8]) -> bool needs { Win } {
+    let mf = Win.wmf_make(bits.len().to_u32(), bits)
+    if mf == 0 { return false }
+    let block = Win.global_alloc(2, 24) // GMEM_MOVEABLE
+    let at = if block == 0 { 0 } else { Win.global_lock(block) }
+    if at != 0 {
+        Win.write_pict(at, MetafilePict { mode, w, h, mf }, 24)
+        let _ = Win.global_unlock(block)
+        if Win.set_data(format, block) != 0 { return true }
+    }
+    if block != 0 { let _ = Win.global_free(block) }
+    let _ = Win.wmf_delete(mf)
+    false
+}
+
+priv fn put_block(format: u32, bytes: [u8]) -> bool needs { Win } {
+    // An empty block would come back as one that was thrown away.
+    let h = Win.global_alloc(2, std.num.max(bytes.len(), 1))
+    if h == 0 { return false }
+    let at = Win.global_lock(h)
+    if at != 0 {
+        if bytes.len() > 0 { Win.copy_out(at, bytes, bytes.len()) }
+        let _ = Win.global_unlock(h)
+        if Win.set_data(format, h) != 0 { return true }
+    }
+    let _ = Win.global_free(h)
+    false
+}
