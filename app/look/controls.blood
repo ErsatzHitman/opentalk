@@ -1,0 +1,196 @@
+/// Switches, choices and buttons.
+namespace look
+
+/// A name and, when there is one, its value or description: a screen reader has no other place for it.
+pub fn named(name: str, more: str) -> str { if name.is_empty() { more.clone() } else if more.is_empty() { name.clone() } else { "$name: $more" } }
+
+pub fn toggle(mut u: tree.Ui, p: Palette, now: Now, id: u32, label: str, desc: str, on: bool) {
+    u.row { mut u =>
+        control(mut u, p, now, id, "switch", named(label, desc), 8.0)
+        u.checked(on); u.on_press(token(id, .Main)); u.on_hover(token(id, .Main)); washes(mut u, p)
+        u.fill_w(); u.min_h(44.0); u.pad(INSET, 10.0); u.items(.Center); u.gap(if desc.is_empty() { 12.0 } else { 16.0 })
+        u.col { mut u =>
+            u.grow(); u.shrink(); u.gap(1.0)
+            words(mut u, label, BODY_TEXT, p.text)
+            if !desc.is_empty() { lines(mut u, desc, NOTE, p.muted) }
+        }
+        knob(mut u, p, on, now.over(id))
+    }
+}
+priv fn knob(mut u: tree.Ui, p: Palette, on: bool, hot: bool) {
+    u.box { mut u =>
+        u.size(36.0, 20.0); u.radius(10.0); u.inert()
+        u.bg(if on { p.accent } else { fade(p.text, if hot { 0.34 } else { 0.24 }) })
+        let left: f32 = if on { 16.0 } else { 0.0 }
+        // A faint shadow, so that it can be told from the pale track.
+        u.box { mut u => u.pin(.Some(left + 1.8), .Some(2.4), .None, .None); u.size(16.4, 16.4); u.radius(8.2); u.bg(0x0000002E) }
+        u.box { mut u => u.pin(.Some(left + 2.2), .Some(2.2), .None, .None); u.size(15.6, 15.6); u.radius(7.8); u.bg(0xFFFFFFFF) }
+    }
+}
+
+/// One stop for Tab. Left and Right come as keys, Enter and Space as a press; `answer` turns all of
+/// them into another option.
+pub fn segmented(mut u: tree.Ui, p: Palette, now: Now, id: u32, label: str, options: Vec<str>, selected: u32) {
+    let value = if options.get_view(selected.to_u64()) is .Some(o) { o.to_owned() } else { "" }
+    u.col { mut u =>
+        u.fill_w()
+        if label.is_empty() { u.pad4(INSET, 4.0, INSET, 8.0) } else {
+            u.pad4(INSET, 7.5, INSET, 6.0); u.gap(3.5)
+            words(mut u, label, BODY_TEXT, p.text)
+        }
+        u.row { mut u =>
+            control(mut u, p, now, id, "radiogroup", named(label, value), 8.0)
+            u.on_press(token(id, .Main)); u.on_key(token(id, .Main), false)
+            u.fill_w(); u.h(28.0); u.bg(fade(p.hover | 0xFF, if p.dark { 0.07 } else { 0.06 })); u.border(1.0, p.card_line)
+            for i in 0..options.len() { segment(mut u, p, id, i.to_u32(), options[i], i == selected.to_u64()) }
+        }
+    }
+}
+priv fn segment(mut u: tree.Ui, p: Palette, id: u32, index: u32, name: str, on: bool) {
+    let part = Part.Option { index }
+    u.box { mut u =>
+        u.grow(); u.w(0.0); u.h(28.0); u.pad(2.5, 2.5)
+        u.row { mut u =>
+            u.key(key(id, part)); u.role("radio"); u.label(name); u.checked(on); u.on_press(token(id, part)); u.no_tab(); u.keep_focus()
+            u.fill_w(); u.h(23.0); u.radius(6.0); u.items(.Center); u.justify(.Center); u.pad(2.5, 0.0); u.pointer(.Hand)
+            if on {
+                u.bg(if p.dark { p.card_line } else { 0xFFFFFFFF }); u.border(1.0, if p.dark { p.card_line_hot } else { p.card_line })
+                u.shadow(0.6, 0.0, 0x0000001A)
+            } else { u.hover_bg(p.hover); u.press_bg(p.press) }
+            words(mut u, name, tree.Font { size: 12.5, weight: if on { 600.0 } else { 400.0 }, line: 17.0 }, if on { p.text } else { fade(p.text, 0.72) })
+        }
+    }
+}
+
+/// Opens a page with the options.
+pub fn choice(mut u: tree.Ui, p: Palette, now: Now, id: u32, label: str, value: str) {
+    u.row { mut u =>
+        control(mut u, p, now, id, "button", named(label, value), 8.0)
+        u.on_press(token(id, .Main)); washes(mut u, p)
+        u.fill_w(); u.h(44.0); u.pad4(INSET, 0.0, INSET + 2.0, 0.0); u.items(.Center)
+        u.box { mut u => u.max_w(236.0); words(mut u, label, BODY_TEXT, p.text) }
+        u.box { mut u => u.w(32.0) }
+        u.row { mut u => u.grow(); u.w(0.0); u.min_w(60.0); u.justify(.End); tail(mut u, value, VALUE, p.muted) }
+        u.box { mut u => u.w(6.0) }
+        picture(mut u, .ChevronRight, p.muted)
+    }
+}
+
+pub fn radio(mut u: tree.Ui, p: Palette, now: Now, id: u32, label: str, desc: str, on: bool) {
+    u.box { mut u =>
+        u.fill_w(); u.h(36.0); u.pad(1.0, 1.0)
+        u.row { mut u =>
+            control(mut u, p, now, id, "radio", named(label, desc), 8.0)
+            u.checked(on); u.on_press(token(id, .Main))
+            u.fill_w(); u.h(34.0); u.pad4(INSET, 0.0, INSET + 3.0, 0.0); u.items(.Center); u.gap(9.0)
+            if on { u.bg(fade(p.accent, 0.08)) } else { washes(mut u, p) }
+            dot(mut u, p, on)
+            u.row { mut u =>
+                // The description is left out where it would be shorter than 40 points: it falls to a second line that nobody sees.
+                u.grow(); u.w(0.0); u.h(17.0); u.wrap_children(); u.clip()
+                u.box { mut u => u.max_w(318.0); words(mut u, label, tree.Font { size: 13.0, weight: if on { 600.0 } else { 400.0 }, line: 17.0 }, p.text) }
+                if !desc.is_empty() {
+                    u.box { mut u => u.h(17.0); u.grow(); u.w(0.0); u.min_w(50.0); u.pad4(10.0, 0.75, 0.0, 0.0); words(mut u, desc, NOTE, p.muted) }
+                }
+            }
+        }
+    }
+}
+priv fn dot(mut u: tree.Ui, p: Palette, on: bool) {
+    u.box { mut u =>
+        u.size(16.0, 16.0); u.radius(8.0); u.inert()
+        if on {
+            u.border(1.75, p.accent)
+            u.box { mut u => u.pin(.Some(4.4), .Some(4.4), .None, .None); u.size(7.2, 7.2); u.radius(3.6); u.bg(p.accent) }
+        } else { u.border(1.25, fade(p.text, 0.34)) }
+    }
+}
+
+pub fn press(mut u: tree.Ui, p: Palette, now: Now, id: u32, label: str, style: page.Button, enabled: bool) {
+    u.row { mut u =>
+        u.fill_w(); u.pad4(INSET, if style is .Link { 4.0 } else { 6.0 }, INSET, if style is .Link { 4.0 } else { 6.0 })
+        u.row { mut u =>
+            control(mut u, p, now, id, "button", label, 7.0)
+            if enabled { u.on_press(token(id, .Main)); u.on_hover(token(id, .Main)); u.pointer(.Hand) } else { u.disabled(true); u.opacity(0.45) }
+            u.max_w(352.0)
+            if style is .Link { link(mut u, p, label, enabled && now.over(id)) } else { button_face(mut u, p, label, style, enabled, 88.0) }
+        }
+    }
+}
+/// 32 high, for a node that has role, name and token already.
+pub fn button_face(mut u: tree.Ui, p: Palette, label: str, style: page.Button, enabled: bool, least: f32) {
+    let ink = if style is .Outline { p.text } else { p.on_accent }
+    u.h(32.0); u.min_w(least); u.pad(14.0, 0.0); u.items(.Center); u.justify(.Center)
+    if style is .Outline {
+        u.border(1.0, p.field_line)
+        if enabled { u.hover_border(fade(p.text, 0.34)); u.hover_bg(p.hover); u.press_bg(p.press) }
+    } else {
+        let c = if style is .Destructive { p.err } else { p.accent }
+        u.bg(c)
+        if enabled { u.hover_bg(over(c, 0x0000001A)); u.press_bg(over(c, 0x00000033)) }
+    }
+    words(mut u, label, BUTTON, ink)
+}
+pub const BUTTON: tree.Font = tree.Font { size: 13.0, weight: 600.0, line: 17.0 }
+priv fn link(mut u: tree.Ui, p: Palette, label: str, hot: bool) {
+    let c = if hot { over(p.accent, fade(p.text, 0.2)) } else { p.accent }
+    u.h(28.0); u.items(.Center)
+    words(mut u, label, BUTTON, c)
+    if hot { u.box { mut u => u.pin(.Some(0.0), .Some(22.0), .Some(0.0), .None); u.h(1.0); u.bg(fade(c, 0.8)) } }
+}
+
+/// A label with small buttons. What a button does stands in the second line while it has the
+/// pointer or the keys, or beside the label when there is no second line.
+pub fn tools_line(mut u: tree.Ui, p: Palette, now: Now, label: str, sub: str, tools: Vec<page.Tool>) {
+    let tip = tip_of(tools, now)
+    u.row { mut u =>
+        u.role("group"); u.label(named(label, sub))
+        u.fill_w(); u.h(if sub.is_empty() { 40.0 } else { 46.0 }); u.pad(INSET, 0.0); u.items(.Center); u.gap(8.0)
+        if sub.is_empty() {
+            u.row { mut u =>
+                u.grow(); u.w(0.0); u.h(17.0); u.gap(16.0); u.items(.Center)
+                words(mut u, label, BODY_TEXT, p.text)
+                gap(mut u)
+                if tip is .Some(t) { words(mut u, t, NOTE, p.muted) }
+            }
+        } else {
+            u.col { mut u =>
+                u.grow(); u.w(0.0); u.pad4(0.0, 0.25, 0.0, 0.0); u.gap(0.75)
+                words(mut u, label, BODY_TEXT, p.text)
+                words(mut u, tip ?? sub, NOTE, p.muted)
+            }
+        }
+        u.row { mut u => u.gap(4.0); for t in tools { tool(mut u, p, now, t) } }
+    }
+}
+/// The keys count only where nothing is under the pointer.
+priv fn tip_of(tools: Vec<page.Tool>, now: Now) -> Option<str> {
+    for t in tools { if now.over(t.id) { return .Some(t.tip.clone()) } }
+    for t in tools { if now.rings(t.id) && t.enabled { return .Some(t.tip.clone()) } }
+    .None
+}
+priv fn tool(mut u: tree.Ui, p: Palette, now: Now, t: page.Tool) {
+    u.row { mut u =>
+        control(mut u, p, now, t.id, "button", t.tip, 8.0)
+        u.on_hover(token(t.id, .Main)); u.size(30.0, 30.0); u.items(.Center); u.justify(.Center)
+        if t.enabled { u.on_press(token(t.id, .Main)); u.pointer(.Hand) } else { u.disabled(true); u.opacity(0.38) }
+        let ink = match t.tone {
+            .Primary => {
+                u.bg(p.accent)
+                if t.enabled { u.hover_bg(fade(p.accent, 0.9)); u.press_bg(fade(p.accent, 0.8)) }
+                p.on_accent
+            }
+            .Danger => {
+                u.border(1.0, p.card_line)
+                if t.enabled { u.hover_bg(fade(p.err, 0.12)); u.press_bg(fade(p.err, 0.2)); u.hover_border(0) }
+                p.err
+            }
+            .Plain => {
+                u.border(1.0, p.card_line)
+                if t.enabled { u.hover_bg(p.hover); u.press_bg(p.press); u.hover_border(p.card_line_hot) }
+                p.text
+            }
+        }
+        picture(mut u, t.icon, fade(ink, 0.9))
+    }
+}
