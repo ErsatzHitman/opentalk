@@ -46,8 +46,9 @@ pub shareable extern service Apple {
 
 /// Windows 10+: CNG (bcrypt.dll) with its pseudo-handles, so nothing has to be opened.
 pub shareable extern service Cng {
-    /// `BCryptHash(alg, secret, cbSecret, input, cbInput, out, cbOut)`
-    priv fn hash(alg: u64, @ptr key: [u8], key_len: u32, @ptr data: [u8], len: u32, @ptr mut out: [u8], out_len: u32) -> i32 = "BCryptHash"
+    /// `BCryptHash(alg, secret, cbSecret, input, cbInput, out, cbOut)`. A plain hash must get `key: .None`, which is
+    /// NULL: the pointer of an empty slice is not, and Windows then refuses the call (Wine does not).
+    priv fn hash(alg: u64, @ptr key: Option<[u8]>, key_len: u32, @ptr data: [u8], len: u32, @ptr mut out: [u8], out_len: u32) -> i32 = "BCryptHash"
     priv fn create(alg: u64, mut h: u64, obj: u64, obj_len: u32, key: u64, key_len: u32, flags: u32) -> i32 = "BCryptCreateHash"
     priv fn update(h: u64, @ptr data: [u8], len: u32, flags: u32) -> i32 = "BCryptHashData"
     priv fn finish(h: u64, @ptr mut out: [u8], len: u32, flags: u32) -> i32 = "BCryptFinishHash"

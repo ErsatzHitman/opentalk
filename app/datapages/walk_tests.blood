@@ -1,0 +1,93 @@
+/// Random use of all pages, with a back stack as the popup has it, answers that come late, and other programs that
+/// write history and settings meanwhile.
+namespace datapages
+
+priv struct Walk { w: World, under: Vec<Page> = [], seed: u64, next_id: i64 }
+
+priv fn roll(mut k: Walk, n: u64) -> u64 {
+    k.seed = k.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (k.seed >> 33) % n
+}
+priv const TEXTS: [str; 9] = ["", " ", "note", "body 3", "alpha", "ALPHA, beta", "x;y;x", "alpha beta", "zzz"]
+priv const LIMITS: [u32; 4] = [3, 200, 400, 2000]
+
+/// What the popup does with effects: pages are pushed and popped, questions mostly answered with yes.
+priv fn follow(mut k: Walk, fx: Vec<page.Effect>) {
+    for e in fx {
+        match e {
+            .Go { route } => {
+                let (p, more) = opened(route, k.w.c, k.w.d)
+                k.under.push(std.mem.replace(mut k.w.p, p))
+                let _ = k.w.sort(more)
+            }
+            .Back => if (try k.under.pop()) is .Ok(p) {
+                k.w.p = p
+                // Data that came meanwhile, or none
+                if roll(mut k, 2) == 0 { let _ = k.w.fresh() }
+            }
+            .Ask { then, .. } => if roll(mut k, 4) > 0 { follow(mut k, k.w.confirm(then)) }
+            _ => {}
+        }
+    }
+}
+
+priv fn step(mut k: Walk) {
+    let ids = k.w.ids()
+    let id = if ids.is_empty() || roll(mut k, 30) == 0 { roll(mut k, 120).to_u32() } else { ids[roll(mut k, ids.len())] }
+    let text = TEXTS[roll(mut k, 9)].clone()
+    match roll(mut k, 16) {
+        0 | 1 | 2 => follow(mut k, k.w.on(id, .Edited { text }))
+        3 | 4 => follow(mut k, k.w.on(id, .Committed { text }))
+        5 | 6 | 7 | 8 => follow(mut k, k.w.on(id, .Pressed))
+        9 => follow(mut k, k.w.on(id, .Deleted))
+        10 => follow(mut k, k.w.on(id, .Toggled { on: roll(mut k, 2) == 0 }))
+        11 => follow(mut k, [.Back])
+        12 => {
+            k.next_id += 1
+            let _ = try k.w.file.insert(0, if roll(mut k, 3) == 0 { discarded(k.next_id, NOW + k.next_id) } else { e(k.next_id, NOW + k.next_id, "note ${k.next_id} body") })
+            if roll(mut k, 2) == 0 { k.w.carry(.History { limit: LIMITS[roll(mut k, 4)], query: "" }); let _ = k.w.fresh() }
+        }
+        13 => {
+            if roll(mut k, 2) == 0 && !k.w.c.dictionary.is_empty() { let _ = try k.w.c.dictionary.remove(0) } else { k.w.c.snippets.push(sn("s${roll(mut k, 1000)}", "t")) }
+            let _ = k.w.fresh()
+        }
+        14 => k.w.clipboard = .Some(if roll(mut k, 2) == 0 { EXPORTED } else { text })
+        _ => { let _ = k.w.answer() }
+    }
+}
+
+priv fn check(k: Walk) {
+    let body = k.w.body()
+    assert unique(k.w.ids())
+    let lower = [kit.lower(word) for word in k.w.c.dictionary]
+    let once = lower.clone()
+    once.sort()
+    once.dedup()
+    assert once.len() == lower.len()
+    if k.w.p is .Dictionary { .. } | .Snippets { .. } { for i in 0..body.rows { assert k.w.p.row(i, k.w.c, k.w.d).primary != "" } }
+}
+
+test "whatever happens, no page traps and the list ends as the file is" {
+    for seed in 1..25u64 {
+        let start: nav.Route = if seed % 3 == 0 { .Dictionary } else { .History }
+        let k = Walk { w: world(start, conf.Config { dictionary: ["w$i" for i in 0..12] }, many(450), true), seed, next_id: 1000 }
+        for _ in 0..120 { step(mut k); check(k) }
+        while !k.under.is_empty() { follow(mut k, [.Back]) }
+        if !(k.w.p is .History { .. }) { continue }
+        // Nothing that was deleted stays in the list or in the answer to a search
+        let _ = k.w.answer()
+        let _ = k.w.fresh()
+        let _ = k.w.answer()
+        for id in k.w.entries() { assert k.w.file.any() { e => e.id == id } }
+        let _ = k.w.commit(datapages.history.SEARCH, "")
+        let _ = k.w.on(datapages.history.DISCARDED, .Toggled { on: true })
+        let _ = k.w.answer()
+        // The app tells of its last change
+        k.w.carry(.History { limit: 200, query: "" })
+        let _ = k.w.fresh()
+        let _ = k.w.answer()
+        let shown = k.w.entries()
+        assert shown.len() >= std.num.min(k.w.file.len(), 200) && !k.w.says("Searching")
+        for i in 0..shown.len() { assert shown[i] == k.w.file[i].id }
+    }
+}
