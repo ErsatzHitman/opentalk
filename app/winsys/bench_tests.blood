@@ -1,0 +1,103 @@
+/// What the tests of this package share. Every test is a process of its own, so it may change its environment.
+namespace winsys.bench
+
+pub shareable extern service C {
+    priv fn SetEnvironmentVariableW(@ptr name: [u16], @ptr value: [u16]) -> i32 = "SetEnvironmentVariableW"
+    pub fn SendMessageW(h: u64, id: u32, w: u64, l: u64) -> i64 = "SendMessageW"
+    pub fn RegDeleteTreeW(root: u64, @ptr sub: [u16]) -> i32 = "RegDeleteTreeW"
+    priv fn GetCommandLineW() -> u64 = "GetCommandLineW"
+    priv fn CreateThread(sec: u64, stack: u64, entry: u64, arg: u64, flags: u32, id: u64) -> u64 = "CreateThread"
+    priv fn GetExitCodeThread(h: u64, mut code: u32) -> i32 = "GetExitCodeThread"
+    priv fn GetCurrentProcess() -> u64 = "GetCurrentProcess"
+    priv fn GetProcessHandleCount(p: u64, mut n: u32) -> i32 = "GetProcessHandleCount"
+    priv fn GetGuiResources(p: u64, kind: u32) -> u32 = "GetGuiResources"
+}
+pub fn set(name: str, value: str) needs { C } { let _ = C.SetEnvironmentVariableW(winsys.sys.wide(name), winsys.sys.wide(value)) }
+/// A folder of this test, as data folder.
+pub fn home() -> str needs { C, winsys.sys.W, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = "${winsys.sys.env("TEMP")}\\opentalk-test-${std.sys.Process.pid()}"
+    std.sys.Fs.make_dir_all(dir)?
+    set("OPENTALK_HOME", dir)
+    dir
+}
+/// Waits until no other test uses the names that the whole session shares; they are ours until this process ends.
+pub fn alone() needs { winsys.sys.W } {
+    for _ in 0..2500u64 {
+        let h = winsys.sys.W.CreateMutexW(0, 0, winsys.sys.wide("Local\\OpenTalk.Tests"))
+        if winsys.sys.W.GetLastError() != 183 { return }
+        let _ = winsys.sys.W.CloseHandle(h)
+        winsys.sys.W.Sleep(20)
+    }
+}
+/// The part this process plays, when [[again]] made it; empty in the first one.
+pub fn part() -> str needs { winsys.sys.W } { winsys.sys.env("OPENTALK_TEST_PART") }
+/// Runs this test in a second process, with a [[part]]; what it wrote to stderr, and whether it passed.
+pub fn again(part: str) -> (str, bool) needs { C, winsys.sys.W, std.sys.Process } fails { std.sys.IoError } {
+    set("OPENTALK_TEST_PART", part)
+    let c = std.sys.command(std.sys.Process.self_path()?)
+    // Which test to run stands on the command line, and `std.os.args` leaves it out.
+    let line = winsys.sys.wide_at(C.GetCommandLineW())
+    let end = if line.starts_with("\"") { (line.find_from("\"", 1) ?? 0) + 1 } else { line.find(" ") ?? line.len() }
+    c.raw_win_args = .Some(line[end..].clone())
+    c.timeout_ns = 30_000_000_000
+    let out = std.sys.Process.run_status(c)?
+    set("OPENTALK_TEST_PART", "")
+    (out.stderr.clone(), out.status == std.sys.Exit.Code(0))
+}
+pub fn now() -> u64 { std.perf.now_ns() / 1_000_000 }
+
+/// Runs a function on a thread that Blood knows nothing of, as Windows does with a callback; what it returned.
+pub fn foreign(entry: u64, arg: u64) -> u32 needs { C, winsys.sys.W } {
+    let h = C.CreateThread(0, 0, entry, arg, 0, 0)
+    let _ = winsys.sys.W.WaitForSingleObject(h, 10_000)
+    let code: u32 = 0xFFFFFFFF
+    let _ = C.GetExitCodeThread(h, mut code)
+    let _ = winsys.sys.W.CloseHandle(h)
+    code
+}
+/// Handles of the kernel, of GDI and of windows that this process holds.
+pub fn held() -> (u64, u64, u64) needs { C } {
+    let n: u32 = 0
+    let me = C.GetCurrentProcess()
+    let _ = C.GetProcessHandleCount(me, mut n)
+    (n.to_u64(), C.GetGuiResources(me, 0).to_u64(), C.GetGuiResources(me, 1).to_u64())
+}
+
+/// A PNG without compression. `kind`: 0 gray, 2 RGB, 3 palette, 4 gray and alpha, 6 RGBA.
+pub fn png(w: u64, h: u64, kind: u8, row: Vec<u8>, extra: Vec<u8>) -> Vec<u8> {
+    let raw: Vec<u8> = []
+    for _ in 0..h { raw.push(0); raw.append_cloned(row) }
+    let z: Vec<u8> = [0x78, 1]
+    let at: u64 = 0
+    while at < raw.len() {
+        let n = std.num.min(raw.len() - at, 65535)
+        z.push(if at + n == raw.len() { 1 } else { 0 })
+        z.push_u16_le(n.to_u16()); z.push_u16_le(65535 - n.to_u16())
+        z.append_cloned(raw[at..at + n].to_vec())
+        at += n
+    }
+    z.push_u32_be(adler(raw))
+    let head: Vec<u8> = []
+    head.push_u32_be(w.to_u32()); head.push_u32_be(h.to_u32()); head.append_cloned([8, kind, 0, 0, 0])
+    let out: Vec<u8> = [0x89, 0x50, 0x4E, 0x47, 13, 10, 26, 10]
+    chunk(mut out, "IHDR", head)
+    out.append_cloned(extra)
+    chunk(mut out, "IDAT", z)
+    chunk(mut out, "IEND", [])
+    out
+}
+pub fn chunk(mut out: Vec<u8>, name: str, body: Vec<u8>) {
+    let v = std.bytes.of_str(name)
+    v.append_cloned(body)
+    out.push_u32_be(body.len().to_u32()); out.append_cloned(v); out.push_u32_be(std.hash.crc32(v))
+}
+priv fn adler(b: Vec<u8>) -> u32 {
+    let (x, y): (u32, u32) = (1, 0)
+    for v in b { x = (x + v.to_u32()) % 65521; y = (y + x) % 65521 }
+    y << 16 | x
+}
+pub fn many(pixel: Vec<u8>, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..n { out.append_cloned(pixel) }
+    out
+}

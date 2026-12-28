@@ -16,16 +16,9 @@ lint silent_catch	mic.Cues.Live
 lint silent_catch	mic.Speaker.Pulse
 lint silent_catch	portal.Portal.next
 lint silent_catch	portal.Portal.read
-lint silent_catch	winsys.icon.of_file
-lint silent_catch	winsys.media.pause_playing
-lint silent_catch	winsys.media.pause_playing
-lint silent_catch	winsys.media.pause_playing
-lint silent_catch	winsys.media.pause_playing
-lint silent_catch	winsys.media.resume
 lint silent_catch	work.Sessions.Live
 lint unused_local	mic.Capture.CoreAudio
 text	app/crypt/crypt.blood	for line in pem.lines() { if !line.starts_with("-----") { text.push_str(line.trim()) } }
 text	app/tearkit/host.blood	let r = std.num.parse_u64(parts[0].trim()) ?? 0
 text	app/tearkit/host.blood	let w = std.num.parse_u64(parts[1].trim()) ?? 0
 text	app/tearkit/pbt.blood	if line.trim().is_empty() { continue }
-text	app/winsys/icon.blood	let s = winsys.sys.text_of(winsys.sys.bytes_at(at, len.to_u64() * 2)).trim().clone()

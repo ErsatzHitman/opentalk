@@ -1,29 +1,96 @@
 /// Pausing other players: the Windows media sessions (GlobalSystemMediaTransportControls, Windows 10 1809+).
-/// All calls on one thread that called [[winsys.com.start]]; sessions are kept between pause and resume.
+/// All calls on one thread inside [[winsys.com.inside]].
 namespace winsys.media
+
+/// What pausing and resuming asks of Windows; the tests answer instead of [[windows]]. A manager and a session are
+/// numbers above 0 that `Drop` gives back.
+@derive(Copy, Eq, Show)
+pub enum Ask {
+    /// 50 to 300 ms the first time.
+    Manager
+    All { boss: u64 }
+    Status { s: u64 }
+    /// The next three answer 1 for yes. `Play` and `Pause` wait until the player obeyed, `Pause` with [[NO_ANSWER]] in the end.
+    CanPause { s: u64 }
+    Play { s: u64 }
+    Pause { s: u64 }
+    Drop { s: u64 }
+}
+pub const PLAYING: u64 = 4
+pub const PAUSED: u64 = 5
+/// What `Pause` answers when the player has not said anything in time.
+pub const NO_ANSWER: u64 = 2
+/// How long a dictation waits for the players.
+pub const BUDGET_MS: u64 = 120
+
+priv fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+/// `.None` and an empty answer: it failed.
+priv fn one(answer: Option<Vec<u64>>) -> u64 { match answer { .Some(v) => if v.is_empty() { 0 } else { v[0] }, .None => 0 } }
+/// Makes the manager if there is none yet.
+pub fn ready(mut boss: u64, ask: |Ask| -> Option<Vec<u64>>) { if boss == 0 { boss = one(ask(.Manager)) } }
+/// Pauses what plays, until `deadline`, and adds it to `paused`; how many those were. A pause that finishes later is
+/// undone: the caller has gone on without it and will not ask to resume.
+pub fn pause_playing(mut boss: u64, mut paused: Vec<u64>, deadline: u64, ask: |Ask| -> Option<Vec<u64>>) -> u64 {
+    if now_ms() >= deadline { return 0 }
+    ready(mut boss, ask)
+    if boss == 0 { return 0 }
+    // The service behind it was restarted: a new one next time.
+    let all = ask(.All { boss }) ?? { let _ = ask(.Drop { s: boss }); boss = 0; return 0 }
+    let n: u64 = 0
+    for s in all {
+        // Nothing is touched any more after the deadline, but every session is given back.
+        let asked = now_ms() < deadline && one(ask(.Status { s })) == PLAYING && one(ask(.CanPause { s })) == 1
+        let said = if asked { one(ask(.Pause { s })) } else { 0 }
+        if said == 1 && now_ms() < deadline { paused.push(s); n += 1; continue }
+        // Too late, or the player may still obey: its next order is to play.
+        if said == 1 || said == NO_ANSWER { let _ = ask(.Play { s }) }
+        let _ = ask(.Drop { s })
+    }
+    n
+}
+/// `PLAYING` counts too: the status lags a pause by about 20 ms, and "play" does nothing to a player that plays.
+/// Anything else was changed by the user meanwhile and stays as it is.
+pub fn resume(mut paused: Vec<u64>, ask: |Ask| -> Option<Vec<u64>>) {
+    for s in paused {
+        let now = one(ask(.Status { s }))
+        if now == PAUSED || now == PLAYING { let _ = ask(.Play { s }) }
+        let _ = ask(.Drop { s })
+    }
+    paused.clear()
+}
+
+/// The sessions of this Windows user.
+pub fn windows(a: Ask) -> Option<Vec<u64>> needs { winsys.sys.W, winsys.com.V } {
+    match a {
+        .Manager => match try manager() { .Ok(m) => .Some([m]), .Err(_) => .None }
+        .All { boss } => match try list(boss) { .Ok(v) => .Some(v), .Err(_) => .None }
+        .Status { s } => match try playback(s) { .Ok(n) => .Some([n.to_u64()]), .Err(_) => .None }
+        .CanPause { s } => .Some([if pausable(s) ?? true { 1 } else { 0 }])
+        .Play { s } => .Some([order(s, 10, "TryPlayAsync") ?? 0])
+        .Pause { s } => .Some([order(s, 11, "TryPauseAsync") ?? 0])
+        .Drop { s } => { winsys.com.release(s); .None }
+    }
+}
 
 priv const STATICS: winsys.sys.Guid = winsys.sys.Guid { a: 0x2050c4ee, b: 0x11a0, c: 0x57de, d: 0x458233707cc9d7ae }
 priv const INFO: winsys.sys.Guid = winsys.sys.Guid { a: 0x36, b: 0, c: 0, d: 0x46000000000000c0 } // IAsyncInfo
-pub const PLAYING: i32 = 4
-pub const PAUSED: i32 = 5
 
-/// Wait for an `IAsyncOperation` by asking its `IAsyncInfo` for the status (0 started, 1 completed), which needs no
-/// completion handler. Returns the operation's result slot value.
-priv fn finish(op: u64, ms: u64) -> bool needs { winsys.sys.W, winsys.com.V, std.Unsafe, std.sys.Clock } fails { winsys.sys.Failed } {
+/// Waits for an `IAsyncOperation` by asking its `IAsyncInfo` for the status (0 started, 1 completed), which needs no
+/// completion handler. False when there is no end within `ms`; an operation that Windows gave up fails.
+priv fn finish(op: u64, ms: u64) -> bool needs { winsys.sys.W, winsys.com.V } fails { winsys.sys.Failed } {
     let i = winsys.com.query(op, INFO, "IAsyncInfo")?
     defer winsys.com.release(i)
-    let until = std.sys.Clock.now() + ms * 1_000_000
+    let until = std.perf.now_ns() + ms * 1_000_000
     while true {
         let s = winsys.com.get_i32(i, 7, "IAsyncInfo.Status")?
         if s == 1 { return true }
-        if s != 0 || std.sys.Clock.now() > until { return false }
-        std.sys.Clock.sleep(std.time.millis(1))
+        if s != 0 { fail winsys.sys.Failed { what: "IAsyncInfo.Status", code: s.to_u32() } }
+        if std.perf.now_ns() > until { return false }
+        winsys.sys.W.Sleep(1)
     }
     false
 }
-
-/// The session manager; the first call takes 50 to 300 ms, so make it at start.
-pub fn manager() -> u64 needs { winsys.sys.W, winsys.com.V, std.Unsafe, std.sys.Clock } fails { winsys.sys.Failed } {
+priv fn manager() -> u64 needs { winsys.sys.W, winsys.com.V } fails { winsys.sys.Failed } {
     let class = winsys.sys.wide("Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager")
     let s: u64 = 0
     let _ = winsys.sys.W.WindowsCreateString(class, (class.len() - 1).to_u32(), mut s)
@@ -37,48 +104,30 @@ pub fn manager() -> u64 needs { winsys.sys.W, winsys.com.V, std.Unsafe, std.sys.
     if !finish(op, 3000)? { fail winsys.sys.Failed { what: "RequestAsync", code: 0 } }
     winsys.com.get(op, 8, "GetResults")?
 }
-priv fn status(s: u64) -> i32 needs { winsys.sys.W, winsys.com.V, std.Unsafe } fails { winsys.sys.Failed } {
+priv fn list(boss: u64) -> Vec<u64> needs { winsys.sys.W, winsys.com.V } fails { winsys.sys.Failed } {
+    let v = winsys.com.get(boss, 7, "GetSessions")?
+    defer winsys.com.release(v)
+    let out: Vec<u64> = []
+    for i in 0..winsys.com.get_i32(v, 7, "Size")?.to_u64() {
+        if (try winsys.com.get_at(v, 6, i, "GetAt")) is .Ok(s) { out.push(s) }
+    }
+    out
+}
+priv fn playback(s: u64) -> i32 needs { winsys.sys.W, winsys.com.V } fails { winsys.sys.Failed } {
     let i = winsys.com.get(s, 9, "GetPlaybackInfo")?
     defer winsys.com.release(i)
     winsys.com.get_i32(i, 7, "PlaybackStatus")?
 }
-priv fn can_pause(s: u64) -> bool needs { winsys.sys.W, winsys.com.V, std.Unsafe } fails { winsys.sys.Failed } {
+priv fn pausable(s: u64) -> bool needs { winsys.sys.W, winsys.com.V } fails { winsys.sys.Failed } {
     let i = winsys.com.get(s, 9, "GetPlaybackInfo")?
     defer winsys.com.release(i)
     let c = winsys.com.get(i, 6, "Controls")?
     defer winsys.com.release(c)
     winsys.com.get_bool(c, 7, "IsPauseEnabled")?
 }
-/// 10 TryPlayAsync, 11 TryPauseAsync. The answer is whether the player obeyed.
-priv fn tell(s: u64, slot: u64, ms: u64) -> bool needs { winsys.sys.W, winsys.com.V, std.Unsafe, std.sys.Clock } fails { winsys.sys.Failed } {
-    let op = winsys.com.get(s, slot, if slot == 10 { "TryPlayAsync" } else { "TryPauseAsync" })?
+priv fn order(s: u64, slot: u64, what: str) -> u64 needs { winsys.sys.W, winsys.com.V } fails { winsys.sys.Failed } {
+    let op = winsys.com.get(s, slot, what)?
     defer winsys.com.release(op)
-    finish(op, ms)? && winsys.com.get_bool(op, 8, "GetResults")?
-}
-/// Pause what plays, until `deadline` (`Clock.now` time). A pause that finishes later is undone: the caller has
-/// gone on without it. Returns the paused sessions; give them to [[resume]], which releases them.
-pub fn pause_playing(m: u64, deadline: u64) -> Vec<u64> needs { winsys.sys.W, winsys.com.V, std.Unsafe, std.sys.Clock } fails { winsys.sys.Failed } {
-    let out: Vec<u64> = []
-    let list = winsys.com.get(m, 7, "GetSessions")?
-    defer winsys.com.release(list)
-    let n = winsys.com.get_i32(list, 7, "Size")?
-    for k in 0..n.to_u64() {
-        if std.sys.Clock.now() >= deadline { break }
-        let s = winsys.com.get_at(list, 6, k, "GetAt") catch { _ => continue }
-        let playing = try { status(s)? == PLAYING } catch { _ => false }
-        if !playing || !(try { can_pause(s)? } catch { _ => true }) { winsys.com.release(s); continue }
-        let done = try { tell(s, 11, 2000)? } catch { _ => false }
-        if done && std.sys.Clock.now() >= deadline { let _ = try tell(s, 10, 2000) }
-        else if done { out.push(s); continue }
-        winsys.com.release(s)
-    }
-    out
-}
-/// Some players say "playing" for a while after a pause, so both states get the play command, as in the Rust app.
-pub fn resume(sessions: Vec<u64>) needs { winsys.sys.W, winsys.com.V, std.Unsafe, std.sys.Clock } {
-    for s in sessions {
-        let st = try { status(s)? } catch { _ => 0 }
-        if st == PAUSED || st == PLAYING { let _ = try tell(s, 10, 2000) }
-        winsys.com.release(s)
-    }
+    if !finish(op, 2000)? { return NO_ANSWER }
+    if winsys.com.get_bool(op, 8, "GetResults")? { 1 } else { 0 }
 }
