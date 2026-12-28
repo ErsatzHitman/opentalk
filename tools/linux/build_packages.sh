@@ -4,6 +4,7 @@
 #
 #   tools/linux/build_packages.sh            to build a release (AlmaLinux 9, in the container of build.yml)
 #   tools/linux/build_packages.sh --tests    also what the tests need (Ubuntu)
+#   tools/linux/build_packages.sh --bridge   only what the tests of the bridge need (Ubuntu)
 set -euo pipefail
 if command -v dnf >/dev/null; then
   dnf install -y -q epel-release # squashfs-tools with zstd, lld
@@ -15,7 +16,12 @@ else
   packages=(clang lld gcc make binutils squashfs-tools zstd
     libpulse-dev libasound2-dev libdbus-1-dev libssl-dev libcurl4-openssl-dev
     libxcb1-dev libxcb-xinput-dev libxcb-xtest0-dev libxcb-xfixes0-dev)
-  if [ "${1:-}" = --tests ]; then packages+=(xvfb dbus-x11 mesa-vulkan-drivers libvulkan1 pulseaudio pulseaudio-utils); fi
+  # To open windows: an X server, a bus, Vulkan on the processor, and what Rune opens only at run time
+  windows=(xvfb xauth dbus-x11 mesa-vulkan-drivers libvulkan1 libxkbcommon0 libxkbcommon-x11-0 libx11-6)
+  case "${1:-}" in
+    --tests) packages+=("${windows[@]}" pulseaudio pulseaudio-utils desktop-file-utils procps python3 openssl) ;;
+    --bridge) packages=("${windows[@]}" xdotool) ;;
+  esac
   apt-get update -qq
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${packages[@]}"
 fi

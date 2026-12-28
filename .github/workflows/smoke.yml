@@ -38,6 +38,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { name: opentalk-macos, path: dl }
       - run: |
+          mkdir "$RUNNER_TEMP/dmg"
           hdiutil attach -quiet -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg" dl/OpenTalk.dmg
           ditto "$RUNNER_TEMP/dmg/OpenTalk.app" "$RUNNER_TEMP/OpenTalk.app"
           tools/ci/selftest.sh "$RUNNER_TEMP/OpenTalk.app/Contents/MacOS/OpenTalk"
