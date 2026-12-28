@@ -1,0 +1,101 @@
+/// Icon and name of an app: what the Finder shows for the bundle, drawn at the size asked for. Works from the path
+/// alone, so an app that does not run any more keeps its icon in the history.
+namespace macsys.apps
+
+@derive(Copy) @repr(C) pub struct Rect { x: f64, y: f64, w: f64, h: f64 }
+pub shareable extern service G {
+    priv fn space(name: u64) -> u64 = "CGColorSpaceCreateWithName"
+    priv fn canvas(data: u64, w: u64, h: u64, bits: u64, row: u64, space: u64, info: u32) -> u64 = "CGBitmapContextCreate"
+    priv fn pixels(c: u64) -> u64 = "CGBitmapContextGetData"
+    priv fn quality(c: u64, q: i32) = "CGContextSetInterpolationQuality"
+    priv fn draw(c: u64, move r: Rect, image: u64) = "CGContextDrawImage"
+    priv fn copy(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memmove"
+}
+
+/// `None` when there is nothing at `path`: macOS would answer with a generic icon. Some tens of ms for a new app.
+pub fn at(path: str, px: u32) -> Option<plat.Icon> needs { G, macsys.oc.O, macsys.cf.C, std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let p = macsys.cf.string(path)
+    defer macsys.cf.C.CFRelease(p)
+    macsys.oc.pooled() { =>
+        let rgba = render(p, px) ?? return .None
+        let name = macsys.cf.text(macsys.oc.O.display_name(macsys.oc.O.files(macsys.oc.O.ns_files()), p))
+        .Some(plat.Icon { name: plain_name(name), size: px, rgba })
+    }
+}
+/// The ".app" is only there when the user has the Finder show all extensions.
+priv fn plain_name(shown: str) -> str { if shown.ends_with(".app") { shown[0..shown.len() - 4].clone() } else { shown.clone() } }
+
+/// `path`: a CFString. Straight sRGB, `px` times `px`.
+priv fn render(path: u64, px: u32) -> Option<Vec<u8>> needs { G, macsys.oc.O, macsys.cf.C } {
+    let icon = macsys.oc.O.icon(macsys.oc.O.workspace(macsys.oc.O.ns_workspace()), path) ?? return .None
+    let (n, side) = (px.to_u64(), px.to_f64())
+    // Picks the picture that suits this size.
+    let wish: Vec<f64> = [0.0, 0.0, side, side]
+    let image = macsys.oc.O.cg_image(icon, mut wish, 0, 0)
+    let space = G.space(macsys.cf.constant(c"kCGColorSpaceSRGB"))
+    if image == 0 || space == 0 { return .None }
+    defer macsys.cf.C.CFRelease(space)
+    let canvas = G.canvas(0, n, n, 8, n * 4, space, 1) // kCGImageAlphaPremultipliedLast; starts empty
+    if canvas == 0 { return .None }
+    defer macsys.cf.C.CFRelease(canvas)
+    G.quality(canvas, 3) // high
+    G.draw(canvas, move Rect { x: 0.0, y: 0.0, w: side, h: side }, image)
+    let rgba = Vec.filled<u8>(n * n * 4, 0)
+    let _ = G.copy(mut rgba, G.pixels(canvas), n * n * 4)
+    unpremultiply(mut rgba)
+    .Some(rgba)
+}
+priv fn unpremultiply(mut rgba: Vec<u8>) {
+    let i: u64 = 0
+    while i + 4 <= rgba.len() {
+        let a = rgba[i + 3].to_u32()
+        if a != 0 && a != 255 {
+            for c in i..i + 3 { rgba[c] = std.num.min((rgba[c].to_u32() * 255 + a / 2) / a, 255).to_u8() }
+        }
+        i += 4
+    }
+}
+
+/// Where apps live, for [[find]].
+priv const FOLDERS: Vec<str> = ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities", "/System/Library/CoreServices"]
+
+/// Full path of an app known only by the file name of its bundle (an entry of the history without a path): a running
+/// copy of it, else the usual folders.
+pub fn find(exe: str) -> Option<str> needs { macsys.oc.O, macsys.cf.C, macsys.os.Libc, std.sys.Fs } {
+    let name = kit.trim(exe)
+    if name.len() == 0 || name.contains("/") { return .None }
+    for p in running() { if kit.lower(std.path.file_name(p) ?? "") == kit.lower(name) { return .Some(p.clone()) } }
+    in_folders(name, macsys.os.env("HOME"))
+}
+priv fn in_folders(name: str, home: str) -> Option<str> needs { std.sys.Fs } {
+    for f in FOLDERS { if std.sys.Fs.exists("$f/$name") ?? false { return .Some("$f/$name") } }
+    if home.len() > 0 && (std.sys.Fs.exists("$home/Applications/$name") ?? false) { .Some("$home/Applications/$name") } else { .None }
+}
+/// The bundles of all running apps.
+priv fn running() -> Vec<str> needs { macsys.oc.O, macsys.cf.C } {
+    let out: Vec<str> = []
+    macsys.oc.pooled() { =>
+        let list = macsys.oc.O.running(macsys.oc.O.workspace(macsys.oc.O.ns_workspace()))
+        for i in 0..macsys.oc.O.count(list) {
+            if macsys.oc.O.bundle_url(macsys.oc.O.at(list, i)) is .Some(u) { out.push(macsys.cf.text(macsys.oc.O.path_of(u))) }
+        }
+    }
+    out
+}
+
+test "straight alpha" {
+    let px: Vec<u8> = [128, 0, 0, 128, 0, 0, 0, 0, 9, 8, 7, 255, 200, 1, 0, 100]
+    unpremultiply(mut px)
+    assert px == [255, 0, 0, 128, 0, 0, 0, 0, 9, 8, 7, 255, 255, 3, 0, 100]
+}
+test "names and folders" {
+    assert plain_name("Safari.app") == "Safari" && plain_name("System Settings") == "System Settings"
+    provide { std.sys.MemFs } {
+        for d in ["/System/Applications/TextEdit.app", "/Users/x/Applications/Mine.app", "/Applications/Mine.app"] { std.sys.Fs.make_dir_all(d)? }
+        assert in_folders("TextEdit.app", "") == Option.Some("/System/Applications/TextEdit.app")
+        assert in_folders("Mine.app", "/Users/x") == Option.Some("/Applications/Mine.app")
+        std.sys.Fs.remove_tree("/Applications/Mine.app")?
+        assert in_folders("Mine.app", "/Users/x") == Option.Some("/Users/x/Applications/Mine.app") && in_folders("Mine.app", "") == Option.None
+    }
+}

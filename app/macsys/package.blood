@@ -1,32 +1,42 @@
-/// macOS: Keychain, launch agent, message port, mute, permissions, system events.
+/// macOS: Keychain, launch agent, message port, mute, media, permissions, system events, app icons.
 Package {
     name: "macsys"
+    entry: "macsys.main.main"
+    test_caps: [.Env, .Process, .Scheduler]
     deps: [
         Dep { name: "kit" }
         Dep { name: "store", caps: [.Clock, .Fs] }
         Dep { name: "plat" }
         Dep { name: "nav" }
-        Dep { name: "objc", allow_ffi: true }
         Dep { name: "seal", allow_ffi: true }
+    ]
+    test_deps: [
+        Dep { name: "golden", caps: [.Env, .Fs] }
     ]
     ffi: Ffi {
         symbols: [
-            "ot_*", "dlsym", "memmove", "calloc", "free", "write", "removexattr",
-            "notify_register_file_descriptor", "notify_cancel", "CFRelease", "CFRetain", "CFStringCreateWithBytes",
-            "CFStringGetLength", "CFStringGetMaximumSizeForEncoding", "CFStringGetCString", "CFStringCompare",
-            "CFDataCreate", "CFDataGetLength", "CFDataGetBytes", "CFDictionaryCreate",
-            "CFURLCreateWithFileSystemPath", "CFMessagePortCreateLocal", "CFMessagePortCreateRemote",
-            "CFMessagePortCreateRunLoopSource", "CFMessagePortSendRequest", "CFMessagePortInvalidate",
-            "CFRunLoopGetCurrent", "CFRunLoopAddSource", "CFRunLoopRun", "CFRunLoopStop",
-            "CFNotificationCenterGetDistributedCenter", "CFNotificationCenterAddObserver", "SecItemCopyMatching",
-            "SecItemAdd", "SecKeychainSetUserInteractionAllowed", "AXIsProcessTrusted",
-            "AXIsProcessTrustedWithOptions", "AudioObjectGetPropertyData", "AudioObjectSetPropertyData",
-            "AudioObjectHasProperty", "AudioObjectIsPropertySettable", "_Block_copy", "SMAppService",
-            "statusForLegacyURL:", "openSystemSettingsLoginItems", "AVCaptureDevice",
-            "authorizationStatusForMediaType:", "requestAccessForMediaType:completionHandler:", "NSWorkspace",
-            "sharedWorkspace", "notificationCenter", "addObserverForName:object:queue:usingBlock:", "openURL:",
-            "URLWithString:", "NSURL", "NSProcessInfo", "processInfo", "beginActivityWithOptions:reason:",
+            "ot_*", "dlsym", "memmove", "calloc", "free",
+            "getenv", "getpid", "dup2", "close", "fcntl", "open", "flock", "write", "read", "signal", "pipe", "poll",
+            "posix_spawn*", "kill", "waitpid", "removexattr", "statvfs", "sysctlbyname",
+            "CF*", "SecItemCopyMatching", "SecItemAdd", "SecKeychainSetUserInteractionAllowed",
+            "AudioObject*", "notify_register_file_descriptor", "notify_cancel", "dispatch_async_f",
+            "AXIsProcessTrusted", "AXIsProcessTrustedWithOptions", "CGEventTapCreate", "LSOpenCFURLRef",
+            "CGColorSpaceCreateWithName", "CGBitmapContextCreate", "CGBitmapContextGetData",
+            "CGContextSetInterpolationQuality", "CGContextDrawImage",
+            "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_retain",
+            "NSWorkspace", "NSFileManager", "NSProcessInfo", "NSBundle", "AVCaptureDevice", "SMAppService",
+            "count", "objectAtIndex:", "path", "name", "sharedWorkspace", "notificationCenter",
+            "addObserverForName:object:queue:usingBlock:", "iconForFile:", "runningApplications", "bundleURL",
+            "CGImageForProposedRect:context:hints:", "defaultManager", "displayNameAtPath:", "processInfo",
+            "beginActivityWithOptions:reason:", "mainBundle", "objectForInfoDictionaryKey:",
+            "authorizationStatusForMediaType:", "requestAccessForMediaType:completionHandler:",
+            "statusForLegacyURL:", "openSystemSettingsLoginItems",
+            // The tests.
+            "setenv", "access", "unlink",
         ]
-        macos: Link { frameworks: ["CoreFoundation", "Security", "ApplicationServices", "CoreAudio", "AVFoundation", "ServiceManagement", "AppKit"] }
+        macos: Link { frameworks: [
+            "CoreFoundation", "Foundation", "Security", "ApplicationServices", "CoreServices", "CoreGraphics",
+            "CoreAudio", "AVFoundation", "ServiceManagement", "AppKit",
+        ] }
     }
 }

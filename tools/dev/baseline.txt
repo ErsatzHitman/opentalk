@@ -4,9 +4,6 @@ lint empty_catch_swallow	linsys.autostart.set_enabled
 lint empty_catch_swallow	linsys.instance.serve_one
 lint empty_catch_swallow	linsys.keyring.file_key
 lint empty_catch_swallow	linsys.place.data_dir
-lint empty_catch_swallow	macsys.autostart.disable
-lint empty_catch_swallow	macsys.cf.text
-lint empty_catch_swallow	macsys.media.run
 lint empty_catch_swallow	net.drop_at
 lint empty_catch_swallow	net.put
 lint empty_catch_swallow	opentalk.again
@@ -39,8 +36,6 @@ lint silent_catch	linsys.store.get
 lint silent_catch	linsys.store.get
 lint silent_catch	linsys.store.read_store
 lint silent_catch	linsys.store.read_store
-lint silent_catch	macsys.autostart.sync
-lint silent_catch	macsys.media.run
 lint silent_catch	mic.Capture.CoreAudio
 lint silent_catch	mic.Capture.CoreAudio
 lint silent_catch	mic.Capture.CoreAudio
@@ -68,7 +63,6 @@ lint unused_closure_param	linsys.vault.file and keyring
 lint unused_closure_param	linsys.vault.file and keyring
 lint unused_local	mic.Capture.CoreAudio
 text	app/crypt/crypt.blood	for line in pem.lines() { if !line.starts_with("-----") { text.push_str(line.trim()) } }
-text	app/crypt/sign.blood	for w in h.1.split(" ") { if w != "" { words.push(w.trim()) } }
 text	app/linsys/apps.blood	for c in exec.trim().chars() {
 text	app/linsys/apps.blood	let quoted = exec.trim().starts_with("\"")
 text	app/linsys/autostart.blood	if line[0..i].trim() == key { return .Some(line[i + 1..line.len()].trim().clone()) }
@@ -76,8 +70,6 @@ text	app/linsys/autostart.blood	let line = l.trim()
 text	app/linsys/store.blood	if v.trim().len() > 0 { return .Some(v.trim().clone()) }
 text	app/linsys/store.blood	let v = value.trim()
 text	app/linsys/store.blood	let v = value.trim()
-text	app/macsys/media.blood	let line = (std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) catch { _ => "" }).trim().clone()
-text	app/net/client.blood	headers.push(Header { name: line[..colon].trim(), value: line[colon + 1..].trim() })
 text	app/tearkit/host.blood	let r = std.num.parse_u64(parts[0].trim()) ?? 0
 text	app/tearkit/host.blood	let w = std.num.parse_u64(parts[1].trim()) ?? 0
 text	app/tearkit/pbt.blood	if line.trim().is_empty() { continue }
