@@ -42,6 +42,8 @@ pub fn Runtime.files(r: Runtime) -> Vec<str> {
 }
 pub fn Runtime.program(r: Runtime, s: Server) -> str { "${s.name()}${r.exe}" }
 pub fn Runtime.download(r: Runtime) -> u64 { let n: u64 = 0; for p in r.packages { n += p.size }; n }
+/// In MB, as the page shows it.
+pub fn Runtime.download_mb(r: Runtime) -> u32 { mb(r.download() + 500_000) }
 
 priv fn wheel(path: str, sha256: str, size: u64, members: Vec<(str, str)>) -> Package {
     Package { url: "https://files.pythonhosted.org/packages/$path", sha256: sha256.clone(), size, members: members.clone() }

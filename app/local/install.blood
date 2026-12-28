@@ -39,11 +39,28 @@ pub fn Shop.url(s: Shop, url: str) -> str { if s.mirror == "" { url.clone() } el
 
 /// The installing lane: one model after the other, and the wishes for a server, until the app leaves.
 priv fn run_lane(d: Shared<Mutex<State>>, orders: std.sync.Channel<u8>, shop: Shop) needs { Tools } {
+    sweep(shop)
     while !leaving(d) {
         tend(d, shop)
         if next_job(d) is .Some(model) { end_job(d, model, job(d, shop, model)) } else { let _ = orders.recv() ?? 0 }
     }
 }
+
+/// How long an unfinished download is kept.
+priv const KEEP_NS: i64 = 604_800_000_000_000
+
+/// Deletes downloads that nobody went on with for a week: they can have gigabytes, and no page shows them.
+priv fn sweep(shop: Shop) needs { std.sys.Fs, std.sys.Clock } {
+    let work = std.path.join(shop.root, "work")
+    let now = std.sys.Clock.wall().ns
+    for e in std.sys.Fs.list(work) ?? [] {
+        let dir = std.path.join(work, e.name)
+        let last = changed_ns(dir)
+        for f in list_files(dir) { last = std.num.max(last, changed_ns(std.path.join(dir, f))) }
+        if now - last > KEEP_NS { std.sys.Fs.remove_tree(dir) ?? () }
+    }
+}
+priv fn changed_ns(path: str) -> i64 needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => 0 } }
 
 /// Installs one model. What the page shows then; `.None` after a cancel.
 priv fn job(d: Shared<Mutex<State>>, shop: Shop, model: str) -> Option<catalog.Progress> needs { Tools } {
@@ -179,12 +196,12 @@ priv fn install_runtime(d: Shared<Mutex<State>>, shop: Shop, show: |u64, u64| ->
     defer d.with_mutex() { mut s => s.fixing = false }
     let (r, dest) = (shop.runtime.clone(), shop.programs())
     let lib = std.sys.Fs.read(shop.lib) ?? []
-    if confine(r, dest, lib) is .Err(why) { fail failed(why) }
+    if secure(d, shop) is .Err(why) { fail failed(why) }
     if runtime_ready(r, dest) { return }
     if lib.is_empty() { fail failed("${r.lib} is missing beside the program") }
     let work = shop.work("runtime")
     let staged = std.path.join(work, "out")
-    try {
+    let end: Result<(), Halt> = try {
         std.sys.Fs.make_dir_all(work)?
         keep_parts(work)
         std.sys.Fs.remove_tree(staged) ?? ()
@@ -201,14 +218,13 @@ priv fn install_runtime(d: Shared<Mutex<State>>, shop: Shop, show: |u64, u64| ->
         write_new(std.path.join(staged, RUNTIME_NOTE), std.bytes.of_str(r.note), 0o644)?
         std.sys.Fs.remove_tree(dest) ?? ()
         std.sys.Fs.rename(staged, dest)?
+        .Ok(())
     } catch {
-        std.sys.IoError { kind, .. } => fail failed("cannot install the engine: ${io_text(kind)}")
-        h => {
-            if h is .Cancelled && !leaving(d) { std.sys.Fs.remove_tree(work) ?? () }
-            fail h
-        }
+        std.sys.IoError { kind, .. } => .Err(failed("cannot install the engine: ${io_text(kind)}"))
+        h => .Err(h)
     }
-    std.sys.Fs.remove_tree(work) ?? ()
+    if !(leaving(d) || end is .Err(.Failed { keep: true, .. })) { std.sys.Fs.remove_tree(work) ?? () }
+    if end is .Err(h) { fail h }
     if !(r.system is .Windows) { remove_others(shop) }
 }
 

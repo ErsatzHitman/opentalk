@@ -42,7 +42,7 @@ pub layer EngineLive(dir: str): Engine needs { Os, net.Http, crypt.Crypt, api.Ca
     defer close_desk(move d)
     fn installed() -> Vec<str> { installed_in(shop.root, shop.models) }
     fn installed_mb() -> Vec<u32> { [mb(size_of(model_dir(shop.root, id))) for id in installed_in(shop.root, shop.models)] }
-    fn engine_mb() -> u32 { if runtime_ready(shop.runtime, shop.programs()) { 0 } else { mb(shop.runtime.download()) } }
+    fn engine_mb() -> u32 { if runtime_ready(shop.runtime, shop.programs()) { 0 } else { shop.runtime.download_mb() } }
     fn progress() -> Vec<catalog.Progress> { d.with_mutex() { mut s => s.notes.clone() } }
     fn install(model: str) { if shop.model(model) is .Some(_) { ask_install(d, model) } }
     fn cancel_install(model: str) { cancel_model(d, shop, model) }

@@ -40,4 +40,5 @@ priv fn check_space(folder: str, need: u64, room: Option<u64>) needs { Os } fail
     if free >= need + MARGIN { return }
     fail .Failed { why: "the disk is too full: ${catalog.size_label(mb(need + MARGIN))} needed, ${catalog.size_label(mb(free))} free" }
 }
+/// Whole MB, rounded down.
 priv fn mb(n: u64) -> u32 { std.num.min(n / 1_000_000, 4_000_000).to_u32() }

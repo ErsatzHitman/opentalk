@@ -178,7 +178,7 @@ test "a file that is not the one of the catalog is thrown away" {
         bad.files[3].1[50] = bad.files[3].1[50] ^ 1
         assert round(shop, bad, ["one"], "", false).why("one") == "the file from 127.0.0.1 failed its integrity check"
         assert !(std.sys.Fs.exists(shop.programs()) ?? true)
-        assert installed_in(shop.root, shop.models).is_empty()
+        assert_nothing(shop, [])
     } }
 }
 
@@ -373,5 +373,109 @@ test "a model that cannot be deleted says so and is no model any more" {
                 assert after_removal(shop) == [catalog.Progress { model: "one", stage: .Failed, why: "no permission" }]
             } }
         }
+    } }
+}
+
+/// The installing lane beside `f`, and a server with the files of `s`.
+priv fn with_lane(shop: Shop, s: Serving, f: |Shared<Mutex<State>>| -> () from { f }) needs { Tools, net.Mock, std.tasks.Tasks } {
+    let news = open_bell()
+    let orders = open_bell()
+    let d = open_desk(news, orders)
+    scope {
+        let wires = fork { net.Http.run() }
+        let lane = fork { run_lane(d, orders, shop) }
+        let server = fork { net.serve({ a => answer(s, a) }) }
+        f(d)
+        close_shop(d)
+        std.tasks.Task.join_ok(move lane)
+        net.Http.stop()
+        std.tasks.Task.join_ok(move wires)
+        net.Mock.stop()
+        std.tasks.Task.join_ok(move server)
+    }
+    close_desk(move d)
+    close_bell(move news)
+    close_bell(move orders)
+}
+/// Looks every 20 ms whether `ok`, for at most 15 s.
+priv fn soon(ok: || -> bool from { ok }) -> bool needs { std.sys.Clock } {
+    for _ in 0..750u64 { if ok() { return true }; std.sys.Clock.sleep(std.time.millis(20)) }
+    false
+}
+priv fn stage_of(d: Shared<Mutex<State>>, model: str) -> Option<catalog.Stage> {
+    d.with_mutex() { mut s => for p in s.notes { if p.model == model { return .Some(p.stage) } }; .None }
+}
+
+@target(os: "linux", os: "macos")
+test "a server that is wanted while the engine comes starts afterwards" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live, net.Http.Live(net.Config {}), net.Mock.Live(0) } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // As on a new computer: a model is here, the engine is not
+        let shop = Shop { mirror: net.Mock.url(), ..ready_shop(t.path())? }
+        std.sys.Fs.remove_tree(shop.programs())?
+        remove_folder(model_dir(shop.root, "two"))
+        let seen: Vec<str> = []
+        with_lane(shop, Serving { slow_ms: 300, ..whole_server() }) { d =>
+            ask_install(d, "two")
+            seen.push("engine ${soon({ || stage_of(d, "two") is .Some(.Runtime) })}")
+            wish(d, "one", "")
+            seen.push("installed ${soon({ || stage_of(d, "two") is .Some(.Done) })}")
+            seen.push("served ${soon({ || server_pid(d) != 0 })}")
+        }
+        assert seen == ["engine true", "installed true", "served true"]
+    } }
+}
+
+@target(os: "linux", os: "macos")
+test "a server that is not wanted any more goes when the last dictation is done with it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live() } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let shop = ready_shop(t.path())?
+        let seen: Vec<str> = []
+        with_lane(shop, whole_server()) { d =>
+            let _ = try { let (m, files) = selected(d, shop, "one")?; ensure(d, shop, m, files, "", 1)? }
+            let a = server_pid(d)
+            wish(d, "", "")
+            std.sys.Clock.sleep(std.time.millis(200))
+            seen.push("in use ${a != 0 && server_pid(d) == a}")
+            done_with(d)
+            seen.push("gone ${soon({ || server_pid(d) == 0 })}")
+        }
+        assert seen == ["in use true", "gone true"]
+    } }
+}
+
+test "a disk that fills up while the engine is unpacked keeps nothing of it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live, net.Http.Live(net.Config {}) } {
+        let shop = shop_in("/nowhere", [packed("one", "model.tar.bz2")])
+        let files = whole_server().files
+        let why = ""
+        let left: Vec<str> = []
+        provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/nowhere")?
+            std.sys.Fs.write(shop.lib, b"a library".to_vec())?
+            // Both packages came last time
+            std.sys.Fs.make_dir_all(shop.work("runtime"))?
+            for f in files { if f.0.starts_with("engine") { std.sys.Fs.write(std.path.join(shop.work("runtime"), f.0), f.1)? } }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 15_000 })
+            at_desk { d => why = match try install_runtime(d, shop, { _done, _all => () }, { || true }) { .Err(.Failed { why, .. }) => why.clone(), .Err(.Cancelled) => "cancelled", .Ok(_) => "installed" } }
+            left = list_files(shop.work("runtime"))
+        } }
+        assert why == "cannot install the engine: the disk is full" && left.is_empty()
+    } }
+}
+
+@target(os: "linux", os: "macos")
+test "what an old download left goes when the app starts, a fresh one stays" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live, net.Http.Live(net.Config {}), net.Mock.Live(0) } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let shop = shop_in(t.path(), [packed("one", "model.tar.bz2")])
+        for m in ["one", "two", "three"] { fill_dir(shop.work(m), ["a.part", "x/b"]) }
+        let _ = std.sys.Process.run_status(shell("cd '${shop.root}/work' && touch -t 202001010000 one/a.part one/x/b one/x one two/x/b two"))?
+        with_lane(shop, whole_server()) { d => let _ = soon({ || !(std.sys.Fs.exists(shop.work("one")) ?? true) }) }
+        assert list_files("${shop.root}/work") == ["three/a.part", "three/x/b", "two/a.part", "two/x/b"]
     } }
 }

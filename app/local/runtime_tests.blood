@@ -12,6 +12,8 @@ test "packages, folder and files fit each system" {
     // The folder that OpenTalk for Windows has always used
     let w = runtime_for(.Windows, false)
     assert w.dir == "runtime-1.13.8" && w.files() == ["ot-net.dll", "sherpa-onnx-offline-websocket-server.exe", "sherpa-onnx-online-websocket-server.exe", "ot-onnxrt.dll"]
+    // What the page says about the first download
+    assert [runtime_for(r.0, r.1).download_mb() for r in [(std.os.Os.Windows, false), (.MacOs, true), (.Linux, false), (.Linux, true)]] == [27, 22, 30, 31]
     assert w.note == "{\"version\":\"1.13.8\",\"onnxruntime\":\"ot-onnxrt.dll\",\"loopback\":1}"
 }
 

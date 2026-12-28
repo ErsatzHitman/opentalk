@@ -101,11 +101,18 @@ priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
 /// the system, which may not have the letters of the user's name, so they get a path that starts at their own folder.
 priv fn seen_from_server(shop: Shop, id: str) -> str { if shop.runtime.system is .Windows { "..\\models\\$id" } else { model_dir(shop.root, id) } }
 
+/// [[confine]], one at a time.
+priv fn secure(d: Shared<Mutex<State>>, shop: Shop) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let _ = claim(d, { mut s => if s.securing { return false }; s.securing = true; true }, { || true })
+    defer d.with_mutex() { mut s => s.securing = false }
+    confine(shop.runtime, shop.programs(), std.sys.Fs.read(shop.lib) ?? [])
+}
+
 /// Starts the server for `m` and returns once it is known to be confined; its model still loads. The caller holds
 /// `starting`.
 priv fn launch(d: Shared<Mutex<State>>, shop: Shop, m: catalog.LocalModel, files: Manifest, key: Key, go: || -> bool from { go }) -> Live needs { Tools } fails { api.Fault } {
     let dir = shop.programs()
-    if confine(shop.runtime, dir, std.sys.Fs.read(shop.lib) ?? []) is .Err(why) { fail insecure(why) }
+    if secure(d, shop) is .Err(why) { fail insecure(why) }
     if !runtime_ready(shop.runtime, dir) { restore(d, shop, go)? }
     let port = free_port() ?? { fail no_start("no free port") }
     let (server, args) = match command(m, files, seen_from_server(shop, m.id), key.language, port, threads()) {
@@ -118,10 +125,10 @@ priv fn launch(d: Shared<Mutex<State>>, shop: Shop, m: catalog.LocalModel, files
 }
 
 /// Without the engine's programs: they are fetched on macOS and Linux, where a new Mac or a new version of OpenTalk
-/// needs its own although the models are here.
+/// needs its own although the models are here. Someone waits for his text, so a server that is away is asked once.
 priv fn restore(d: Shared<Mutex<State>>, shop: Shop, go: || -> bool from { go }) needs { Tools } fails { api.Fault } {
     let r: Result<(), Halt> = if shop.runtime.system is .Windows { .Err(failed("the engine is missing")) }
-        else { try { install_runtime(d, shop, { _done, _total => () }, go)? } }
+        else { try { install_runtime(d, Shop { pauses: [], ..shop.clone() }, { _done, _total => () }, go)? } }
     match r {
         .Ok(_) => {}
         .Err(.Cancelled) => fail api.live_cancelled()
@@ -217,7 +224,13 @@ priv fn loaded(d: Shared<Mutex<State>>, shop: Shop, name: str, seq: u64, start: 
     }
     match r { .Ok(port) => port, .Err(f) => { done_with(d); fail if leaving(d) { api.live_cancelled() } else { f } } }
 }
-priv fn done_with(d: Shared<Mutex<State>>) { d.with_mutex() { mut s => if s.users > 0 { s.users -= 1 } } }
+priv fn done_with(d: Shared<Mutex<State>>) {
+    d.with_mutex() { mut s =>
+        if s.users > 0 { s.users -= 1 }
+        // A wish that had to wait
+        if s.users == 0 && s.want is .Some(_) { let _ = s.orders.try_send(0) }
+    }
+}
 
 /// [[launch]] in the place of the server that was; frees `starting`.
 priv fn begin(d: Shared<Mutex<State>>, shop: Shop, m: catalog.LocalModel, files: Manifest, key: Key, go: || -> bool from { go }) -> Live needs { Tools } fails { api.Fault } {
@@ -249,15 +262,28 @@ priv fn wish(d: Shared<Mutex<State>>, model: str, language: str) {
     wake(d)
 }
 
+/// The wish that can be granted now. One for a model waits while the engine's programs come: the lane itself may be
+/// fetching them, and looks here in between.
+priv fn due(mut s: State) -> Option<(str, str)> {
+    if s.starting || s.users > 0 || (s.fixing && s.want is .Some(w) && w.0 != "") { return .None }
+    s.want.take()
+}
+
 /// Does what [[wish]] asked for, without waiting for a model to load. A failure is told to the next dictation, which
 /// tries again.
 priv fn tend(d: Shared<Mutex<State>>, shop: Shop) needs { Tools } {
-    let (id, language) = d.with_mutex() { mut s => if s.starting || s.users > 0 { Option<(str, str)>.None } else { s.want.take() } } ?? { return }
+    let (id, language) = d.with_mutex() { mut s => due(mut s) } ?? { return }
     if kit.trim(id) == "" { halt(d); return }
     let m = shop.model(kit.trim(id)) ?? { return }
     let files = manifest(shop.root, m.id) ?? { return }
     let key = Key { model: m.id.clone(), language: whisper_language(m, language) }
-    let start = d.with_mutex() { mut s => !(s.live is .Some(l) && l.key == key && exited(mut s) is .None) && decide(mut s, key) is .Begin }
+    let start = d.with_mutex() { mut s =>
+        if s.live is .Some(l) && l.key == key && exited(mut s) is .None { return false }
+        if decide(mut s, key) is .Begin { return true }
+        // A dictation was faster: later, unless there is a newer wish
+        if s.want is .None { s.want = .Some((id.clone(), language.clone())) }
+        false
+    }
     if start {
         let _ = try begin(d, shop, m, files, key, { || !leaving(d) })
         done_with(d)

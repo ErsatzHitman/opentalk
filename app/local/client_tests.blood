@@ -149,3 +149,19 @@ test "a dead port is unavailable" {
         assert match r { .Err(f) => f.code == .Unavailable, .Ok(_) => false }
     } }
 }
+
+test "the limit for connecting does not end a recognition that takes longer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, api.Cancels.Live() } { provide { net.Http.Live(net.Config {}), net.Mock.Live(0) } {
+        let said = scope {
+            let wires = fork { net.Http.run() }
+            let server = fork { net.serve({ a => if a.what == .Binary { [.Wait { ms: CONNECT_MS + 700 }, .Say { text: "{\"text\": \"late\"}" }] } else { offline_server(a) } }) }
+            let r = try decode(1, mock_port(), Vec.filled<i16>(1600, 0), 16_000)
+            net.Http.stop()
+            net.Mock.stop()
+            std.tasks.Task.join_ok(move wires)
+            std.tasks.Task.join_ok(move server)
+            r
+        }
+        assert said == .Ok("late")
+    } }
+}

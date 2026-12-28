@@ -30,6 +30,8 @@ priv struct State {
     leaving: bool = false
     /// Someone installs the engine's programs, or starts a server: one at a time.
     fixing: bool = false
+    /// Someone compares and replaces what makes the servers safe.
+    securing: bool = false
     starting: bool = false
     /// The model that shall be ready, and the language it will hear.
     want: Option<(str, str)> = .None

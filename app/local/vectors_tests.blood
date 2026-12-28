@@ -1,4 +1,4 @@
-/// The same results as the Rust app, from `tests/vectors/local`.
+/// The same results as the Rust app, from `tests/vectors`.
 namespace local
 
 priv const VECTORS: str = "../tests/vectors/"
@@ -88,5 +88,12 @@ test "vectors: to_f32" {
         let all = golden.cases("local/local.to_f32.json")?
         assert all.len() == 1
         assert [to_f32(s) for s in std.json.decode<Vec<i16>>(all[0].given)?] == std.json.decode<Vec<f32>>(all[0].want)?
+    }
+}
+
+test "vectors: the text of an answer, and the host that a download is blamed on" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("stt/stt.local.server.result_text.json", { v => j(result_text(golden.text(v, "msg")?)) })? == ""
+        assert golden.mismatches("stt/stt.local.install.host.json", { v => j(host_of(golden.text(v, "url")?)) })? == ""
     }
 }

@@ -227,3 +227,43 @@ test "on Windows no letter of the user's folder reaches the server" {
         assert seen_from_server(Shop { root: "/home/zo\u{eb}/local", ..shop.clone() }, "m") == "/home/zo\u{eb}/local/models/m"
     }
 }
+
+@target(os: "linux")
+test "a dictation without a network does not wait for more tries to fetch the engine" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live, net.Http.Live(net.Config {}), api.Cancels.Live() } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let shop = Shop { mirror: "http://127.0.0.1:9", pauses: [20_000], ..ready_shop(t.path())? }
+        std.sys.Fs.remove_tree(shop.programs())?
+        let got = ""
+        let start = std.sys.Clock.now()
+        scope {
+            let wires = fork { net.Http.run() }
+            at_desk { d => got = served(d, shop, "one").1 }
+            net.Http.stop()
+            std.tasks.Task.join_ok(move wires)
+        }
+        assert got.starts_with("The local engine is not installed. Download a model in Settings > Speech-to-Text. [cannot reach 127.0.0.1: ")
+        assert std.sys.Clock.now() - start < 15_000_000_000
+    } }
+}
+
+test "two who secure the engine at once do not disturb each other" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let shop = ready_shop(t.path())?
+        let bad: Vec<str> = []
+        at_desk { d =>
+            for i in 0..150u64 {
+                std.sys.Fs.write(shop.lib, std.bytes.of_str("library $i")) ?? ()
+                scope {
+                    let a = fork { secure(d, shop) }
+                    let b = fork { secure(d, shop) }
+                    for r in [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b)] { if r is .Err(why) { bad.push(why.clone()) } }
+                }
+            }
+        }
+        assert bad == []
+    }
+}
