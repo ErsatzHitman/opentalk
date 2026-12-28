@@ -39,6 +39,14 @@ priv fn server_pid(d: Shared<Mutex<State>>) -> u32 needs { std.sys.Process } {
         pid
     }
 }
+/// Waits until the server has noticed that it was killed.
+priv fn await_end(d: Shared<Mutex<State>>) needs { std.sys.Process } {
+    d.with_mutex() { mut s =>
+        let .Some(c) = move s.child.take() else { return }
+        let _ = try c.wait_within(10_000_000_000)
+        end_child(std.mem.replace(mut s.child, .Some(move c)))
+    }
+}
 priv fn message(r: Result<Live, api.Fault>) -> str { match r { .Err(f) => "${f.message} [${f.detail}]", .Ok(_) => "started" } }
 priv fn started(d: Shared<Mutex<State>>, shop: Shop, script: str) -> Result<Live, api.Fault> needs { Tools } { try { launch_command(d, shop, "Model", shell(script), Key { model: "m" }, 1)? } }
 
@@ -82,13 +90,13 @@ priv fn any_library() -> Vec<u8> needs { std.sys.Fs } {
     std.bytes.of_str("a library")
 }
 /// An engine of shell scripts and two models, as if installed.
-priv fn ready_shop(dir: str) -> Shop needs { std.sys.Fs } {
+priv fn ready_shop(dir: str) -> Shop needs { std.sys.Fs } fails { Unpacked, std.sys.IoError } {
     let shop = shop_in(dir, [packed("one", "model.tar.bz2"), packed("two", "model.tar.bz2")])
     std.sys.Fs.write(shop.lib, any_library()) ?? ()
     let to = shop.programs()
     std.sys.Fs.make_dir_all(to) ?? ()
     for p in shop.runtime.packages {
-        for m in try_members(leaf(p.url), p.members) { try { write_new("$to/${m.0}", m.1, 0o755)? } catch { std.sys.IoError { .. } => {} } }
+        for m in members(data(leaf(p.url)), p.members)? { write_new("$to/${m.0}", m.1, 0o755)? }
     }
     std.sys.Fs.write("$to/ot-net.so", any_library()) ?? ()
     std.sys.Fs.write("$to/$RUNTIME_NOTE", std.bytes.of_str(shop.runtime.note)) ?? ()
@@ -96,7 +104,6 @@ priv fn ready_shop(dir: str) -> Shop needs { std.sys.Fs } {
     plant(shop, "two")
     shop
 }
-priv fn try_members(file: str, names: Vec<(str, str)>) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } { try { members(data(file), names)? } catch { _ => [] } }
 
 /// The process that serves model `id`, once it is ready; 0 and the reason when there is none.
 priv fn served(d: Shared<Mutex<State>>, shop: Shop, id: str) -> (u32, str) needs { Tools, api.Cancels } {
@@ -109,7 +116,7 @@ test "one server at a time, started again after a crash, gone when it is not wan
     provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live, net.Http.Live(net.Config {}), api.Cancels.Live() } {
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move t)
-        let shop = ready_shop(t.path())
+        let shop = ready_shop(t.path())?
         let seen: Vec<str> = []
         at_desk { d =>
             let (a, why) = served(d, shop, "one")
@@ -126,7 +133,7 @@ test "one server at a time, started again after a crash, gone when it is not wan
             wish(d, "two", "")
             // A crash
             let _ = try std.sys.Process.run_status(shell("kill -9 $b"))
-            for _ in 0..200u64 { if (d.with_mutex() { mut s => exited(mut s) is .Some(_) }) { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+            await_end(d)
             let c = served(d, shop, "two").0
             seen.push("after a crash ${c != b && runs(c)}")
             // Removing its model ends it
@@ -162,7 +169,7 @@ test "a server that ends while its model loads says why" {
     provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live, net.Http.Live(net.Config {}), api.Cancels.Live() } {
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move t)
-        let shop = ready_shop(t.path())
+        let shop = ready_shop(t.path())?
         let program = "${shop.programs()}/sherpa-onnx-offline-websocket-server"
         let got = ""
         std.sys.Fs.write(program, std.bytes.of_str("#!/bin/sh\necho 'ot-net: loopback only' >&2\necho 'bad model' >&2\nexit 1\n"))?
@@ -188,7 +195,7 @@ test "an engine that is missing comes back with the next dictation" {
     provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live() } {
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move t)
-        let shop = Shop { mirror: net.Mock.url(), ..ready_shop(t.path()) }
+        let shop = Shop { mirror: net.Mock.url(), ..ready_shop(t.path())? }
         std.sys.Fs.remove_tree(shop.programs())?
         let got = (0u32, "")
         let files = whole_server()

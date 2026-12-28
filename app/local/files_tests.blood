@@ -4,7 +4,7 @@ namespace local
 priv fn fill_dir(dir: str, files: Vec<str>) needs { std.sys.Fs } {
     for f in files {
         let to = std.path.join(dir, f)
-        std.sys.Fs.make_dir_all(std.path.parent(to) ?? dir.clone()) ?? ()
+        std.sys.Fs.make_dir_all(above(to)) ?? ()
         std.sys.Fs.write(to, b"x".to_vec()) ?? ()
     }
 }

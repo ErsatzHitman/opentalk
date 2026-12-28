@@ -154,7 +154,7 @@ priv fn entry(mut t: Tar, name: str, kind: u8, size: u64) needs { std.sys.Fs } f
         if is_sample(rel) { return }
         if size > t.most - t.written { fail .Damaged { why: "the archive is larger than it should be" } }
         t.written += size
-        std.sys.Fs.make_dir_all(std.path.parent(to) ?? t.into.clone())?
+        std.sys.Fs.make_dir_all(above(to))?
         std.sys.Fs.close(std.sys.Fs.open(to, .CreateNew)?)?
         t.dest = to
     } catch {

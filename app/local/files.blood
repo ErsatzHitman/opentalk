@@ -60,6 +60,8 @@ priv fn walk(base: str, below: str, depth: u32, mut out: Vec<str>) needs { std.s
     }
 }
 
+/// The folder of a file.
+priv fn above(path: str) -> str { std.path.parent(path) ?? "." }
 priv fn leaf(rel: str) -> str { let at = rel.rfind("/") ?? { return rel.clone() }; rel[at + 1..].clone() }
 priv fn plays(rel: str, name: str) -> bool { if name.starts_with("-") { leaf(rel).ends_with(name) } else { leaf(rel) == name } }
 

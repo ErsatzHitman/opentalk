@@ -275,7 +275,7 @@ priv fn from_files(d: Shared<Mutex<State>>, shop: Shop, m: catalog.LocalModel, w
     show(d, m.id, .Downloading, 0, .Some(total))
     for f in files {
         let dest = std.path.join(into, f.path)
-        try { std.sys.Fs.make_dir_all(std.path.parent(dest) ?? into.clone())? } catch { e => fail io_failed("cannot write to ${shop.root}", e) }
+        try { std.sys.Fs.make_dir_all(above(dest))? } catch { e => fail io_failed("cannot write to ${shop.root}", e) }
         get(d, shop, "$at/${f.path}", dest, f.sha256, f.size, { done => show(d, m.id, .Downloading, before + done, .Some(total)) }, { || leave_or_go(d, shop, dest) })?
         before += f.size
         go_on(d, shop)?

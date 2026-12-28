@@ -269,7 +269,7 @@ test "a download that broke off goes on from its last byte, also after the app w
         assert r.asked == ["/model.tar.bz2 bytes=$half-"] && r.end[0].stage == .Done
         remove_folder(model_dir(shop.root, "one"))
         // The app ends in the middle
-        let r = round(shop, Serving { slow_ms: 3000, ..whole_server() }, ["one"], "one Stage.Downloading now", true)
+        let _ = round(shop, Serving { slow_ms: 3000, ..whole_server() }, ["one"], "one Stage.Downloading now", true)
         assert installed_in(shop.root, shop.models).is_empty()
         let r = round(shop, whole_server(), ["one"], "", false)
         assert r.asked == ["/model.tar.bz2 bytes=$half-"] && r.end[0].stage == .Done
@@ -328,7 +328,7 @@ test "a model that comes file by file: only its files, each checked, and none tw
         assert r.why("qwen") == "the file from 127.0.0.1 failed its integrity check"
         assert_nothing(shop, [])
         // The app ends in the middle; what was complete is not asked for again
-        let r = round(shop, Serving { slow_ms: 400, ..serving.clone() }, ["qwen"], "qwen Stage.Downloading now", true)
+        let _ = round(shop, Serving { slow_ms: 400, ..serving.clone() }, ["qwen"], "qwen Stage.Downloading now", true)
         assert installed_in(shop.root, shop.models).is_empty()
         let r = round(shop, serving, ["qwen"], "", false)
         assert r.end[0].stage == .Done && r.asked.len() <= 6

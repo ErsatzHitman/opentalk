@@ -31,7 +31,7 @@ test "an engine that an older OpenTalk left on Windows is made safe, once" {
             std.sys.Fs.make_dir_all("/e")?
             // Not complete: nothing is added
             assert confine(r, "/e", b"new".to_vec()) is .Ok(_) && std.sys.Fs.list("/e")?.is_empty()
-            for f in r.files() { if f.ends_with(".exe") { std.sys.Fs.write("/e/$f", image.clone())? } else if f != r.lib { std.sys.Fs.write("/e/$f", b"x".to_vec())? } }
+            for f in r.files() { if f.ends_with(".exe") { std.sys.Fs.write("/e/$f", image)? } else if f != r.lib { std.sys.Fs.write("/e/$f", b"x".to_vec())? } }
             std.sys.Fs.write("/e/runtime.json", std.bytes.of_str("{\"version\":\"1.13.8\"}"))?
             assert !runtime_ready(r, "/e")
             // Without our library it stays unsafe
@@ -54,7 +54,7 @@ test "a program that cannot be made safe is refused" {
         provide { std.sys.MemFs } {
             let r = runtime_for(.Windows, false)
             std.sys.Fs.make_dir_all("/e")?
-            for f in r.files() { if f != r.lib { std.sys.Fs.write("/e/$f", plain.clone())? } }
+            for f in r.files() { if f != r.lib { std.sys.Fs.write("/e/$f", plain)? } }
             assert confine(r, "/e", b"new".to_vec()) == .Err("sherpa-onnx-offline-websocket-server has no supported Winsock import; refusing to start")
             assert !runtime_ready(r, "/e")
             // Straight from the package it must have the library for networks too
