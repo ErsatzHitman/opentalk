@@ -1,0 +1,161 @@
+/// The popup with what stands around it: Rune without a screen, a clock, and a runner that knows
+/// one data folder and keeps what is saved.
+namespace visual
+
+pub struct Screen {
+    pub s: Stage
+    pub p: popup.Popup
+    pub d: page.Data
+    pub c: conf.Config
+    pub dark: bool
+    pub phase: core.Phase = .Idle
+    /// Newest first.
+    pub file: Vec<hist.Entry>
+    /// The popup's clock, in ms. It goes on with `step` only.
+    pub now: u64 = 10000
+    wake: Option<u64> = .None
+    serial: u32 = 1000000
+    /// When summer and winter time were on, for the entries: a time and its distance from UTC. Others are in UTC.
+    pub zones: Vec<(i64, i64)> = []
+    /// What the popup gave the runner, without `Wake` and what is answered here.
+    pub outs: Vec<popup.Out> = []
+    /// Questions about the data that wait for `settle`.
+    needs_: Vec<page.Need> = []
+}
+
+/// What is in a data folder.
+pub struct Home { pub c: conf.Config = conf.Config {}, pub file: Vec<hist.Entry> = [], pub dir: str = "" }
+/// Files that are missing or broken count as none.
+pub fn read_home(dir: str) -> Home needs { std.sys.Fs } {
+    let h = Home { dir: dir.clone() }
+    if dir.is_empty() { return h }
+    for l in text_of(std.path.join(dir, "history.jsonl")).split("\n") { if hist.parse_line(l) is .Some(e) { h.file.push(e.clone()) } }
+    hist.newest_first(mut h.file)
+    match try conf.read(text_of(std.path.join(dir, "config.json"))) { .Ok((c, _)) => h.c = c, .Err(_) => () }
+    h
+}
+priv fn text_of(path: str) -> str needs { std.sys.Fs } {
+    let t: Option<str> = try std.sys.Fs.read_text(path)
+    t ?? ""
+}
+
+pub fn Screen.new(h: Home, os: hotkey.Os, dark: bool, now_ms: i64, version: str) -> Screen {
+    let d = page.Data {
+        os, version: version.clone(), now_ms, utc_offset: 0, engine_mb: 27, cleanup_prompt: llm.system_prompt("", h.c.language, [])
+        paths: page.Paths { data: h.dir.clone(), config: "${h.dir}/config.json", history: "${h.dir}/history.jsonl", logs: "${h.dir}/logs", models: "${h.dir}/models" }
+    }
+    Screen { s: Stage.new(), p: popup.Popup.new(h.c, d.clone()), d, c: h.c.clone(), dark, file: h.file.clone() }
+}
+
+/// Tells the popup something and does what it answers with. Its questions are answered by the next `settle`.
+pub fn Screen.tell(mut x: Screen, move i: popup.In) {
+    let outs = x.p.on(move i, x.now)
+    let saved: Option<conf.Config> = .None
+    for o in x.p.send(mut x.s.u, WIN, outs) {
+        match o {
+            .Wake { ms } => x.wake = .Some(x.now + ms.to_u64())
+            // There are no pictures of apps: rows show the first letter.
+            .Icon { .. } => ()
+            .Effect { effect: .Fetch { need }, .. } => x.needs_.push(need.clone())
+            _ => {
+                if o is .Effect { effect: .Saved, cfg: .Some(c) } { saved = .Some(c.clone()) }
+                if o is .Effect { effect: .DeleteEntry { id }, .. } { x.file.retain({ e => e.id != id }) }
+                if o is .Effect { effect: .ClearHistory, .. } { x.file = [] }
+                x.outs.push(o.clone())
+            }
+        }
+    }
+    if saved is .Some(c) { x.c = c.clone(); x.fresh() }
+}
+/// The popup hears the settings and the data as they are now.
+pub fn Screen.fresh(mut x: Screen) { x.tell(.Data { cfg: x.c.clone(), data: x.d.clone(), phase: x.phase, dark: x.dark }) }
+
+priv fn Screen.offset_of(x: Screen, ts: i64) -> i64 { for (at, off) in x.zones { if at == ts { return off } }; 0 }
+pub fn Screen.answer(mut x: Screen, need: page.Need) {
+    match need {
+        .History { limit, query } => {
+            let all = [e.clone() for e in x.file if query.is_empty() || hist.matches(e, query)]
+            let n = std.num.min(limit.to_u64(), all.len())
+            x.d.history = hist.Recent { entries: all[..n].to_vec(), more: all.len() > n }
+            x.d.entry_offsets = [x.offset_of(e.ts) for e in x.d.history.entries]
+            x.d.history_limit = limit
+            x.d.query = query.clone()
+        }
+        .Totals => x.d.totals = .Some(hist.totals(x.file))
+        .ClipboardText => x.d.clipboard_count += 1
+        // The list of microphones is always still being made, and nobody has the keys of the system.
+        .Devices | .KeyState => ()
+    }
+    x.fresh()
+}
+
+/// Waits for the bridge, and hands its events to the popup.
+priv fn Screen.settle(mut x: Screen) -> str needs { ui.Raw } fails { Failed } {
+    let answer = x.s.wait()?
+    for e in x.s.take() {
+        // The room for a card is what the arguments say, not what this pretended display has.
+        if e is .Displays { .. } { continue }
+        x.tell(.Ui { event: e.clone() })
+    }
+    while !x.needs_.is_empty() { for n in std.mem.take(mut x.needs_) { x.answer(n) } }
+    answer
+}
+/// Lets time pass; what comes of the events is shown too.
+pub fn Screen.step(mut x: Screen, seconds: f32) needs { ui.Raw } fails { Failed } {
+    for _ in 0..3u32 {
+        x.now += (seconds * 1000.0 / 3.0).to_u64()
+        if x.wake is .Some(at) && x.now >= at { x.wake = .None; x.tell(.Tick) }
+        let n = x.s.next()
+        x.s.u.t_step(n, seconds / 3.0)
+        let _ = x.settle()?
+    }
+}
+/// `do`: writes one request with this number.
+priv fn Screen.ask(mut x: Screen, do: |mut tree.Ui, u32| -> ()) needs { ui.Raw } fails { Failed } { let n = x.s.next(); do(mut x.s.u, n); let _ = x.settle()?; x.step(0.3)? }
+
+pub fn Screen.order(mut x: Screen, o: popup.Order) needs { ui.Raw } fails { Failed } { x.tell(.Order { order: o.clone() }); x.step(0.4)? }
+pub fn Screen.press(mut x: Screen, key: str) needs { ui.Raw } fails { Failed } { x.ask() { mut u, n => u.t_press(n, WIN, key) }? }
+pub fn Screen.hover(mut x: Screen, key: str) needs { ui.Raw } fails { Failed } { x.ask() { mut u, n => u.t_hover(n, WIN, key) }? }
+/// `mods` as in `tree.Event.Key`.
+pub fn Screen.key(mut x: Screen, name: str, mods: u8 = 0) needs { ui.Raw } fails { Failed } { x.ask() { mut u, n => u.t_key(n, WIN, name, mods) }? }
+pub fn Screen.typed(mut x: Screen, text: str) needs { ui.Raw } fails { Failed } { x.ask() { mut u, n => u.t_text(n, WIN, text) }? }
+pub fn Screen.wheel(mut x: Screen, dy: f32) needs { ui.Raw } fails { Failed } {
+    let key = popup.place_of(x.p.serial)
+    x.ask() { mut u, n => u.t_wheel(n, WIN, key, -dy) }?
+    x.step(0.6)?
+}
+/// A picture of the popup, with its shadow, before nothing; by way of the file `path`. It is the last thing that is done
+/// with the window: its content is drawn once more with a wall behind it. That makes new nodes of it, which are not
+/// scrolled and know nothing of the pointer, so these two only say how clear the shadow is.
+pub fn Screen.picture(mut x: Screen, path: str) -> Picture needs { ui.Raw, std.sys.Fs } fails { Failed } {
+    let shown = x.s.picture(WIN, path)?
+    let black = x.before(0x000000FF, path)?
+    between(shown, black, x.before(0xFFFFFFFF, path)?)?
+}
+priv fn Screen.before(mut x: Screen, wall: u32, path: str) -> Picture needs { ui.Raw, std.sys.Fs } fails { Failed } {
+    x.serial += 1
+    let u = tree.Ui.new()
+    u.tree_at_once(WIN, x.serial) { mut u => u.box { mut u => u.fill_w(); u.fill_h(); u.bg(wall); x.p.draw(mut u) } }
+    ui.send(mut u)
+    x.s.picture(WIN, path)?
+}
+pub fn Screen.dump(mut x: Screen) -> Node needs { ui.Raw } fails { Failed } { x.s.dump()? }
+
+/// As on a desktop, where the bridge makes the window as high as its content.
+pub fn Screen.fit(mut x: Screen) needs { ui.Raw } fails { Failed } {
+    let w = x.p.size().0
+    let u = tree.Ui.new()
+    lay_out(mut u, w, x.p.win.room + 2.0 * x.p.margin()) { mut u => x.p.draw(mut u) }
+    let h = x.s.height(mut u)?
+    x.s.u.resize(WIN, w, h)
+    x.step(0.1)?
+}
+/// Takes the pointer off whatever it is on: to the empty line above the first item of a page.
+pub fn Screen.let_go(mut x: Screen) needs { ui.Raw } fails { Failed } { x.hover(popup.TOP)? }
+/// Closes the window and forgets what the bridge says about it, so that another popup can have its number.
+pub fn Screen.leave(mut x: Screen) needs { ui.Raw } fails { Failed } {
+    if !x.p.is_open() { return }
+    x.s.u.close(WIN)
+    x.s.step(0.0)?
+    let _ = x.s.take()
+}

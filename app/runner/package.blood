@@ -11,6 +11,8 @@ Package {
         Dep { name: "flow" }
         Dep { name: "hist" }
         Dep { name: "hotkey" }
+        Dep { name: "kit" }
+        Dep { name: "llm", allow_ffi: true }
         Dep { name: "local", allow_ffi: true }
         Dep { name: "mic", allow_ffi: true }
         Dep { name: "nav" }
@@ -28,5 +30,7 @@ Package {
     ]
     test_deps: [
         Dep { name: "fake", caps: [.Clock, .Fs] }
+        Dep { name: "look" }
+        Dep { name: "setpages" }
     ]
 }

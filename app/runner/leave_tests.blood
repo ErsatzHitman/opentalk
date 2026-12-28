@@ -1,114 +1,166 @@
-/// The whole loop against a system that does nothing, and against a Rune that is gone.
+/// Every way to quit, from every phase, with everything typed kept and nobody waited for too long.
 namespace runner
 
-/// What the app did, in order.
-priv shareable service Diary { fn note(what: str)
-    fn read() -> Vec<str> }
-priv layer Diary.Live(): Diary {
-    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
-    fn note(what: str) { seen.with { mut v => v.push(what.clone()) } }
-    fn read() -> Vec<str> { seen.with { mut v => v.clone() } }
+/// Settings with a field of free text.
+priv fn own_server() -> conf.Config { let c = conf.Config {}; c.stt.provider = .Custom; c }
+
+/// Leaves by `how` with an address half typed and a key on its way to a slow disk.
+priv fn leaves_with_text(how: |mut Rig| -> ()) needs { System, Inside, LinesCtl, mic.Capture, store.Guard, std.sys.Fs, std.tasks.Tasks, RulesCtl, Diary, fake.HostCtl, fake.SecretsCtl } {
+    scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(own_server())
+        r.page(.SttCloud)
+        fake.SecretsCtl.takes_ms(80)
+        r.types(setpages.cloud.KEY_A + setpages.keyfield.FIELD, " sk-1 ")
+        r.click(setpages.cloud.KEY_A + setpages.keyfield.SAVE)
+        r.types(setpages.cloud.CUSTOM_URL, "http://box:1234/v1")
+        how(mut r)
+        let code = r.gone()
+        std.tasks.Task.join_ok(move world)
+        let (saved, _) = store.load_config("/d")
+        assert saved.stt.custom_base_url == "http://box:1234/v1"
+        assert fake.SecretsCtl.stored_value("custom_stt") == .Some("sk-1")
+        assert fake.HostCtl.released() && (code == .Some(0) || r.a.blind && code == .Some(1))
+    }
 }
-priv layer Keys0: plat.Keys needs { Diary } {
-    fn start(spec: hotkey.Spec, allow_injected: bool) {}
-    fn tell(c: plat.KeyCommand) {}
-    fn next(wait_ms: u64) -> Option<plat.KeyEvent> { .None }
-    fn front() -> Option<plat.Target> { .None }
-    fn route() -> plat.KeyRoute { .Direct }
-    fn stop() { Diary.note("keys stop") }
-}
-priv layer Board0: plat.Board needs { Diary } {
-    fn prepare() {}
-    fn discard() {}
-    fn paste(job: plat.PasteJob) -> flow.Outcome { .CopiedOnly { reason: "" } }
-    fn cancel(seq: u64) {}
-    fn copy(text: str) -> bool { true }
-    fn read() -> Option<str> { .None }
-    fn finish() { Diary.note("board finish") }
-}
-priv layer Host0: plat.Host needs { Diary } {
-    fn claim() -> plat.Claim { .First }
-    fn next(wait_ms: u64) -> Option<plat.HostEvent> { .None }
-    fn set_phase(code: u64) {}
-    fn send(order: nav.Order, wait_ms: u64) -> Option<u64> { .None }
-    fn release() { Diary.note("host release") }
-}
-priv layer Shell0: plat.Shell {
-    fn open(target: str) -> bool { false }
-    fn utc_offset(ts_ms: i64) -> i64 { 0 }
-    fn stderr_to(path: str) -> bool { true }
-    fn data_dir() -> str { "/d" }
-}
-priv layer Apps0: plat.Apps { fn icon(target: plat.Target, size: u32) -> Option<plat.Icon> { .None } }
-priv layer Speech0: stt.Speech {
-    fn begin(seq: u64, c: conf.Config) -> bool { false }
-    fn feed(seq: u64, move pcm: Vec<i16>) {}
-    fn finish(seq: u64, c: conf.Config, audio: mic.Audio) -> (stt.Transcript, bool) fails { api.Fault } { fail api.Fault { code: .Other, message: "" } }
-    fn drop(seq: u64) {}
-    fn warm(c: conf.Config) {}
-    fn run() {}
-    fn stop() {}
-}
-priv layer Engine0: local.Engine needs { Diary } {
-    fn installed() -> Vec<str> { [] }
-    fn progress() -> Vec<catalog.Progress> { [] }
-    fn install(model: str) {}
-    fn cancel_install(model: str) {}
-    fn remove(model: str) {}
-    fn changed(wait_ms: u64) -> bool { false }
-    fn warm(model: str) {}
-    fn transcribe(seq: u64, audio: mic.Audio, o: stt.Options) -> stt.Transcript fails { api.Fault } { fail api.Fault { code: .Other, message: "" } }
-    fn stream(seq: u64, o: stt.Options, next: || -> Vec<i16>) -> stt.Transcript fails { api.Fault } { fail api.Fault { code: .Other, message: "" } }
-    fn run() {}
-    fn shutdown() { Diary.note("engine shutdown") }
-}
-/// The room lane, only what it was told.
-priv fn room_lane() needs { room.Room, Diary } {
-    loop {
-        match room.Room.next() {
-            .Begin { .. } => Diary.note("mute")
-            .End { .. } => Diary.note("unmute")
-            .Close => { Diary.note("room close"); room.Room.finished(); return }
-            _ => ()
+
+test "log-off keeps what was typed" { provide { Stand, std.sys.Clock.Live } { leaves_with_text() { mut _r => fake.HostCtl.say(.SessionEnds) } } }
+test "Quit of macOS keeps what was typed" { provide { Stand, std.sys.Clock.Live } { leaves_with_text() { mut _r => Queues.post(.Ui { event: .QuitRequested { session: false } }) } } }
+test "--quit of another process keeps what was typed" { provide { Stand, std.sys.Clock.Live } { leaves_with_text() { mut _r => fake.HostCtl.say(.Order { order: .Quit }) } } }
+test "Quit in the tray's menu keeps what was typed" { provide { Stand, std.sys.Clock.Live } { leaves_with_text() { mut _r => Queues.post(.Ui { event: .MenuItem { win: 0, id: 3 } }) } } }
+test "a Rune that ends keeps what was typed" { provide { Stand, std.sys.Clock.Live } { leaves_with_text() { mut _r => Queues.post(.UiEnded { code: .Some(1) }) } } }
+test "Quit on Home keeps what was typed on a page" {
+    provide { Stand, std.sys.Clock.Live } {
+        leaves_with_text() { mut r =>
+            r.a.open(.Home)
+            r.ui(.Press { win: POPUP, token: look.token(popup.number(.Quit), .Frame), clicks: 1 })
         }
     }
-}
-/// All workers of all lanes, one after the other: they have nothing to do but to leave.
-priv fn idle_lanes() needs { Queues } {
-    for l in [Lane.Jobs, Lane.Files, Lane.System] {
-        for _ in 0..l.workers() { while !(Queues.take(l) is .Stop) {}; Queues.left(l) }
-    }
-}
-
-priv fn blank() -> page.Data {
-    page.Data { os: .Linux, version: "", now_ms: 0, utc_offset: 0, paths: page.Paths { data: "", config: "", history: "", logs: "", models: "" } }
-}
-
-priv fn idle_app() needs { System, Inside, ui.Raw } {
-    let a = App.new(conf.Config {}, .Linux, blank())
-    a.run()
 }
 
 test "a Rune that cannot start ends the app in order, with exit code 1" {
-    provide { ui.Raw, Diary.Live(), SlowSecrets(), fake.NoLogin, fake.Granted, Shell0, Apps0, Speech0, work.Servers.At("", "", ""), QuietLog, std.tasks.PoolTasks, std.sys.Clock.Live,
-        Queues.Live(), mic.Mic.Live(), mic.Cues.Live(), room.Room.Live(), api.Cancels.Live() } {
-        provide { Keys0, Board0, Host0, Engine0 } {
-            scope {
-                let speakers = fork { room_lane() }
-                let lanes = fork { idle_lanes() }
-                let app = fork { idle_app() }
-                room.Room.tell(.Begin { seq: 1, cue: false, pause: false, mute: true })
-                // What `run_ui` does when `ui.run` comes back with an error.
-                Queues.post(.UiEnded { code: .Some(1) })
-                Queues.post(.UiEnded { code: .None })
-                assert Queues.wait_finish(5000) == .Some(1)
-                let did = Diary.read()
-                assert did.contains("room close") && did.contains("board finish") && did.contains("engine shutdown") && did.contains("keys stop")
-                assert did[did.len() - 1] == "host release"
-                std.tasks.Task.join_ok(move app)
-                std.tasks.Task.join_ok(move speakers)
-                std.tasks.Task.join_ok(move lanes)
+    provide { Stand, std.sys.Clock.Live } { scope {
+        let world = fork { around("/d") }
+        let app = fork { let a = App.new(conf.Config {}, .Linux, blank()); a.run() }
+        // What `pump_ui` and `run_ui` say when `ui.run` comes back with an error.
+        Queues.post(.UiEnded { code: .Some(1) })
+        Queues.post(.UiEnded { code: .None })
+        assert Queues.wait_finish(5000) == .Some(1)
+        assert did("room close") && did("mic quit") && did("speech stop") && did("engine shutdown")
+        assert fake.BoardCtl.calls().contains("finish") && fake.HostCtl.released()
+        std.tasks.Task.join_ok(move app)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "quitting in every phase puts everything back" {
+    for phase in 0..5 {
+        provide { Stand, std.sys.Clock.Live } { scope {
+            let world = fork { around("/d") }
+            let r = Rig.new(conf.Config { activation_mode: if phase == 1 { .Hold } else { .Tap } })
+            match phase {
+                // Hold mode, and the key has not been down for long.
+                1 => fake.KeysCtl.type_keys("+LC +LW")
+                2 => r.records()
+                // The sound has not come yet.
+                3 => { r.records(); RecorderCtl.quiet(true); r.press(); r.phase(.Thinking) }
+                4 => { r.records(); RulesCtl.holds(true); r.press(); r.sees("job 1 key= again=false samples=3") }
+                _ => ()
             }
-        }
+            r.rest()
+            assert r.leaves() == .Some(0)
+            std.tasks.Task.join_ok(move world)
+            assert did("room close") && fake.HostCtl.released() && fake.BoardCtl.pasted().is_empty()
+            assert phase != 2 || (did("mic stop 1") && did("speech drop 1") && did("room end 1 false"))
+            assert phase != 4 || fake.BoardCtl.calls().contains("cancel 1")
+            // The clipboard of the user comes back after the paste was cancelled.
+            assert std.text.join(fake.BoardCtl.calls(), " ").ends_with("finish")
+        } }
     }
+}
+
+/// How long it takes to leave while something hangs.
+priv fn Rig.takes(mut r: Rig) -> u64 needs { System, Inside, LinesCtl, Diary } {
+    r.a.quit()
+    r.until({ a => a.leave })
+    let from = std.perf.now_ns()
+    r.a.go()
+    assert Queues.wait_finish(0) == .Some(0) && plat.Keys.front() is .None
+    (std.perf.now_ns() - from) / 1000000
+}
+
+test "speakers that hang cost a second" {
+    provide { Stand, std.sys.Clock.Live } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        HallCtl.hangs(true)
+        let ms = r.takes()
+        assert ms >= 900 && ms < 1500 && logged("the speakers did not answer") && fake.HostCtl.released()
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "a clipboard that hangs costs 1.3 s" {
+    provide { Stand, std.sys.Clock.Live } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        RulesCtl.board_hangs(true)
+        let ms = r.takes()
+        assert ms >= 1200 && ms < 1800 && logged("the clipboard did not answer") && did("engine shutdown") && fake.HostCtl.released()
+        RulesCtl.board_hangs(false)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "a disk that hangs costs 2.5 s, a local engine 2.7 s, a job 2.8 s, and everything at once no more" {
+    for what in ["disk", "engine", "job", "all"] {
+        provide { Stand, std.sys.Clock.Live } { scope {
+            let world = fork { around("/d") }
+            let r = Rig.new(conf.Config {})
+            if what == "job" || what == "all" {
+                RulesCtl.holds(true)
+                RulesCtl.deaf(true)
+                r.a.tell(.RunTest { kind: .Speech })
+                r.sees("probe key=")
+            }
+            if what == "disk" || what == "all" { fake.SecretsCtl.takes_ms(3500); r.wants(.SetSecret { name: "openai", value: .Some("k") }) }
+            if what == "engine" || what == "all" { ModelsCtl.hangs(true) }
+            if what == "all" { HallCtl.hangs(true) }
+            let ms = r.takes()
+            let least = match what { "disk" => 2400, "job" => 2700, _ => 2600 }
+            assert ms >= least && ms < LEAVE_MS && fake.HostCtl.released()
+            ModelsCtl.hangs(false)
+            RulesCtl.holds(false)
+            std.tasks.Task.join_ok(move world)
+        } }
+    }
+}
+
+test "a provider that does not answer a test does not hold up the end" {
+    provide { Stand, std.sys.Clock.Live } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        RulesCtl.holds(true)
+        r.a.tell(.RunTest { kind: .Speech })
+        r.sees("probe key=")
+        assert r.takes() < 1000
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "jobs at work do not keep the clipboard from being put back" {
+    provide { Stand, std.sys.Clock.Live } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        RulesCtl.holds(true)
+        // Every worker but one has something that takes long.
+        r.a.tell(.RunTest { kind: .Speech })
+        r.press()
+        r.until({ _ => did("probe key=") && did("check 1 key=") })
+        RulesCtl.deaf(true)
+        let ms = r.takes()
+        assert fake.BoardCtl.calls().contains("finish") && did("engine shutdown") && ms < LEAVE_MS
+        RulesCtl.holds(false)
+        std.tasks.Task.join_ok(move world)
+    } }
 }

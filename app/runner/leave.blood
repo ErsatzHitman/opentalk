@@ -4,28 +4,43 @@ namespace runner
 
 pub const LEAVE_MS: u64 = 3000
 
-priv struct Limit { until_ns: u64 }
-/// `ms`, or less when the time for leaving is nearly over.
-priv fn Limit.cut(l: Limit, ms: u64) -> u64 needs { std.sys.Clock } {
-    let now = std.sys.Clock.now()
-    std.num.min(ms, if l.until_ns > now { (l.until_ns - now) / 1000000 } else { 0 })
+/// Until when each step may take, counted from the first. They all run side by side: one that hangs
+/// takes nothing from the others.
+priv const ROOM_MS: u64 = 1000
+priv const BOARD_MS: u64 = 1300
+priv const FILES_MS: u64 = 2500
+priv const ENGINE_MS: u64 = 2700
+priv const JOBS_MS: u64 = 2800
+
+@derive(Copy)
+priv struct Limit { from_ns: u64 }
+/// What is left of `ms` since leaving began.
+priv fn Limit.left(l: Limit, ms: u64) -> u64 needs { std.sys.Clock } {
+    let (now, end) = (std.sys.Clock.now(), l.from_ns + ms * 1000000)
+    if end > now { (end - now) / 1000000 } else { 0 }
 }
 
-/// The core has dropped the recording and the job. What takes time is started first and side by
-/// side: speakers, files, the speech server.
-pub fn App.go(mut a: App) needs { System, Inside, ui.Raw } {
-    let limit = Limit { until_ns: std.sys.Clock.now() + LEAVE_MS * 1000000 }
+/// The core has dropped the recording and the job.
+pub fn App.go(mut a: App) needs { System, Inside } {
+    let limit = Limit { from_ns: std.sys.Clock.now() }
     room.Room.tell(.Close)
     mic.Mic.quit()
     stt.Speech.stop()
-    for lane in [Lane.Jobs, Lane.Files, Lane.System] { Queues.end(lane) }
-    plat.Board.finish()
-    if !room.Room.closed(limit.cut(1000)) { store.Log.warn("quit", "the speakers did not answer") }
-    if !Queues.wait_left(.Files, limit.cut(1500)) { store.Log.warn("quit", "a file was still being written") }
-    local.Engine.shutdown()
-    let _ = Queues.wait_left(.Jobs, limit.cut(300))
+    a.forget_test()
+    Queues.give(.Finish { part: .Board })
+    Queues.give(.Finish { part: .Engine })
+    for lane in LANES { Queues.end(lane) }
+    if !room.Room.closed(limit.left(ROOM_MS)) { store.Log.warn("quit", "the speakers did not answer") }
+    mic.Cues.quit()
+    let done: Vec<Part> = []
+    if !finished(.Board, limit.left(BOARD_MS), mut done) { store.Log.warn("quit", "the clipboard did not answer") }
+    if !Queues.wait_left(.Files, limit.left(FILES_MS)) { store.Log.warn("quit", "a file was still being written") }
+    if !finished(.Engine, limit.left(ENGINE_MS), mut done) { store.Log.warn("quit", "the local engine did not stop") }
+    // One that hangs with the clipboard or the engine does not come back; else it is a job that was cancelled.
+    if done.len() == 2 { let _ = Queues.wait_left(.Jobs, limit.left(JOBS_MS)) }
     plat.Keys.stop()
     Queues.stop()
+    store.Log.say("quit", "done")
     store.Log.flush()
     // From here on a new start is the first one again, and Windows may end the session.
     plat.Host.release()
@@ -33,6 +48,17 @@ pub fn App.go(mut a: App) needs { System, Inside, ui.Raw } {
     // Sent even when Rune is gone: the bridge may hold the main thread until then (section 5.4).
     if a.blind { a.out.clear() }
     a.out.quit()
-    ui.send(mut a.out)
+    Screen.send(mut a.out)
     Queues.finish(if a.blind { 1 } else { 0 })
+}
+
+/// Waits for `part`. The loop is over, so nobody else reads the notes; all others come too late.
+priv fn finished(part: Part, ms: u64, mut done: Vec<Part>) -> bool needs { Queues, std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * 1000000
+    while !done.contains(part) {
+        let now = std.sys.Clock.now()
+        if Queues.next(if until > now { (until - now) / 1000000 } else { 0 }) is .Some(.Finished { part: p }) { done.push(p); continue }
+        if now >= until { return false }
+    }
+    true
 }
