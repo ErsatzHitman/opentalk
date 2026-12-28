@@ -8,7 +8,10 @@ use std::{
     borrow::Cow,
     cell::Cell,
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -17,6 +20,12 @@ pub struct Field {
     pub edit: TextEdit,
     pub secret: SecretInput,
     secure: bool,
+}
+
+impl Field {
+    fn new(rev: u32, secure: bool) -> Self {
+        Field { rev, edit: TextEdit::new(""), secret: SecretInput::empty(), secure }
+    }
 }
 
 /// Where a window is and how big, as Rune counts it: points of its own scale from the desktop's
@@ -44,11 +53,21 @@ struct Grab {
 pub struct Win {
     pub id: u32,
     pub serial: u32,
+    /// Tells it from an earlier window with the same `id`.
+    pub nr: u64,
+    /// The `display` byte it was placed with last.
+    pub display: u8,
+    /// The hub has closed it and the number may be another window's: it says nothing any more.
+    pub gone: Arc<AtomicBool>,
+    /// Its size now, for the hub.
+    pub real: Arc<Mutex<(f32, f32)>>,
     /// Moves and reports overlays; a window needs neither, a headless one has its own.
     pub mover: Option<Mover>,
     pub drags: Drags,
     root: Arc<Node>,
     fields: HashMap<Arc<str>, Field>,
+    /// What comes late for a field that has gone, such as a paste, ends here.
+    lost: Field,
     spot: Cell<Spot>,
     told: Cell<Option<Spot>>,
     /// Its place is known; Wayland tells it of few.
@@ -85,10 +104,15 @@ impl Win {
         Win {
             id,
             serial: 0,
+            nr: 0,
+            display: 0,
+            gone: Arc::default(),
+            real: Arc::default(),
             mover: None,
             drags: Drags::Start,
             root: Arc::new(root),
             fields: HashMap::new(),
+            lost: Field::new(0, false),
             spot: Cell::default(),
             told: Cell::default(),
             placed: Cell::default(),
@@ -101,6 +125,7 @@ impl Win {
         let mut seen = Vec::new();
         self.sync(&root, &mut seen);
         self.fields.retain(|k, _| seen.contains(k));
+        self.lost = Field::new(0, false);
         (self.serial, self.root) = (serial, root);
         if instant { tx.instant() } else { tx.animated() }
     }
@@ -109,10 +134,11 @@ impl Win {
         let mut s = self.spot.get();
         change(&mut s);
         self.spot.set(s);
-        if s.scale <= 0.0 || self.told.replace(Some(s)) == Some(s) {
+        if self.is_gone() || s.scale <= 0.0 || self.told.replace(Some(s)) == Some(s) {
             return;
         }
         let px = |v: f32| (v * s.scale).round() as i32;
+        *lock(&self.real) = s.size;
         push(Ev::Geometry { win: self.id, w: s.size.0, h: s.size.1, scale: s.scale, x: px(s.at.0), y: px(s.at.1) });
         self.tell_place(false);
     }
@@ -123,8 +149,11 @@ impl Win {
             self.tell_place(false)
         }
     }
+    pub fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::Acquire)
+    }
     fn tell_place(&self, dragged: bool) {
-        if !self.placed.get() {
+        if self.is_gone() || !self.placed.get() {
             return;
         }
         let (s, all) = (self.spot.get(), place::areas());
@@ -174,12 +203,7 @@ impl Win {
             seen.push(key.clone());
             let stale = self.fields.get(key).is_none_or(|f| rev > f.rev || f.secure != secure);
             if stale {
-                let f = self.fields.entry(key.clone()).or_insert_with(|| Field {
-                    rev,
-                    edit: TextEdit::new(""),
-                    secret: SecretInput::empty(),
-                    secure,
-                });
+                let f = self.fields.entry(key.clone()).or_insert_with(|| Field::new(rev, secure));
                 (f.rev, f.secure) = (rev, secure);
                 if secure { f.secret = SecretInput::new(&*n.text) } else { f.edit = TextEdit::new(&*n.text) }
             }
@@ -187,6 +211,9 @@ impl Win {
         for k in &n.kids {
             self.sync(k, seen)
         }
+    }
+    fn field(&mut self, key: &str) -> &mut Field {
+        self.fields.get_mut(key).unwrap_or(&mut self.lost)
     }
     pub fn text_of(&self, key: &str) -> String {
         self.fields
@@ -336,10 +363,9 @@ fn element(w: &Win, n: &Node) -> El {
 fn input(w: &Win, n: &Node) -> El {
     let Some((k, f)) = n.key().and_then(|k| w.fields.get(k).map(|f| (k.clone(), f))) else { return el() };
     if f.secure {
-        return secret_input(&f.secret, font(n))
-            .on_secret_edit(move |s: &mut Win| &mut s.fields.get_mut(&k).expect("field").secret);
+        return secret_input(&f.secret, font(n)).on_secret_edit(move |s: &mut Win| &mut s.field(&k).secret);
     }
-    text_input(&f.edit, font(n)).on_edit(move |s: &mut Win| &mut s.fields.get_mut(&k).expect("field").edit)
+    text_input(&f.edit, font(n)).on_edit(move |s: &mut Win| &mut s.field(&k).edit)
 }
 
 fn list(n: &Node) -> El {

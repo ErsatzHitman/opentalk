@@ -195,3 +195,34 @@ fn equal_loops_share_their_frames() {
     assert!(!std::ptr::eq(make(1.0), make(0.9)));
     assert_eq!(make(1.0)[1].scale, 1.05);
 }
+
+/// A key can come after the tree that drops the field and before the next picture.
+#[test]
+fn typing_into_a_field_that_has_just_gone_is_lost_and_harms_nothing() {
+    for secure in [&[][..], &[151]] {
+        let size = [number(16, &[80.0]), number(17, &[30.0])].concat();
+        let field = [&[7, 0, 0, 0, 0, 80, 1, 0, 0, 0, b'k'][..], &size, secure, &[0]].concat();
+        let mut rt = runtime(Win::new(9), (200.0, 100.0));
+        show(&mut rt, read(&[&[1][..], &field, &[0]].concat()));
+        let (x, y) = rt.find("k").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        let letter = || KeyEvent { key: Key::Text("a".into()), mods: Mods::NONE };
+        rt.key(letter());
+        rt.frame(0.016);
+        rt.update(|w, _| assert_eq!(w.text_of("k"), "a"));
+        rt.frame(0.016);
+        let without = read(&[1, 0]);
+        rt.update(move |w, tx| w.set_tree(2, false, without, tx));
+        rt.key(letter());
+        rt.frame(0.016);
+        // It starts afresh when it comes back.
+        let again = read(&[&[1][..], &field, &[0]].concat());
+        rt.update(move |w, tx| {
+            w.set_tree(3, false, again, tx);
+            assert_eq!(w.text_of("k"), "")
+        });
+        rt.frame(0.016);
+    }
+}

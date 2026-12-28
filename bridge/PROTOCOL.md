@@ -25,7 +25,7 @@ anything but 0:
 | 0 | `quit` |
 | 1 | the UI could not start (no display, no graphics driver) or ended by itself (the window system is gone) |
 | 2 | options of another version or broken ones, or the UI runs already |
-| 3 | an internal error |
+| 3 | an internal error; the text leaves out what the program had sent |
 
 When the X server is lost, `rb_run` cannot return: Xlib ends the process with exit code 1. Before
 that `rb_next_event` says -1 and the other threads have until their `quit`, at most 5 s. A SIGTERM
@@ -215,7 +215,7 @@ and else Rune's own short one.
 | 9 | keys to the node with this key | `u32 window, str key` |
 | 10 | scroll it into sight | `u32 window, str key` |
 | 11 | title | `u32 window, str title` |
-| 20 | a list has new rows, none known yet | `u32 store, u32 rows` |
+| 20 | a list has new rows, none known yet; the most is a million | `u32 store, u32 rows` |
 | 21 | one row | `u32 store, u32 row, str key, node root` |
 | 30 | icon | `u32 id, str svg` |
 | 31 | picture | `u32 id, picture picture` |
@@ -281,7 +281,7 @@ Each answers with event 90. A run with windows refuses them.
 | 10 | step | `i32 by` |
 | 11 | rows in sight, the last one excluded | `u32 from, u32 to` |
 | 12 | a modal should go | |
-| 20 | window: 0 closed 1 shown 2 hidden 3 got keys 4 lost keys 5 pressed outside | `u8 state, str note` |
+| 20 | window: 0 closed, by command 5 or by the user, after which its number is free 1 shown 2 hidden 3 got keys 4 lost keys 5 pressed outside | `u8 state, str note` |
 | 21 | size, scale, corner on the desktop in pixels | `f32 width, f32 height, f32 scale, i32 x, i32 y` |
 | 22 | what is possible: 0 no 1 yes 2 not known yet. Window 0: here, at the start and when more is known. Else: for this overlay, once it was shown. `overlay`: stays on top and lets clicks through | `u8 tray, u8 overlay, u8 position, u8 blur` |
 | 23 | an overlay cannot be shown | `str why` |
@@ -306,8 +306,8 @@ Displays: `[{"name","x","y","w","h","scale","primary","work":[x,y,w,h]}]` in pix
 
 ## What the systems cannot do
 
-- Wayland does not say where a window is, so event 24 comes only for overlays, and
-  the corner in event 21 is otherwise 0, 0.
+- Wayland does not say where a window is, so event 24 comes only for overlays, and the corner in event 21 is otherwise 0, 0. Where the compositor picks the display (1, or flag 64)
+  nobody says which, and the first one stands for it.
 - On Wayland without layer-shell (GNOME) an overlay is an ordinary window that the compositor places,
   and event 22 says so, unless it takes no keys and `x11 overlays` is on.
 - On X11 a new window is told to be at 0, 0 until the window manager has placed it.

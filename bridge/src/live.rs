@@ -32,8 +32,13 @@ enum Host {
     Overlay(OverlayHandle<Win>),
 }
 struct Slot {
+    /// Tells it from an earlier or later window with the same number.
+    nr: u64,
+    gone: Arc<AtomicBool>,
     host: Host,
     size: (f32, f32),
+    /// Its height is its content's, so only the window knows it.
+    fit: Option<Arc<Mutex<(f32, f32)>>>,
     place: Place,
     display: u8,
     shown: bool,
@@ -44,6 +49,10 @@ struct Slot {
     able: Able,
 }
 impl Slot {
+    fn size_now(&self) -> (f32, f32) {
+        let real = self.fit.as_ref().map_or(0.0, |r| lock(r).1);
+        (self.size.0, if real > 0.0 { real } else { self.size.1 })
+    }
     fn show(&self, h: &OverlayHandle<Win>, focus: bool) {
         h.show();
         if self.outside {
@@ -75,7 +84,10 @@ struct Hub {
     fonts: (String, String),
     x11_overlays: bool,
     scheme: ColorScheme,
-    shortcuts: HashMap<u32, ShortcutId>,
+    /// With a number that tells it from an earlier one, and nothing while the system is asked.
+    shortcuts: HashMap<u32, (u64, Option<ShortcutId>)>,
+    /// The last number given to a window or a shortcut.
+    nr: u64,
     able: Able,
 }
 
@@ -89,20 +101,32 @@ fn geometry(w: &mut Win, g: WindowGeometry, _: &mut Tx) -> bool {
     false
 }
 /// Only Wayland's own overlays need it: everywhere else the window's place on the screen comes with
-/// its layout. The compositor may have picked the display, and nobody says which: the primary one
-/// stands for it, here and in `drag_to`, so that a drag begins where the overlay is.
+/// its layout. Where the compositor picks the display nobody says which: the primary one stands for
+/// it, here and in `drag_to`, so that a drag begins where the overlay is.
 fn placed(w: &mut Win, at: ResolvedPlacement, _: &mut Tx) {
-    let origin = place::primary_corner();
+    let origin = place::corner_of(&place::areas(), w.display);
     w.moved_to((at.origin.0 + origin.0, at.origin.1 + origin.1), Some(at.size))
 }
 fn focus(w: &mut Win, on: bool, _: &mut Tx) {
-    state(w.id, if on { 3 } else { 4 })
+    if !w.is_gone() {
+        state(w.id, if on { 3 } else { 4 })
+    }
 }
+/// The user or the window system has closed it. The hub forgets it before the app hears of it, so
+/// that it can be opened again.
 fn closed(w: &mut Win, _: &mut Tx) {
-    state(w.id, 0)
+    let (win, nr) = (w.id, w.nr);
+    hub(move |hub, _| {
+        if hub.wins.get(&win).is_some_and(|s| s.nr == nr) {
+            hub.wins.remove(&win);
+            state(win, 0)
+        }
+    })
 }
 fn outside(w: &mut Win, _: PointerButton, _: &mut Tx) {
-    state(w.id, 5)
+    if !w.is_gone() {
+        state(w.id, 5)
+    }
 }
 fn state(win: u32, state: u8) {
     push(Ev::Window { win, state, note: String::new() })
@@ -130,6 +154,7 @@ pub fn run(o: Options) -> Result<(), String> {
         x11_overlays: o.x11_overlays,
         scheme: ColorScheme::System,
         shortcuts: HashMap::new(),
+        nr: 0,
         able: system::able(o.x11_overlays),
     };
     let mut app = App::new(AppSpec::new("", (1.0, 1.0), || unreachable!("state is given"), hub_view))
@@ -209,7 +234,7 @@ impl Hub {
         let Some((i, x, y)) = place::whereabouts(&all, to.at.0 * unit, to.at.1 * unit, to.size) else { return };
         let Some(s) = self.wins.get_mut(&win) else { return };
         let local = system::layer_shell();
-        let origin = place::primary_corner();
+        let origin = place::corner_of(&all, s.display);
         let (x, y) = if local { (to.at.0 - origin.0, to.at.1 - origin.1) } else { (x, y) };
         let display = if local { s.display } else { (i + 2).min(255) as u8 };
         let Host::Overlay(h) = &s.host else { return };
@@ -223,7 +248,8 @@ impl Hub {
             h.set_display(DisplayTarget::Id(id.clone()))
         }
         (s.place, s.display) = (Place::At { x, y }, display);
-        h.set_placement(Some(OverlayPlacement::Rect { x, y, width: s.size.0, height: s.size.1 }));
+        let (width, height) = s.size_now();
+        h.set_placement(Some(OverlayPlacement::Rect { x, y, width, height }));
     }
     /// What an overlay turned out to be able to do. The first one also settles what was unknown
     /// about the system.
@@ -267,7 +293,13 @@ impl Hub {
         let follow = w.overlay && on(flag::FOLLOW);
         let target = self.resolve(w.place, w.size, w.display, follow);
         let plain = w.overlay && self.must_be_plain(on(flag::KEYS));
+        let mut state_of = Win::new(win);
+        self.nr += 1;
+        (state_of.nr, state_of.display) = (self.nr, w.display);
         let slot = Slot {
+            nr: self.nr,
+            gone: state_of.gone.clone(),
+            fit: on(flag::FIT_HEIGHT).then(|| state_of.real.clone()),
             size: w.size,
             place: w.place,
             display: w.display,
@@ -276,7 +308,11 @@ impl Hub {
             follow,
             outside,
             able: Able::default(),
-            host: if w.overlay && !plain { self.overlay(&w, target, follow) } else { self.window(w, target, plain) },
+            host: if w.overlay && !plain {
+                self.overlay(&w, state_of, target, follow)
+            } else {
+                self.window(w, state_of, target, plain)
+            },
         };
         if let (true, Host::Overlay(h)) = (shown, &slot.host) {
             slot.show(h, false)
@@ -299,11 +335,11 @@ impl Hub {
     }
 
     /// `plain`: in place of an overlay.
-    fn window(&self, w: Want, t: Target, plain: bool) -> Host {
+    fn window(&self, w: Want, state: Win, t: Target, plain: bool) -> Host {
         let on = |f: u32| w.flags & f != 0;
         let always = |f: u32| plain || on(f);
         let mut app = App::new(AppSpec::new(w.title, w.size, || unreachable!("state is given"), view))
-            .with_state(Win::new(w.win))
+            .with_state(state)
             .app_id(self.app_id.clone())
             .on_window_geometry(geometry)
             .on_focus(focus)
@@ -312,6 +348,8 @@ impl Hub {
             app = app.fit_content_height()
         }
         let handle = app.handle();
+        // Not the number alone: a window that is closing holds its name a little longer.
+        let name = format!("w{}.{}", w.win, self.nr);
         let options = WindowOptions::default()
             .transparent(always(flag::TRANSPARENT))
             .borderless(always(flag::BORDERLESS))
@@ -322,7 +360,7 @@ impl Hub {
             .min_size(if w.min.0 > 0.0 { w.min } else { (1.0, 1.0) })
             .windows(|w| w.skip_taskbar(on(flag::NO_TASKBAR)).exclude_from_capture(on(flag::NO_CAPTURE)))
             .linux(|l| l.skip_taskbar(always(flag::NO_TASKBAR)));
-        let window = open_window(WindowSpec::from_app(format!("w{}", w.win), app.window_options(options)));
+        let window = open_window(WindowSpec::from_app(name, app.window_options(options)));
         // The middle of the primary display is where Rune puts a window anyway.
         if w.place != Place::Center || w.display != 0 {
             window.place(t.display, t.at)
@@ -330,7 +368,7 @@ impl Hub {
         Host::Window(handle, window)
     }
 
-    fn overlay(&self, w: &Want, t: Target, follow: bool) -> Host {
+    fn overlay(&self, w: &Want, mut state: Win, t: Target, follow: bool) -> Host {
         let on = |f: u32| w.flags & f != 0;
         let options = OverlayOptions {
             placement: Some(t.at),
@@ -362,17 +400,16 @@ impl Hub {
             if fit {
                 spec = spec.fit_content_height()
             }
-            let mut w = Win::new(win);
-            w.mover = Some(mover);
-            w.drags = match () {
+            state.mover = Some(mover);
+            state.drags = match () {
                 _ if beside => Drags::HereAndUp,
                 _ if system::drags_follow() => Drags::Here,
                 _ => Drags::Start,
             };
             if let Some(at) = at {
-                w.moved_to(at, Some(size))
+                state.moved_to(at, Some(size))
             }
-            (spec, w)
+            (spec, state)
         }))
     }
 
@@ -390,12 +427,14 @@ impl Hub {
         match self.wins.get(&win).map(|s| &s.host) {
             Some(Host::Window(h, _)) => h.update(f),
             Some(Host::Overlay(h)) => h.update(f),
-            None => push(Ev::Refused { at: win, why: format!("no window {win}") }),
+            None => no_window(win),
         }
     }
     fn replace(&mut self, win: u32) {
         let Some(s) = self.wins.get(&win) else { return };
-        let Target { display: target, at } = self.resolve(s.place, s.size, s.display, s.follow);
+        let (place, size, display, follow) = (s.place, s.size_now(), s.display, s.follow);
+        let Target { display: target, at } = self.resolve(place, size, display, follow);
+        self.with(win, move |w, _| w.display = display);
         match &s.host {
             Host::Window(_, w) => w.place(target, at),
             Host::Overlay(h) => {
@@ -403,19 +442,29 @@ impl Hub {
                 h.set_placement(Some(at));
                 h.resize(match at {
                     OverlayPlacement::Rect { width, height, .. } => (width, height),
-                    _ => s.size,
+                    _ => size,
                 })
             }
         }
-        if system::beside_wayland(self.x11_overlays) && matches!(s.host, Host::Overlay(_)) {
-            let (place, size, display, follow) = (s.place, s.size, s.display, s.follow);
-            if let Some(at) = self.ask(place, size, display, follow, place::foreseen) {
-                self.with(win, move |w, _| w.moved_to(at, None))
-            }
+        if system::beside_wayland(self.x11_overlays)
+            && matches!(s.host, Host::Overlay(_))
+            && let Some(at) = self.ask(place, size, display, follow, place::foreseen)
+        {
+            self.with(win, move |w, _| w.moved_to(at, None))
         }
     }
     fn apply(&mut self, cmd: Cmd, tx: &mut Tx) {
         match cmd {
+            Cmd::Show { win, .. }
+            | Cmd::Hide { win }
+            | Cmd::Close { win }
+            | Cmd::Move { win, .. }
+            | Cmd::Resize { win, .. }
+            | Cmd::Input { win, .. }
+                if !self.wins.contains_key(&win) =>
+            {
+                no_window(win)
+            }
             Cmd::Open { win, .. } if self.wins.contains_key(&win) => {
                 push(Ev::Refused { at: win, why: format!("window {win} is open") })
             }
@@ -538,13 +587,12 @@ impl Hub {
     }
     fn close(&mut self, win: u32) {
         if let Some(s) = self.wins.remove(&win) {
+            s.gone.store(true, Ordering::Release);
             match &s.host {
                 Host::Window(_, w) => w.close(),
-                Host::Overlay(h) => {
-                    h.close();
-                    state(win, 0)
-                }
+                Host::Overlay(h) => h.close(),
             }
+            state(win, 0)
         }
     }
     fn resize(&mut self, win: u32, size: (f32, f32)) {
@@ -558,12 +606,15 @@ impl Hub {
     }
     fn hold_shortcut(&mut self, id: u32, chord: String, desktop_id: String, description: String) {
         let me = self.me.clone().expect("the hub runs");
-        if let Some(old) = self.shortcuts.remove(&id) {
+        if let Some((_, Some(old))) = self.shortcuts.remove(&id) {
             let _ = me.unregister_shortcut(old);
         }
         if chord.is_empty() {
             return;
         }
+        self.nr += 1;
+        let nr = self.nr;
+        self.shortcuts.insert(id, (nr, None));
         // Wayland's portal may ask the user first and wait two minutes: not on this thread.
         std::thread::spawn(move || {
             let r = chord.parse::<Shortcut>().map_err(|e| format!("{e:?}")).and_then(|c| {
@@ -572,12 +623,14 @@ impl Hub {
                 })
                 .map_err(|e| format!("{e:?}"))
             });
-            match r {
-                Ok(s) => me.update(move |hub, _| {
-                    hub.shortcuts.insert(id, s);
-                }),
-                Err(why) => push(Ev::ShortcutFailed { id, why }),
-            }
+            // It may have been given back, or replaced, while the system was asked.
+            let hub = me.clone();
+            hub.update(move |hub, _| match (hub.shortcuts.get_mut(&id).filter(|s| s.0 == nr), r) {
+                (Some(kept), Ok(s)) => kept.1 = Some(s),
+                (Some(_), Err(why)) => push(Ev::ShortcutFailed { id, why }),
+                (None, Ok(s)) => _ = me.unregister_shortcut(s),
+                (None, Err(_)) => {}
+            });
         });
     }
     fn take_pointer(&self, win: u32, mode: u8) {
@@ -662,6 +715,13 @@ fn menu(win: u32, at: (f32, f32), items: Vec<(u32, String, u8)>, tx: &mut Tx) {
     })
 }
 
+pub fn no_window(win: u32) {
+    push(Ev::Refused { at: win, why: format!("no window {win}") })
+}
+
+/// More rows than this are left out: Rune takes memory for each, known or not.
+const MOST_ROWS: u32 = 1_000_000;
+
 /// Commands that only fill the registries; the headless runner shares them.
 pub fn stores(cmd: Cmd) {
     let r = match cmd {
@@ -669,10 +729,11 @@ pub fn stores(cmd: Cmd) {
             let l = reg::list(list);
             let mut l = crate::lock(&l);
             l.rows.clear();
-            l.count = count;
+            l.count = count.min(MOST_ROWS);
             l.version += 1;
             Ok(())
         }
+        Cmd::RowPut { index, .. } if index >= MOST_ROWS => Ok(()),
         Cmd::RowPut { list, index, key, root } => {
             let l = reg::list(list);
             let mut l = crate::lock(&l);
@@ -704,7 +765,7 @@ pub fn stores(cmd: Cmd) {
 
 fn identity(id: &str, name: &str) {
     if let Err(e) = rune_notify::register(&rune_notify::Identity::new(id, name)) {
-        eprintln!("runebridge: {e}")
+        crate::say(e)
     }
     rune_notify::on_click(|c| push(Ev::Notification { id: c.id }));
 }

@@ -143,14 +143,29 @@ fn guard<T>(broken: T, f: impl FnOnce() -> T) -> T {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(broken)
 }
 
+/// One line on standard error. `eprintln!` would panic where nobody reads it any more.
+pub(crate) fn say(text: impl std::fmt::Display) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "runebridge: {text}");
+}
+
+/// What a panic says, without what the user wrote: a message put together at run time may quote the
+/// string it stumbled over, so it ends at the first quote.
+fn told(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(fixed) = payload.downcast_ref::<&'static str>() {
+        return fixed;
+    }
+    let made = payload.downcast_ref::<String>().map_or("no text", String::as_str);
+    made.split(['`', '"', '\'', '\n']).next().unwrap_or_default().trim_end()
+}
+
 /// One plain line instead of Rust's own two, also for the threads Rune starts.
 fn say_panics() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         std::panic::set_hook(Box::new(|info| {
-            let text = info.payload_as_str().unwrap_or("no text");
             let at = info.location().map(|l| format!(" ({}:{})", l.file(), l.line())).unwrap_or_default();
-            eprintln!("runebridge: internal error: {text}{at}");
+            say(format_args!("internal error: {}{at}", told(info.payload())));
         }))
     })
 }
@@ -177,7 +192,7 @@ pub unsafe extern "C" fn rb_run(p: *const u8, n: usize) -> i32 {
     let options = match wire::options(unsafe { bytes(p, n) }) {
         Ok(o) => o,
         Err(why) => {
-            eprintln!("runebridge: {why}");
+            say(why);
             close(code::BAD_OPTIONS);
             return code::BAD_OPTIONS;
         }
@@ -185,7 +200,7 @@ pub unsafe extern "C" fn rb_run(p: *const u8, n: usize) -> i32 {
     {
         let mut e = lock(&bridge().events);
         if std::mem::replace(&mut e.running, true) {
-            eprintln!("runebridge: the UI runs already");
+            say("the UI runs already");
             return code::BAD_OPTIONS;
         }
         (e.closed, e.quit, e.woken) = (None, false, false);
@@ -193,7 +208,7 @@ pub unsafe extern "C" fn rb_run(p: *const u8, n: usize) -> i32 {
     }
     let code = guard(code::PANICKED, || run(options));
     if code == code::PANICKED {
-        eprintln!("runebridge: the UI has stopped after an internal error");
+        say("the UI has stopped after an internal error");
     }
     close(code);
     *lock(&bridge().wake) = None;
@@ -208,14 +223,14 @@ fn run(o: wire::Options) -> i32 {
     let mut tx = rune::Tx::default();
     for font in &o.fonts {
         if tx.add_font(font.clone()).is_empty() {
-            eprintln!("runebridge: a font was refused")
+            say("a font was refused")
         }
     }
     let ended = if o.headless { headless::run(o) } else { live::run(o) };
     match ended {
         Ok(()) => code::OK,
         Err(why) => {
-            eprintln!("runebridge: {why}");
+            say(why);
             code::FAILED
         }
     }
@@ -327,4 +342,24 @@ pub extern "C" fn rb_wake() {
         lock(&bridge().events).woken = true;
         bridge().ready.notify_all()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_is_told_without_the_text_it_stumbled_over() {
+        let said = |f: fn()| told(&*std::panic::catch_unwind(f).unwrap_err()).to_string();
+        let dictated = || std::hint::black_box("é, my secret".to_string());
+        assert_eq!(said(|| panic!("a `fixed` text")), "a `fixed` text");
+        let slice = std::panic::catch_unwind(|| dictated()[1..].len()).unwrap_err();
+        assert!(!told(&*slice).contains("secret"), "{}", told(&*slice));
+        let wrong = std::panic::catch_unwind(|| assert_eq!(dictated(), "")).unwrap_err();
+        assert!(!told(&*wrong).contains("secret"), "{}", told(&*wrong));
+        assert_eq!(
+            said(|| _ = std::hint::black_box(vec![0])[7]),
+            "index out of bounds: the len is 1 but the index is 7"
+        );
+    }
 }

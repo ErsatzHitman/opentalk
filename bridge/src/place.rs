@@ -224,10 +224,10 @@ pub fn foreseen(q: Ask) -> Option<(f32, f32)> {
     Some((a.at[0] + x * a.unit, a.at[1] + y * a.unit))
 }
 
-/// In desktop units.
-pub fn primary_corner() -> (f32, f32) {
-    let all = areas();
-    all.iter().find(|a| a.primary).or(all.first()).map_or((0.0, 0.0), |a| (a.at[0], a.at[1]))
+/// The corner of the display a `display` byte means, in desktop units; of the primary one where
+/// only the window system knows the pointer.
+pub fn corner_of(all: &[Area], display: u8) -> (f32, f32) {
+    pick(all, display, None).map_or((0.0, 0.0), |a| (a.at[0], a.at[1]))
 }
 
 /// The display a window is on, by its middle, and its corner in points from that display's top
@@ -312,6 +312,7 @@ mod tests {
         // Off every screen: the nearest one, so that it can be brought back.
         assert_eq!(whereabouts(&all, -900.0, 50.0, (98.0, 36.0)).map(|w| w.0), Some(0));
         assert_eq!(whereabouts(&[], 0.0, 0.0, (1.0, 1.0)), None);
+        assert_eq!([0, 1, 2, 3, 9].map(|display| corner_of(&all, display).0), [0.0, 0.0, 0.0, 1920.0, 0.0]);
     }
 
     #[test]

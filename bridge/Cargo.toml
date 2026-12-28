@@ -12,6 +12,10 @@ crate-type = ["cdylib", "rlib"]
 name = "lost_server"
 harness = false
 
+[[test]]
+name = "live"
+harness = false
+
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "f4321f4f8fc8134970ad66fc1e69e94c995770d0", default-features = false, features = [
     "full-runtime", "desktop-shell", "retained-paint", "partial-damage", "virtual-list",

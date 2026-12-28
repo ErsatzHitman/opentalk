@@ -1,6 +1,8 @@
 //! What is left of a program whose X server goes away: `rb_next_event` says that the UI has ended,
 //! and the other threads have time to save before Xlib ends the process. Linux with Xvfb; elsewhere
 //! it does nothing. Not a usual test, because the UI wants the main thread and the process ends.
+mod common;
+
 fn main() {
     #[cfg(target_os = "linux")]
     linux::main()
@@ -8,8 +10,9 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use super::common::*;
     use std::io::{BufRead, BufReader, Read};
-    use std::process::{Child, Command, Stdio};
+    use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     /// Set for the program under test, to `quit` or `silent`.
@@ -28,30 +31,10 @@ mod linux {
         }
     }
 
-    struct Running(Child);
-    impl Drop for Running {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
     /// Seconds from the loss to the end of the program.
     fn lose_server(role: &str) -> f32 {
-        let server =
-            Command::new("Xvfb").args(["-displayfd", "1"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
-        let mut server = Running(server.expect("this test needs Xvfb"));
-        let mut number = String::new();
-        BufReader::new(server.0.stdout.take().unwrap()).read_line(&mut number).unwrap();
-        let program = Command::new(std::env::current_exe().unwrap())
-            .env(ROLE, role)
-            .env("DISPLAY", format!(":{}", number.trim()))
-            .env_remove("WAYLAND_DISPLAY")
-            // So GLib starts a bus that ends with this server, at which it sends SIGTERM.
-            .env_remove("DBUS_SESSION_BUS_ADDRESS")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
+        let (server, display) = server();
+        let program = again(ROLE, role, &display).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
         let mut program = Running(program.unwrap());
         let mut said = BufReader::new(program.0.stdout.take().unwrap()).lines().map(Result::unwrap);
         assert_eq!(said.next().as_deref(), Some("shown"));
@@ -73,24 +56,10 @@ mod linux {
         took
     }
 
-    fn submit(batch: &[u8]) {
-        assert_eq!(unsafe { runebridge::rb_submit(batch.as_ptr(), batch.len()) }, 0);
-    }
-
-    fn text(b: &mut Vec<u8>, t: &str) {
-        b.extend((t.len() as u32).to_le_bytes());
-        b.extend(t.as_bytes())
-    }
-
     /// Shows a window and hears of its end; then saves for 3 s and says `quit`, or saves for ever.
     fn program(quits: bool) {
         let saver = std::thread::spawn(move || {
-            let mut b = vec![1, 1, 0, 0, 0, 0];
-            text(&mut b, "Window");
-            [200f32, 100.0, 0.0, 0.0].iter().for_each(|v| b.extend(v.to_le_bytes()));
-            b.extend([0, 0, 0, 0, 3]); // flags; in the middle
-            b.extend([0; 17]);
-            submit(&b);
+            submit(&open(1, 0, "Window", (200.0, 100.0), 0));
             let mut event = [0; 4096];
             let mut next = || unsafe { runebridge::rb_next_event(event.as_mut_ptr(), event.len(), 20_000) };
             next();
@@ -109,13 +78,7 @@ mod linux {
                 std::thread::sleep(Duration::from_millis(100));
             }
         });
-        let mut o = runebridge::rb_abi_version().to_le_bytes().to_vec();
-        o.extend([0; 3]);
-        for name in ["com.example.lost", "Lost", "", ""] {
-            text(&mut o, name)
-        }
-        o.extend([0; 4]);
-        let code = unsafe { runebridge::rb_run(o.as_ptr(), o.len()) };
+        let code = run();
         eprintln!("rb_run {code}");
         saver.join().unwrap();
         std::process::exit(code);

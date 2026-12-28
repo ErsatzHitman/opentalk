@@ -1,6 +1,6 @@
 //! The same windows and trees without a screen, on a clock the test moves. The desktop is one
 //! display of 1440 x 900 points at scale 2 with a 40 point panel at the bottom.
-use crate::live::{flag, stores};
+use crate::live::{flag, no_window, stores};
 use crate::place::{self, Area, Ask};
 use crate::view::{Mover, Spot, Win, view};
 use crate::wire::{Able, Cmd, Ev, Options, Place, Test};
@@ -95,7 +95,7 @@ fn put(p: &mut Page, at: (f32, f32)) {
 impl Desk {
     fn with(&mut self, win: u32, f: impl FnOnce(&mut Page)) {
         match self.pages.get_mut(&win) {
-            None => push(Ev::Refused { at: win, why: format!("no window {win}") }),
+            None => no_window(win),
             Some(p) => {
                 f(p);
                 p.rt.frame(0.0);
