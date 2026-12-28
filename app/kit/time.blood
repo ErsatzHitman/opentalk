@@ -1,12 +1,80 @@
 /// Calendar arithmetic without a time zone database: the caller brings the offset.
 namespace kit
 
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+priv const DAY_SECS: i64 = 86_400
+/// Days from 0000-03-01 to 1970-01-01, and in 400 years.
+priv const EPOCH_DAYS: i64 = 719_468
+priv const ERA_DAYS: i64 = 146_097
+
 @derive(Copy, Eq, Show)
 pub struct Civil { pub year: i32, pub month: u32, pub day: u32, pub hour: u32, pub minute: u32, pub second: u32 }
 
+/// Division that rounds down, for times before 1970; `b` is positive.
+priv fn floor_div(a: i64, b: i64) -> i64 { if a % b < 0 { a / b - 1 } else { a / b } }
+priv fn floor_mod(a: i64, b: i64) -> i64 { if a % b < 0 { a % b + b } else { a % b } }
+
+priv fn local_secs(ts_ms: i64, offset_secs: i64) -> i64 { floor_div(ts_ms, 1000) + offset_secs }
+
+/// Year, month and day of the day `days` after 1970-01-01 (Howard Hinnant's `civil_from_days`).
+pub fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    // Years begin in March here, so that the leap day is the last day of one
+    let z = days + EPOCH_DAYS
+    let of_era = floor_mod(z, ERA_DAYS)
+    let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365
+    let of_year = of_era - (365 * year + year / 4 - year / 100)
+    let month = (5 * of_year + 2) / 153
+    let day = of_year - (153 * month + 2) / 5 + 1
+    let real = if month < 10 { month + 3 } else { month - 9 }
+    let full = year + floor_div(z, ERA_DAYS) * 400 + (if real <= 2 { 1i64 } else { 0i64 })
+    (full.to_i32(), real.to_u32(), day.to_u32())
+}
+
+/// Days from 1970-01-01 to this day.
+pub fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = year.to_i64() - (if month <= 2 { 1i64 } else { 0i64 })
+    let of_era = floor_mod(y, 400)
+    let of_year = (153 * ((month.to_i64() + 9) % 12) + 2) / 5 + day.to_i64() - 1
+    floor_div(y, 400) * ERA_DAYS + of_era * 365 + of_era / 4 - of_era / 100 + of_year - EPOCH_DAYS
+}
+
 /// Local calendar date and time of `ts_ms` (Unix ms) at `offset_secs` east of UTC.
-pub fn civil(ts_ms: i64, offset_secs: i64) -> Civil { Civil { year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 0 } } // STUB kit
+pub fn civil(ts_ms: i64, offset_secs: i64) -> Civil {
+    let secs = local_secs(ts_ms, offset_secs)
+    let (year, month, day) = civil_from_days(floor_div(secs, DAY_SECS))
+    let rest = floor_mod(secs, DAY_SECS).to_u32()
+    Civil { year, month, day, hour: rest / 3600, minute: rest % 3600 / 60, second: rest % 60 }
+}
+
+/// Number of the local day, counted from 1970-01-01: two times are on one day if theirs are equal.
+pub fn day_number(ts_ms: i64, offset_secs: i64) -> i64 { floor_div(local_secs(ts_ms, offset_secs), DAY_SECS) }
+
+/// "14:05".
+pub fn clock_label(ts_ms: i64, offset_secs: i64) -> str {
+    let c = civil(ts_ms, offset_secs)
+    let out = ""
+    out.push_u64_pad_start(c.hour.to_u64(), 2, std.text.Char(0x30))
+    out.push(":")
+    out.push_u64_pad_start(c.minute.to_u64(), 2, std.text.Char(0x30))
+    out
+}
+
 /// "14:05", "Yesterday 14:05", "Oct 2, 14:05", "Oct 2, 2025, 14:05". Each time has its own offset.
-pub fn when_label(ts_ms: i64, offset_secs: i64, now_ms: i64, now_offset_secs: i64) -> str { "" } // STUB kit
+pub fn when_label(ts_ms: i64, offset_secs: i64, now_ms: i64, now_offset_secs: i64) -> str {
+    let clock = clock_label(ts_ms, offset_secs)
+    let ago = day_number(now_ms, now_offset_secs) - day_number(ts_ms, offset_secs)
+    if ago == 0 { return clock }
+    if ago == 1 { return "Yesterday $clock" }
+    let c = civil(ts_ms, offset_secs)
+    if c.year != civil(now_ms, now_offset_secs).year { return full_label(ts_ms, offset_secs) }
+    "${month_name(c)} ${c.day}, $clock"
+}
+
 /// "Oct 9, 2026, 14:05".
-pub fn full_label(ts_ms: i64, offset_secs: i64) -> str { "" } // STUB kit
+pub fn full_label(ts_ms: i64, offset_secs: i64) -> str {
+    let c = civil(ts_ms, offset_secs)
+    "${month_name(c)} ${c.day}, ${c.year}, ${clock_label(ts_ms, offset_secs)}"
+}
+
+/// "Oct".
+priv fn month_name(c: Civil) -> str { MONTHS[c.month.to_u64() - 1].clone() }

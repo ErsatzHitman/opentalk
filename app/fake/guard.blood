@@ -1,0 +1,35 @@
+namespace fake
+
+pub shareable service GuardCtl {
+    /// Another process holds the lock: `enter` gives up.
+    fn held_elsewhere(on: bool)
+    fn inside() -> bool
+    /// How often `enter` said yes.
+    fn entered() -> u64
+}
+
+priv struct GuardState { inside: bool = false, elsewhere: bool = false, entered: u64 = 0 }
+
+priv fn GuardState.take(mut s: GuardState) -> bool {
+    if s.inside || s.elsewhere { return false }
+    s.inside = true
+    s.entered += 1
+    true
+}
+
+/// Waits like the real one, but gives up after 200 ms.
+pub layer Guard(): store.Guard, GuardCtl {
+    let state: std.sync.Mutex<GuardState> = std.sync.Mutex.new(GuardState {})
+    fn enter() -> bool {
+        for _ in 0..200 {
+            if state.with({ mut s => s.take() }) { return true }
+            nap(1)
+        }
+        false
+    }
+    fn leave() { state.with { mut s => s.inside = false } }
+
+    fn held_elsewhere(on: bool) { state.with { mut s => s.elsewhere = on } }
+    fn inside() -> bool { state.with { mut s => s.inside } }
+    fn entered() -> u64 { state.with { mut s => s.entered } }
+}

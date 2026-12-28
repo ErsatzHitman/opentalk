@@ -14,6 +14,22 @@ pub struct Language { pub code: str, pub name: str }
 /// Which flags and which sherpa-onnx server a local model needs.
 @derive(Copy, Eq, Show)
 pub enum LocalKind { Whisper, Moonshine, NemoTransducer, Qwen3Asr, StreamingTransducer }
+
+/// It transcribes while the user speaks.
+pub fn LocalKind.streams(k: LocalKind) -> bool { k is .StreamingTransducer }
+/// Longest sound one request may carry, in seconds; longer dictations are split at pauses. `.None`: any length.
+pub fn LocalKind.max_segment_s(k: LocalKind) -> Option<f64> {
+    match k {
+        // Its window is 30 s, and sherpa-onnx pads the end
+        .Whisper => .Some(28.0)
+        .Moonshine => .Some(30.0)
+        // The ONNX export refuses more than about 200 s
+        .NemoTransducer => .Some(120.0)
+        .Qwen3Asr => .Some(120.0)
+        .StreamingTransducer => .None
+    }
+}
+
 /// One file of a model repository. `size` in bytes; what arrives must have this size and hash.
 @derive(Eq, Show)
 pub struct LocalFile { pub path: str, pub sha256: str, pub size: u64 }
@@ -25,36 +41,133 @@ pub enum LocalSource {
     /// `revision` is a commit, never a branch: a branch can change under the hashes.
     HuggingFace { repo: str, revision: str, files: Vec<LocalFile> }
 }
+
+/// Folder of the archives.
+pub const RELEASE_BASE: str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models"
+
+/// The archive, or the page of the repository.
+pub fn LocalSource.url(s: LocalSource) -> str {
+    match s {
+        .Release { archive, .. } => "$RELEASE_BASE/$archive"
+        .HuggingFace { repo, .. } => "https://huggingface.co/$repo"
+    }
+}
+
 @derive(Eq, Show)
 pub struct LocalModel {
     pub id: str
     pub name: str
     pub kind: LocalKind
     pub source: LocalSource
+    /// Size of the download as shown; `source` has the exact one.
     pub size_mb: u32
-    pub installed_mb: u32
+    /// Space on disk; 0 as long as nobody measured the installed folder. No table has it: archives also hold files
+    /// that are removed after unpacking.
+    pub installed_mb: u32 = 0
+    /// "English", "99 languages": what the row says.
     pub languages: str
+    /// Badges as shown.
     pub tags: Vec<str>
+    /// At least one badge recommends it: these models come first on the page.
     pub recommended: bool
+    /// Not packaged by sherpa-onnx itself.
     pub community: bool
 }
 
-pub fn stt_providers() -> Vec<SttInfo> { [] } // STUB catalog
-pub fn stt(p: conf.SttProvider) -> SttInfo { SttInfo { provider: p, id: "", name: "", key_url: "", secret: "", models: [], note: "" } } // STUB catalog
-pub fn llm_providers() -> Vec<LlmInfo> { [] } // STUB catalog
-pub fn llm(p: conf.LlmProvider) -> LlmInfo { LlmInfo { provider: p, id: "", name: "", base_url: "", key_url: "", secret: "", models: [], enterprise: false } } // STUB catalog
-pub fn languages() -> Vec<Language> { [] } // STUB catalog
-pub fn local_models() -> Vec<LocalModel> { [] } // STUB catalog
-pub fn local_model(id: str) -> Option<LocalModel> { .None } // STUB catalog
+/// The language setting does not matter to it.
+pub fn LocalModel.english_only(m: LocalModel) -> bool { m.languages == "English" }
+/// The second line of its row: size and languages with a middle dot between.
+pub fn LocalModel.summary(m: LocalModel) -> str { "${size_label(m.size_mb)} · ${m.languages}" }
+
+/// Whether a badge recommends (coloured) and does not merely state a fact.
+pub fn recommends(tag: str) -> bool { tag != "Community build" }
+
+/// "103 MB", "1.0 GB".
+pub fn size_label(mb: u32) -> str {
+    // In 32 bits, as in the Rust app: it decides which way a half is rounded
+    if mb >= 1000 { "${kit.fixed((mb.to_f32() / 1000.0f32).to_f64(), 1)} GB" } else { "$mb MB" }
+}
+
+pub fn stt_providers() -> Vec<SttInfo> { stt_table() }
+pub fn stt(p: conf.SttProvider) -> SttInfo {
+    for info in stt_table() { if info.provider == p { return info.clone() } }
+    // Not reached: a test finds every provider in the table
+    SttInfo { provider: p, id: p.id(), name: p.id(), key_url: "", secret: p.id(), models: [], note: "" }
+}
+/// A model of the list; the user may have typed one that is not there.
+pub fn SttInfo.model(p: SttInfo, id: str) -> Option<SttModel> { p.models.find() { m => m.id == id } }
+/// The model of a provider when the user chose none.
+pub fn SttInfo.default_model(p: SttInfo) -> str { if p.models.is_empty() { "whisper-1" } else { p.models[0].id.clone() } }
+
+pub fn llm_providers() -> Vec<LlmInfo> { llm_table() }
+pub fn llm(p: conf.LlmProvider) -> LlmInfo {
+    for info in llm_table() { if info.provider == p { return info.clone() } }
+    // Not reached: a test finds every provider in the table
+    LlmInfo { provider: p, id: p.id(), name: p.id(), base_url: "", key_url: "", secret: p.id(), models: [], enterprise: false }
+}
+/// The model of a provider when the user chose none; empty where only the user can know it.
+pub fn LlmInfo.default_model(p: LlmInfo) -> str { if p.models.is_empty() { "" } else { p.models[0].clone() } }
+
+pub fn languages() -> Vec<Language> { language_table() }
+/// "German" for "de"; a code that is not in the list counts as "auto".
+pub fn language_name(code: str) -> str {
+    for l in language_table() { if l.code == code { return l.name.clone() } }
+    "Auto-detect"
+}
+
+pub fn local_models() -> Vec<LocalModel> { tagged_for(std.os.target() is .MacOs) }
+pub fn local_model(id: str) -> Option<LocalModel> { local_models().find() { m => m.id == id } }
+
+priv fn tagged_for(mac: bool) -> Vec<LocalModel> {
+    let all = local_table()
+    if mac { for i in 0..all.len() { all[i].tags = [if t == "Low-end PCs" { "Low-end Macs" } else { t.clone() } for t in all[i].tags] } }
+    all
+}
 
 /// The model in use: the user's choice, else the provider's first.
-pub fn stt_model(c: conf.Config) -> str { "" } // STUB catalog
-pub fn llm_model(c: conf.Config, task: conf.LlmTask) -> str { "" } // STUB catalog
+pub fn stt_model(c: conf.Config) -> str {
+    let chosen = if c.stt.provider is .Custom { c.stt.custom_model.clone() } else { c.stt.models.get_cloned(c.stt.provider.id()) ?? "" }
+    // Only the field of the custom server is typed, and may hold a stray blank
+    let none = if c.stt.provider is .Custom { kit.trim(chosen).is_empty() } else { chosen.is_empty() }
+    if none { stt(c.stt.provider).default_model() } else { chosen }
+}
+pub fn llm_model(c: conf.Config, task: conf.LlmTask) -> str {
+    let models = match task { .Cleanup => c.ai_cleanup.models.clone(), .Rewrite => c.ai_cleanup.rewrite_models.clone() }
+    let chosen = kit.trim(models.get_cloned(c.ai_cleanup.provider.id()) ?? "").clone()
+    if chosen.is_empty() { llm(c.ai_cleanup.provider).default_model() } else { chosen }
+}
 /// Sets or (empty) clears the model of the active AI provider.
-pub fn set_llm_model(mut c: conf.Config, task: conf.LlmTask, model: str) {} // STUB catalog
-pub fn azure_deployment(c: conf.Config, task: conf.LlmTask) -> str { "" } // STUB catalog
-/// "OpenAI", or the local model's name: what history and the pill show.
-pub fn engine_name(c: conf.Config) -> str { "" } // STUB catalog
+pub fn set_llm_model(mut c: conf.Config, task: conf.LlmTask, model: str) {
+    let id = c.ai_cleanup.provider.id()
+    let name = kit.trim(model).clone()
+    match task {
+        .Cleanup => put(mut c.ai_cleanup.models, id, name)
+        .Rewrite => put(mut c.ai_cleanup.rewrite_models, id, name)
+    }
+}
+priv fn put(mut models: Map<str, str>, id: str, name: str) {
+    if name.is_empty() { let _ = models.shift_remove(id) } else { models.insert(id.clone(), name.clone()) }
+}
+/// The rewrite uses the deployment of the cleanup when it has none of its own.
+pub fn azure_deployment(c: conf.Config, task: conf.LlmTask) -> str {
+    let own = kit.trim(c.ai_cleanup.rewrite_azure_deployment)
+    (if task is .Rewrite && !own.is_empty() { own } else { kit.trim(c.ai_cleanup.azure_deployment) }).clone()
+}
+/// The settings as `task` sees them: its model and deployment stand where those of the cleanup are.
+pub fn for_llm_task(c: conf.Config, task: conf.LlmTask) -> conf.Config {
+    let out = c.clone()
+    if task is .Rewrite {
+        out.ai_cleanup.models.insert(c.ai_cleanup.provider.id(), llm_model(c, task))
+        out.ai_cleanup.azure_deployment = azure_deployment(c, task)
+    }
+    out
+}
+/// What transcribes, by its name: "OpenAI", "Moonshine Tiny (local)". A local model that is not in the list, or
+/// not chosen yet, is "Local model".
+pub fn engine_name(c: conf.Config) -> str {
+    if c.stt.engine is .Cloud { return stt(c.stt.provider).name.clone() }
+    if local_model(c.stt.local_model) is .Some(m) { "${m.name} (local)" } else { "Local model" }
+}
 
 /// Every name `secrets.json` may hold, `aws_session_token` included.
 pub const SECRETS: [str; 19] = [
