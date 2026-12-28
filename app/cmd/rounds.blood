@@ -1,0 +1,165 @@
+/// `--bench dictate <n> <wav> [secs]`: dictates a file n times through the running app, which was started with
+/// `OPENTALK_INJECT_WAV`. Start and stop are orders of their own, never a toggle: one key pressed by accident would
+/// turn every toggle after it around.
+namespace cmd
+
+priv const PHASE_POLL_MS: u64 = 10
+/// For the dictation before, until it is cancelled.
+priv const IDLE_WAIT_MS: u64 = 10_000
+/// A round that something else ended is done again.
+priv const ATTEMPTS: u64 = 3
+
+/// One line of output; `.None` is printed as `null`. Fields in the order of the Rust app.
+@derive(std.Json, Eq, Show)
+priv struct Row {
+    attempt: u64
+    audio_ms: Option<u64> = .None
+    /// The app was still busy and was told to cancel.
+    cancelled_stale: bool = false
+    /// The history has fewer entries than after the round before.
+    prev_entry_missing: bool = false
+    recorded_ms: f64 = 0.0
+    round: u64
+    /// ok, failed, discarded, timeout or disturbed.
+    status: str = ""
+    stop_to_history_ms: f64 = 0.0
+    upload_bytes: Option<u64> = .None
+    waited_idle_ms: f64 = 0.0
+}
+@derive(std.Json, Eq, Show)
+priv struct NotIdle { attempt: u64, error: str, round: u64, status: str = "not-idle" }
+
+/// How a round ended.
+priv enum Attempt {
+    Done { status: hist.Status }
+    /// No entry in the history in time.
+    Timeout
+    /// The recording never began, or did not last until we ended it.
+    Disturbed { why: str }
+}
+
+/// What the rounds have in common.
+priv struct Plan { dir: str, wav_ms: u64, wait_ms: u64 }
+
+priv fn dictate(args: Vec<str>) -> i32 needs { plat.Host, plat.Shell, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let rounds = number(try args.get(0))
+    if rounds is .None || args.len() < 2 { std.sys.Stdio.eprintln("usage: opentalk --bench dictate <n> <wav> [secs]"); return WRONG_USE }
+    let wav = args[1].clone()
+    let sound = wav_file(wav) catch { Unusable { .. } => { std.sys.Stdio.eprintln("cannot read $wav as a PCM16 WAV"); return WRONG_USE } }
+    if phase_now() is .None { std.sys.Stdio.eprintln("$NOBODY (start it with OPENTALK_INJECT_WAV=$wav)"); return 1 }
+    let plan = Plan { dir: plat.Shell.data_dir() ?? "", wav_ms: sound.duration_ms(), wait_ms: (number(try args.get(2)) ?? 45).saturating_mul(1000) }
+    let failures: u64 = 0
+    let expected: u64 = 0
+    for round in 1..=(rounds ?? 0) {
+        for attempt in 1..=ATTEMPTS {
+            let row = Row { round, attempt }
+            try { get_ready(mut row, expected, plan)? } catch { NotReady { why } => {
+                std.sys.Stdio.eprintln("round $round: $why")
+                say(std.json.encode(NotIdle { round, attempt, error: why }))
+                return 1
+            } }
+            let again = run_round(mut row, plan)
+            expected = entries(plan.dir)
+            if again { continue }
+            if row.status != "ok" { failures += 1 }
+            break
+        }
+        nap(400)
+    }
+    if failures > 0 { 1 } else { 0 }
+}
+
+/// One attempt and its line; true: it must be done again.
+priv fn run_round(mut row: Row, plan: Plan) -> bool needs { plat.Host, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let before = newest(plan.dir)
+    let lines = samples_in(plan.dir).len()
+    let started = std.sys.Clock.now()
+    let stopped = started
+    let end = dictate_once(plan, before, mut stopped)
+    if end is .Done { .. } && await_sample(plan.dir, lines) is .Some(s) {
+        row.audio_ms = .Some(s.audio_ms)
+        row.upload_bytes = .Some(s.upload_bytes)
+    }
+    row.recorded_ms = round1((stopped - started).to_f64() / 1_000_000.0)
+    row.stop_to_history_ms = round1(ms_since(stopped))
+    row.status = match end { .Done { status } => match status { .Ok => "ok", .Failed => "failed", .Discarded => "discarded" }, .Timeout => "timeout", .Disturbed { .. } => "disturbed" }
+    let .Disturbed { why } = end else { say(std.json.encode(row)); return false }
+    let again = row.attempt < ATTEMPTS
+    // Two more fields, at their place in the alphabet
+    let line = std.json.encode(row).replace(",\"round\":", ",\"retry\":$again,\"round\":")
+    say("${line[..line.len() - 1]},\"why\":${std.json.encode(why)}}")
+    // What was recorded until then may still come into the history, and must not count for the next round
+    let left: u64 = 100
+    while left > 0 && newest(plan.dir) == before { nap(20); left -= 1 }
+    again
+}
+
+priv struct NotReady { why: str }
+
+/// The app is idle and the entry of the round before is in the history.
+priv fn get_ready(mut row: Row, expected: u64, plan: Plan) needs { plat.Host, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { NotReady } {
+    let start = std.sys.Clock.now()
+    let last = await_phase(IDLE_WAIT_MS) { p => p == "idle" }
+    if last == "" { fail NotReady { why: "the daemon does not answer phase queries" } }
+    if last != "idle" {
+        std.sys.Stdio.eprintln("daemon still $last after ${IDLE_WAIT_MS / 1000} s; cancelling it")
+        if !tell(.Cancel) { fail NotReady { why: "daemon went away" } }
+        row.cancelled_stale = true
+        last = await_phase(5_000) { p => p == "idle" }
+        if last != "idle" { fail NotReady { why: "the daemon is not idle (phase ${shown(last)})" } }
+    }
+    row.waited_idle_ms = round1(ms_since(start))
+    row.prev_entry_missing = entries(plan.dir) < expected
+}
+
+/// Asks until `good`, at most `within_ms`. The last answer; empty when none came.
+priv fn await_phase(within_ms: u64, good: |str| -> bool) -> str needs { plat.Host, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let last = ""
+    loop {
+        if phase_now() is .Some(p) {
+            last = p
+            if good(last) { return last }
+        }
+        if ms_since(start) >= within_ms.to_f64() { return last }
+        nap(PHASE_POLL_MS)
+    }
+}
+priv fn shown(phase: str) -> str { if phase == "" { "unknown" } else { phase.clone() } }
+
+/// Starts, lets the file play, stops, and waits for the entry. `stopped` becomes the moment of the stop.
+priv fn dictate_once(plan: Plan, before: i64, mut stopped: u64) -> Attempt needs { plat.Host, std.sys.Fs, std.sys.Clock } {
+    if !tell(.Start) { return .Disturbed { why: "daemon went away" } }
+    let phase = await_phase(3_000) { p => p == "recording" }
+    if phase != "recording" {
+        if phase != "" && phase != "idle" { let _ = tell(.Cancel) }
+        return .Disturbed { why: "start did not begin a recording (phase ${shown(phase)})" }
+    }
+    // The file plays as fast as it was spoken. The rest lets the app hear that it is over.
+    nap(plan.wav_ms + 600)
+    let at_stop = await_phase(500) { _ => true }
+    stopped = std.sys.Clock.now()
+    // An entry that comes now is not that of the whole file
+    if at_stop != "recording" { return .Disturbed { why: "phase ${shown(at_stop)} when the bench went to stop" } }
+    let _ = tell(.Stop)
+    while ms_since(stopped) < plan.wait_ms.to_f64() {
+        let r = store.recent(plan.dir, 1).entries
+        if !r.is_empty() && r[0].id != before { return .Done { status: r[0].status } }
+        nap(20)
+    }
+    .Timeout
+}
+
+/// 0: the history is empty.
+priv fn newest(dir: str) -> i64 needs { std.sys.Fs } { let r = store.recent(dir, 1).entries; if r.is_empty() { 0 } else { r[0].id } }
+priv fn entries(dir: str) -> u64 needs { std.sys.Fs } { let t = store.totals(dir); t.count + t.failed + t.discarded }
+
+/// The app writes the line of the log a little after the entry.
+priv fn await_sample(dir: str, before: u64) -> Option<Sample> needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..50u64 {
+        let all = samples_in(dir)
+        if all.len() > before { return try all.pop() }
+        nap(20)
+    }
+    .None
+}

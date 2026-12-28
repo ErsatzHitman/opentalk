@@ -1,0 +1,293 @@
+/// The sockets of the mock provider: HTTP/1.1 and WebSocket on 127.0.0.1, all clients in one loop.
+namespace cmd
+
+/// The largest request or message it takes; a recording of five minutes has 10 MB.
+priv const MOST: u64 = 256 * 1024 * 1024
+/// Longest sleep without news, so that a test can end the server.
+priv const NAP_MS: u64 = 50
+
+priv enum Act {
+    Send { bytes: Vec<u8> }
+    /// The next act comes this much later.
+    Wait { ms: u64 }
+    Close
+}
+
+priv linear struct Guest {
+    fd: std.os.Fd
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    /// Still to do, and when the `Wait` at their front is over; 0: not begun.
+    acts: std.VecDeque<Act> = std.VecDeque.new()
+    due_ns: u64 = 0
+    gone: bool = false
+    /// The client speaks WebSocket now.
+    live: bool = false
+    /// Bytes of sound, and whether the interim result went out.
+    heard: u64 = 0
+    interim: bool = false
+    /// We said goodbye; the client's answer ends the connection.
+    closing: bool = false
+    /// A message that comes in several frames, and its opcode.
+    part: Vec<u8> = []
+    op: u8 = 0
+}
+
+/// `--mock-stt`, `--bench mock-stt`: says where it listens, then answers until the process is stopped. Port 0: any
+/// free one.
+pub fn mock_stt(port: u16, m: Mock) -> i32 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    match move try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {}) {
+        .Ok(listener) => {
+            say("listening http://127.0.0.1:${std.sys.Net.local_port(listener) ?? port}")
+            let fine = serve(listener, m, { => false }, { _body => })
+            std.sys.Net.close_quiet(move listener)
+            if fine { 0 } else { std.sys.Stdio.eprintln("the mock server cannot wait for connections"); 1 }
+        }
+        .Err(e) => { std.sys.Stdio.eprintln("cannot bind 127.0.0.1:$port: ${e.kind.message()}"); 1 }
+    }
+}
+
+/// Answers until `over`. `chat` gets the body of every chat request. False: the system has no room for the queue.
+priv fn serve(listener: std.os.Fd, m: Mock, over: || -> bool, chat: |str| -> ()) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let p = std.sys.Poll.open() ?? return false
+    let guests = Vec.new_linear<Guest>()
+    let ready: Vec<std.sys.PollEvent> = []
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let fine = (try std.sys.Poll.register_fd(mut p, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))) is .Ok(_)
+    while fine && !over() {
+        let nap: u64 = NAP_MS * 1_000_000
+        for i in 0..guests.len_linear() { nap = std.num.min(nap, guests[i].patience(std.sys.Clock.now())) }
+        let _ = std.sys.Poll.wait(mut p, mut ready, .Some(nap)) ?? 0
+        while accept(listener) is .Some(fd) {
+            let known = (try std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))) is .Ok(_)
+            guests.push_linear(Guest { fd: move fd, gone: !known })
+        }
+        let i: u64 = 0
+        while i < guests.len_linear() {
+            guests[i].hear()
+            guests[i].work(m, chat)
+            if !guests[i].gone { i += 1; continue }
+            match move try guests.remove(i) { .Ok(g) => see_off(move g, mut p), .Err(_) => break }
+        }
+    }
+    guests.drain_with { move g => see_off(move g, mut p) }
+    std.sys.Poll.close(mut p) ?? ()
+    fine
+}
+
+priv fn accept(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let fd = std.sys.Net.accept_nonblocking(listener) ?? return .None
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    .Some(move fd)
+}
+
+priv fn see_off(move g: Guest, mut p: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let Guest { fd, .. } = move g
+    std.sys.Poll.deregister_fd(mut p, fd.borrow()) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// How long nothing happens at this guest unless it writes, in ns.
+priv fn Guest.patience(g: Guest, now: u64) -> u64 {
+    if g.sent < g.tx.len() { return 1_000_000 }
+    if g.acts.is_empty() { return std.u64.MAX }
+    g.due_ns.saturating_sub(now)
+}
+
+/// Takes in what came.
+priv fn Guest.hear(mut g: Guest) needs { std.sys.Net } {
+    while !g.gone {
+        let n = std.sys.Net.recv_upto(g.fd, mut g.rx, 262_144) catch { std.sys.IoError { kind, .. } => { if !(kind is .WouldBlock) { g.gone = true }; return } }
+        if n == 0 || g.rx.len() > MOST { g.gone = true }
+    }
+}
+
+/// Does what is due, and takes the next request only when nothing is left to do, so that answers keep their order.
+priv fn Guest.work(mut g: Guest, m: Mock, chat: |str| -> ()) needs { std.sys.Net, std.sys.Clock } {
+    while !g.gone {
+        g.flush()
+        if g.sent < g.tx.len() { return }
+        if g.acts.is_empty() {
+            let more = if g.live { g.next_frame(m) } else { g.next_request(m, chat) }
+            if !more { return }
+            continue
+        }
+        if g.acts.front() is .Some(.Wait { ms }) {
+            let now = std.sys.Clock.now()
+            if g.due_ns == 0 { g.due_ns = now.saturating_add(ms.saturating_mul(1_000_000)) }
+            if now < g.due_ns { return }
+            g.due_ns = 0
+        }
+        let act = g.acts.pop_front() ?? return
+        match act { .Send { bytes } => g.tx.push_bytes(bytes), .Wait { .. } => {}, .Close => g.gone = true }
+    }
+}
+
+priv fn Guest.flush(mut g: Guest) needs { std.sys.Net } {
+    while g.sent < g.tx.len() {
+        g.sent += std.sys.Net.send_from(g.fd, g.tx, g.sent) catch { std.sys.IoError { kind, .. } => { if !(kind is .WouldBlock) { g.gone = true }; return } }
+    }
+    g.tx.clear()
+    g.sent = 0
+}
+
+priv fn Guest.later(mut g: Guest, ms: u64) { if ms > 0 { g.acts.push_back(.Wait { ms }) } }
+priv fn Guest.send(mut g: Guest, move bytes: Vec<u8>) { g.acts.push_back(.Send { bytes: move bytes }) }
+priv fn Guest.send_text(mut g: Guest, text: str) { g.send(std.slice.to_vec(std.bytes.of_str(text))) }
+
+// ---- HTTP
+
+/// Answers one request; false when there is no whole one yet.
+priv fn Guest.next_request(mut g: Guest, m: Mock, chat: |str| -> ()) -> bool {
+    let .Some((asked, used)) = read_request(g.rx.view_of()) else { return false }
+    g.rx.consume(used)
+    if asked.key != "" && m.status == 200 {
+        g.send_text("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${net.ws_accept(asked.key)}\r\n\r\n")
+        g.live = true
+        return true
+    }
+    if is_chat(asked) { chat(std.text.from_utf8_lossy(asked.body)) }
+    let (status, body, wait) = if asked.key == "" { answer(m, asked) } else { (m.status, refusal("mock stt error", m.status), m.delay_ms) }
+    g.later(wait)
+    let head = "HTTP/1.1 $status ${if status == 200 { "OK" } else { "Error" }}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: ${if asked.close { "close" } else { "keep-alive" }}\r\n\r\n"
+    g.send_text(if asked.method == "HEAD" { head } else { "$head$body" })
+    if asked.close { g.acts.push_back(.Close) }
+    true
+}
+
+/// The first whole request in `d` and its length.
+priv fn read_request(d: [u8]) -> Option<(Asked, u64)> {
+    let end = std.bytes.find(d, 0, d.len, "\r\n\r\n")
+    if end == d.len { return .None }
+    let lines = std.text.from_utf8_lossy(d[..end]).split("\r\n")
+    let first = kit.words(lines[0])
+    let a = Asked { method: first.get(0) ?? "", target: first.get(1) ?? "", close: false, key: "", body: [] }
+    let len: u64 = 0
+    let chunked = false
+    for line in lines[1..] {
+        let (name, value) = header(line)
+        match name {
+            "content-length" => len = std.num.parse_u64(value) ?? 0
+            "transfer-encoding" => chunked = chunked || value.contains("chunked")
+            "connection" => a.close = value.contains("close")
+            // The one value whose case counts
+            "sec-websocket-key" => a.key = kit.trim(line[name.len() + 1..]).clone()
+            _ => {}
+        }
+    }
+    let from = end + 4
+    if chunked {
+        let (body, to) = read_chunks(d, from) ?? return .None
+        a.body = body
+        return .Some((a, to))
+    }
+    if d.len - from < len { return .None }
+    a.body = d[from..from + len].to_vec()
+    .Some((a, from + len))
+}
+
+/// Name and value in small letters.
+priv fn header(line: str) -> (str, str) {
+    let at = line.find(":") ?? return ("", "")
+    (kit.lower(line[..at]), kit.trim(kit.lower(line[at + 1..])).clone())
+}
+
+/// A body in chunks from `from` on, and where it ends. A size that is no number ends it, as in Rust.
+priv fn read_chunks(d: [u8], from: u64) -> Option<(Vec<u8>, u64)> {
+    let out: Vec<u8> = []
+    let at = from
+    loop {
+        let eol = std.bytes.find(d, at, d.len, "\r\n")
+        if eol == d.len { return .None }
+        let n = std.bytes.parse_u64(d[..eol], 16, mut at) ?? 0
+        let start = eol + 2
+        if n > MOST || d.len - start < n + 2 { return .None }
+        out.push_bytes(d[start..start + n])
+        at = start + n + 2
+        if n == 0 { return .Some((out, at)) }
+    }
+}
+
+// ---- WebSocket: Deepgram's live protocol
+
+/// Hears one frame; false when there is no whole one yet.
+priv fn Guest.next_frame(mut g: Guest, m: Mock) -> bool {
+    let .Some(f) = read_frame(g.rx.view_of()) else { return false }
+    if !f.masked || f.len > MOST { g.gone = true; return false }
+    if g.rx.len() - f.head < f.len { return false }
+    let body = f.unmask(g.rx.view_of())
+    g.rx.consume(f.head + f.len)
+    match f.op {
+        8 => {
+            if !g.closing { g.send(plain_frame(8, body)) }
+            g.acts.push_back(.Close)
+        }
+        9 => g.send(plain_frame(10, body))
+        10 => {}
+        _ => {
+            if f.op != 0 { g.op = f.op; g.part.clear() }
+            g.part.push_bytes(body)
+            if f.last { g.hear_message(m, std.mem.take(mut g.part)) }
+        }
+    }
+    true
+}
+
+/// Sound in, results out: an interim one after a second, all of the text at `Finalize`.
+priv fn Guest.hear_message(mut g: Guest, m: Mock, body: Vec<u8>) {
+    if g.op == 2 {
+        g.heard += body.len()
+        if !g.interim && g.heard >= INTERIM_BYTES {
+            g.interim = true
+            g.send(plain_frame(1, std.bytes.of_str(live_result(first_words(m.text, 3), false))))
+        }
+        return
+    }
+    let text = std.text.from_utf8_lossy(body)
+    if text.contains("\"Finalize\"") {
+        g.later(m.delay_ms)
+        g.send(plain_frame(1, std.bytes.of_str(live_result(if g.heard > 0 { m.text } else { "" }, true))))
+    } else if text.contains("\"CloseStream\"") {
+        g.send(plain_frame(8, []))
+        g.closing = true
+    }
+}
+
+/// `head`: the bytes before the body, mask included.
+priv struct Frame { op: u8, last: bool, masked: bool, head: u64, len: u64 }
+
+/// The beginning of a frame; `.None` until it is there.
+priv fn read_frame(d: [u8]) -> Option<Frame> {
+    if d.len < 2 { return .None }
+    let len = (d[1] & 0x7F).to_u64()
+    let at: u64 = 2
+    if len >= 126 {
+        let wide: u64 = if len == 126 { 2 } else { 8 }
+        if d.len < at + wide { return .None }
+        len = 0
+        for i in at..at + wide { len = len << 8 | d[i].to_u64() }
+        at += wide
+    }
+    let masked = d[1] & 0x80 != 0
+    let head = if masked { at + 4 } else { at }
+    if d.len < head { return .None }
+    .Some(Frame { op: d[0] & 0x0F, last: d[0] & 0x80 != 0, masked, head, len })
+}
+
+priv fn Frame.unmask(f: Frame, d: [u8]) -> Vec<u8> {
+    let out = d[f.head..f.head + f.len].to_vec()
+    for i in 0..out.len() { out[i] = out[i] ^ d[f.head - 4 + (i & 3)] }
+    out
+}
+
+/// A whole message without a mask, as servers send it.
+priv fn plain_frame(op: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0x80 | op]
+    let n = body.len
+    if n < 126 { out.push(n.to_u8()) }
+    else if n < 65_536 { out.push(126); out.push_u16_be(n.to_u16()) }
+    else { out.push(127); out.push_u64_be(n) }
+    out.push_bytes(body)
+    out
+}

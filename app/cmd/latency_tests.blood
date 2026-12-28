@@ -1,0 +1,47 @@
+namespace cmd
+
+test "lines are read as in the Rust app, and what work writes comes back" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("daemon/daemon.app.latency.parse_line.json", { x =>
+            if Sample.parse(golden.text(x, "line")?) is .Some(s) { std.json.encode(s) } else { "null" }
+        })? == ""
+        // The same cases the other way round
+        let n: u64 = 0
+        for case in golden.cases("daemon/daemon.app.latency.format_line.json")? {
+            let line = std.json.decode<str>(case.want)?
+            let .Some(s) = Sample.parse("[     123.4] INFO  $line\r") else { assert line == "a line that can be read"; return }
+            assert golden.same("{\"s\":${std.json.encode(s)}}", case.given)?
+            n += 1
+        }
+        assert n > 60
+    }
+}
+
+test "a cut or strange line is no sample" {
+    for line in ["", "latency", "latency seq=", "latency seq=x", "latency seq=1 stt", "latency seq=1 stt=fast", "latency seq=1 bytes=-4", "[1.0] INFO  work: latency of the disk"] {
+        assert Sample.parse(line) is .None
+    }
+    // A newer version may write more
+    assert Sample.parse("[1.0] INFO  latency seq=3 warmth=9 streamed=1") == .Some(Sample { seq: 3, streamed: true })
+}
+
+test "median and 95th percentile by nearest rank" {
+    assert spread([5.0, 1.0, 3.0, 2.0, 4.0, 100.0, 7.0, 6.0, 8.0, 9.0]) == .Some(Spread { median: 5.0, p95: 100.0 })
+    assert spread([]) is .None && spread([-1.0, -1.0]) is .None
+    assert spread([1.26, -1.0]) == .Some(Spread { median: 1.3, p95: 1.3 })
+}
+
+priv fn one(stt: f64, total: f64) -> Sample { Sample { stt, total, hotkey_pill: 2.0, hotkey_audio: -1.0, model: "m", provider: "p" } }
+
+test "the summary has the overhead of the app, and nothing where nothing was measured" {
+    let s = summary([one(100.0, 130.0), one(200.0, 235.0), one(300.0, 340.0)])
+    assert s.count == 3 && s.stt == .Some(Spread { median: 200.0, p95: 300.0 }) && s.local_overhead == .Some(Spread { median: 35.0, p95: 40.0 })
+    assert s.local_before_paste is .Some(_) && s.hotkey_audio is .None && s.model == .Some("m") && s.provider == .Some("p")
+}
+
+test "the JSON is that of the Rust app" {
+    assert std.json.encode(summary([])) == "{\"cleanup\":null,\"count\":0,\"hotkey_audio\":null,\"hotkey_pill\":null,\"local_before_paste\":null,\"local_overhead\":null,\"model\":null,\"paste\":null,\"prep\":null,\"provider\":null,\"stt\":null,\"total\":null,\"upload_bytes\":null}"
+    let s = Sample { seq: 1, hotkey_pill: 3.2, hotkey_audio: 21.5, prep: 4.0, stt: 612.3, cleanup: 0.4, paste: 38.1, total: 655.0, upload_bytes: 265000, model: "whisper-1", provider: "openai" }
+    let want = "{\"cleanup\":{\"median\":0.4,\"p95\":0.4},\"count\":1,\"hotkey_audio\":{\"median\":21.5,\"p95\":21.5},\"hotkey_pill\":{\"median\":3.2,\"p95\":3.2},\"local_before_paste\":{\"median\":4.4,\"p95\":4.4},\"local_overhead\":{\"median\":42.7,\"p95\":42.7},\"model\":\"whisper-1\",\"paste\":{\"median\":38.1,\"p95\":38.1},\"prep\":{\"median\":4.0,\"p95\":4.0},\"provider\":\"openai\",\"stt\":{\"median\":612.3,\"p95\":612.3},\"total\":{\"median\":655.0,\"p95\":655.0},\"upload_bytes\":{\"median\":265000.0,\"p95\":265000.0}}"
+    assert std.json.encode(summary([s])) == want
+}
