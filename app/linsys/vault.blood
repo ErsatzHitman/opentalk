@@ -32,9 +32,11 @@ pub fn settle(f: linsys.keyring.Found) -> State {
 }
 /// Is it time for another quiet look? A key is kept, and while the user is being asked there is nothing to see.
 /// Everything else can change behind our back (the user unlocks the keyring, a service starts), but a page that
-/// asks for ten values in a row gets by with one look. `age_ms`: since the last one.
+/// asks for ten values in a row gets by with one look. `create`: a value is being saved, which wants the newest
+/// answer, except that a service which just now did not answer is not waited for a second time. `age_ms`: since the
+/// last look.
 pub fn look_again(s: State, create: bool, age_ms: u64) -> bool {
-    match s { .Ready { .. } | .Asking => false, _ => create || age_ms >= 2000 }
+    match s { .Ready { .. } | .Asking => false, .Unread { .. } => age_ms >= if create { 500 } else { 2000 }, _ => create || age_ms >= 2000 }
 }
 
 /// There may be two keys: `master.key` from a time without a keyring, and one in the keyring. The file wins as
@@ -73,7 +75,9 @@ test "when the keyring is looked at again" {
     let ready = settle(.Key([1, 2]))
     assert ready == State.Ready { key: [1, 2] }
     assert !look_again(ready, true, 99_999) && !look_again(.Asking, true, 99_999)
-    for s in [settle(.Missing), settle(.NeedsUser), settle(.Refused), settle(.NoService), settle(.Broken("bus"))] {
+    for s in [settle(.Missing), settle(.NeedsUser), settle(.Refused), settle(.NoService)] {
         assert look_again(s, true, 0) && look_again(s, false, 2000) && !look_again(s, false, 100)
     }
+    let broken = settle(.Broken("bus"))
+    assert !look_again(broken, true, 100) && look_again(broken, true, 500) && !look_again(broken, false, 500) && look_again(broken, false, 2000)
 }

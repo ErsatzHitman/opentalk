@@ -161,8 +161,8 @@ priv fn watch(move job: Watcher) needs { linsys.os.Libc, dbus.Sys } {
             } }
             if ses.is_empty() { if (move try dbus.Bus.session()) is .Ok(b) { linsys.power.watch_session(b); ses.push(move b) } }
         }
-        hear(mut sys, mut ears, job)
-        hear(mut ses, mut ears, job)
+        hear(mut sys, true, mut ears, job)
+        hear(mut ses, false, mut ears, job)
         let wait: i32 = if ears.asleep_since > 0 {
             let t = linsys.os.now_ms() - ears.asleep_since
             if t >= SLEEP_MS || (t >= SLEEP_MIN_MS && !busy(job.phase)) {
@@ -187,13 +187,17 @@ priv fn busy(phase: std.sync.Shared<std.sync.Atomic<u64>>) -> bool { let p = pha
 
 priv struct Ears { sleep_lock: i32, power_lock: i32, asleep_since: u64 = 0, locked: bool = false, ended: bool = false }
 
-/// Take in everything that waits on one bus; a bus that is gone is dropped.
-priv fn hear(mut bus: Vec<dbus.Bus>, mut e: Ears, job: Watcher) needs { linsys.os.Libc, dbus.Sys } {
+/// Take in everything that waits on one bus; a bus that is gone is dropped. On the system bus any user can write to
+/// us, so only logind is believed there.
+priv fn hear(mut bus: Vec<dbus.Bus>, shared: bool, mut e: Ears, job: Watcher) needs { linsys.os.Libc, dbus.Sys } {
     if bus.is_empty() { return }
     while (move bus[0].next(0)) is .Some(m) {
-        let what: Option<linsys.power.Event> = if m.kind is .Signal { linsys.power.event_of(m) } else { .None }
+        let what: Option<linsys.power.Event> = if m.kind is .Signal && shared == m.iface.starts_with("org.freedesktop.login1.") { linsys.power.event_of(m) } else { .None }
+        let from = m.sender.clone()
+        dbus.close_fds(m.args)
         if m.kind is .Call { bus[0].reply_error(move m, "org.freedesktop.DBus.Error.UnknownMethod", "nothing here") } else { m.drop() }
         let .Some(w) = what else { continue }
+        if shared && !linsys.power.is_logind(bus[0], from) { continue }
         match w {
             .Sleeping => { e.asleep_since = linsys.os.now_ms(); let _ = job.out.send(.Sleeping) }
             .Woke => {

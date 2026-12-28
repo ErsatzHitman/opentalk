@@ -71,24 +71,43 @@ priv fn attributes(app: str) -> dbus.Val {
 /// most `ms`; with `ask` that is the user's time, so run it on a thread of its own, which ends early when the answer is not `wanted` any more.
 pub fn read(app: str, create: bool, ask: bool, ms: u64, wanted: || -> bool) -> Found needs { dbus.Sys, seal.Sys } {
     let p = Patience { until: linsys.os.now_ms() + ms }
-    let b = dbus.Bus.session() ?? return .NoService
+    let b = match move try dbus.Bus.session() { .Ok(b) => b, .Err(e) => return trouble(e) }
     defer b.close()
-    if !b.available(SERVICE) { return if b.connected() { .NoService } else { .Broken("the session bus went away") } }
-    read_with(b, app, create, ask, p, wanted) catch { e => .Broken("${e.name}: ${e.message}") }
-}
-/// Is there a keyring service at all? At most a few seconds, normally a few milliseconds.
-pub fn exists() -> bool needs { dbus.Sys } {
-    let b = dbus.Bus.session() ?? return false
-    defer b.close()
-    b.available(SERVICE)
-}
-
-priv fn read_with(b: dbus.Bus, app: str, create: bool, ask: bool, p: Patience, wanted: || -> bool) -> Found needs { dbus.Sys, seal.Sys } fails { dbus.Failed } {
-    // "plain": the key crosses the user's own session bus unencrypted, as every libsecret client may do.
-    let s = call(b, ROOT, "Service", "OpenSession", [.Str("plain"), dbus.variant(.Str(""))], p)?
-    let session = if s.len() > 1 { s[1].text() ?? "/" } else { "/" }
+    let session = open_session(b, p) catch { e => return trouble(e) }
     defer { let _ = call(b, session, "Session", "Close", [], p) ?? [] }
+    read_with(b, session, app, create, ask, p, wanted) catch { e => .Broken(said(e)) }
+}
+/// "plain": the key crosses the user's own session bus unencrypted, as every libsecret client may do.
+priv fn open_session(b: dbus.Bus, p: Patience) -> str needs { dbus.Sys } fails { dbus.Failed } {
+    if !b.find(SERVICE, p.left())? { fail dbus.Failed { name: "org.freedesktop.DBus.Error.ServiceUnknown", message: "there is no keyring service" } }
+    let s = call(b, ROOT, "Service", "OpenSession", [.Str("plain"), dbus.variant(.Str(""))], p)?
+    if s.len() > 1 { s[1].text() ?? "/" } else { "/" }
+}
+/// For the user; libdbus has four lines for a peer that is silent.
+priv fn said(e: dbus.Failed) -> str { if e.name == "org.freedesktop.DBus.Error.NoReply" { "the keyring does not answer" } else { "${e.name}: ${e.message}" } }
+/// Is there no keyring here, or did it only not answer this time? The difference counts: without a keyring the next
+/// saved value makes a key file, and a slow login must not get one.
+priv fn trouble(e: dbus.Failed) -> Found {
+    let kind = e.name.strip_prefix("org.freedesktop.DBus.Error.") ?? ""
+    let absent = kind.starts_with("Spawn.") || e.name.starts_with("org.freedesktop.systemd1.") || match kind {
+        // No bus at all.
+        "NoServer" | "FileNotFound" | "BadAddress" | "AccessDenied" | "AuthFailed" => true
+        // Installed, but it does not run.
+        "ServiceUnknown" | "NameHasNoOwner" => true
+        _ => false
+    }
+    if absent { .NoService } else { .Broken(said(e)) }
+}
+/// Is there a keyring service? `Missing` when there is one: nothing is said about a key. At most `ms`, but 2 s for
+/// a bus that hangs.
+pub fn seek(ms: u64) -> Found needs { dbus.Sys } {
+    let p = Patience { until: linsys.os.now_ms() + ms }
+    let b = match move try dbus.Bus.session() { .Ok(b) => b, .Err(e) => return trouble(e) }
+    defer b.close()
+    match try b.find(SERVICE, p.left()) { .Ok(there) => if there { .Missing } else { .NoService }, .Err(e) => trouble(e) }
+}
 
+priv fn read_with(b: dbus.Bus, session: str, app: str, create: bool, ask: bool, p: Patience, wanted: || -> bool) -> Found needs { dbus.Sys, seal.Sys } fails { dbus.Failed } {
     let hits = call(b, ROOT, "Service", "SearchItems", [attributes(app)], p)?
     if hits.len() < 2 { return .Broken("SearchItems: unexpected answer") }
     let open = hits[0].items()
@@ -135,13 +154,35 @@ priv fn read_with(b: dbus.Bus, app: str, create: bool, ask: bool, p: Patience, w
     let made = call(b, col, "Collection", "CreateItem", [props, secret, .Bool(false)], p)?
     let dialog = if made.len() > 1 { made[1].text() ?? "/" } else { "/" }
     if dialog != "/" {
-        if !ask { return .NeedsUser }
+        if !ask {
+            let _ = try call(b, dialog, "Prompt", "Dismiss", [], p)
+            return .NeedsUser
+        }
         if !prompt(b, dialog, p, wanted)? { return .Refused }
     }
     .Key(key)
 }
 
 // ---- The key file ------------------------------------------------------------------------------
+
+/// Writes a file that must not exist yet (0600), whole or not at all: half a key would count as damaged for ever.
+priv fn publish(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 384)?
+    if (try f.write_all(data)) is .Err(e) { std.sys.AtomicFile.abort(move f); fail e.clone() }
+    let (made, fd) = std.sys.AtomicFile.into_parts(move f)
+    defer { let _ = try std.sys.Fs.remove_os(made) }
+    let flushed = try std.sys.Fs.sync(fd, .Stable)
+    std.sys.Fs.close_quiet(move fd)
+    if flushed is .Err(e) { fail e.clone() }
+    let to = std.path.OsPath.from_str(path)
+    // A link, unlike a rename, never replaces the key of somebody who was faster. Not every file system has links.
+    let linked = try std.sys.Fs.link_os(made, to)
+    if linked is .Err(e) {
+        if e.kind is .Exists || std.sys.Fs.exists(path)? { fail std.sys.io(.Exists, path) }
+        std.sys.Fs.rename_os(made, to)?
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
+}
 
 /// `master.key` in `dir`: 32 raw bytes, readable by the user only. Also what an isolated home
 /// (`OPENTALK_HOME`) uses on macOS and Linux. Never replaced once it exists.
@@ -152,11 +193,7 @@ pub fn file_key(dir: str, create: bool) -> Found needs { std.sys.Fs, seal.Sys } 
         if !create { return .Missing }
         let key = seal.random_bytes(32)
         try {
-            // Permission bits at creation, not afterwards: no moment when others can read it.
-            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
-            defer std.sys.Fs.close_quiet(move fd)
-            std.sys.Fs.write_all(fd, key)?
-            std.sys.Fs.sync(fd, .Stable)?
+            publish(path, key)?
             return .Key(key)
         } catch {
             std.sys.IoError { kind: .Exists, .. } => {}
