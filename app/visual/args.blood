@@ -12,14 +12,13 @@ pub fn Args.id(a: Args, name: str) -> Option<u32> { if a.value(name) is .Some(v)
 /// A whole number that fits 32 bits.
 pub fn natural(text: str) -> Option<u64> { if whole(text) is .Some(n) && n >= 0 && n <= 4294967295 { .Some(n.to_u64()) } else { .None } }
 pub fn whole(text: str) -> Option<i64> {
-    let n = text.parse_i64() catch { _ => return .None }
-    .Some(n)
+    let n: Option<i64> = try text.parse_i64()
+    n
 }
 /// What follows `start`, if the text begins with it.
 pub fn after(text: str, start: str) -> Option<str> { if text.starts_with(start) { .Some(text[start.len()..].clone()) } else { .None } }
 pub fn number(text: str) -> Option<f32> {
-    let n = std.num.parse_f64(text) catch { _ => return .None }
-    if std.f64.is_finite(n) { .Some(n.to_f32()) } else { .None }
+    match try std.num.parse_f64(text) { .Ok(n) => if std.f64.is_finite(n) { .Some(n.to_f32()) } else { .None }, .Err(_) => .None }
 }
 pub fn Args.scale(a: Args) -> f32 { std.num.clamp(a.number("--scale") ?? 1.0, 0.5, 8.0) }
 /// Which system it should look like; that of this computer unless said.

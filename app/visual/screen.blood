@@ -27,13 +27,14 @@ pub struct Home { pub c: conf.Config = conf.Config {}, pub file: Vec<hist.Entry>
 pub fn read_home(dir: str) -> Home needs { std.sys.Fs } {
     let h = Home { dir: dir.clone() }
     if dir.is_empty() { return h }
-    let lines = std.sys.Fs.read_text(std.path.join(dir, "history.jsonl")) catch { _ => "" }
-    for l in lines.split("\n") { if hist.parse_line(l) is .Some(e) { h.file.push(e.clone()) } }
+    for l in text_of(std.path.join(dir, "history.jsonl")).split("\n") { if hist.parse_line(l) is .Some(e) { h.file.push(e.clone()) } }
     hist.newest_first(mut h.file)
-    let text = std.sys.Fs.read_text(std.path.join(dir, "config.json")) catch { _ => "" }
-    let (c, _) = conf.read(text) catch { _ => return h }
-    h.c = c
+    match try conf.read(text_of(std.path.join(dir, "config.json"))) { .Ok((c, _)) => h.c = c, .Err(_) => () }
     h
+}
+priv fn text_of(path: str) -> str needs { std.sys.Fs } {
+    let t: Option<str> = try std.sys.Fs.read_text(path)
+    t ?? ""
 }
 
 pub fn Screen.new(h: Home, os: hotkey.Os, dark: bool, now_ms: i64, version: str) -> Screen {
