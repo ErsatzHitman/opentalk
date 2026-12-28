@@ -55,6 +55,8 @@ priv fn go(w: World, restore: bool) -> (Outcome, str) {
         assert p.due() == 0
         o
     }
+    // Whatever the outcome, the user's data does not stay in memory.
+    assert std.hot.with_box<World, str>(h, { w => w.saved.clone() }) == ""
     let s = std.hot.with_box<World, str>(h, { w => "${w.log}|${w.clip}|${w.sent}" })
     std.hot.box_drop<World>(h)
     (o, s)
@@ -66,6 +68,37 @@ test "the text arrives and the clipboard comes back" {
 }
 
 test "without restore the text stays" { assert go(World {}, false) == (Outcome.Pasted, "save put send keep |hi |hi ") }
+
+test "the reasons read as in the Rust app, and the limits are its limits" {
+    assert HELD == "Release the hotkey to paste" && BUSY == "Text could not be placed on the clipboard"
+    assert NO_FOCUS == "Text copied \u{2014} could not return to the original window" && BLOCKED == "Text copied \u{2014} the paste keystroke was blocked"
+    assert DENIED == "Text copied. To have it pasted, allow OpenTalk under Privacy & Security > Paste from Other Apps."
+    assert EARLY_CAP == 8 * 1024 * 1024 && CAP == 64 * 1024 * 1024 && HELD_NS == 1500000000
+}
+
+test "the window comes to the front before its field is looked at" {
+    assert go(World { front: false, takes: .Some(false) }, true).0 == Outcome.CopiedOnly { reason: NO_FOCUS }
+    assert go(World { front: false, takes: .Some(false), types: true }, true).0 == Outcome.CopiedOnly { reason: NO_FOCUS }
+}
+
+test "a paste without restore ends what an earlier one owed" {
+    let h = desk(World {})
+    let p = Paster {}
+    provide { Fake(h) } {
+        assert p.paste("a", false, true) is .Pasted && p.due() > 0
+        assert p.paste("b", false, false) is .Pasted && p.due() == 0
+    }
+    let w = done(h)
+    assert w.clip == "b" && w.saved == ""
+}
+
+test "a backup made for a paste that cannot write is dropped" {
+    let h = desk(World { no_put: true })
+    let p = Paster {}
+    provide { Fake(h) } { assert p.paste("a", false, true) == Outcome.CopiedOnly { reason: BUSY } }
+    let w = done(h)
+    assert w.reads == 1 && w.saved == "" && w.clip == "user"
+}
 
 test "what cannot be pasted is left on the clipboard with a reason" {
     assert go(World { held_ms: 9000 }, true) == (Outcome.CopiedOnly { reason: HELD }, "save put keep |hi |")
@@ -397,4 +430,27 @@ test "quitting gives the clipboard back once the app has read the text, or leave
 test "smart spacing adds one space after words and none after white space or unspaced scripts" {
     for (s, want) in [("hello", "hello "), ("Hello, world.", "Hello, world. "), ("café", "café "), ("한국어", "한국어 "), ("你好 ok", "你好 ok ")] { assert spaced(s) == want }
     for s in ["", "hi ", "hi\n", "hi\t", " ", "hi\u{A0}", "你好", "です。", "コンピューター", "こんにちは", "\u{FF01}", "\u{FF76}", "\u{20000}", "\u{FE30}", "\u{1F200}"] { assert spaced(s) == s }
+}
+
+/// The character with this number, from 0x800 on, in UTF-8.
+priv fn letter(code: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    if code < 0x10000 { out.push_byte((0xE0 | code >> 12).to_u8()) }
+    else { out.push_byte((0xF0 | code >> 18).to_u8()); out.push_byte((0x80 | code >> 12 & 63).to_u8()) }
+    out.push_byte((0x80 | code >> 6 & 63).to_u8())
+    out.push_byte((0x80 | code & 63).to_u8())
+    out.to_str() ?? ""
+}
+
+test "the unspaced scripts begin and end where the Rust app has them" {
+    let ends: [u32; 34] = [0x2E80, 0x2FDF, 0x3000, 0x303F, 0x3041, 0x3096, 0x309D, 0x30FF, 0x31F0, 0x31FF, 0x32D0, 0x32FE, 0x3300, 0x3357, 0x3400, 0x4DBF, 0x4E00, 0x9FFF,
+        0xF900, 0xFAFF, 0xFE10, 0xFE1F, 0xFE30, 0xFE4F, 0xFF00, 0xFF65, 0xFF66, 0xFF9F, 0x1B000, 0x1B16F, 0x1F200, 0x1F200, 0x20000, 0x323AF]
+    let outside: [u32; 27] = [0x2E7F, 0x2FE0, 0x2FFF, 0x3040, 0x3097, 0x309C, 0x3100, 0x31EF, 0x3200, 0x32CF, 0x32FF, 0x3358, 0x33FF, 0x4DC0, 0x4DFF, 0xA000, 0xF8FF, 0xFB00,
+        0xFE0F, 0xFE20, 0xFE2F, 0xFE50, 0xFEFF, 0xFFA0, 0x1AFFF, 0x1F201, 0x323B0]
+    for (codes, unspaced) in [(ends.to_vec(), true), (outside.to_vec(), false)] {
+        for code in codes {
+            let s = letter(code)
+            assert !s.is_empty() && spaced(s) == if unspaced { s.clone() } else { "$s " }
+        }
+    }
 }
