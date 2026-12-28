@@ -1,0 +1,182 @@
+/// Settings > Speech-to-Text > Use a local model: what can be downloaded, what is here, what is in use. Installs go
+/// on when the popup closes.
+namespace setpages.local
+
+pub const TEST: u32 = 10
+/// Models are numbered from here, by their place in the catalog.
+pub const FIRST: u32 = 100
+
+pub struct State {
+    /// Switch to it when it is here, as the question before the download says.
+    pending: Option<str> = .None
+    /// Being deleted, and whether it was in use.
+    removing: Option<(str, bool)> = .None
+    probe: setpages.probe.Probe
+}
+
+pub fn State.new(d: page.Data) -> State {
+    let s = State { probe: setpages.probe.Probe.new(.Speech, d) }
+    for p in d.progress { if active(p) { s.pending = .Some(p.model.clone()) } }
+    s
+}
+
+priv fn active(p: catalog.Progress) -> bool { !(p.stage is .Done || p.stage is .Failed) }
+priv fn progress(d: page.Data, id: str) -> Option<catalog.Progress> { d.progress.find() { p => p.model == id } }
+priv fn is_here(d: page.Data, id: str) -> bool { d.installed.any() { m => m == id } }
+priv fn in_use(c: conf.Config, id: str) -> bool { c.stt.engine is .Local && c.stt.local_model == id }
+
+priv fn mb(bytes: u64) -> str { catalog.size_label((bytes / 1_000_000).to_u32()) }
+
+/// "Downloading 42 % · 195 MB of 465 MB", "Unpacking…".
+pub fn progress_label(p: catalog.Progress) -> str {
+    match p.stage {
+        .Runtime => "Preparing the local engine…"
+        .Downloading => {
+            let total = p.total ?? 0
+            if total == 0 { return "Downloading · ${mb(p.done)}" }
+            "Downloading ${std.num.min(std.u64.saturating_mul(p.done, 100) / total, 100)} % · ${mb(p.done)} of ${mb(total)}"
+        }
+        .Unpacking => "Unpacking…"
+        .Done => "Installed"
+        .Failed => "Download failed: ${p.why}"
+    }
+}
+
+/// Badges as this system words them.
+priv fn chips(m: catalog.LocalModel, os: hotkey.Os) -> Vec<(str, page.Tone)> {
+    let v: Vec<(str, page.Tone)> = []
+    for tag in m.tags {
+        let slow = tag == "Low-end PCs" || tag == "Low-end Macs"
+        let text = if slow { match os { .Windows => "Low-end PCs", .Mac => "Low-end Macs", .Linux => "Low-end computers" } } else { tag.clone() }
+        v.push((text, if tag == "Best overall" { .Ok } else if !catalog.recommends(tag) { .Warn } else { .Info }))
+    }
+    v
+}
+
+priv fn row(at: u64, m: catalog.LocalModel, c: conf.Config, d: page.Data) -> page.Item {
+    let here = is_here(d, m.id)
+    let p = progress(d, m.id)
+    let (icon, second, trailing): (assets.Icon, str, page.Trailing) =
+        if p is .Some(x) && active(x) { (.Download, progress_label(x), .None) }
+        else if here && in_use(c, m.id) { (.Check, "In use · ${m.languages}", .Badge { text: "In use", tone: .Ok }) }
+        else if here { (.Check, "Downloaded · ${m.languages}", .Delete) }
+        else if p is .Some(x) && x.stage is .Failed { (.Retry, progress_label(x), .None) }
+        else { (.Download, m.summary(), .None) }
+    .Line { row: page.Row { id: FIRST + at.to_u32(), lead: .Icon { icon }, primary: m.name.clone(), secondary: second, chips: chips(m, d.os), trailing, height: 56.0 } }
+}
+
+pub fn State.items(s: State, c: conf.Config, d: page.Data) -> Vec<page.Item> {
+    let v: Vec<page.Item> = [setpages.build.note("Runs on ${setpages.build.computer(d.os)}: no API key, and your audio never leaves it. Tap a model to download it once.")]
+    if d.engine_mb > 0 && !d.progress.any({ p => active(p) }) {
+        v.push(setpages.build.note("The first download also fetches the local engine (${d.engine_mb} MB)."))
+    }
+    if c.stt.engine is .Local && is_here(d, c.stt.local_model) {
+        let sub = if s.probe.busy { "Transcribing a short sample…" } else { "Transcribes a short sample with the model in use" }
+        v.append_move(s.probe.items(TEST, "Test transcription", sub, true))
+    }
+    let all = catalog.local_models()
+    v.push(setpages.build.group("Recommended"))
+    for i in 0..all.len() { if all[i].recommended { v.push(row(i, all[i], c, d)) } }
+    v.push(setpages.build.group("More models"))
+    for i in 0..all.len() { if !all[i].recommended { v.push(row(i, all[i], c, d)) } }
+    v
+}
+
+pub fn State.on(mut s: State, mut c: conf.Config, d: page.Data, id: u32, e: page.Event) -> Vec<page.Effect> {
+    if id == TEST { return if e is .Pressed && !s.probe.busy && c.stt.engine is .Local { s.probe.start() } else { [] } }
+    let all = catalog.local_models()
+    if id < FIRST || (id - FIRST).to_u64() >= all.len() { return [] }
+    let at = id - FIRST
+    let m = all[at.to_u64()].clone()
+    match e {
+        .Pressed => {
+            if progress(d, m.id) is .Some(p) && active(p) {
+                return [.Ask { title: "Stop downloading ${m.name}?", body: "What was downloaded so far is deleted.", action: "Stop", destructive: true, then: .StopDownload { index: at } }]
+            }
+            if is_here(d, m.id) { return s.select(mut c, m) }
+            let engine = if d.engine_mb > 0 { " plus the ${d.engine_mb} MB local engine" } else { "" }
+            let community = if m.community { " It is a community build, not packaged by sherpa-onnx itself." } else { "" }
+            [.Ask {
+                title: "Download ${m.name}?"
+                body: "About ${catalog.size_label(m.size_mb)}$engine. It runs on ${setpages.build.computer(d.os)}, and OpenTalk switches to it when the download finishes.$community"
+                action: "Download", destructive: false, then: .Download { index: at }
+            }]
+        }
+        .Deleted => {
+            if !is_here(d, m.id) { return [] }
+            [.Ask {
+                title: "Delete ${m.name}?", body: "Frees about ${catalog.size_label(space(m, d))}. You can download it again later."
+                action: "Delete", destructive: true, then: .RemoveModel { index: at }
+            }]
+        }
+        _ => []
+    }
+}
+
+/// MB on disk, or the size of the download while nobody measured.
+priv fn space(m: catalog.LocalModel, d: page.Data) -> u32 {
+    let at = d.installed.find_index() { i => i == m.id } ?? 0
+    if at < d.installed_mb.len() { return std.num.max(d.installed_mb[at], 1) }
+    if m.installed_mb > 0 { m.installed_mb } else { m.size_mb }
+}
+
+priv fn State.select(mut s: State, mut c: conf.Config, m: catalog.LocalModel) -> Vec<page.Effect> {
+    if in_use(c, m.id) { return [] }
+    c.stt.engine = .Local
+    c.stt.local_model = m.id.clone()
+    s.probe.forget()
+    [.Saved, .Toast { text: "Using ${m.name}" }]
+}
+
+pub fn State.confirmed(mut s: State, mut c: conf.Config, d: page.Data, what: page.Confirm) -> Vec<page.Effect> {
+    let at = match what { .Download { index } | .StopDownload { index } | .RemoveModel { index } => index.to_u64(), _ => { return [] } }
+    let all = catalog.local_models()
+    if at >= all.len() { return [] }
+    let id = all[at].id.clone()
+    if what is .Download { .. } {
+        s.pending = .Some(id.clone())
+        return [.Install { model: id }]
+    }
+    if what is .StopDownload { .. } {
+        if s.pending == .Some(id.clone()) { s.pending = .None }
+        return [.CancelInstall { model: id }]
+    }
+    if !is_here(d, id) { return [] }
+    let used = in_use(c, id)
+    s.removing = .Some((id.clone(), used))
+    if !used { return [.RemoveModel { model: id }] }
+    // First, so that no dictation needs a model that is on its way out
+    c.stt.engine = .Cloud
+    s.probe.forget()
+    [.Saved, .RemoveModel { model: id }]
+}
+
+pub fn State.fresh(mut s: State, mut c: conf.Config, d: page.Data) -> Vec<page.Effect> {
+    s.probe.fresh(d)
+    let out = s.removed(d)
+    if s.pending.clone() is .Some(id) && is_here(d, id) && !(progress(d, id) is .Some(p) && active(p)) {
+        s.pending = .None
+        if !in_use(c, id) {
+            c.stt.engine = .Local
+            c.stt.local_model = id.clone()
+            s.probe.forget()
+            out.push(.Saved)
+        }
+    }
+    out
+}
+
+/// Says how a deletion ended.
+priv fn State.removed(mut s: State, d: page.Data) -> Vec<page.Effect> {
+    let .Some(r) = s.removing.clone() else { return [] }
+    let name = if catalog.local_model(r.0) is .Some(m) { m.name.clone() } else { r.0.clone() }
+    if !is_here(d, r.0) {
+        s.removing = .None
+        return [.Toast { text: if r.1 { "Deleted $name; using the cloud provider" } else { "Deleted $name" } }]
+    }
+    if progress(d, r.0) is .Some(p) && p.stage is .Failed {
+        s.removing = .None
+        return [.Toast { text: "Could not delete $name: ${p.why}" }]
+    }
+    []
+}

@@ -1,0 +1,122 @@
+/// Settings > Hotkeys. Where the system keeps the keys from us (Wayland), the page says where to set the hotkey.
+namespace setpages.hotkeys
+
+pub const HOTKEY: u32 = 1
+pub const RESET: u32 = 2
+pub const TAP: u32 = 3
+pub const HOLD: u32 = 4
+pub const START_MENU: u32 = 5
+pub const COPY: u32 = 6
+
+pub const DEFAULT: str = "Control+Super"
+
+pub struct State {
+    /// Why the last recorded combination was refused.
+    error: Option<str> = .None
+}
+
+pub fn State.items(s: State, c: conf.Config, d: page.Data) -> Vec<page.Item> {
+    let v: Vec<page.Item> = [setpages.build.group("Dictation hotkey")]
+    match d.key_route {
+        .Direct => s.recorder(mut v, c, d)
+        .Desktop { label } => assigned(mut v, label)
+        .Command { lines } => command(mut v, lines)
+    }
+    if d.key_trouble is .Some(why) { v.push(.Banner { tone: .Warn, text: why.clone() }) }
+    v.push(setpages.build.group("Activation"))
+    if can_hold(d) {
+        v.push(setpages.build.radio(TAP, "Tap to talk", "Press once to start, again to stop", c.activation_mode is .Tap))
+        v.push(setpages.build.radio(HOLD, "Push to talk", "Hold while you speak", c.activation_mode is .Hold))
+    } else {
+        v.push(setpages.build.note("Press once to start, again to stop"))
+    }
+    v.push(setpages.build.group("Behaviour"))
+    if d.os is .Windows { v.push(setpages.build.toggle(START_MENU, "Suppress the Start menu", "When the hotkey uses the Windows key", c.suppress_start_menu)) }
+    // Only where we see the keys can Esc be ours while recording
+    v.push(setpages.build.note(if d.key_route is .Direct { "Esc discards a dictation" } else { "The cancel button of the floating icon discards a dictation" }))
+    v
+}
+
+priv fn State.recorder(s: State, mut v: Vec<page.Item>, c: conf.Config, d: page.Data) {
+    v.push(setpages.build.note(if d.os is .Windows { "Works anywhere in Windows" } else { "Works in every app" }))
+    v.push(.Field {
+        id: HOTKEY, label: "Hotkey", hint: "Click, then press your shortcut (Esc cancels)", value: c.hotkey.clone(), rev: 0
+        kind: .Hotkey, error: s.error.clone(), max: 0
+    })
+    if d.os is .Mac && c.hotkey.split("+").any({ k => kit.lower(kit.trim(k)) == "fn" }) {
+        v.push(setpages.build.note("The Globe key also has a macOS action. To keep it to OpenTalk, open System Settings > Keyboard and set \"Press Globe key to\" to \"Do Nothing\"."))
+    }
+    v.push(setpages.build.button(RESET, "Reset to ${hotkey.label(DEFAULT, d.os)}", .Link, c.hotkey != DEFAULT))
+}
+
+/// The desktop chose the hotkey, and only it can change it.
+priv fn assigned(mut v: Vec<page.Item>, label: str) {
+    v.push(setpages.build.note("Works in every app"))
+    v.push(.Line { row: page.Row { id: HOTKEY, primary: "Hotkey", trailing: .Badge { text: if label.is_empty() { "Not set yet" } else { label.clone() }, tone: .Info } } })
+    v.push(setpages.build.note("Your desktop assigns this hotkey. Change it in the system settings, under keyboard shortcuts."))
+}
+
+/// The user must bind the hotkey: in the configuration of a compositor or in the settings of a desktop.
+priv fn command(mut v: Vec<page.Item>, lines: Vec<str>) {
+    let (intro, name) = if toggles_only(lines) && lines[0].ends_with("--toggle") {
+        ("This desktop does not let apps listen for a hotkey. In the system settings, add a keyboard shortcut that runs this command:", "Command")
+    } else {
+        ("This desktop does not let apps listen for a hotkey. Add this to its configuration; you can choose other keys:", "Configuration")
+    }
+    v.push(setpages.build.note(intro))
+    v.push(.Text { text: std.text.join(lines, "\n") })
+    v.push(setpages.build.action(name, "", page.Tool { id: COPY, icon: .Copy, tip: "Copy" }))
+}
+
+/// One command that starts and stops: it cannot tell how long the key is held.
+priv fn toggles_only(lines: Vec<str>) -> bool { lines.len() == 1 && lines[0].contains("--toggle") }
+priv fn can_hold(d: page.Data) -> bool { !(d.key_route is .Command { lines } && toggles_only(lines)) }
+
+pub fn State.on(mut s: State, mut c: conf.Config, d: page.Data, id: u32, e: page.Event) -> Vec<page.Effect> {
+    let ours = d.key_route is .Direct
+    match id {
+        HOTKEY => if ours { s.recorded(mut c, d, e) } else { [] }
+        RESET => {
+            if !ours || !(e is .Pressed) || c.hotkey == DEFAULT { return [] }
+            s.error = .None
+            c.hotkey = DEFAULT
+            [.EndCapture, .Saved]
+        }
+        TAP => if setpages.build.chosen(e) && can_hold(d) { set_mode(mut c, .Tap) } else { [] }
+        HOLD => if setpages.build.chosen(e) && can_hold(d) { set_mode(mut c, .Hold) } else { [] }
+        START_MENU => {
+            let .Toggled { on } = e else { return [] }
+            if !(d.os is .Windows) { return [] }
+            c.suppress_start_menu = on
+            [.Saved]
+        }
+        COPY => {
+            if !(e is .Pressed) { return [] }
+            let .Command { lines } = d.key_route else { return [] }
+            [.CopyText { text: std.text.join(lines, "\n") }, .Toast { text: "Copied to clipboard" }]
+        }
+        _ => []
+    }
+}
+
+priv fn State.recorded(mut s: State, mut c: conf.Config, d: page.Data, e: page.Event) -> Vec<page.Effect> {
+    match e {
+        .Pressed => { s.error = .None; [.BeginCapture { id: HOTKEY }] }
+        .Captured { accel, done } => {
+            s.error = if done { hotkey.validate(accel, d.os) } else { .None }
+            if !done { return [] }
+            // Refused: say why and listen again
+            if s.error is .Some(_) { return [.BeginCapture { id: HOTKEY }] }
+            if c.hotkey == accel { return [.EndCapture] }
+            c.hotkey = accel.clone()
+            [.EndCapture, .Saved]
+        }
+        _ => []
+    }
+}
+
+priv fn set_mode(mut c: conf.Config, m: conf.ActivationMode) -> Vec<page.Effect> {
+    if c.activation_mode == m { return [] }
+    c.activation_mode = m
+    [.Saved]
+}

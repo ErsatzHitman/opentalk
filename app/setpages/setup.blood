@@ -1,0 +1,90 @@
+/// macOS permissions: the microphone, and control of the Mac, which the hotkey and pasting need. Each shows its
+/// state, one button and the steps for this macOS.
+namespace setpages.setup
+
+pub const MICROPHONE: u32 = 1
+pub const MICROPHONE_BUTTON: u32 = 2
+pub const CONTROL: u32 = 3
+pub const CONTROL_BUTTON: u32 = 4
+pub const SPEECH: u32 = 5
+
+/// What macOS 27.3 and newer call the pane. There the user adds OpenTalk by hand: macOS asks nothing.
+priv const PANE_BY_HAND: str = "System & App Protection Override"
+
+/// Dictations can become text with these settings.
+priv fn speech_ready(c: conf.Config, d: page.Data) -> bool {
+    if c.stt.engine is .Local { return d.installed.any() { m => m == c.stt.local_model } }
+    if c.stt.provider is .Custom { return !kit.trim(c.stt.custom_base_url).is_empty() }
+    let name = catalog.stt(c.stt.provider).secret
+    d.secrets.any() { s => s == name } || d.secrets_from_env.any() { s => s == name }
+}
+
+priv fn row(id: u32, icon: assets.Icon, primary: str, secondary: str, badge: str, tone: page.Tone) -> page.Item {
+    .Line { row: page.Row { id, lead: .Icon { icon }, primary: primary.clone(), secondary: secondary.clone(), trailing: .Badge { text: badge.clone(), tone } } }
+}
+
+pub fn items(c: conf.Config, d: page.Data) -> Vec<page.Item> {
+    let intro = setpages.build.note("macOS lets you decide what OpenTalk may do. It needs two permissions to work.")
+    let .Some(now) = d.permissions else { return [intro] }
+    let v: Vec<page.Item> = []
+    if !(now.microphone is .Granted && now.control is .Granted) { v.push(intro) }
+    else if speech_ready(c, d) { v.push(.Banner { tone: .Ok, text: "OpenTalk is ready. Press ${hotkey.label(c.hotkey, d.os)} in any app and speak." }) }
+    else {
+        v.push(setpages.build.note("Permissions are set. One step is left: add a key for a speech-to-text service, or download a local model."))
+        v.push(setpages.build.button(SPEECH, "Set up speech-to-text", .Primary))
+    }
+    microphone(mut v, now.microphone)
+    control(mut v, now.control, now.pane)
+    v
+}
+
+priv fn microphone(mut v: Vec<page.Item>, a: plat.Access) {
+    v.push(setpages.build.group("Microphone"))
+    let (badge, tone): (str, page.Tone) = match a { .Granted => ("Allowed", .Ok), .NotAsked => ("Not asked yet", .Warn), .Denied | .SomeApps => ("Not allowed", .Err) }
+    v.push(row(MICROPHONE, .Mic, "Microphone", "Listens only while you dictate", badge, tone))
+    match a {
+        .Granted => ()
+        .NotAsked => v.push(setpages.build.button(MICROPHONE_BUTTON, "Allow microphone", .Primary))
+        .Denied | .SomeApps => {
+            v.push(.Text { text: "Turn on OpenTalk under Privacy & Security > Microphone." })
+            v.push(setpages.build.button(MICROPHONE_BUTTON, "Open Microphone settings", .Primary))
+        }
+    }
+}
+
+priv fn control(mut v: Vec<page.Item>, a: plat.Access, pane: str) {
+    v.push(setpages.build.group(pane))
+    let (badge, tone): (str, page.Tone) = match a { .Granted => ("Allowed", .Ok), .SomeApps => ("Some apps only", .Warn), .NotAsked | .Denied => ("Not allowed", .Err) }
+    v.push(row(CONTROL, .Keyboard, "Hotkey and pasting", "Works in the app you are using", badge, tone))
+    if a is .Granted { return }
+    let by_hand = pane == PANE_BY_HAND
+    v.push(.Text { text: if a is .SomeApps {
+        "OpenTalk may control only the apps you chose, so the hotkey and pasting fail in all others.\n1. Select OpenTalk in the list.\n2. Choose Override System Protections for all apps and confirm."
+    } else if by_hand {
+        "1. Open Privacy & Security > $pane.\n2. Click + and add OpenTalk.\n3. Choose Override System Protections, not Choose Apps, and confirm."
+    } else {
+        "1. Press Allow, then Open System Settings.\n2. Turn on OpenTalk under Privacy & Security > $pane."
+    } })
+    v.push(setpages.build.button(CONTROL_BUTTON, if by_hand || a is .SomeApps { "Open System Settings" } else { "Allow" }, .Primary))
+    v.push(setpages.build.note("This page updates by itself; a change can take 15 seconds to count."))
+    v.push(setpages.build.note("Allowed it before? macOS can forget that after an update. Remove OpenTalk from the list with the \u{2212} button, then add it again."))
+}
+
+pub fn on(d: page.Data, id: u32, e: page.Event) -> Vec<page.Effect> {
+    if !(e is .Pressed) { return [] }
+    let .Some(now) = d.permissions else { return [] }
+    match id {
+        SPEECH => setpages.build.go(.Settings { section: .SpeechToText })
+        MICROPHONE | MICROPHONE_BUTTON => match now.microphone {
+            .Granted => []
+            .NotAsked => [.AskPermission { microphone: true }]
+            .Denied | .SomeApps => [.OpenPermission { microphone: true }]
+        }
+        CONTROL | CONTROL_BUTTON => match now.control {
+            .Granted => []
+            .NotAsked | .Denied => [.AskPermission { microphone: false }]
+            .SomeApps => [.OpenPermission { microphone: false }]
+        }
+        _ => []
+    }
+}

@@ -1,0 +1,72 @@
+/// Settings > About.
+namespace setpages.about
+
+pub const VERSION: u32 = 1
+pub const FOLDER: u32 = 2
+pub const LOGS: u32 = 3
+pub const RESET: u32 = 4
+pub const LICENCES: u32 = 5
+
+pub struct State { licences: bool = false }
+
+pub fn State.items(s: State, d: page.Data) -> Vec<page.Item> {
+    let v: Vec<page.Item> = [
+        setpages.build.group("OpenTalk")
+        .Line { row: page.Row { id: VERSION, primary: "Version", trailing: .Badge { text: "v${d.version}", tone: .Info }, height: 40.0 } }
+    ]
+    if !d.tray {
+        v.push(setpages.build.note("This desktop shows no tray icon for OpenTalk. On GNOME, the AppIndicator extension adds one. To open this window without it, start OpenTalk again."))
+    }
+    v.push(setpages.build.group("Folders"))
+    v.push(setpages.build.action("Data folder", d.paths.data, page.Tool { id: FOLDER, icon: .Link, tip: "Open data folder" }))
+    v.push(setpages.build.action("Logs", "Never contain API keys or your text", page.Tool { id: LOGS, icon: .Link, tip: "Open logs folder" }))
+    v.push(setpages.build.group("Reset"))
+    v.push(setpages.build.action("Reset app data", "Settings, history and API keys", page.Tool { id: RESET, icon: .Trash, tip: "Reset app data", tone: .Danger }))
+    v.push(setpages.build.group("Licences"))
+    v.push(setpages.build.button(LICENCES, if s.licences { "Hide licences" } else { "Show licences" }, .Link))
+    if s.licences { v.append_move(licence_items(assets.licences())) }
+    v
+}
+
+/// The notices are written with Markdown: headings, paragraphs of hard-wrapped lines, fences around licences.
+pub fn licence_items(text: str) -> Vec<page.Item> {
+    let v: Vec<page.Item> = []
+    let open = ""
+    for line in text.split("\n") {
+        if line.starts_with("#") {
+            flush(mut v, mut open)
+            v.push(setpages.build.group(kit.trim(line.replace("#", "")).clone()))
+        } else if kit.trim(line).is_empty() || line.starts_with("```") {
+            flush(mut v, mut open)
+        } else {
+            let own_line = line.starts_with("- ") || line.starts_with("* ") || line.starts_with("|")
+            if !open.is_empty() { open.push(if own_line { "\n" } else { " " }) }
+            open.push(kit.trim(line).clone())
+        }
+    }
+    flush(mut v, mut open)
+    v
+}
+priv fn flush(mut v: Vec<page.Item>, mut open: str) { if !open.is_empty() { v.push(.Text { text: std.mem.replace(mut open, "") }) } }
+
+pub fn State.on(mut s: State, d: page.Data, id: u32, e: page.Event) -> Vec<page.Effect> {
+    if !(e is .Pressed) { return [] }
+    match id {
+        FOLDER => [.Open { target: d.paths.data.clone() }]
+        LOGS => [.Open { target: d.paths.logs.clone() }]
+        LICENCES => { s.licences = !s.licences; [] }
+        RESET => [.Ask {
+            title: "Reset all app data?"
+            body: "Your settings, history, dictionary, snippets and saved API keys will be deleted. This cannot be undone."
+            action: "Reset everything", destructive: true, then: .Reset
+        }]
+        _ => []
+    }
+}
+
+/// The app deletes the files and takes the defaults. This copy gets them at once; saving it would write a file again.
+pub fn confirmed(mut c: conf.Config, what: page.Confirm) -> Vec<page.Effect> {
+    if !(what is .Reset) { return [] }
+    c = conf.Config {}
+    [.Reset, .Toast { text: "App data reset" }]
+}

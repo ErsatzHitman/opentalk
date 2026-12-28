@@ -1,0 +1,350 @@
+/// Settings > Cleanup & AI: the spoken rewrite, AI cleanup, the provider both share, and what the app does without AI.
+namespace setpages.cleanup
+
+pub const REWRITE: u32 = 1
+pub const TRIGGER: u32 = 2
+pub const TRIGGER_RESET: u32 = 3
+pub const REWRITE_MODEL: u32 = 4
+pub const REWRITE_SUGGEST: u32 = 5
+pub const REWRITE_DEPLOYMENT: u32 = 6
+pub const FILLER: u32 = 10
+pub const FUZZY: u32 = 11
+pub const LINE_BREAKS: u32 = 12
+pub const ENABLE: u32 = 20
+pub const PROVIDER: u32 = 21
+pub const MODEL: u32 = 22
+pub const SUGGEST: u32 = 23
+pub const BASE_URL: u32 = 24
+pub const AZURE_ENDPOINT: u32 = 25
+pub const AZURE_DEPLOYMENT: u32 = 26
+pub const AZURE_VERSION: u32 = 27
+pub const AZURE_MODEL: u32 = 28
+pub const BEDROCK_REGION: u32 = 29
+pub const VERTEX_PROJECT: u32 = 30
+pub const VERTEX_LOCATION: u32 = 31
+pub const PROMPT: u32 = 40
+pub const PROMPT_RESET: u32 = 41
+pub const TEST: u32 = 42
+pub const KEY_A: u32 = 100
+pub const KEY_B: u32 = 110
+
+/// Longest rewrite phrase; `clean` refuses longer ones too.
+pub const TRIGGER_MAX: u32 = 80
+
+pub struct State {
+    provider: conf.LlmProvider
+    keys: Vec<setpages.keyfield.KeyField>
+    probe: setpages.probe.Probe
+    /// A phrase that was refused or is being typed, and why it cannot be used.
+    draft: Option<str> = .None
+    error: Option<str> = .None
+    /// Raised when a text changed that the user did not type.
+    rev: u32 = 0
+    seen: conf.Config
+    prompt: str
+}
+
+pub fn State.new(c: conf.Config, d: page.Data) -> State {
+    State { provider: c.ai_cleanup.provider, keys: keys_of(c.ai_cleanup.provider, d), probe: setpages.probe.Probe.new(.Ai, d), seen: c.clone(), prompt: d.cleanup_prompt.clone() }
+}
+
+priv fn keys_of(p: conf.LlmProvider, d: page.Data) -> Vec<setpages.keyfield.KeyField> {
+    let info = catalog.llm(p)
+    let keys = match p {
+        .Bedrock => [
+            setpages.keyfield.KeyField { base: KEY_A, name: "aws_access_key_id", label: "Access key ID", hint: "Paste your access key ID", noun: "access key ID" }
+            setpages.keyfield.KeyField { base: KEY_B, name: "aws_secret_access_key", label: "Secret access key", hint: "Paste your secret access key", noun: "secret access key" }
+        ]
+        .Vertex => [setpages.keyfield.KeyField {
+            base: KEY_A, name: "vertex_service_account_json", label: "Service account JSON", hint: "Paste the contents of the JSON key file", noun: "service account"
+        }]
+        .Custom => [setpages.keyfield.KeyField { base: KEY_A, name: info.secret.clone(), label: "API key (optional)" }]
+        _ => [setpages.keyfield.KeyField { base: KEY_A, name: info.secret.clone(), label: "API key", url: info.key_url.clone() }]
+    }
+    for i in 0..keys.len() { keys[i].fresh(d) }
+    keys
+}
+
+/// The settings, a key, the prompt or a test result may have changed, here or elsewhere.
+pub fn State.fresh(mut s: State, c: conf.Config, d: page.Data) {
+    if c.ai_cleanup.provider != s.provider {
+        s.provider = c.ai_cleanup.provider
+        s.keys = keys_of(c.ai_cleanup.provider, d)
+        s.probe = setpages.probe.Probe.new(.Ai, d)
+    } else {
+        for i in 0..s.keys.len() { s.keys[i].fresh(d) }
+        s.probe.fresh(d)
+    }
+    if c != s.seen || d.cleanup_prompt != s.prompt {
+        s.seen = c.clone()
+        s.prompt = d.cleanup_prompt.clone()
+        s.rev += 1
+    }
+}
+
+// --- the rewrite phrase
+
+/// What is saved: blanks collapsed, control characters gone.
+pub fn normalize_trigger(phrase: str) -> str {
+    let plain = ""
+    for c in phrase.chars() { if kit.is_control(c) { plain.push(" ") } else { plain.push_char(c) } }
+    kit.one_line(plain)
+}
+
+/// Why a phrase cannot end a dictation. An empty one can: it turns the rewrite off.
+pub fn trigger_error(phrase: str, filler_mode: conf.FillerMode, language: str) -> Option<str> {
+    let p = normalize_trigger(phrase)
+    if p.is_empty() { return .None }
+    let cx = clean.Context { filler_mode, fuzzy_dictionary: false, spoken_line_breaks: false, dictionary: [], language: language.clone(), speech_ms: 0 }
+    match try clean.Trigger.check(p, cx) { .Ok(_) => .None, .Err(why) => .Some(why.message()) }
+}
+
+// --- the provider
+
+priv fn State.keys_there(s: State) -> bool { s.keys.all() { k => k.has_key() } }
+
+/// Everything a request for `task` needs is there: keys, address and its own model.
+priv fn State.ready_for(s: State, c: conf.Config, task: conf.LlmTask) -> bool {
+    let a = c.ai_cleanup.clone()
+    let model = !catalog.llm_model(c, task).is_empty()
+    match s.provider {
+        .Custom => filled(a.custom_base_url) && model
+        .AzureOpenai => s.keys_there() && filled(a.azure_endpoint) && !catalog.azure_deployment(c, task).is_empty()
+        .Bedrock => s.keys_there() && filled(a.bedrock_region) && model
+        .Vertex => s.keys_there() && filled(a.vertex_project) && filled(a.vertex_location) && model
+        _ => s.keys_there() && model
+    }
+}
+priv fn filled(s: str) -> bool { !kit.trim(s).is_empty() }
+
+/// The features that are on can reach their model; with neither on, the cleanup could.
+pub fn State.ready(s: State, c: conf.Config) -> bool {
+    let a = c.ai_cleanup.clone()
+    (!a.rewrite_enabled || s.ready_for(c, .Rewrite)) && (!(a.enabled || !a.rewrite_enabled) || s.ready_for(c, .Cleanup))
+}
+
+/// A model with suggestions, or the deployment at Azure.
+priv fn State.model_items(s: State, c: conf.Config, task: conf.LlmTask) -> Vec<page.Item> {
+    let (model, suggest, deployment) = match task { .Rewrite => (REWRITE_MODEL, REWRITE_SUGGEST, REWRITE_DEPLOYMENT), .Cleanup => (MODEL, SUGGEST, AZURE_DEPLOYMENT) }
+    if s.provider is .AzureOpenai { return [setpages.build.field(deployment, "Deployment", "gpt-5-mini", catalog.azure_deployment(c, task), s.rev)] }
+    let v: Vec<page.Item> = [setpages.build.field(model, "Model", "Model id", catalog.llm_model(c, task), s.rev)]
+    if !catalog.llm(s.provider).models.is_empty() { v.push(setpages.build.choice(suggest, "Suggested models", "Choose...")) }
+    v
+}
+
+priv fn State.provider_items(s: State, c: conf.Config, d: page.Data) -> Vec<page.Item> {
+    let a = c.ai_cleanup.clone()
+    let v: Vec<page.Item> = [
+        setpages.build.group("AI provider")
+        setpages.build.note("Shared by AI rewrite and AI cleanup; each picks its own model above.")
+        setpages.build.choice(PROVIDER, "Provider", catalog.llm(s.provider).name)
+    ]
+    for k in s.keys { v.append_move(k.items()) }
+    v.append_move(setpages.keyfield.state_items(s.keys, d))
+    match s.provider {
+        .Custom => {
+            v.push(setpages.build.note("An OpenAI-compatible chat completions endpoint (LAN or self-hosted)."))
+            v.push(setpages.build.field(BASE_URL, "Base URL", "http://localhost:11434/v1", a.custom_base_url, s.rev))
+        }
+        .AzureOpenai => {
+            v.push(setpages.build.field(AZURE_ENDPOINT, "Endpoint", "https://my-resource.openai.azure.com", a.azure_endpoint, s.rev))
+            v.push(setpages.build.field(AZURE_VERSION, "API version", "2024-10-21", a.azure_api_version, s.rev))
+            v.push(setpages.build.field(AZURE_MODEL, "Underlying model (optional)", "gpt-5-mini", a.azure_model, s.rev))
+            v.push(setpages.build.note("Set the model behind the deployment when its name does not contain it (a deployment called \"cleanup\" serving gpt-5), so the right request parameters are used."))
+        }
+        .Bedrock => v.push(setpages.build.field(BEDROCK_REGION, "Region", "us-east-1", a.bedrock_region, s.rev))
+        .Vertex => {
+            v.push(setpages.build.field(VERTEX_PROJECT, "Project ID", "my-gcp-project", a.vertex_project, s.rev))
+            v.push(setpages.build.field(VERTEX_LOCATION, "Location", "us-central1", a.vertex_location, s.rev))
+        }
+        _ => ()
+    }
+    let ready = s.ready(c)
+    if !ready {
+        v.push(.Banner { tone: .Warn, text: if s.provider is .Custom || s.keys_there() {
+            "The AI provider is not fully set up (a model or an address is missing). Until it is, dictations paste the transcript."
+        } else {
+            "No API key is saved for the AI provider. Until there is, dictations paste the transcript."
+        } })
+    }
+    v.append_move(s.probe.items(TEST, "Run on a sample", "Polishes a rough sentence", ready))
+    v
+}
+
+// --- the page
+
+priv fn reset_line(id: u32, label: str, sub: str, enabled: bool) -> page.Item {
+    setpages.build.action(label, sub, page.Tool { id, icon: .Retry, tip: "Reset to default", enabled })
+}
+
+priv fn State.rewrite_items(s: State, c: conf.Config) -> Vec<page.Item> {
+    let v: Vec<page.Item> = [
+        reset_line(TRIGGER_RESET, "Trigger phrase", "", c.rewrite_trigger != conf.DEFAULT_REWRITE_TRIGGER || s.draft is .Some(_))
+        .Field {
+            id: TRIGGER, label: "", hint: conf.DEFAULT_REWRITE_TRIGGER, value: s.draft.clone() ?? c.rewrite_trigger.clone(), rev: s.rev
+            kind: .Text, error: s.error.clone(), max: TRIGGER_MAX
+        }
+        setpages.build.note("End a dictation with this phrase to paste a concise rewrite.")
+    ]
+    v.append_move(s.model_items(c, .Rewrite))
+    v
+}
+
+priv fn State.cleanup_items(s: State, c: conf.Config, d: page.Data) -> Vec<page.Item> {
+    let custom = filled(c.ai_cleanup.custom_prompt)
+    let v: Vec<page.Item> = [
+        reset_line(PROMPT_RESET, "Cleanup prompt", if custom { "Custom" } else { "Built-in" }, custom)
+        .Field {
+            id: PROMPT, label: "", hint: "", value: if custom { c.ai_cleanup.custom_prompt.clone() } else { d.cleanup_prompt.clone() }, rev: s.rev
+            kind: .Multiline { rows: 8 }, error: .None, max: 0
+        }
+    ]
+    v.append_move(s.model_items(c, .Cleanup))
+    v
+}
+
+pub fn State.items(s: State, c: conf.Config, d: page.Data) -> Vec<page.Item> {
+    if s.provider != c.ai_cleanup.provider { return State.new(c, d).items(c, d) }
+    let a = c.ai_cleanup.clone()
+    let v: Vec<page.Item> = [setpages.build.group("AI rewrite"), setpages.build.toggle(REWRITE, "Enable AI rewrite", "Say the phrase at the end for a concise version", a.rewrite_enabled)]
+    if a.rewrite_enabled { v.append_move(s.rewrite_items(c)) }
+    v.push(setpages.build.group("AI cleanup"))
+    v.push(setpages.build.toggle(ENABLE, "Enable AI cleanup", "Polishes every dictation with an AI model", a.enabled))
+    if a.enabled { v.append_move(s.cleanup_items(c, d)) }
+    if a.enabled || a.rewrite_enabled { v.append_move(s.provider_items(c, d)) }
+    v.push(setpages.build.group("On-device cleanup"))
+    v.push(setpages.build.segmented(FILLER, "Filler words", ["Off", "Standard", "Aggressive"], match c.filler_mode { .Off => 0, .Standard => 1, .Aggressive => 2 }))
+    v.push(setpages.build.toggle(FUZZY, "Fuzzy dictionary correction", "Fix near-misses of dictionary words", c.fuzzy_dictionary))
+    v.push(setpages.build.toggle(LINE_BREAKS, "Spoken line breaks", "Say “new line” or “new paragraph”", c.spoken_line_breaks))
+    v
+}
+
+pub fn State.on(mut s: State, mut c: conf.Config, d: page.Data, id: u32, e: page.Event) -> Vec<page.Effect> {
+    if s.provider != c.ai_cleanup.provider { s.fresh(c, d) }
+    for i in 0..s.keys.len() {
+        if !s.keys[i].owns(id) { continue }
+        let (effects, changed) = s.keys[i].on(id, e, d.os)
+        if changed { s.probe.forget() }
+        return effects
+    }
+    let effects = match e {
+        .Toggled { on } => s.toggled(mut c, id, on)
+        .Picked { index } => {
+            if id != FILLER { return [] }
+            c.filler_mode = match index { 0 => .Off, 1 => .Standard, _ => .Aggressive }
+            [.Saved]
+        }
+        .Edited { text } => {
+            if id == TRIGGER { s.typed(c, text) }
+            []
+        }
+        .Committed { text } => s.committed(mut c, d, id, text)
+        .Pressed => s.pressed(mut c, id)
+        _ => []
+    }
+    s.seen = c.clone()
+    effects
+}
+
+priv fn State.toggled(mut s: State, mut c: conf.Config, id: u32, on: bool) -> Vec<page.Effect> {
+    match id {
+        FUZZY => c.fuzzy_dictionary = on
+        LINE_BREAKS => c.spoken_line_breaks = on
+        ENABLE => { c.ai_cleanup.enabled = on; s.probe.forget() }
+        REWRITE => c.ai_cleanup.rewrite_enabled = on
+        _ => { return [] }
+    }
+    [.Saved]
+}
+
+priv fn State.typed(mut s: State, c: conf.Config, text: str) {
+    s.draft = .Some(text.clone())
+    s.error = trigger_error(text, c.filler_mode, c.language)
+}
+
+priv fn State.committed(mut s: State, mut c: conf.Config, d: page.Data, id: u32, text: str) -> Vec<page.Effect> {
+    match id {
+        TRIGGER => s.phrase(mut c, normalize_trigger(text), text)
+        PROMPT => {
+            // The built-in text, or nothing, is no prompt of the user's
+            let same = kit.trim(text) == kit.trim(d.cleanup_prompt)
+            let new = if same || !filled(text) { "" } else { text.clone() }
+            if new.is_empty() { s.rev += 1 }
+            if new == c.ai_cleanup.custom_prompt { return [] }
+            c.ai_cleanup.custom_prompt = new
+            [.Saved]
+        }
+        _ => {
+            if !commit(mut c, id, kit.trim(text).clone()) { return [] }
+            // An empty model shows the provider's own, an empty deployment that of the cleanup
+            s.rev += 1
+            s.probe.forget()
+            [.Saved]
+        }
+    }
+}
+
+/// A phrase that cannot be used stays in the field with the reason and is not saved.
+priv fn State.phrase(mut s: State, mut c: conf.Config, phrase: str, typed: str) -> Vec<page.Effect> {
+    s.typed(c, phrase)
+    if phrase != typed { s.rev += 1 }
+    if s.error is .Some(_) { return [] }
+    s.draft = .None
+    if c.rewrite_trigger == phrase { return [] }
+    c.rewrite_trigger = phrase.clone()
+    [.Saved]
+}
+
+/// False: no such field.
+priv fn commit(mut c: conf.Config, id: u32, text: str) -> bool {
+    match id {
+        MODEL => catalog.set_llm_model(mut c, .Cleanup, text)
+        REWRITE_MODEL => catalog.set_llm_model(mut c, .Rewrite, text)
+        REWRITE_DEPLOYMENT => c.ai_cleanup.rewrite_azure_deployment = text.clone()
+        AZURE_DEPLOYMENT => c.ai_cleanup.azure_deployment = text.clone()
+        BASE_URL => c.ai_cleanup.custom_base_url = text.clone()
+        AZURE_ENDPOINT => c.ai_cleanup.azure_endpoint = text.clone()
+        AZURE_VERSION => c.ai_cleanup.azure_api_version = text.clone()
+        AZURE_MODEL => c.ai_cleanup.azure_model = text.clone()
+        BEDROCK_REGION => c.ai_cleanup.bedrock_region = text.clone()
+        VERTEX_PROJECT => c.ai_cleanup.vertex_project = text.clone()
+        VERTEX_LOCATION => c.ai_cleanup.vertex_location = text.clone()
+        _ => { return false }
+    }
+    true
+}
+
+priv fn State.pressed(mut s: State, mut c: conf.Config, id: u32) -> Vec<page.Effect> {
+    match id {
+        PROVIDER => s.leave(.LlmProvider)
+        SUGGEST => s.leave(.LlmModel)
+        REWRITE_SUGGEST => s.leave(.LlmRewriteModel)
+        setpages.keyfield.UNLOCK => [.AskForKeys]
+        TRIGGER_RESET => {
+            s.draft = .None
+            s.error = .None
+            s.rev += 1
+            c.rewrite_trigger = conf.DEFAULT_REWRITE_TRIGGER
+            [.Saved]
+        }
+        PROMPT_RESET => {
+            s.rev += 1
+            c.ai_cleanup.custom_prompt = ""
+            [.Saved]
+        }
+        TEST => if !s.probe.busy && s.ready(c) { s.probe.start() } else { [] }
+        _ => []
+    }
+}
+
+/// A key that was typed and not saved is not kept behind the user's back.
+priv fn State.leave(mut s: State, p: nav.Picker) -> Vec<page.Effect> {
+    for i in 0..s.keys.len() { s.keys[i].clear() }
+    setpages.build.go(.Pick { picker: p })
+}
+
+pub fn State.confirmed(mut s: State, what: page.Confirm) -> Vec<page.Effect> {
+    let .RemoveKey { id } = what else { return [] }
+    for i in 0..s.keys.len() { if s.keys[i].base == id { s.probe.forget(); return s.keys[i].remove() } }
+    []
+}

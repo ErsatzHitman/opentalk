@@ -1,0 +1,159 @@
+/// Lists to choose from: a choice is saved and goes back.
+namespace setpages.pickers
+
+pub const FILTER: u32 = 1
+pub const REFRESH: u32 = 2
+/// Options are numbered from here by their place in the whole list, whatever the filter leaves.
+pub const FIRST: u32 = 100
+
+/// Seconds the microphone stays open after a dictation.
+pub const WARM: [(str, u32); 5] = [("Off", 0), ("30 seconds", 30), ("1 minute", 60), ("5 minutes", 300), ("15 minutes", 900)]
+/// Days; 0 keeps everything.
+pub const RETENTION: [(str, u32); 5] = [("Keep forever", 0), ("7 days", 7), ("30 days", 30), ("90 days", 90), ("1 year", 365)]
+
+/// Place in `WARM`; another number from the file shows as the nearest choice.
+pub fn warm_index(secs: u32) -> u64 {
+    let best: u64 = 0
+    for i in 1..WARM.len() { if distance(WARM[i].1, secs) < distance(WARM[best].1, secs) { best = i } }
+    best
+}
+priv fn distance(a: u32, b: u32) -> u32 { if a > b { a - b } else { b - a } }
+/// Place in `RETENTION`; another number shows as the next longer time, so that nothing looks kept shorter than it is.
+pub fn retention_index(days: u32) -> u64 {
+    if days == 0 { return 0 }
+    RETENTION.find_index() { r => r.1 >= days } ?? 0
+}
+
+pub struct State { picker: nav.Picker, filter: str = "", rev: u32 = 0 }
+
+priv struct Row { at: u64, label: str, desc: str = "", on: bool }
+
+pub fn State.opened(s: State) -> Vec<page.Effect> { if s.picker is .InputDevice { [.Fetch { need: .Devices }] } else { [] } }
+
+pub fn State.title(s: State) -> str {
+    match s.picker {
+        .Language => "Language"
+        .InputDevice => "Input device"
+        .MicWarm => "Keep microphone warm"
+        .Retention => "Keep transcripts for"
+        .SttProvider => "Speech provider"
+        .LlmProvider => "AI provider"
+        .LlmModel => "AI cleanup model"
+        .LlmRewriteModel => "AI rewrite model"
+    }
+}
+
+priv fn task(p: nav.Picker) -> conf.LlmTask { if p is .LlmRewriteModel { .Rewrite } else { .Cleanup } }
+
+priv fn State.rows(s: State, c: conf.Config, d: page.Data) -> Vec<Row> {
+    match s.picker {
+        .Language => {
+            let q = kit.lower(kit.trim(s.filter))
+            let all = catalog.languages()
+            [
+                Row { at: i, label: all[i].name.clone(), on: all[i].code == c.language }
+                for i in 0..all.len() if q.is_empty() || kit.lower(all[i].name).contains(q) || kit.lower(all[i].code).contains(q)
+            ]
+        }
+        .InputDevice => devices(c, d)
+        .MicWarm => { let now = warm_index(c.mic_warm_hold_secs); [Row { at: i, label: WARM[i].0.clone(), on: i == now } for i in 0..WARM.len()] }
+        .Retention => { let now = retention_index(c.history_retention_days); [Row { at: i, label: RETENTION[i].0.clone(), on: i == now } for i in 0..RETENTION.len()] }
+        .SttProvider => {
+            let all = catalog.stt_providers()
+            [Row { at: i, label: all[i].name.clone(), desc: if all[i].provider is .Openai { "Recommended" } else { "" }, on: all[i].provider == c.stt.provider } for i in 0..all.len()]
+        }
+        .LlmProvider => {
+            let all = catalog.llm_providers()
+            [Row { at: i, label: all[i].name.clone(), desc: if all[i].enterprise { "Enterprise" } else { "" }, on: all[i].provider == c.ai_cleanup.provider } for i in 0..all.len()]
+        }
+        .LlmModel | .LlmRewriteModel => {
+            let all = catalog.llm(c.ai_cleanup.provider).models
+            let now = catalog.llm_model(c, task(s.picker))
+            [Row { at: i, label: all[i].clone(), on: all[i] == now } for i in 0..all.len()]
+        }
+    }
+}
+
+/// The system default comes first. A chosen microphone that is not there stays visible.
+priv fn devices(c: conf.Config, d: page.Data) -> Vec<Row> {
+    let desc = match d.os {
+        .Windows => "Follows the Windows default input device."
+        .Mac => "Follows the Mac's default input device."
+        .Linux => "Follows the system's default input device."
+    }
+    let rows: Vec<Row> = [Row { at: 0, label: "System default", desc, on: c.mic_device_id is .None }]
+    let .Some(list) = d.devices else { return rows }
+    for i in 0..list.len() { rows.push(Row { at: i + 1, label: list[i].name.clone(), on: c.mic_device_id == .Some(list[i].id.clone()) }) }
+    if c.mic_device_id is .Some(id) && !list.any({ x => x.id == id }) {
+        let known = c.mic_device_label.clone() ?? ""
+        let name = if kit.trim(known).is_empty() { "Selected device" } else { known }
+        rows.push(Row { at: list.len() + 1, label: "$name (not connected)", desc: "Dictation uses the system default until it is back.", on: true })
+    }
+    rows
+}
+
+pub fn State.items(s: State, c: conf.Config, d: page.Data) -> Vec<page.Item> {
+    let v: Vec<page.Item> = []
+    match s.picker {
+        .Language => v.push(setpages.build.field(FILTER, "Filter", "Type a language", s.filter, s.rev))
+        .InputDevice => v.push(setpages.build.button(REFRESH, if d.devices is .None { "Looking for microphones..." } else { "Refresh devices" }, .Outline, d.devices is .Some(_)))
+        .LlmModel | .LlmRewriteModel => v.push(setpages.build.note("Suggestions for the current provider. Type any other model id in the Model field."))
+        _ => ()
+    }
+    let rows = s.rows(c, d)
+    v.push(if rows.is_empty() {
+        setpages.build.note(match s.picker {
+            .Language => "No language matches the filter."
+            .LlmModel | .LlmRewriteModel => "This provider has no suggestions. Type the model id in the Model field."
+            _ => "Nothing to choose from."
+        })
+    } else {
+        setpages.build.group(match s.picker {
+            .Language => "Languages"
+            .InputDevice => "Microphones"
+            .LlmModel | .LlmRewriteModel => "Models"
+            .SttProvider | .LlmProvider => "Providers"
+            .MicWarm | .Retention => "Options"
+        })
+    })
+    for r in rows { v.push(setpages.build.radio(FIRST + r.at.to_u32(), r.label, r.desc, r.on)) }
+    v
+}
+
+pub fn State.on(mut s: State, mut c: conf.Config, d: page.Data, id: u32, e: page.Event) -> Vec<page.Effect> {
+    match e {
+        .Edited { text } | .Committed { text } => {
+            if id == FILTER && s.picker is .Language { s.filter = text.clone() }
+            []
+        }
+        _ => {
+            if !setpages.build.chosen(e) { return [] }
+            if id == REFRESH { return if d.devices is .Some(_) { s.opened() } else { [] } }
+            if id >= FIRST && s.choose(mut c, d, (id - FIRST).to_u64()) { [.Saved, .Back] } else { [] }
+        }
+    }
+}
+
+/// False when there is no such option any more.
+priv fn State.choose(s: State, mut c: conf.Config, d: page.Data, at: u64) -> bool {
+    match s.picker {
+        .Language => { let .Some(l) = catalog.languages().get_view(at) else { return false }; c.language = l.code.clone() }
+        .InputDevice => {
+            if at == 0 { c.mic_device_id = .None; c.mic_device_label = .None; return true }
+            let list = d.devices.clone() ?? []
+            if at > list.len() { return false }
+            c.mic_device_id = .Some(list[at - 1].id.clone())
+            c.mic_device_label = .Some(list[at - 1].name.clone())
+        }
+        .MicWarm => { if at >= WARM.len() { return false }; c.mic_warm_hold_secs = WARM[at].1 }
+        .Retention => { if at >= RETENTION.len() { return false }; c.history_retention_days = RETENTION[at].1 }
+        .SttProvider => { if at >= conf.STT_PROVIDERS.len() { return false }; c.stt.provider = conf.STT_PROVIDERS[at] }
+        .LlmProvider => { if at >= conf.LLM_PROVIDERS.len() { return false }; c.ai_cleanup.provider = conf.LLM_PROVIDERS[at] }
+        .LlmModel | .LlmRewriteModel => {
+            let all = catalog.llm(c.ai_cleanup.provider).models
+            if at >= all.len() { return false }
+            catalog.set_llm_model(mut c, task(s.picker), all[at])
+        }
+    }
+    true
+}

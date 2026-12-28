@@ -1,0 +1,185 @@
+/// Settings > Speech-to-Text > Bring your own key: provider, keys, model, streaming and the test.
+namespace setpages.cloud
+
+pub const PROVIDER: u32 = 1
+pub const USE_CLOUD: u32 = 2
+pub const REGION: u32 = 20
+pub const TENANT: u32 = 21
+pub const CUSTOM_URL: u32 = 22
+pub const CUSTOM_MODEL: u32 = 23
+pub const STREAMING: u32 = 30
+pub const TEST: u32 = 31
+/// Models are numbered from here, by their place in the provider's list.
+pub const MODEL: u32 = 40
+pub const KEY_A: u32 = 100
+pub const KEY_B: u32 = 110
+
+pub struct State {
+    provider: conf.SttProvider
+    keys: Vec<setpages.keyfield.KeyField>
+    probe: setpages.probe.Probe
+    /// Raised when a text changed that the user did not type.
+    rev: u32 = 0
+    seen: conf.SttConfig
+}
+
+pub fn State.new(c: conf.Config, d: page.Data) -> State {
+    State { provider: c.stt.provider, keys: keys_of(c.stt.provider, d), probe: setpages.probe.Probe.new(.Speech, d), seen: c.stt.clone() }
+}
+
+priv fn keys_of(p: conf.SttProvider, d: page.Data) -> Vec<setpages.keyfield.KeyField> {
+    let info = catalog.stt(p)
+    let keys = match p {
+        .Corti => [
+            setpages.keyfield.KeyField { base: KEY_A, name: "corti_client_id", label: "Client ID", url: info.key_url.clone(), hint: "Paste your client ID", noun: "client ID" }
+            setpages.keyfield.KeyField { base: KEY_B, name: "corti_client_secret", label: "Client secret", hint: "Paste your client secret", noun: "client secret" }
+        ]
+        .Custom => [setpages.keyfield.KeyField { base: KEY_A, name: info.secret.clone(), label: "API key (optional)" }]
+        _ => [setpages.keyfield.KeyField { base: KEY_A, name: info.secret.clone(), label: "API key", url: info.key_url.clone() }]
+    }
+    for i in 0..keys.len() { keys[i].fresh(d) }
+    keys
+}
+
+/// The settings, a key or a test result may have changed, here or elsewhere.
+pub fn State.fresh(mut s: State, c: conf.Config, d: page.Data) {
+    if c.stt.provider != s.provider {
+        s.provider = c.stt.provider
+        s.keys = keys_of(c.stt.provider, d)
+        s.probe = setpages.probe.Probe.new(.Speech, d)
+    } else {
+        for i in 0..s.keys.len() { s.keys[i].fresh(d) }
+        s.probe.fresh(d)
+    }
+    if c.stt != s.seen { s.seen = c.stt.clone(); s.rev += 1 }
+}
+
+/// Every key that is needed is there; a server of one's own needs an address instead.
+priv fn State.ready(s: State, c: conf.Config) -> bool {
+    if s.provider is .Custom { !kit.trim(c.stt.custom_base_url).is_empty() } else { s.keys.all() { k => k.has_key() } }
+}
+
+priv fn model_items(info: catalog.SttInfo, active: str) -> Vec<page.Item> {
+    let v: Vec<page.Item> = []
+    for i in 0..info.models.len() {
+        let m = info.models[i].clone()
+        // The line is cut to fit, and these matter most
+        let parts: Vec<str> = if i == 0 { ["Recommended"] } else { [] }
+        if m.streams_only { parts.push("Streaming only") } else if m.streams { parts.push("Streaming") }
+        parts.push(m.remark.clone())
+        v.push(setpages.build.radio(MODEL + i.to_u32(), m.name, std.text.join(parts, " · "), m.id == active))
+    }
+    v
+}
+
+pub fn State.items(s: State, c: conf.Config, d: page.Data) -> Vec<page.Item> {
+    if s.provider != c.stt.provider { return State.new(c, d).items(c, d) }
+    let info = catalog.stt(s.provider)
+    let local = c.stt.engine is .Local
+    let v: Vec<page.Item> = []
+    if local {
+        v.push(setpages.build.action("A local model is in use", catalog.engine_name(c), page.Tool { id: USE_CLOUD, icon: .Check, tip: "Use the cloud provider", tone: .Primary }))
+    }
+    v.push(setpages.build.choice(PROVIDER, "Provider", info.name))
+    for k in s.keys { v.append_move(k.items()) }
+    v.append_move(setpages.keyfield.state_items(s.keys, d))
+    if !info.note.is_empty() && !(s.provider is .Custom) { v.push(setpages.build.note(info.note)) }
+    match s.provider {
+        .Custom => {
+            v.push(setpages.build.group("Custom endpoint"))
+            v.push(setpages.build.note("Any OpenAI-compatible /audio/transcriptions server (Azure OpenAI too)."))
+            v.push(setpages.build.field(CUSTOM_URL, "Base URL", "https://api.example.com/v1", c.stt.custom_base_url, s.rev))
+            v.push(setpages.build.field(CUSTOM_MODEL, "Model", "whisper-1", c.stt.custom_model, s.rev))
+        }
+        .Corti => {
+            v.push(setpages.build.group("Corti environment"))
+            v.push(setpages.build.segmented(REGION, "Region", ["US", "EU"], if c.stt.corti_environment == "eu" { 1 } else { 0 }))
+            v.push(setpages.build.field(TENANT, "Tenant", "base", c.stt.corti_tenant, s.rev))
+        }
+        _ => ()
+    }
+    if !info.models.is_empty() {
+        v.push(setpages.build.group("Model"))
+        v.append_move(model_items(info, catalog.stt_model(c)))
+    }
+    if info.models.any({ m => m.streams }) { v.push(setpages.build.toggle(STREAMING, "Prefer streaming", "Text is ready sooner", c.stt.prefer_streaming)) }
+    v.push(setpages.build.group("Test"))
+    let ready = s.ready(c) && !local
+    let sub = if local { "Switch to the cloud provider first" } else if ready { "Transcribes a short sample" } else {
+        match s.provider { .Custom => "Enter the base URL first", .Corti => "Save the client ID and secret first", _ => "Save an API key first" }
+    }
+    v.append_move(s.probe.items(TEST, "Test transcription", sub, ready))
+    v
+}
+
+pub fn State.on(mut s: State, mut c: conf.Config, d: page.Data, id: u32, e: page.Event) -> Vec<page.Effect> {
+    if s.provider != c.stt.provider { s.fresh(c, d) }
+    for i in 0..s.keys.len() {
+        if !s.keys[i].owns(id) { continue }
+        let (effects, changed) = s.keys[i].on(id, e, d.os)
+        if changed { s.probe.forget() }
+        return effects
+    }
+    let changed = match e {
+        .Pressed | .Toggled { .. } => match id {
+            PROVIDER => {
+                // A key that was typed and not saved is not kept behind the user's back
+                for i in 0..s.keys.len() { s.keys[i].clear() }
+                return if e is .Pressed { setpages.build.go(.Pick { picker: .SttProvider }) } else { [] }
+            }
+            setpages.keyfield.UNLOCK => { return if e is .Pressed { [.AskForKeys] } else { [] } }
+            TEST => { return if e is .Pressed && !s.probe.busy && s.ready(c) && c.stt.engine is .Cloud { s.probe.start() } else { [] } }
+            STREAMING => {
+                let .Toggled { on } = e else { return [] }
+                c.stt.prefer_streaming = on
+                s.seen = c.stt.clone()
+                return [.Saved]
+            }
+            USE_CLOUD => {
+                let was = c.stt.engine is .Local && e is .Pressed
+                if was { c.stt.engine = .Cloud }
+                was
+            }
+            _ => setpages.build.chosen(e) && id >= MODEL && s.choose(mut c, (id - MODEL).to_u64())
+        }
+        .Picked { index } => {
+            if id == REGION { c.stt.corti_environment = if index == 1 { "eu" } else { "us" } }
+            id == REGION
+        }
+        .Committed { text } => {
+            let plain = kit.trim(text).clone()
+            let set = commit(mut c, id, plain)
+            if set && plain != text { s.rev += 1 }
+            set
+        }
+        _ => false
+    }
+    if !changed { return [] }
+    s.probe.forget()
+    s.seen = c.stt.clone()
+    [.Saved]
+}
+
+priv fn commit(mut c: conf.Config, id: u32, text: str) -> bool {
+    match id {
+        TENANT => c.stt.corti_tenant = text.clone()
+        CUSTOM_URL => c.stt.custom_base_url = text.clone()
+        CUSTOM_MODEL => c.stt.custom_model = text.clone()
+        _ => { return false }
+    }
+    true
+}
+
+/// False when it is the present model, or none.
+priv fn State.choose(s: State, mut c: conf.Config, at: u64) -> bool {
+    let models = catalog.stt(s.provider).models
+    if at >= models.len() || catalog.stt_model(c) == models[at].id { return false }
+    c.stt.models.insert(s.provider.id(), models[at].id.clone())
+    true
+}
+
+pub fn State.confirmed(mut s: State, what: page.Confirm) -> Vec<page.Effect> {
+    let .RemoveKey { id } = what else { return [] }
+    for i in 0..s.keys.len() { if s.keys[i].base == id { s.probe.forget(); return s.keys[i].remove() } }
+    []
+}

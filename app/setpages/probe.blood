@@ -1,0 +1,52 @@
+/// The test button of a page and the answer under it.
+namespace setpages.probe
+
+pub struct Probe {
+    kind: core.TestKind
+    /// Started here, and no answer yet.
+    pub busy: bool = false
+    /// The app says that it runs.
+    priv runs: bool = false
+    /// The answer `page.Data` had last: only another one is news. The one from before the page opened is not shown.
+    priv known: Option<core.TestResult> = .None
+    pub result: Option<core.TestResult> = .None
+}
+
+pub fn Probe.new(kind: core.TestKind, d: page.Data) -> Probe { Probe { kind, known: d.result.clone() } }
+
+/// Saved first: the test runs with the settings the app holds, which must be these.
+pub fn Probe.start(mut p: Probe) -> Vec<page.Effect> {
+    p.busy = true
+    p.runs = false
+    p.result = .None
+    [.Saved, .Test { kind: p.kind }]
+}
+
+/// A setting or a key changed: what the old one gave must not look current.
+pub fn Probe.forget(mut p: Probe) {
+    p.busy = false
+    p.runs = false
+    p.result = .None
+}
+
+pub fn Probe.fresh(mut p: Probe, d: page.Data) {
+    let ours = d.result is .Some(r) && r.kind == p.kind
+    if ours && d.result != p.known {
+        p.busy = false
+        p.result = d.result.clone()
+    }
+    p.known = d.result.clone()
+    let runs = d.testing == .Some(p.kind)
+    // It ended without an answer: the settings changed meanwhile
+    if p.runs && !runs { p.busy = false }
+    p.runs = runs
+}
+
+/// What the test checks, or why it cannot run yet, and its answer.
+pub fn Probe.items(p: Probe, id: u32, label: str, sub: str, ready: bool) -> Vec<page.Item> {
+    let wait = "Testing…"
+    let tool = page.Tool { id, icon: .Play, tip: if p.busy { wait.clone() } else { "Run the test" }, tone: .Primary, enabled: ready && !p.busy }
+    let v: Vec<page.Item> = [setpages.build.action(label, if p.busy { wait } else { sub }, tool)]
+    if p.result is .Some(r) { v.push(.Result { ok: r.ok, badge: r.badge.clone(), text: r.text.clone() }) }
+    v
+}

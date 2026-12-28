@@ -1,0 +1,12 @@
+# Cleanup & AI
+
+## AI rewrite
+  [ ] #1 Enable AI rewrite -- Say the phrase at the end for a concise version
+
+## AI cleanup
+  [ ] #20 Enable AI cleanup -- Polishes every dictation with an AI model
+
+## On-device cleanup
+  seg #10 Filler words: Off | (Standard) | Aggressive
+  [x] #11 Fuzzy dictionary correction -- Fix near-misses of dictionary words
+  [ ] #12 Spoken line breaks -- Say “new line” or “new paragraph”

@@ -1,0 +1,28 @@
+/// Settings > Speech-to-Text: a cloud provider or a local model. Opening a row switches nothing.
+namespace setpages.stt_home
+
+pub const CLOUD: u32 = 1
+pub const LOCAL: u32 = 2
+
+priv fn row(id: u32, icon: assets.Icon, title: str, sub: str, in_use: bool) -> page.Item {
+    .Line { row: page.Row { id, lead: .Icon { icon }, primary: title.clone(), secondary: sub.clone(), chips: if in_use { [("In use", page.Tone.Ok)] } else { [] }, trailing: .Chevron, height: 56.0 } }
+}
+
+pub fn items(c: conf.Config, d: page.Data) -> Vec<page.Item> {
+    let local = c.stt.engine is .Local
+    let here = setpages.build.computer(d.os)
+    let installed = d.installed.count() { id => catalog.local_model(id) is .Some(_) }
+    let chosen = catalog.local_model(c.stt.local_model)
+    let sub = if local && chosen is .Some(m) { "${m.name} · on $here" }
+        else if installed > 0 { "$installed downloaded · no API key" }
+        else { "Runs on $here · no API key, audio stays here" }
+    [
+        row(CLOUD, .Link, "Bring your own key", "${catalog.stt(c.stt.provider).name} · ${catalog.stt_model(c)}", !local)
+        row(LOCAL, .Shield, "Use a local model", sub, local)
+    ]
+}
+
+pub fn on(id: u32, e: page.Event) -> Vec<page.Effect> {
+    if !(e is .Pressed) { return [] }
+    match id { CLOUD => setpages.build.go(.SttCloud), LOCAL => setpages.build.go(.SttLocal), _ => [] }
+}
