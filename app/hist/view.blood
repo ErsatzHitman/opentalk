@@ -1,0 +1,89 @@
+/// What the pages say about entries: search, totals, labels.
+namespace hist
+
+/// The words of a search in lower case, for `has_words`.
+pub fn query_words(query: str) -> Vec<str> { [kit.lower(w) for w in kit.words(query)] }
+
+/// Whether every word of `query` is somewhere in text, raw transcript, app, provider, model or error,
+/// whatever its case. An empty query fits every entry.
+pub fn matches(e: Entry, query: str) -> bool { has_words(e, query_words(query)) }
+
+/// `matches` for a search through many entries; `words` come from `query_words`.
+pub fn has_words(e: Entry, words: Vec<str>) -> bool {
+    if words.is_empty() { return true }
+    let all = kit.lower("${e.text} ${e.raw} ${e.app_name ?? ""} ${e.provider} ${e.model} ${e.error ?? ""}")
+    words.all() { w => all.contains(w) }
+}
+
+/// Positions of the entries to show; discarded ones only when asked for.
+pub fn visible(entries: Vec<Entry>, query: str, show_discarded: bool) -> Vec<u64> {
+    let words = query_words(query)
+    [i for i in 0..entries.len() if (show_discarded || entries[i].status != .Discarded) && has_words(entries[i], words)]
+}
+
+/// `count`, `words` and the average are about successful entries; `avg_latency_ms` 0: none has a latency.
+@derive(Copy, Eq, Show)
+pub struct Totals { pub count: u64 = 0, pub words: u64 = 0, pub avg_latency_ms: u64 = 0, pub failed: u64 = 0, pub discarded: u64 = 0 }
+
+/// Adds up entries one at a time, so that a long history need not be in memory.
+@derive(Copy)
+pub struct Sum { totals: Totals = Totals {}, latency: u64 = 0, timed: u64 = 0 }
+
+pub fn Sum.add(mut s: Sum, e: Entry) {
+    match e.status {
+        .Failed => s.totals.failed += 1
+        .Discarded => s.totals.discarded += 1
+        .Ok => {
+            s.totals.count += 1
+            s.totals.words += word_count(e.text)
+            if e.latency_ms > 0 { s.latency = s.latency.saturating_add(e.latency_ms); s.timed += 1 }
+        }
+    }
+}
+
+pub fn Sum.totals(s: Sum) -> Totals { Totals { avg_latency_ms: if s.timed == 0 { 0 } else { s.latency / s.timed }, ..s.totals } }
+
+pub fn totals(entries: Vec<Entry>) -> Totals {
+    let s = Sum {}
+    for e in entries { s.add(e) }
+    s.totals()
+}
+
+pub fn word_count(text: str) -> u64 { kit.words(text).len() }
+
+/// "12 dictations · 1,204 words · avg 1.2 s · 2 failed"; without the last two when there is nothing to say.
+pub fn totals_line(t: Totals) -> str {
+    let out = "${counted(t.count, "dictation")} · ${counted(t.words, "word")}"
+    if t.avg_latency_ms > 0 { out.push(" · avg ${latency_label(t.avg_latency_ms)}") }
+    if t.failed > 0 { out.push(" · ${thousands(t.failed)} failed") }
+    out
+}
+
+priv fn counted(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "${thousands(n)} ${what}s" } }
+
+/// "820 ms", "1.1 s", "12 s".
+pub fn latency_label(ms: u64) -> str {
+    if ms < 1000 { return "$ms ms" }
+    "${kit.fixed(ms.to_f64() / 1000.0, if ms < 10_000 { 1 } else { 0 })} s"
+}
+
+/// "1,234".
+pub fn thousands(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// "OpenAI · gpt-4o-mini-transcribe · 840 ms" without what is empty. `provider` is the name to show for
+/// `e.provider`.
+pub fn meta_line(e: Entry, provider: str) -> str {
+    let parts: Vec<str> = []
+    if !provider.is_empty() { parts.push(provider.clone()) }
+    if !e.model.is_empty() { parts.push(e.model.clone()) }
+    if e.latency_ms > 0 { parts.push(latency_label(e.latency_ms)) }
+    std.text.join(parts, " · ")
+}
