@@ -3,7 +3,6 @@ lint empty_catch_swallow	linsys.keyring.file_key
 lint empty_catch_swallow	net.drop_at
 lint empty_catch_swallow	net.put
 lint empty_catch_swallow	opentalk.again
-lint redundant_self_copy	runner.App.carry_out
 lint silent_catch	hotkey.label
 lint silent_catch	mic.Capture.CoreAudio
 lint silent_catch	mic.Capture.CoreAudio
