@@ -1,102 +1,138 @@
-/// One running instance, and commands from a second launch, on Linux: a locked file decides who is
-/// first, a Unix socket carries the commands. Both live in the runtime folder.
+/// One running instance, and commands from a second start: a locked file decides who is first, a Unix
+/// socket carries the commands. Both live in the runtime folder.
 namespace linsys.instance
 
-pub extern service Sys { priv fn getuid() -> u32 = "getuid" }
-pub fn my_uid() -> u32 needs { Sys } { Sys.getuid() }
-
-/// `dir` holds `daemon.lock` and `daemon.sock`; see [[linsys.place.runtime_dir]].
-pub linear struct Held { priv lock: std.os.Fd, listener: std.os.Fd, priv sock: str }
-pub enum First { Mine(Held), Taken, Failed(std.sys.IoError) }
+/// Descriptors; -1 for "none". [[release]] closes them.
+@derive(Copy) pub struct Held { pub lock: i32, pub listener: i32 }
+pub enum First { Mine(Held), Taken, Failed }
 
 /// Become the instance. The kernel drops the lock when the process ends in any way, so nothing stale can block.
-pub fn acquire(dir: str) -> First needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
-    let lock_path = std.path.join(dir, "daemon.lock")
-    let sock = std.path.join(dir, "daemon.sock")
-    let lock = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow) catch { e => return .Failed(e) }
-    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(e) {
-        std.sys.Fs.close_quiet(move lock)
-        return if e.kind is .WouldBlock { .Taken } else { .Failed(e) }
+/// `dir` holds `daemon.lock` and `daemon.sock`; see [[linsys.place.runtime_dir]].
+pub fn acquire(dir: str) -> First needs { linsys.os.Libc, std.sys.Fs } {
+    let lock = open_lock("$dir/daemon.lock")
+    if lock < 0 { return .Failed }
+    if linsys.os.Libc.flock(lock, 6) != 0 { // LOCK_EX | LOCK_NB
+        linsys.os.shut(lock)
+        return .Taken
     }
     // We hold the lock, so a socket file here is a dead instance's.
-    let _ = try std.sys.Fs.remove(sock)
-    match try std.sys.Unix.listen_with_mode(sock, 16, 384) {
-        .Ok(listener) => .Mine(Held { lock, listener, sock })
-        .Err(e) => { std.sys.Fs.close_quiet(move lock); .Failed(e) }
+    let _ = try std.sys.Fs.remove("$dir/daemon.sock")
+    let s = linsys.os.Libc.socket(1, 1 | linsys.os.CLOEXEC, 0)
+    let ok = s >= 0 && with_address(dir) { a => linsys.os.Libc.bind(s, a, a.len().to_u32()) == 0 } && mode_600("$dir/daemon.sock") && linsys.os.Libc.listen(s, 16) == 0
+    if ok { return .Mine(Held { lock, listener: s }) }
+    linsys.os.shut(s)
+    linsys.os.shut(lock)
+    .Failed
+}
+/// The file to lock, 0600 when new, never through a link. -1: not possible. Also for `history.lock`.
+pub fn open_lock(path: str) -> i32 needs { linsys.os.Libc, std.sys.Fs } {
+    let f = std.sys.Fs.open(path, .ReadWriteCreateNoFollow) ?? return -1
+    let fd = linsys.os.Libc.fcntl(f.borrow().raw_fd(), 1030, 3) // F_DUPFD_CLOEXEC: the same open file, so the same lock
+    std.sys.Fs.close_quiet(move f)
+    fd
+}
+priv fn mode_600(path: str) -> bool needs { linsys.os.Libc } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) ?? return false
+        linsys.os.Libc.chmod(c, 384) == 0
     }
 }
-
-pub fn release(move h: Held) needs { std.sys.Fs, std.sys.Net } {
-    let Held { lock, listener, sock } = h
-    let _ = try std.sys.Fs.remove(sock)
-    let _ = try std.sys.Net.close(move listener)
-    std.sys.Fs.close_quiet(move lock)
+/// A `sockaddr_un` for the socket in `dir`. It has room for 107 bytes; a longer path goes through an open folder.
+priv fn with_address(dir: str, f: |[u8]| -> bool) -> bool needs { linsys.os.Libc } {
+    let path = "$dir/daemon.sock"
+    let fd: i32 = -1
+    if path.len() > 107 {
+        provide { std.mem.Arena } {
+            let c = std.ffi.CStr.from_str(dir) ?? return false
+            fd = linsys.os.Libc.open(c, 0x200000 | linsys.os.CLOEXEC, 0) // O_PATH
+        }
+        if fd < 0 { return false }
+        path = "/proc/self/fd/$fd/daemon.sock"
+    }
+    defer linsys.os.shut(fd)
+    let a: Vec<u8> = [1, 0]
+    for b in std.bytes.of_str(path) { a.push(b) }
+    a.push(0)
+    f(a)
 }
 
-/// `id`: the `WM_OT_*` number; `word`: its parameter; `token`: `XDG_ACTIVATION_TOKEN` of the sender, so that
-/// the window may come to the front on Wayland.
-pub struct Command { id: u32, word: u64, token: str }
+/// Stop answering and let the next instance in.
+pub fn release(h: Held, dir: str) needs { linsys.os.Libc, std.sys.Fs } {
+    let _ = try std.sys.Fs.remove("$dir/daemon.sock")
+    linsys.os.shut(h.listener)
+    linsys.os.shut(h.lock)
+}
+
+/// `id`, `word`: see `nav.Order.encode`. `token`: the sender's `XDG_ACTIVATION_TOKEN`, so that the window may
+/// come to the front on Wayland.
+@derive(Eq, Show) pub struct Command { pub id: u32, pub word: u64, pub token: str = "" }
 
 priv const MAX_TOKEN: u64 = 512
+/// For all bytes of one command, so that a stuck sender cannot keep others out for long.
+priv const READ_MS: u64 = 1000
 
-/// The next command. `answer` gives the reply word (only the phase question uses it) and must return fast.
-pub fn serve_one(h: Held, uid: u32, answer: |Command| -> u64) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    let fd = std.sys.Unix.accept(h.listener)?
-    defer { let _ = try std.sys.Net.close(move fd) }
-    // The socket is 0600 in a 0700 folder; this also covers a folder somebody loosened.
-    if std.sys.Unix.peer(fd)?.uid() != uid { return }
-    let rx = std.bytes.Bytes.new()
-    if !read_full(fd, mut rx, 16)? { return }
-    let id = std.bytes.load_u32_le(rx, 0)
-    let word = std.bytes.load_u64_le(rx, 4)
+/// Take the waiting connection. `answer` gives the reply word, `None` closes without one; it must be quick.
+pub fn serve_one(listener: i32, uid: u32, answer: |Command| -> Option<u64>) needs { linsys.os.Libc } {
+    let fd = linsys.os.Libc.accept4(listener, 0, 0, linsys.os.CLOEXEC)
+    if fd < 0 { return }
+    defer linsys.os.shut(fd)
+    // The socket is 0600 in a 0700 folder; this also covers a folder somebody opened up.
+    if peer(fd) != Option.Some(uid) { return }
+    let rx: Vec<u8> = []
+    let until = linsys.os.now_ms() + READ_MS
+    if !read_until(fd, mut rx, 16, until) { return }
     let n = std.bytes.load_u32_le(rx, 12).to_u64()
-    if n > MAX_TOKEN || !read_full(fd, mut rx, 16 + n)? { return }
-    let raw: Vec<u8> = []
-    for i in 16..16 + n { raw.push(rx.byte(i)) }
-    let token = std.text.from_utf8(raw) catch { _ => "" }
+    if n > MAX_TOKEN || !read_until(fd, mut rx, 16 + n, until) { return }
+    let token = std.text.from_utf8(rx[16..16 + n].to_vec()) ?? ""
+    let .Some(word) = answer(Command { id: std.bytes.load_u32_le(rx, 0), word: std.bytes.load_u64_le(rx, 4), token }) else { return }
     let out: Vec<u8> = []
-    out.push_u64_le(answer(Command { id, word, token }))
-    std.sys.Net.send(fd, out)?
+    out.push_u64_le(word)
+    let _ = send_all(fd, out)
 }
-
-/// Two seconds for all `want` bytes, so one stuck client cannot block the others for ever.
-priv fn read_full(fd: std.os.Fd, mut rx: std.bytes.Bytes, want: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    let until = std.sys.Clock.now() + 2_000_000_000
-    std.sys.Net.set_nonblocking(fd, true)?
+/// Who is at the other end (`SO_PEERCRED`: pid, uid, gid), as the kernel noted at `connect`.
+priv fn peer(fd: i32) -> Option<u32> needs { linsys.os.Libc } {
+    let cred: Vec<u32> = [0, 0, 0]
+    let n: u32 = 12
+    if linsys.os.Libc.getsockopt(fd, 1, 17, mut cred, mut n) == 0 && n == 12 { .Some(cred[1]) } else { .None }
+}
+priv fn read_until(fd: i32, mut rx: Vec<u8>, want: u64, until: u64) -> bool needs { linsys.os.Libc } {
     while rx.len() < want {
-        match try std.sys.Net.recv_upto(fd, mut rx, want - rx.len()) {
-            .Ok(0) => return false
-            .Ok(_) => {}
-            .Err(e) => {
-                if !(e.kind is .WouldBlock) { fail e.clone() }
-                if std.sys.Clock.now() > until { return false }
-                std.sys.Clock.sleep(std.time.millis(2))
-            }
-        }
+        let now = linsys.os.now_ms()
+        if now >= until || !linsys.os.wait([fd], (until - now).to_i32())[0] { return false }
+        let part = Vec.filled<u8>(want - rx.len(), 0)
+        let room = std.ffi.CSize.from_u64(part.len())
+        let n = linsys.os.Libc.read(fd, mut part, room)
+        if n <= 0 { return false }
+        for i in 0..n.to_u64() { rx.push(part[i]) }
     }
-    std.sys.Net.set_nonblocking(fd, false)?
     true
 }
+/// Small messages: they fit the socket's buffer, so this does not wait.
+priv fn send_all(fd: i32, b: [u8]) -> bool needs { linsys.os.Libc } {
+    linsys.os.Libc.send(fd, b, std.ffi.CSize.from_u64(b.len()), 0x4040) == b.len().to_i64() // MSG_NOSIGNAL | MSG_DONTWAIT
+}
 
-/// Send one command to the running instance. `None`: nothing runs. A starting instance may hold the lock
-/// before it listens, so a refused connection is retried for `wait_ms`.
-pub fn send(dir: str, c: Command, wait_ms: u64) -> Option<u64> needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
-    let sock = std.path.join(dir, "daemon.sock")
-    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+/// Send one command to the running instance, whose answer must come within `wait_ms`. `None`: nothing runs, or it
+/// did not answer. An instance that is starting may hold the lock before it listens, so a refused connection is
+/// tried again in that time.
+pub fn send(dir: str, c: Command, wait_ms: u64) -> Option<u64> needs { linsys.os.Libc } {
+    let until = linsys.os.now_ms() + wait_ms
     while true {
-        if (try std.sys.Unix.connect(sock)) is .Ok(fd) {
-            defer { let _ = try std.sys.Net.close(move fd) }
+        let s = linsys.os.Libc.socket(1, 1 | linsys.os.CLOEXEC, 0)
+        if s < 0 { return .None }
+        defer linsys.os.shut(s)
+        if (with_address(dir) { a => linsys.os.Libc.connect(s, a, a.len().to_u32()) == 0 }) {
             let out: Vec<u8> = []
             out.push_u32_le(c.id)
             out.push_u64_le(c.word)
-            out.push_u32_le(c.token.len().to_u32())
-            for b in std.bytes.of_str(c.token) { out.push(b) }
-            let rx = std.bytes.Bytes.new()
-            let ok = try { std.sys.Net.send(fd, out)?; read_full(fd, mut rx, 8)? } catch { _ => false }
-            return if ok { .Some(std.bytes.load_u64_le(rx, 0)) } else { .None }
+            let token = if c.token.len() > MAX_TOKEN { "" } else { c.token.clone() }
+            out.push_u32_le(token.len().to_u32())
+            for b in std.bytes.of_str(token) { out.push(b) }
+            let rx: Vec<u8> = []
+            return if send_all(s, out) && read_until(s, mut rx, 8, until) { .Some(std.bytes.load_u64_le(rx, 0)) } else { .None }
         }
-        if std.sys.Clock.now() >= until { return .None }
-        std.sys.Clock.sleep(std.time.millis(20))
+        if linsys.os.now_ms() >= until { return .None }
+        let _ = linsys.os.wait([], 20)
     }
     .None
 }

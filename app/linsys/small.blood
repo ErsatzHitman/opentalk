@@ -1,0 +1,65 @@
+/// The small services: launch at login, app icons, the shell, permissions, and the lock of the history file.
+namespace linsys
+
+/// Unsupported with `OPENTALK_HOME` and inside a Flatpak or Snap.
+pub layer LinuxLogin: plat.Login needs { linsys.os.Libc, std.sys.Fs, std.sys.Process } {
+    fn state() -> plat.LoginState {
+        if !linsys.autostart.possible() { .Unsupported } else if linsys.autostart.is_enabled() { .On } else { .Off }
+    }
+    fn set(on: bool) fails { plat.Failed } {
+        if !linsys.autostart.possible() { fail plat.Failed { what: "this copy of OpenTalk cannot start at login" } }
+        linsys.autostart.set_enabled(on) catch { e => fail plat.Failed { what: "$e" } }
+    }
+    /// Without an entry, or when it cannot be written, everything stays as it is; `state` still tells the truth.
+    fn sync() { if linsys.autostart.possible() { let _ = try linsys.autostart.sync() } }
+    /// Nothing to open: no desktop can switch the entry off without changing the file that `state` reads.
+    fn open_settings() {}
+}
+
+/// Tens of ms for an app without an entry of its own name, because then all entries are read.
+pub layer LinuxApps: plat.Apps needs { linsys.os.Libc, std.sys.Fs } {
+    fn icon(target: plat.Target, size: u32) -> Option<plat.Icon> {
+        let exe = if target.path.len() > 0 { target.path.clone() } else { linsys.apps.exe_of(target.pid) }
+        if exe.len() == 0 { exe = target.exe.clone() }
+        let app = linsys.apps.find(target.class_name, exe) ?? return .None
+        linsys.apps.picture(app, std.num.clamp(size, 16, 256))
+    }
+}
+
+pub layer LinuxShell: plat.Shell needs { linsys.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    fn open(target: str) -> bool { linsys.shell.open(target) }
+    /// From `TZ` or `/etc/localtime`, with the summer time of that day. A moment no zone file covers counts as UTC.
+    fn utc_offset(ts_ms: i64) -> i64 {
+        let most: i64 = 9_000_000_000_000 // the year 2255: nanoseconds fit into 64 bits
+        std.sys.Clock.zone_offset(std.time.Timestamp { ns: std.num.clamp(ts_ms, -most, most) * 1_000_000 }) ?? 0
+    }
+    fn stderr_to(path: str) -> bool { (try linsys.shell.stderr_to(path)) is .Ok(_) }
+    fn data_dir() -> str fails { plat.Failed } { linsys.place.data_dir() catch { e => fail plat.Failed { what: "$e" } } }
+}
+
+/// The desktop asks for the microphone or for keys itself, through the portals, when the time comes.
+pub layer LinuxConsent: plat.Consent {
+    fn now() -> plat.Permissions { plat.Permissions { microphone: .Granted, control: .Granted, pane: "" } }
+    fn ask_microphone() {}
+    fn ask_control() {}
+    fn open_pane(_microphone: bool) {}
+}
+
+/// `flock` on `history.lock` in the data folder, the file the Rust app locks. Between threads of this process it
+/// works as between processes, because every `enter` opens the file anew.
+pub layer LinuxGuard: store.Guard needs { linsys.os.Libc, std.sys.Fs } {
+    let held: std.sync.Atomic<i32> = std.sync.Atomic.new(-1)
+    fn enter() -> bool {
+        let dir = linsys.place.data_dir() ?? return false
+        let fd = linsys.instance.open_lock("$dir/history.lock")
+        if fd < 0 { return false }
+        let until = linsys.os.now_ms() + 2000
+        while linsys.os.Libc.flock(fd, 6) != 0 { // LOCK_EX | LOCK_NB
+            if linsys.os.now_ms() >= until { linsys.os.shut(fd); return false }
+            let _ = linsys.os.wait([], 5)
+        }
+        held.store(fd, .Release)
+        true
+    }
+    fn leave() { linsys.os.shut(held.swap(-1, .AcqRel)) }
+}

@@ -1,5 +1,7 @@
-/// A small D-Bus client over libdbus-1: typed values, blocking calls, signals and replies.
-/// No C callbacks: signals and incoming calls are popped with [[Bus.next]]. One `Bus` belongs to one task.
+/// A small D-Bus client over libdbus-1: typed values, calls with a limit, signals and replies.
+/// No C callbacks: signals and incoming calls are popped with [[Bus.next]]. One `Bus` belongs to one task
+/// or thread. Nothing here waits longer than its caller says, not even for a bus that has stopped reading.
+/// libdbus ends the process when it is given a malformed name, so names from outside are checked first.
 namespace dbus
 
 @derive(Copy) @repr(transparent) pub struct Conn { priv raw: u64 }
@@ -16,18 +18,20 @@ namespace dbus
 pub shareable extern service Sys {
     priv fn error_init(mut e: CErr) = "dbus_error_init"
     priv fn error_free(mut e: CErr) = "dbus_error_free"
-    priv fn bus_get_private(kind: i32, mut e: CErr) -> Option<Conn> = "dbus_bus_get_private"
     priv fn open_private(addr: std.ffi.CStr, mut e: CErr) -> Option<Conn> = "dbus_connection_open_private"
-    priv fn bus_register(c: Conn, mut e: CErr) -> u32 = "dbus_bus_register"
+    priv fn set_unique(c: Conn, name: std.ffi.CStr) -> u32 = "dbus_bus_set_unique_name"
     priv fn no_exit(c: Conn, on: u32) = "dbus_connection_set_exit_on_disconnect"
     priv fn close(c: Conn) = "dbus_connection_close"
     priv fn conn_unref(c: Conn) = "dbus_connection_unref"
     priv fn connected(c: Conn) -> u32 = "dbus_connection_get_is_connected"
-    priv fn flush(c: Conn) = "dbus_connection_flush"
+    priv fn unsent(c: Conn) -> u32 = "dbus_connection_has_messages_to_send"
     priv fn read_write(c: Conn, ms: i32) -> u32 = "dbus_connection_read_write"
     priv fn unix_fd(c: Conn, mut fd: i32) -> u32 = "dbus_connection_get_unix_fd"
     priv fn pop(c: Conn) -> Option<RawMsg> = "dbus_connection_pop_message"
     priv fn send(c: Conn, m: RawMsg, serial: u64) -> u32 = "dbus_connection_send"
+    priv fn send_numbered(c: Conn, m: RawMsg, mut serial: u32) -> u32 = "dbus_connection_send"
+    priv fn reply_to(m: RawMsg) -> u32 = "dbus_message_get_reply_serial"
+    priv fn error_of(mut e: CErr, m: RawMsg) -> u32 = "dbus_set_error_from_message"
     priv fn send_block(c: Conn, m: RawMsg, ms: i32, mut e: CErr) -> Option<RawMsg> = "dbus_connection_send_with_reply_and_block"
     priv fn add_match(c: Conn, rule: std.ffi.CStr, mut e: CErr) = "dbus_bus_add_match"
     priv fn request_name(c: Conn, name: std.ffi.CStr, flags: u32, mut e: CErr) -> i32 = "dbus_bus_request_name"
@@ -52,15 +56,33 @@ pub shareable extern service Sys {
     priv fn get_u64(mut it: Iter, mut v: u64) = "dbus_message_iter_get_basic"
     priv fn open(mut it: Iter, kind: i32, sig: Option<std.ffi.CStr>, mut sub: Iter) -> u32 = "dbus_message_iter_open_container"
     priv fn shut(mut it: Iter, mut sub: Iter) -> u32 = "dbus_message_iter_close_container"
+    priv fn iter_sig(mut it: Iter) -> u64 = "dbus_message_iter_get_signature"
+    priv fn get_block(mut it: Iter, mut at: u64, mut n: i32) = "dbus_message_iter_get_fixed_array"
+    priv fn put_block(mut it: Iter, kind: i32, mut at: u64, n: i32) -> u32 = "dbus_message_iter_append_fixed_array"
+    priv fn alloc(n: std.ffi.CSize) -> u64 = "dbus_malloc"
+    priv fn free(p: u64) = "dbus_free"
+    priv fn copy_in(to: u64, @ptr from: [u8], n: std.ffi.CSize) -> u64 = "memmove"
+    priv fn copy_out(@ptr mut to: [u8], from: u64, n: std.ffi.CSize) -> u64 = "memmove"
+    priv fn check_dest(s: std.ffi.CStr, e: u64) -> u32 = "dbus_validate_bus_name"
+    priv fn check_path(s: std.ffi.CStr, e: u64) -> u32 = "dbus_validate_path"
+    priv fn check_iface(s: std.ffi.CStr, e: u64) -> u32 = "dbus_validate_interface"
+    priv fn check_member(s: std.ffi.CStr, e: u64) -> u32 = "dbus_validate_member"
+    priv fn check_sig(s: std.ffi.CStr, e: u64) -> u32 = "dbus_signature_validate"
+    priv fn escape(s: std.ffi.CStr) -> u64 = "dbus_address_escape_value"
+    priv fn getenv(name: std.ffi.CStr) -> Option<std.ffi.CStr> = "getenv"
+    priv fn close_fd(fd: i32) -> i32 = "close"
     /// `memmove(p, p, 0)` returns `p`: turns an address libdbus wrote into a `CStr` without `std.Unsafe`.
     priv fn text_at(p: u64, q: u64, n: u64) -> Option<std.ffi.CStr> = "memmove"
 }
 
 /// One D-Bus value. `Arr` carries its element signature so an empty array still has a type.
+@derive(Eq, Show)
 pub enum Val {
     Str(str), Path(str), Sig(str), Bool(bool), Byte(u8), I16(i16), U16(u16), I32(i32), U32(u32), I64(i64), U64(u64), F64(f64)
-    /// A received descriptor; the receiver owns it and must close it.
+    /// A received descriptor belongs to the receiver, who must close it ([[close_fds]]). A sent one is copied.
     Fd(i32)
+    /// `ay`: one block, so that megabytes stay cheap.
+    Bytes(Vec<u8>)
     Var(Box<Val>)
     Arr { of: str, items: Vec<Val> }
     Struct(Vec<Val>)
@@ -87,14 +109,28 @@ priv fn take_error(mut e: CErr) -> Failed needs { Sys } {
 }
 
 priv fn no_memory() -> Failed { Failed { name: "org.freedesktop.DBus.Error.NoMemory", message: "out of memory" } }
-priv fn bad_text() -> Failed { Failed { name: "org.freedesktop.DBus.Error.InvalidArgs", message: "a name or text contains NUL" } }
+priv fn bad_text() -> Failed { Failed { name: "org.freedesktop.DBus.Error.InvalidArgs", message: "a name or text is not allowed on the bus" } }
+priv fn gone() -> Failed { Failed { name: "org.freedesktop.DBus.Error.Disconnected", message: "the bus is gone" } }
+priv fn late() -> Failed { Failed { name: "org.freedesktop.DBus.Error.NoReply", message: "no answer in time" } }
+
+priv enum Word { Dest, Path, Iface, Member, Sig }
+/// `s` for C, refused when libdbus would not take it.
+priv fn word(kind: Word, s: str) -> std.ffi.CStr needs { Sys, std.mem.Arena } fails { Failed } {
+    let c = std.ffi.CStr.from_str(s) catch { _ => fail bad_text() }
+    let ok = match kind {
+        .Dest => Sys.check_dest(c, 0), .Path => Sys.check_path(c, 0), .Iface => Sys.check_iface(c, 0)
+        .Member => Sys.check_member(c, 0), .Sig => Sys.check_sig(c, 0)
+    }
+    if ok == 0 { fail bad_text() }
+    c
+}
 
 /// `D-Bus` signature of one value.
 pub fn Val.signature(v: Val) -> str {
     match v {
         .Str(_) => "s", .Path(_) => "o", .Sig(_) => "g", .Bool(_) => "b", .Byte(_) => "y", .I16(_) => "n", .U16(_) => "q"
         .I32(_) => "i", .U32(_) => "u", .I64(_) => "x", .U64(_) => "t", .F64(_) => "d", .Fd(_) => "h", .Var(_) => "v"
-        .Arr { of, .. } => "a$of"
+        .Arr { of, .. } => "a$of", .Bytes(_) => "ay"
         .Struct(items) => {
             let s = "("
             for i in items { s.push(i.signature()) }
@@ -105,23 +141,56 @@ pub fn Val.signature(v: Val) -> str {
     }
 }
 
-/// Connect to the session bus (`DBUS_SESSION_BUS_ADDRESS`, else `$XDG_RUNTIME_DIR/bus`).
-pub fn Bus.session() -> Bus needs { Sys } fails { Failed } { open_bus(0)? }
-/// Connect to the system bus (`DBUS_SYSTEM_BUS_ADDRESS`, else the standard socket).
-pub fn Bus.system() -> Bus needs { Sys } fails { Failed } { open_bus(1)? }
+priv const HELLO_MS: i32 = 2000
 
-priv fn open_bus(kind: i32) -> Bus needs { Sys } fails { Failed } {
+priv fn env(name: std.ffi.CStr) -> str needs { Sys } { text(Sys.getenv(name)) }
+
+/// Connect to the session bus (`DBUS_SESSION_BUS_ADDRESS`, else `$XDG_RUNTIME_DIR/bus`), within 2 s. Never starts one.
+pub fn Bus.session() -> Bus needs { Sys } fails { Failed } {
+    let at = env(c"DBUS_SESSION_BUS_ADDRESS")
+    let run = env(c"XDG_RUNTIME_DIR")
+    if at.len() == 0 && run.starts_with("/") {
+        provide { std.mem.Arena } {
+            let c = std.ffi.CStr.from_str("$run/bus") catch { _ => fail bad_text() }
+            let p = Sys.escape(c)
+            at = "unix:path=${text(Sys.text_at(p, p, 0))}"
+            Sys.free(p)
+        }
+    }
+    // `autolaunch:` would run a program that starts a second bus nobody else uses.
+    if at.len() == 0 || at.starts_with("autolaunch:") { fail Failed { name: "org.freedesktop.DBus.Error.NoServer", message: "there is no session bus" } }
+    Bus.open(at, HELLO_MS)?
+}
+/// Connect to the system bus (`DBUS_SYSTEM_BUS_ADDRESS`, else the standard socket), within 2 s.
+pub fn Bus.system() -> Bus needs { Sys } fails { Failed } {
+    let at = env(c"DBUS_SYSTEM_BUS_ADDRESS")
+    if at.len() == 0 { at = "unix:path=/run/dbus/system_bus_socket;unix:path=/var/run/dbus/system_bus_socket" }
+    Bus.open(at, HELLO_MS)?
+}
+
+/// Connect to the bus at `address`; it has `ms` for its greeting.
+pub fn Bus.open(address: str, ms: i32) -> Bus needs { Sys } fails { Failed } {
     let e = CErr {}
     Sys.error_init(mut e)
-    match Sys.bus_get_private(kind, mut e) {
-        .Some(conn) => {
-            // libdbus would otherwise call _exit() when the bus goes away.
-            Sys.no_exit(conn, 0)
-            Bus { conn }
+    let conn = provide { std.mem.Arena } {
+        let a = std.ffi.CStr.from_str(address) catch { _ => fail bad_text() }
+        match Sys.open_private(a, mut e) { .Some(c) => c, .None => { fail take_error(mut e) } }
+    }
+    // libdbus would otherwise call _exit() when the bus goes away.
+    Sys.no_exit(conn, 0)
+    let b = Bus { conn }
+    // libdbus's own registration waits up to 25 s.
+    match move try b.call(BUS, BUS_PATH, BUS, "Hello", [], ms) {
+        .Ok(r) => {
+            let name = if r.len() > 0 { r[0].text() ?? "" } else { "" }
+            provide { std.mem.Arena } { if (try std.ffi.CStr.from_str(name)) is .Ok(n) { let _ = Sys.set_unique(conn, n) } }
+            b
         }
-        .None => { fail take_error(mut e) }
+        .Err(why) => { b.close(); fail why }
     }
 }
+priv const BUS: str = "org.freedesktop.DBus"
+priv const BUS_PATH: str = "/org/freedesktop/DBus"
 
 pub fn Bus.close(move b: Bus) needs { Sys } {
     let Bus { conn } = b
@@ -131,14 +200,28 @@ pub fn Bus.close(move b: Bus) needs { Sys } {
 
 pub fn Bus.connected(b: Bus) -> bool needs { Sys } { Sys.connected(b.conn) != 0 }
 
+/// To wait with `poll` on several things: readable means [[Bus.next]] with 0 ms has work. First empty the queue
+/// with it, because what a call read along the way no longer shows here.
+pub fn Bus.fd(b: Bus) -> i32 needs { Sys } {
+    let fd: i32 = -1
+    if Sys.unix_fd(b.conn, mut fd) == 0 { -1 } else { fd }
+}
+
+/// Write out what is queued, at most two seconds.
+priv fn Bus.flush(b: Bus) needs { Sys } {
+    let until = std.perf.now_ns() + 2_000_000_000
+    while Sys.unsent(b.conn) != 0 && std.perf.now_ns() < until { if Sys.read_write(b.conn, 100) == 0 { return } }
+}
+
 /// Our own unique name (`:1.42`).
 pub fn Bus.unique(b: Bus) -> str needs { Sys } { text(Sys.unique_name(b.conn)) }
 
 priv fn put(mut it: Iter, v: Val) needs { Sys } fails { Failed } {
     match v {
         .Str(s) => put_text(mut it, 's', s)?
-        .Path(s) => put_text(mut it, 'o', s)?
-        .Sig(s) => put_text(mut it, 'g', s)?
+        .Path(s) => { provide { std.mem.Arena } { let _ = word(.Path, s)? }; put_text(mut it, 'o', s)? }
+        .Sig(s) => { provide { std.mem.Arena } { let _ = word(.Sig, s)? }; put_text(mut it, 'g', s)? }
+        .Bytes(block) => put_bytes(mut it, block)?
         .Bool(x) => put_word(mut it, 'b', if x { 1 } else { 0 })?
         .Byte(x) => put_word(mut it, 'y', x.to_u64())?
         .I16(x) => put_word(mut it, 'n', x.to_u64())?
@@ -162,6 +245,23 @@ priv fn put(mut it: Iter, v: Val) needs { Sys } fails { Failed } {
     }
 }
 
+priv fn put_bytes(mut it: Iter, block: [u8]) needs { Sys } fails { Failed } {
+    let sub = Iter {}
+    if block.len() > 0x4000000 { fail Failed { name: "org.freedesktop.DBus.Error.LimitsExceeded", message: "more than 64 MB in one message" } }
+    if Sys.open(mut it, 97, .Some(c"y"), mut sub) == 0 { fail no_memory() }
+    let ok = true
+    if block.len() > 0 {
+        let n = std.ffi.CSize.from_u64(block.len())
+        let p = Sys.alloc(n)
+        if p == 0 { fail no_memory() }
+        let _ = Sys.copy_in(p, block, n)
+        let at = p
+        ok = Sys.put_block(mut sub, 121, mut at, block.len().to_i32()) != 0
+        Sys.free(p)
+    }
+    if !ok || Sys.shut(mut it, mut sub) == 0 { fail no_memory() }
+}
+
 priv fn put_word(mut it: Iter, kind: u8, v: u64) needs { Sys } fails { Failed } {
     let w = v
     if Sys.put_u64(mut it, kind.to_i32(), mut w) == 0 { fail no_memory() }
@@ -179,6 +279,8 @@ priv fn put_group(mut it: Iter, kind: u8, sig: Option<str>, items: Vec<Val>, one
     let opened = provide { std.mem.Arena } {
         match sig {
             .Some(s) => {
+                // A dictionary's entry `{sv}` is a signature only behind its `a`.
+                let _ = word(.Sig, if kind == 'a' { "a$s" } else { s.clone() })?
                 let c = std.ffi.CStr.from_str(s) catch { _ => fail bad_text() }
                 Sys.open(mut it, kind.to_i32(), .Some(c), mut sub)
             }
@@ -204,14 +306,15 @@ priv fn read_one(mut it: Iter) -> Val needs { Sys } {
     let kind = Sys.iter_type(mut it).to_u8()
     if kind == 'a' || kind == 'r' || kind == 'e' || kind == 'v' {
         let sub = Iter {}
-        let elem = if kind == 'a' { Sys.iter_elem(mut it).to_u8() } else { 0 }
+        if kind == 'a' && Sys.iter_elem(mut it) == 121 { return .Bytes(read_bytes(mut it)) }
         Sys.iter_recurse(mut it, mut sub)
-        let items = read_all(mut sub)
         if kind == 'a' {
-            // The element signature only matters for sending; for containers take it from the first item.
-            let of = if items.len() > 0 { items[0].signature() } else { let s = ""; if elem < 128 { s.push_byte(elem) }; s }
-            return .Arr { of, items }
+            let p = Sys.iter_sig(mut sub)
+            let of = text(Sys.text_at(p, p, 0))
+            Sys.free(p)
+            return .Arr { of, items: read_all(mut sub) }
         }
+        let items = read_all(mut sub)
         if kind == 'r' { return .Struct(items) }
         if kind == 'e' {
             let value = items.pop() ?? Val.Str("")
@@ -240,31 +343,84 @@ priv fn read_one(mut it: Iter) -> Val needs { Sys } {
     }
 }
 
+priv fn read_bytes(mut it: Iter) -> Vec<u8> needs { Sys } {
+    let sub = Iter {}
+    Sys.iter_recurse(mut it, mut sub)
+    let (at, n): (u64, i32) = (0, 0)
+    Sys.get_block(mut sub, mut at, mut n)
+    let out = Vec.filled<u8>(std.num.max(n, 0).to_u64(), 0)
+    let size = std.ffi.CSize.from_u64(out.len())
+    if n > 0 { let _ = Sys.copy_out(mut out, at, size) }
+    out
+}
+
 priv fn fill(m: RawMsg, args: Vec<Val>) needs { Sys } fails { Failed } {
     let it = Iter {}
     Sys.iter_append_init(m, mut it)
     for a in args { put(mut it, a)? }
 }
 
+/// A filled-in call; the caller releases it.
+priv fn compose(c: Call) -> RawMsg needs { Sys } fails { Failed } {
+    let made = provide { std.mem.Arena } { Sys.new_call(word(.Dest, c.dest)?, word(.Path, c.path)?, word(.Iface, c.iface)?, word(.Member, c.member)?) }
+    let .Some(m) = made else { fail no_memory() }
+    try { fill(m, c.args)? } catch { Failed { name, message } => { Sys.unref(m); fail Failed { name, message } } }
+    m
+}
+priv fn answer(m: RawMsg) -> Vec<Val> needs { Sys } {
+    let it = Iter {}
+    if Sys.iter_init(m, mut it) == 0 { [] } else { read_all(mut it) }
+}
+
 /// Call a method and wait for its answer (at most `ms`; peers that show a dialog need a long one).
 pub fn Bus.call(b: Bus, dest: str, path: str, iface: str, member: str, args: Vec<Val>, ms: i32) -> Vec<Val> needs { Sys } fails { Failed } {
-    let made = provide { std.mem.Arena } {
-        let d = std.ffi.CStr.from_str(dest) catch { _ => fail bad_text() }
-        let p = std.ffi.CStr.from_str(path) catch { _ => fail bad_text() }
-        let i = std.ffi.CStr.from_str(iface) catch { _ => fail bad_text() }
-        let n = std.ffi.CStr.from_str(member) catch { _ => fail bad_text() }
-        Sys.new_call(d, p, i, n)
-    }
-    let .Some(m) = made else { fail no_memory() }
+    let m = compose(Call { dest: dest.clone(), path: path.clone(), iface: iface.clone(), member: member.clone(), args: args.clone() })?
     defer Sys.unref(m)
-    fill(m, args)?
     let e = CErr {}
     Sys.error_init(mut e)
-    let .Some(r) = Sys.send_block(b.conn, m, ms, mut e) else { fail take_error(mut e) }
+    let .Some(r) = Sys.send_block(b.conn, m, std.num.max(ms, 0), mut e) else { fail take_error(mut e) }
     defer Sys.unref(r)
-    let it = Iter {}
-    if Sys.iter_init(r, mut it) == 0 { return [] }
-    read_all(mut it)
+    answer(r)
+}
+
+/// A call that is not waited for by itself: see [[Bus.start]].
+pub struct Call { pub dest: str, pub path: str, pub iface: str, pub member: str, pub args: Vec<Val> = [] }
+/// `answer` is `.None` until it came.
+pub struct Pending { priv serial: u32, pub answer: Option<Result<Vec<Val>, Failed>> }
+
+/// Send a call without waiting; [[Bus.gather]] collects the answer. Several peers then share one limit,
+/// and one that is silent does not hold up the others.
+pub fn Bus.start(b: Bus, call: Call) -> Pending needs { Sys } {
+    let m = match try compose(call) { .Ok(m) => m, .Err(e) => return Pending { serial: 0, answer: .Some(.Err(e)) } }
+    defer Sys.unref(m)
+    let serial: u32 = 0
+    if Sys.send_numbered(b.conn, m, mut serial) == 0 { return Pending { serial: 0, answer: .Some(.Err(no_memory())) } }
+    Pending { serial, answer: .None }
+}
+
+/// Fill in the answers of `calls` until all are there or `ms` passed; true when all are. Can be called again for
+/// the late ones. Signals and incoming calls that arrive meanwhile are lost, so use a bus of its own.
+pub fn Bus.gather(b: Bus, mut calls: Vec<Pending>, ms: i32) -> bool needs { Sys } {
+    let until = std.perf.now_ns() + std.num.max(ms, 0).to_u64() * 1_000_000
+    while (calls.any({ c => c.answer is .None })) {
+        if Sys.pop(b.conn) is .Some(m) {
+            defer Sys.unref(m)
+            let to = Sys.reply_to(m)
+            for i in 0..calls.len() {
+                if to == 0 || calls[i].serial != to || !(calls[i].answer is .None) { continue }
+                let e = CErr {}
+                Sys.error_init(mut e)
+                calls[i].answer = .Some(if Sys.error_of(mut e, m) != 0 { .Err(take_error(mut e)) } else { .Ok(answer(m)) })
+            }
+            continue
+        }
+        let now = std.perf.now_ns()
+        if now >= until { return false }
+        if Sys.read_write(b.conn, ((until - now) / 1_000_000 + 1).to_i32()) == 0 && Sys.connected(b.conn) == 0 {
+            for i in 0..calls.len() { if calls[i].answer is .None { calls[i].answer = .Some(.Err(gone())) } }
+        }
+    }
+    true
 }
 
 /// Receive the signals (or, for a named service, the calls) matching `rule`.
@@ -283,38 +439,41 @@ pub fn Bus.own_name(b: Bus, name: str) -> bool needs { Sys } fails { Failed } {
     let e = CErr {}
     Sys.error_init(mut e)
     let r = provide { std.mem.Arena } {
-        let n = std.ffi.CStr.from_str(name) catch { _ => fail bad_text() }
-        Sys.request_name(b.conn, n, 4, mut e)
+        Sys.request_name(b.conn, word(.Dest, name)?, 4, mut e)
     }
     if e.name != 0 { fail take_error(mut e) }
     r == 1 || r == 4
 }
 
 /// The next signal or incoming call, waiting at most `ms` (-1: for ever). `None`: timeout, or the bus is gone
-/// (then [[Bus.connected]] is false).
+/// (then [[Bus.connected]] is false). A call must be answered, or its sender waits.
 pub fn Bus.next(b: Bus, ms: i32) -> Option<Msg> needs { Sys } {
-    let waited = false
+    let until = std.perf.now_ns() + std.num.max(ms, 0).to_u64() * 1_000_000
+    let last = false
     while true {
         if Sys.pop(b.conn) is .Some(m) {
             let t = Sys.msg_type(m)
-            if t == 1 || t == 4 {
-                let it = Iter {}
-                let args: Vec<Val> = if Sys.iter_init(m, mut it) == 0 { [] } else { read_all(mut it) }
+            // libdbus itself says "Disconnected" under this name; nobody asked for it.
+            if (t == 1 || t == 4) && text(Sys.iface(m)) != "org.freedesktop.DBus.Local" {
                 return .Some(Msg {
                     kind: if t == 1 { .Call } else { .Signal }
-                    sender: text(Sys.sender(m)), path: text(Sys.path(m)), iface: text(Sys.iface(m)), member: text(Sys.member(m)), args, raw: m
+                    sender: text(Sys.sender(m)), path: text(Sys.path(m)), iface: text(Sys.iface(m)), member: text(Sys.member(m)), args: answer(m), raw: m
                 })
             }
             Sys.unref(m)
-        } else {
-            if waited { return .None }
-            if Sys.read_write(b.conn, ms) == 0 { return .None }
-            waited = ms >= 0
+            continue
         }
+        if last { return .None }
+        let now = std.perf.now_ns()
+        let wait: i32 = if ms < 0 { -1 } else if now < until { ((until - now) / 1_000_000 + 1).to_i32() } else { 0 }
+        last = wait == 0
+        // Zero also after "Disconnected" was queued: look once more, then give up.
+        if Sys.read_write(b.conn, wait) == 0 { last = true }
     }
     .None
 }
 
+/// Release a signal, or a call that gets no answer. Descriptors in `args` stay open: see [[close_fds]].
 pub fn Msg.drop(move m: Msg) needs { Sys } {
     let Msg { raw, .. } = m
     Sys.unref(raw)
@@ -328,36 +487,33 @@ pub fn Bus.reply(b: Bus, move m: Msg, args: Vec<Val>) needs { Sys } fails { Fail
     defer Sys.unref(r)
     fill(r, args)?
     let _ = Sys.send(b.conn, r, 0)
-    Sys.flush(b.conn)
+    b.flush()
 }
 
 /// Answer an incoming call with an error and release it.
 pub fn Bus.reply_error(b: Bus, move m: Msg, name: str, message: str) needs { Sys } {
     let Msg { raw, .. } = m
     provide { std.mem.Arena } {
-        let n = std.ffi.CStr.from_str(name) catch { _ => c"org.freedesktop.DBus.Error.Failed" }
-        let t = std.ffi.CStr.from_str(message) catch { _ => c"" }
+        let n = word(.Iface, name) ?? c"org.freedesktop.DBus.Error.Failed" // an error name has the form of an interface
+        let t = std.ffi.CStr.from_str(message) ?? c""
         if Sys.new_error(raw, n, t) is .Some(r) {
             let _ = Sys.send(b.conn, r, 0)
             Sys.unref(r)
         }
     }
     Sys.unref(raw)
-    Sys.flush(b.conn)
+    b.flush()
 }
 
 pub fn Bus.emit(b: Bus, path: str, iface: str, member: str, args: Vec<Val>) needs { Sys } fails { Failed } {
     let made = provide { std.mem.Arena } {
-        let p = std.ffi.CStr.from_str(path) catch { _ => fail bad_text() }
-        let i = std.ffi.CStr.from_str(iface) catch { _ => fail bad_text() }
-        let n = std.ffi.CStr.from_str(member) catch { _ => fail bad_text() }
-        Sys.new_signal(p, i, n)
+        Sys.new_signal(word(.Path, path)?, word(.Iface, iface)?, word(.Member, member)?)
     }
     let .Some(m) = made else { fail no_memory() }
     defer Sys.unref(m)
     fill(m, args)?
     let _ = Sys.send(b.conn, m, 0)
-    Sys.flush(b.conn)
+    b.flush()
 }
 
 // ---- Reading values ---------------------------------------------------------------------------
@@ -374,26 +530,34 @@ pub fn Val.truth(v: Val) -> Option<bool> {
     match v { .Bool(b) => .Some(b), .Var(x) => x.view().truth(), _ => .None }
 }
 pub fn Val.items(v: Val) -> Vec<Val> {
-    match v { .Arr { items, .. } => items.clone(), .Struct(items) => items.clone(), .Var(x) => x.view().items(), _ => [] }
-}
-/// The bytes of an `ay`.
-pub fn Val.bytes(v: Val) -> Vec<u8> {
-    let out: Vec<u8> = []
-    if v is .Arr { items, .. } {
-        for i in items { if i is .Byte(b) { out.push(b) } }
+    match v {
+        .Arr { items, .. } => items.clone(), .Struct(items) => items.clone(), .Var(x) => x.view().items()
+        .Bytes(b) => [Val.Byte(x) for x in b]
+        _ => []
     }
-    out
 }
+/// The bytes of an `ay`, also inside a variant.
+pub fn Val.bytes(v: Val) -> Vec<u8> {
+    match v { .Bytes(b) => b.clone(), .Var(x) => x.view().bytes(), _ => [] }
+}
+/// Close every descriptor in an answer or a message that nobody wanted.
+pub fn close_fds(args: Vec<Val>) needs { Sys } {
+    for v in args {
+        match v {
+            .Fd(fd) => { let _ = Sys.close_fd(fd) }
+            .Var(_) | .Arr { .. } | .Struct(_) => close_fds(inside(v))
+            .Entry { key: _, value } => close_fds([value.view().to_owned()])
+            _ => {}
+        }
+    }
+}
+priv fn inside(v: Val) -> Vec<Val> { match v { .Var(x) => [x.view().to_owned()], _ => v.items() } }
 pub fn text_array(items: Vec<str>) -> Val {
     let v: Vec<Val> = []
     for s in items { v.push(.Str(s.clone())) }
     .Arr { of: "s", items: v }
 }
-pub fn byte_array(b: [u8]) -> Val {
-    let v: Vec<Val> = []
-    for x in b { v.push(.Byte(x)) }
-    .Arr { of: "y", items: v }
-}
+pub fn byte_array(b: [u8]) -> Val { .Bytes(b.to_vec()) }
 pub fn variant(move v: Val) -> Val { .Var(Box.new(v)) }
 /// `org.freedesktop.DBus.Properties.Get`.
 pub fn Bus.property(b: Bus, dest: str, path: str, iface: str, name: str, ms: i32) -> Val needs { Sys } fails { Failed } {
