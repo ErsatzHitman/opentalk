@@ -17,7 +17,7 @@ start() { # NAME: an unpacked folder, a home folder and a machine that has every
   cp "assets/linux/$id.desktop" "$pack/share/applications/"; cp tools/linux/install.sh "$pack/"
   for f in sh basename cat chmod cp dirname grep head ln mkdir mv readlink rm sed sort; do ln -s "$(command -pv $f)" "$bin/$f"; done
   tool ldd 'echo "	libc.so.6 => /lib/libc.so.6 (0x0)"'
-  tool ldconfig 'echo "	libvulkan.so.1 (libc6,x86-64) => /lib/libvulkan.so.1"'
+  tool ldconfig 'for l in vulkan.so.1 xkbcommon.so.0 xkbcommon-x11.so.0 wayland-client.so.0; do echo "	lib$l (libc6,x86-64) => /lib/lib$l"; done'
   tool apt-get 'exit 9'; tool apt-cache 'echo "  Candidate: 1.2"'
 }
 tool() { printf '#!/bin/sh\n%s\n' "$2" > "$bin/$1"; chmod +x "$bin/$1"; }
@@ -29,7 +29,7 @@ silent_about() { if grep -qF -- "$1" "$tmp/said"; then wrong "said '$1'"; fi; }
 more=(LC_ALL=C.UTF-8)
 
 start "install, update, uninstall"
-install; passes; silent_about Vulkan; says "run: $home/.local/bin/opentalk"
+install; passes; silent_about missing; says "run: $home/.local/bin/opentalk"
 [ "$("$home/.local/bin/opentalk")" = one ] || wrong "the program does not start"
 entry="$home/.local/share/applications/$id.desktop"
 # As the desktop reads it: first the string, where a backslash stands before another one or s, n, t, r and nothing
@@ -65,7 +65,11 @@ install; stops; says "too old"; silent_about "apt-get"
 
 start "Vulkan is missing"
 tool ldconfig 'echo "	libc.so.6"'
-install; passes; says "sudo apt-get install libvulkan1"
+install; passes; says "libvulkan.so.1"; says "sudo apt-get install libvulkan1 mesa-vulkan-drivers"
+
+start "only the keyboard on X11 is missing"
+tool ldconfig 'for l in vulkan.so.1 xkbcommon.so.0 wayland-client.so.0; do echo "	lib$l (libc6,x86-64) => /lib/lib$l"; done'
+install; passes; says "missing: libxkbcommon-x11.so.0. Install"; says "libxkbcommon-x11-0"
 
 [ $failed != 0 ] || echo "install.sh: all $cases cases pass"
 exit $failed
