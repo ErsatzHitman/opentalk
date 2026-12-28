@@ -1,0 +1,114 @@
+/// What the user puts into the system settings or the compositor's configuration where the hotkey
+/// is not ours to take.
+namespace linput
+
+/// Names of a hotkey's keys in the ways of the different desktops.
+priv struct Names { mods: Vec<str>, key: str }
+
+/// xkb's name of a key; "" for keys nobody would choose here.
+pub fn keysym(vk: u32) -> str {
+    if vk >= 0x41 && vk <= 0x5A { return letter(vk + 32) }
+    if vk >= 0x30 && vk <= 0x39 { return letter(vk) }
+    if vk >= hotkey.VK_F1 && vk < hotkey.VK_F1 + 24 { return "F${vk - hotkey.VK_F1 + 1}" }
+    if vk >= hotkey.VK_NUMPAD0 && vk < hotkey.VK_NUMPAD0 + 10 { return "KP_${vk - hotkey.VK_NUMPAD0}" }
+    for (code, name) in KEYSYMS { if code == vk { return name.clone() } }
+    ""
+}
+priv fn letter(c: u32) -> str { let s = ""; s.push_byte(c.to_u8()); s }
+
+priv const KEYSYMS: [(u32, str); 49] = [
+    (hotkey.VK_SPACE, "space"), (hotkey.VK_RETURN, "Return"), (hotkey.VK_TAB, "Tab"), (hotkey.VK_BACK, "BackSpace"), (hotkey.VK_ESCAPE, "Escape"),
+    (hotkey.VK_PAUSE, "Pause"), (hotkey.VK_CAPITAL, "Caps_Lock"), (hotkey.VK_PRIOR, "Prior"), (hotkey.VK_NEXT, "Next"), (hotkey.VK_END, "End"),
+    (hotkey.VK_HOME, "Home"), (hotkey.VK_LEFT, "Left"), (hotkey.VK_UP, "Up"), (hotkey.VK_RIGHT, "Right"), (hotkey.VK_DOWN, "Down"),
+    (hotkey.VK_SNAPSHOT, "Print"), (hotkey.VK_INSERT, "Insert"), (hotkey.VK_DELETE, "Delete"), (hotkey.VK_APPS, "Menu"),
+    (hotkey.VK_MULTIPLY, "KP_Multiply"), (hotkey.VK_ADD, "KP_Add"), (hotkey.VK_SUBTRACT, "KP_Subtract"), (hotkey.VK_DECIMAL, "KP_Decimal"),
+    (hotkey.VK_DIVIDE, "KP_Divide"), (hotkey.VK_NUMLOCK, "Num_Lock"), (hotkey.VK_SCROLL, "Scroll_Lock"),
+    (hotkey.VK_LSHIFT, "Shift_L"), (hotkey.VK_RSHIFT, "Shift_R"), (hotkey.VK_LCONTROL, "Control_L"), (hotkey.VK_RCONTROL, "Control_R"),
+    (hotkey.VK_LMENU, "Alt_L"), (hotkey.VK_RMENU, "Alt_R"), (hotkey.VK_LWIN, "Super_L"), (hotkey.VK_RWIN, "Super_R"),
+    (hotkey.VK_VOLUME_MUTE, "XF86AudioMute"), (hotkey.VK_VOLUME_DOWN, "XF86AudioLowerVolume"), (hotkey.VK_VOLUME_UP, "XF86AudioRaiseVolume"),
+    (hotkey.VK_OEM_1, "semicolon"), (hotkey.VK_OEM_PLUS, "equal"), (hotkey.VK_OEM_COMMA, "comma"), (hotkey.VK_OEM_MINUS, "minus"),
+    (hotkey.VK_OEM_PERIOD, "period"), (hotkey.VK_OEM_2, "slash"), (hotkey.VK_OEM_3, "grave"), (hotkey.VK_OEM_4, "bracketleft"),
+    (hotkey.VK_OEM_5, "backslash"), (hotkey.VK_OEM_6, "bracketright"), (hotkey.VK_OEM_7, "apostrophe"), (hotkey.VK_MEDIA_PLAY_PAUSE, "XF86AudioPlay"),
+]
+
+/// Ctrl+Alt+Space, for desktops that take no hotkey made of modifiers only.
+priv const FALLBACK: hotkey.Spec = hotkey.Spec { ctrl: true, alt: true, vk: hotkey.VK_SPACE }
+
+/// `words`: what the system calls Ctrl, Alt, Shift and Super.
+priv fn Names.of(spec: hotkey.Spec, words: [str; 4]) -> Names {
+    let mods: Vec<str> = []
+    if spec.ctrl { mods.push(words[0].clone()) }
+    if spec.alt { mods.push(words[1].clone()) }
+    if spec.shift { mods.push(words[2].clone()) }
+    if spec.win { mods.push(words[3].clone()) }
+    Names { mods, key: keysym(spec.vk) }
+}
+
+/// A hotkey of modifiers only: the last one is the key.
+priv fn split_last(spec: hotkey.Spec) -> hotkey.Spec {
+    if spec.vk != 0 { return spec }
+    if spec.win { hotkey.Spec { win: false, vk: hotkey.VK_LWIN, ..spec } }
+    else if spec.shift { hotkey.Spec { shift: false, vk: hotkey.VK_LSHIFT, ..spec } }
+    else if spec.alt { hotkey.Spec { alt: false, vk: hotkey.VK_LMENU, ..spec } }
+    else { hotkey.Spec { ctrl: false, vk: hotkey.VK_LCONTROL, ..spec } }
+}
+
+priv fn usable(spec: hotkey.Spec) -> bool { spec.vk != 0 && !keysym(spec.vk).is_empty() && hotkey.mod_bit(spec.vk) == 0 }
+
+/// What we ask the portal for, as the shortcuts specification writes it.
+pub fn portal_trigger(spec: hotkey.Spec) -> str {
+    let n = Names.of(if usable(spec) { spec } else { FALLBACK }, ["CTRL", "ALT", "SHIFT", "LOGO"])
+    n.mods.push(n.key.clone())
+    std.text.join(n.mods, "+")
+}
+
+@derive(Copy, Eq, Show)
+pub enum Compositor { Sway, Hyprland, Niri, Other }
+
+priv fn compositor() -> Compositor needs { Os } {
+    if !env("HYPRLAND_INSTANCE_SIGNATURE").is_empty() { .Hyprland } else if !env("NIRI_SOCKET").is_empty() { .Niri }
+    else if !env("SWAYSOCK").is_empty() { .Sway } else { .Other }
+}
+
+/// `path` as one word for `sh`.
+priv fn quoted(path: str) -> str {
+    let plain = !path.is_empty()
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        let fine = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '/' || b == '.' || b == '-' || b == '_' || b == '+'
+        if !fine { plain = false }
+    }
+    if plain { path.clone() } else { "'${path.replace("'", "'\\''")}'" }
+}
+
+/// Lines for the configuration of `c` that have it call `program`. Where the compositor tells when a
+/// key is released, holding works; elsewhere one press starts and the next one stops.
+pub fn command_lines(c: Compositor, wish: hotkey.Spec, program: str) -> Vec<str> {
+    let run = quoted(program)
+    let spec = split_last(if wish.is_empty() || keysym(split_last(wish).vk).is_empty() { FALLBACK } else { wish })
+    match c {
+        .Sway => {
+            let n = Names.of(spec, ["Control", "Mod1", "Shift", "Mod4"])
+            n.mods.push(n.key.clone())
+            let keys = std.text.join(n.mods, "+")
+            ["bindsym --no-repeat $keys exec $run --press", "bindsym --release $keys exec $run --release"]
+        }
+        .Hyprland => {
+            let press = Names.of(spec, ["CTRL", "ALT", "SHIFT", "SUPER"])
+            // When a modifier itself is released, Hyprland still counts it among the modifiers held.
+            let bit = hotkey.mod_bit(spec.vk)
+            let release = Names.of(hotkey.Spec {
+                ctrl: spec.ctrl || bit & hotkey.CTRL_MASK != 0, alt: spec.alt || bit & hotkey.ALT_MASK != 0,
+                shift: spec.shift || bit & hotkey.SHIFT_MASK != 0, win: spec.win || bit & hotkey.WIN_MASK != 0, vk: spec.vk,
+            }, ["CTRL", "ALT", "SHIFT", "SUPER"])
+            ["bind = ${std.text.join(press.mods, " ")}, ${press.key}, exec, $run --press", "bindr = ${std.text.join(release.mods, " ")}, ${press.key}, exec, $run --release"]
+        }
+        .Niri => {
+            let n = Names.of(if usable(wish) { wish } else { FALLBACK }, ["Ctrl", "Alt", "Shift", "Super"])
+            n.mods.push(n.key.clone())
+            let word = program.replace("\\", "\\\\").replace("\"", "\\\"")
+            ["${std.text.join(n.mods, "+")} repeat=false { spawn \"$word\" \"--toggle\"; }"]
+        }
+        .Other => ["$run --toggle"]
+    }
+}

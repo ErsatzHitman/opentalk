@@ -39,7 +39,7 @@ pub struct Keymap {
 pub fn Keymap.load(d: Display) -> Keymap needs { Xcb } {
     let km = Keymap { vk: Vec.filled<u32>(256, 0), mods: Vec.filled<u32>(256, 0), syms: [], per: 0, min_key: d.min_key }
     let count = d.max_key - d.min_key + 1
-    if take_reply(Xcb.mapping_reply(d.c, Xcb.mapping(d.c, d.min_key.to_u8(), count.to_u8()), .None)) is .Some(r) {
+    if d.reply(Xcb.mapping(d.c, d.min_key.to_u8(), count.to_u8())) is .Some(r) {
         km.per = r[1].to_u64()
         for i in 0..(count.to_u64() * km.per) { km.syms.push(u32_at(r, 32 + 4 * i)) }
         for k in 0..count.to_u64() {
@@ -50,10 +50,10 @@ pub fn Keymap.load(d: Display) -> Keymap needs { Xcb } {
             }
         }
     }
-    if take_reply(Xcb.modifiers_reply(d.c, Xcb.modifiers(d.c), .None)) is .Some(r) {
+    if d.reply(Xcb.modifiers(d.c)) is .Some(r) {
         let n = r[1].to_u64()
         for m in 0..8 { for i in 0..n {
-            let kc = r[32 + m * n + i].to_u64()
+            let kc = if 32 + m * n + i < r.len() { r[32 + m * n + i].to_u64() } else { 0 }
             if kc != 0 { km.mods[kc] = km.mods[kc] | (1u32 << m.to_u32()) }
         } }
     }
