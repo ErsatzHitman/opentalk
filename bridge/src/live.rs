@@ -529,9 +529,7 @@ impl Hub {
             Cmd::Open { win, kind, title, size, min, flags, place, display } => {
                 self.open(Want { win, overlay: kind != 0, title, size, min, flags, place, display })
             }
-            Cmd::Tree { win, serial, instant, root } => {
-                self.set_tree(win, serial, instant, root)
-            }
+            Cmd::Tree { win, serial, instant, root } => self.set_tree(win, serial, instant, root),
             Cmd::Show { win, focus } => self.show(win, focus),
             Cmd::Hide { win } => self.hide(win),
             Cmd::Close { win } => self.close(win),
