@@ -309,3 +309,69 @@ test "a full disk is noticed before anything is fetched" {
         assert (free_space(".") ?? 0) > 1_000_000 && free_space("/no/such/folder") is .None
     } }
 }
+
+test "a model that comes file by file: only its files, each checked, and none twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let content = [("conv_frontend.onnx", 3000u64), ("decoder.int8.onnx", 200), ("decoder.int8.onnx.data", 90_000), ("encoder.int8.onnx", 4000), ("tokenizer/merges.txt", 50), ("tokenizer/vocab.json", 60)]
+        let served = [(leaf(c.0), Vec.filled<u8>(c.1, 7)) for c in content]
+        let files = [catalog.LocalFile { path: c.0.clone(), size: c.1, sha256: sha(Vec.filled<u8>(c.1, 7)) } for c in content]
+        let m = catalog.LocalModel { kind: .Qwen3Asr, ..repo("qwen", files) }
+        let shop = shop_in(t.path(), [m])
+        let serving = Serving { files: served.clone() }
+        for f in have_files(["engine.whl", "engine.tgz"]).files { serving.files.push(f.clone()) }
+        // The encoder is another one than the catalog says
+        let bad = serving.files.clone()
+        bad[3].1[9] = 8
+        let r = round(shop, Serving { files: bad }, ["qwen"], "", false)
+        assert r.why("qwen") == "the file from 127.0.0.1 failed its integrity check"
+        assert_nothing(shop, [])
+        // The app ends in the middle; what was complete is not asked for again
+        let r = round(shop, Serving { slow_ms: 400, ..serving.clone() }, ["qwen"], "qwen Stage.Downloading now", true)
+        assert installed_in(shop.root, shop.models).is_empty()
+        let r = round(shop, serving, ["qwen"], "", false)
+        assert r.end[0].stage == .Done && r.asked.len() <= 6
+        assert installed_in(shop.root, shop.models) == ["qwen"]
+        assert list_files(model_dir(shop.root, "qwen")) == ["conv_frontend.onnx", "decoder.int8.onnx", "decoder.int8.onnx.data", "encoder.int8.onnx", "manifest.json", "tokenizer/merges.txt", "tokenizer/vocab.json"]
+        assert manifest(shop.root, "qwen") is .Some(note) && note.file("tokenizer") == .Some("tokenizer")
+        // Without a mirror each file comes from the pinned commit
+        assert Shop { mirror: "", ..shop.clone() }.url("${shop.models[0].source.url()}/resolve/0123/a.onnx") == "https://huggingface.co/a/b/resolve/0123/a.onnx"
+        assert Shop { mirror: "http://h/x", ..shop.clone() }.url("https://example.org/a/b/model.tar.bz2") == "http://h/x/model.tar.bz2"
+    } }
+}
+
+/// A disk on which another program holds the folder `models/one`.
+priv layer Held: std.sim.Disk needs { std.sim.Disk } {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        if op is .RemoveTree { path } && path.ends_with("models/one") { fail std.sys.io(.Denied, path) }
+        std.sim.Disk.run(op)?
+    }
+    fn crash(seed: u64) { std.sim.Disk.crash(seed) }
+    fn crash_from(mut t: std.Tape) { std.sim.Disk.crash_from(mut t) }
+    fn faults(f: std.sim.SimFsFaults) { std.sim.Disk.faults(f) }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) { std.sim.Disk.faults_from(mut t, max_eio_op, max_space) }
+}
+/// What the page shows after model `one` was removed.
+priv fn after_removal(shop: Shop) -> Vec<catalog.Progress> needs { Tools } {
+    plant(shop, "one")
+    assert installed_in(shop.root, shop.models) == ["one"]
+    let notes: Vec<catalog.Progress> = []
+    at_desk { d => remove_model(d, shop, "one"); notes = d.with_mutex() { mut s => s.notes.clone() } }
+    assert installed_in(shop.root, shop.models).is_empty()
+    notes
+}
+
+test "a model that cannot be deleted says so and is no model any more" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live, net.Http.Live(net.Config {}) } {
+        let shop = shop_in("/nowhere", [packed("one", "model.tar.bz2")])
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs } {
+                assert after_removal(shop).is_empty() && !std.sys.Fs.exists("/nowhere/local/models/one")?
+            }
+            provide { Held } { provide { std.sys.SimFs } {
+                assert after_removal(shop) == [catalog.Progress { model: "one", stage: .Failed, why: "no permission" }]
+            } }
+        }
+    } }
+}

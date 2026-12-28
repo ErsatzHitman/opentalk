@@ -117,6 +117,13 @@ test "one server at a time, started again after a crash, gone when it is not wan
             seen.push("the same ${served(d, shop, "one").0 == a}")
             let b = served(d, shop, "two").0
             seen.push("another ${b != a && runs(b)}, the first ${runs(a)}")
+            // While a dictation works with it, it is not taken away
+            let _ = try { let (m, files) = selected(d, shop, "two")?; ensure(d, shop, m, files, "", 1)? }
+            wish(d, "one", "")
+            tend(d, shop)
+            seen.push("in use ${server_pid(d) == b}")
+            done_with(d)
+            wish(d, "two", "")
             // A crash
             let _ = try std.sys.Process.run_status(shell("kill -9 $b"))
             let c = served(d, shop, "two").0
@@ -141,7 +148,7 @@ test "one server at a time, started again after a crash, gone when it is not wan
             seen.push(served(d, shop, "one").1.clone())
         }
         assert seen == [
-            "true", "the same true", "another true, the first false", "after a crash true", "removed false [one]"
+            "true", "the same true", "another true, the first false", "in use true", "after a crash true", "removed false [one]"
             "Model two is not downloaded. Download it in Settings > Speech-to-Text. [not installed]", "Choose a local model in Settings > Speech-to-Text. [local model \"three\"]"
             "warm true", "cold false", "closed false true", api.live_cancelled().message
         ]
@@ -172,4 +179,34 @@ test "the user hears what to do when a model is missing" {
     assert absent(m, [catalog.Progress { model: "x", stage: .Unpacking }]).message == "Model X is still downloading."
     assert absent(m, [catalog.Progress { model: "x", stage: .Failed }]).message == "Model X is not downloaded. Download it in Settings > Speech-to-Text."
     assert unchosen("nope").message == "Choose a local model in Settings > Speech-to-Text." && unchosen("").code == .NotConfigured
+}
+
+@target(os: "linux")
+test "an engine that is missing comes back with the next dictation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live() } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let shop = Shop { mirror: net.Mock.url(), ..ready_shop(t.path()) }
+        std.sys.Fs.remove_tree(shop.programs())?
+        let got = (0u32, "")
+        let files = whole_server()
+        scope {
+            let wires = fork { net.Http.run() }
+            let server = fork { net.serve({ a => answer(files, a) }) }
+            at_desk { d => got = served(d, shop, "one") }
+            net.Http.stop()
+            net.Mock.stop()
+            std.tasks.Task.join_ok(move wires)
+            std.tasks.Task.join_ok(move server)
+        }
+        assert got.1 == "" && got.0 > 0 && runtime_ready(shop.runtime, shop.programs())
+    } }
+}
+
+test "the settings choose the local model and the language" {
+    let c = conf.Config {}
+    c.stt.local_model = "moonshine-tiny"
+    c.language = "de"
+    let o = options(c)
+    assert o.model == "moonshine-tiny" && o.language == .Some("de")
 }

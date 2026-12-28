@@ -1,0 +1,110 @@
+/// The programs of the engine: what each system gets, and how they are made safe.
+namespace local
+
+test "packages, folder and files fit each system" {
+    for c in [(std.os.Os.Linux, false, "manylinux2014_x86_64", "runtime-1.13.8-x86_64"), (.Linux, true, "manylinux2014_aarch64", "runtime-1.13.8-aarch64"), (.MacOs, false, "macosx_10_15_x86_64", "runtime-1.13.8-x86_64"), (.MacOs, true, "macosx_11_0_arm64", "runtime-1.13.8-arm64")] {
+        let r = runtime_for(c.0, c.1)
+        assert r.dir == c.3 && r.packages.len() == 2
+        for p in r.packages { assert p.url.ends_with("-1.13.8-py3-none-${c.2}.whl") && p.url.starts_with("https://") && p.sha256.len() == 64 && p.size > 1_000_000 }
+        let lib = if c.0 is .MacOs { ("ot-net.dylib", "libonnxruntime.dylib") } else { ("ot-net.so", "libonnxruntime.so") }
+        assert r.files() == [lib.0, "sherpa-onnx-offline-websocket-server", "sherpa-onnx-online-websocket-server", lib.1]
+    }
+    // The folder that OpenTalk for Windows has always used
+    let w = runtime_for(.Windows, false)
+    assert w.dir == "runtime-1.13.8" && w.files() == ["ot-net.dll", "sherpa-onnx-offline-websocket-server.exe", "sherpa-onnx-online-websocket-server.exe", "ot-onnxrt.dll"]
+    assert w.note == "{\"version\":\"1.13.8\",\"onnxruntime\":\"ot-onnxrt.dll\",\"loopback\":1}"
+}
+
+/// A program for Windows that imports what `names` says, in place of `KERNEL32.dll` and `USER32.dll`.
+priv fn windows_program(kernel: str) -> Vec<u8> needs { std.sys.Fs } {
+    let image = std.sys.Fs.read("../tests/vectors/fixtures/pe_small.exe") ?? []
+    let n = try pe.rename(mut image, "KERNEL32.dll", kernel)
+    assert n is .Ok(count) && count == 1
+    image
+}
+
+test "an engine that an older OpenTalk left on Windows is made safe, once" {
+    provide { std.sys.Host } {
+        let image = windows_program("WS2_32.dll")
+        provide { std.sys.MemFs } {
+            let r = runtime_for(.Windows, false)
+            std.sys.Fs.make_dir_all("/e")?
+            // Not complete: nothing is added
+            assert confine(r, "/e", b"new".to_vec()) is .Ok(_) && std.sys.Fs.list("/e")?.is_empty()
+            for f in r.files() { if f.ends_with(".exe") { std.sys.Fs.write("/e/$f", image.clone())? } else if f != r.lib { std.sys.Fs.write("/e/$f", b"x".to_vec())? } }
+            std.sys.Fs.write("/e/runtime.json", std.bytes.of_str("{\"version\":\"1.13.8\"}"))?
+            assert !runtime_ready(r, "/e")
+            // Without our library it stays unsafe
+            assert confine(r, "/e", []) == .Err("ot-net.dll is missing beside the program")
+            for _ in 0..2u64 {
+                assert confine(r, "/e", b"new".to_vec()) is .Ok(_) && runtime_ready(r, "/e")
+                for s in [Server.Offline, Server.Online] { assert pe.imports(std.sys.Fs.read("/e/${r.program(s)}")?)? == ["ot-net.dll", "USER32.dll"] }
+                assert std.sys.Fs.read("/e/ot-net.dll")? == b"new".to_vec()
+            }
+            // A newer build brings a newer library
+            assert confine(r, "/e", b"newer".to_vec()) is .Ok(_) && std.sys.Fs.read("/e/ot-net.dll")? == b"newer".to_vec()
+            assert [e.name.clone() for e in std.sys.Fs.list("/e")? if e.name.ends_with(".tmp")].is_empty()
+        }
+    }
+}
+
+test "a program that cannot be made safe is refused" {
+    provide { std.sys.Host } {
+        let plain = windows_program("KERNEL32.dll")
+        provide { std.sys.MemFs } {
+            let r = runtime_for(.Windows, false)
+            std.sys.Fs.make_dir_all("/e")?
+            for f in r.files() { if f != r.lib { std.sys.Fs.write("/e/$f", plain.clone())? } }
+            assert confine(r, "/e", b"new".to_vec()) == .Err("sherpa-onnx-offline-websocket-server has no supported Winsock import; refusing to start")
+            assert !runtime_ready(r, "/e")
+            // Straight from the package it must have the library for networks too
+            let fresh = try patch("server", mut plain, true, r.lib)
+            assert fresh is .Err(e) && e.why == "server does not import onnxruntime.dll"
+        }
+    }
+}
+
+test "elsewhere an engine gets this build's library in a new file" {
+    provide { std.sys.MemFs } {
+        let r = runtime_for(.MacOs, true)
+        std.sys.Fs.make_dir_all("/e")?
+        for f in r.files() { if f != r.lib { std.sys.Fs.write("/e/$f", b"x".to_vec())? } }
+        assert confine(r, "/e", b"one".to_vec()) is .Ok(_) && runtime_ready(r, "/e")
+        assert std.sys.Fs.read_text("/e/runtime.json")? == "{\"version\":\"1.13.8\",\"loopback\":1}"
+        std.sys.Fs.write("/e/ot-net.dylib", b"old".to_vec())?
+        assert confine(r, "/e", b"one".to_vec()) is .Ok(_) && std.sys.Fs.read("/e/ot-net.dylib")? == b"one".to_vec()
+        // The programs themselves are used as they are
+        assert std.sys.Fs.read("/e/${r.program(.Online)}")? == b"x".to_vec()
+    }
+}
+
+test "imports of a real image are read and renamed, and junk is refused" {
+    provide { std.sys.Host } {
+        let image = windows_program("KERNEL32.dll")
+        let same = image.clone()
+        assert pe.rename(mut image, "onnxruntime.dll", "ot-onnxrt.dll")? == 0 && image == same
+        assert pe.rename(mut image, "kernel32.DLL", "k.dll")? == 1 && pe.imports(image)? == ["k.dll", "USER32.dll"]
+        let long = try pe.rename(mut image, "USER32.dll", "a-much-longer-name.dll")
+        assert long is .Err(_)
+        let junk = Vec.filled<u8>(512, 0)
+        junk[0] = 'M'
+        junk[1] = 'Z'
+        junk[0x3C] = 0x80
+        let r = try pe.imports(junk)
+        assert r is .Err(_)
+        // Any one byte of the headers may be wrong: it must end, in whatever way
+        for i in 0..std.num.min(same.len(), 1024) {
+            for v in [0u8, 0x7F, 0xFF] { let bad = same.clone(); bad[i] = v; let _ = try pe.imports(bad) }
+        }
+    }
+}
+
+test "a server sees little of our environment" {
+    provide { Os } {
+        assert environment(runtime_for(.Windows, false), "C:\\e") is .None
+        let linux = environment(runtime_for(.Linux, false), "/a b:c") ?? []
+        let mac = environment(runtime_for(.MacOs, true), "/a b:c") ?? []
+        assert linux.contains("LD_PRELOAD=./ot-net.so") && mac.contains("DYLD_INSERT_LIBRARIES=/a b:c/ot-net.dylib")
+        for v in linux { assert ["HOME=", "PATH=", "USER=", "TMPDIR=", "LANG=", "LC_ALL=", "LD_PRELOAD="].any({ p => v.starts_with(p) }) }
+    }
+}
