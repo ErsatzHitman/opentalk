@@ -1,0 +1,31 @@
+namespace linput
+
+priv fn spec(s: str) -> hotkey.Spec { hotkey.parse(s, .Linux) ?? hotkey.Spec {} }
+
+test "the lines for Sway: one key, and modifiers only" {
+    assert command_lines(.Sway, spec("Super+F9"), "/usr/bin/opentalk") == [
+        "bindsym --no-repeat Mod4+F9 exec /usr/bin/opentalk --press", "bindsym --release Mod4+F9 exec /usr/bin/opentalk --release",
+    ]
+    assert command_lines(.Sway, spec("Control+Super"), "/usr/bin/opentalk")[0] == "bindsym --no-repeat Control+Super_L exec /usr/bin/opentalk --press"
+}
+
+test "a path with a space or a quote stays one word" {
+    assert command_lines(.Sway, spec("F9"), "/home/a b/OpenTalk.AppImage")[0] == "bindsym --no-repeat F9 exec '/home/a b/OpenTalk.AppImage' --press"
+    assert command_lines(.Other, spec("F9"), "/x/it's") == ["'/x/it'\\''s' --toggle"]
+    assert command_lines(.Niri, spec("Control+Alt+D"), "/a \"b\"/o") == ["Ctrl+Alt+d repeat=false { spawn \"/a \\\"b\\\"/o\" \"--toggle\"; }"]
+}
+
+test "Hyprland counts a modifier as held while it is released" {
+    assert command_lines(.Hyprland, spec("Control+Super"), "opentalk") == [
+        "bind = CTRL, Super_L, exec, opentalk --press", "bindr = CTRL SUPER, Super_L, exec, opentalk --release",
+    ]
+    assert command_lines(.Hyprland, spec("Control+Alt+Space"), "opentalk")[1] == "bindr = CTRL ALT, space, exec, opentalk --release"
+}
+
+test "niri and the portal get a hotkey with a main key" {
+    assert command_lines(.Niri, spec("Control+Super"), "o") == ["Ctrl+Alt+space repeat=false { spawn \"o\" \"--toggle\"; }"]
+    assert portal_trigger(spec("Control+Super")) == "CTRL+ALT+space"
+    assert portal_trigger(spec("Super+Shift+F9")) == "SHIFT+LOGO+F9"
+}
+
+test "no hotkey chosen yet" { assert command_lines(.Sway, hotkey.Spec {}, "o")[0] == "bindsym --no-repeat Control+Mod1+space exec o --press" }

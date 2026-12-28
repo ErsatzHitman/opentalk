@@ -1,0 +1,230 @@
+/// The client against a bus of its own, with a service that answers in every way a peer can.
+namespace dbus
+
+/// The bus the tests talk to. It ends with the test; `timeout` ends it when the test is killed.
+priv struct Daemon { dir: str, pid: u64 }
+priv fn daemon(dir: str) -> Daemon needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
+    let conf = "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\" \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\"><busconfig><type>session</type><listen>unix:path=$dir/bus</listen><auth>EXTERNAL</auth><policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/><allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>"
+    std.sys.Fs.write("$dir/bus.conf", std.bytes.of_str(conf))?
+    let c = std.sys.command("sh")
+    c.args = ["-c", "timeout 50 dbus-daemon --nofork --print-address=3 --config-file=\"$$1/bus.conf\" 3>\"$$1/ready\" >/dev/null 2>&1 & echo $$!", "sh", dir.clone()]
+    let out = std.sys.Process.run(c)?
+    // It writes its address once it listens; the socket's file is there before that and refuses callers.
+    for _ in 0..1000u64 { if (std.sys.Fs.read("$dir/ready") ?? []).len() > 0 { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+    Daemon { dir: dir.clone(), pid: std.text.parse_u64(out.stdout.trim()) ?? 0 } // ascii
+}
+priv fn Daemon.at(d: Daemon) -> str { "unix:path=${d.dir}/bus" }
+priv fn Daemon.stop(d: Daemon) needs { std.sys.Process } { let _ = try std.sys.Process.kill(d.pid, 15) }
+/// A signal for the bus itself, the child of `timeout`.
+priv fn Daemon.tell(d: Daemon, sig: str) needs { std.sys.Process } { let c = std.sys.command("pkill"); c.args = [sig.clone(), "-P", "${d.pid}"]; let _ = std.sys.Process.run(c) ?? return }
+
+/// Waits for `ready`, at most 5 s.
+priv fn soon(ready: || -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..1000u64 { if ready() { return true }; std.sys.Clock.sleep(std.time.millis(5)) }
+    ready()
+}
+
+/// Answers until it is told to quit. `Echo` gives back what it got, `Silent` never answers.
+priv fn service(at: str, name: str) needs { Sys } {
+    let b = Bus.open(at, 2000) ?? return
+    defer b.close()
+    let _ = try b.own_name(name)
+    let held: Vec<Msg> = []
+    while b.next(8000) is .Some(m) {
+        if !(m.kind is .Call) { m.drop(); continue }
+        match m.member {
+            "Echo" => { let back = m.args.clone(); let _ = try b.reply(move m, back); close_fds(back) }
+            "Fail" => b.reply_error(move m, "org.example.Error.Why", "because")
+            "Shout" => { let _ = try b.reply(move m, []); let _ = try b.emit("/o", "org.example.I", "Heard", [.Str("one"), .U32(2)]) }
+            "Quit" => { let _ = try b.reply(move m, []); break }
+            _ => held.push(move m)
+        }
+    }
+    for m in move held { m.drop() }
+}
+/// A folder of this test in the one the runner makes and removes; tests run at the same time.
+priv fn temp() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = "${std.sys.Env.var("TMPDIR") ?? "/nonexistent"}/${std.sys.Process.pid()}"
+    std.sys.Fs.create_dir(dir)?
+    dir
+}
+priv fn quiet(b: Bus, ms: i32) -> bool needs { Sys } { match move b.next(ms) { .Some(m) => { m.drop(); false }, .None => true } }
+priv const S: str = "org.example.S"
+priv fn ask(b: Bus, member: str, args: Vec<Val>, ms: i32) -> Vec<Val> needs { Sys } fails { Failed } { b.call(S, "/o", "org.example.I", member, args, ms)? }
+priv fn ms_since(t: u64) -> u64 { (std.perf.now_ns() - t) / 1_000_000 }
+priv fn why(r: Result<Vec<Val>, Failed>) -> str { match r { .Err(e) => e.name.clone(), .Ok(_) => "ok" } }
+
+test "every type comes back as it was sent, and a megabyte too" {
+    provide { Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let d = daemon(temp()?)?
+        defer d.stop()
+        scope {
+            let peer = fork { service(d.at(), S) }
+            defer std.tasks.Task.join_ok(move peer)
+            let b = Bus.open(d.at(), 2000)?
+            defer b.close()
+            let _ = b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames", [], 2000)?
+            assert soon() { => b.available(S) }
+            let all: Vec<Val> = [
+                .Byte(7), .Bool(true), .I16(-3), .U16(65535), .I32(-70000), .U32(4000000000), .I64(-5000000000), .U64(18446744073709551615), .F64(1.5)
+                .Str("Grüße"), .Path("/a/b"), .Sig("a{sv}"), variant(.Str("in")), text_array(["x", "y"]), .Arr { of: "(si)", items: [] }
+                .Struct([.Str("s"), .I32(1)]), .Arr { of: "{sv}", items: [.Entry { key: Box.new(.Str("k")), value: Box.new(variant(.U32(3))) }] }, .Bytes([1, 2, 3]), .Bytes([])
+            ]
+            let back = ask(b, "Echo", all, 2000)?
+            assert back.len() == all.len()
+            for i in 0..all.len() { std.test.assert_eq("item $i", back[i].clone(), all[i].clone()) }
+            let big = Vec.filled<u8>(3_000_000, 0)
+            for i in 0..big.len() { big[i] = (i % 251).to_u8() }
+            let r = ask(b, "Echo", [variant(.Bytes(big.clone()))], 10_000)?
+            assert r[0].bytes() == big
+            let _ = ask(b, "Quit", [], 2000)?
+        }
+    }
+}
+
+test "a silent peer, an absent one and a refusal each say so, within the limit" {
+    provide { Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let d = daemon(temp()?)?
+        defer d.stop()
+        scope {
+            let peer = fork { service(d.at(), S) }
+            defer std.tasks.Task.join_ok(move peer)
+            let b = Bus.open(d.at(), 2000)?
+            defer b.close()
+            assert soon() { => b.available(S) }
+            let t0 = std.perf.now_ns()
+            assert why(try ask(b, "Silent", [], 200)) == "org.freedesktop.DBus.Error.NoReply"
+            assert ms_since(t0) >= 190 && ms_since(t0) < 1500
+            assert why(try b.call("org.example.Nobody", "/o", "org.example.I", "Echo", [], 500)) == "org.freedesktop.DBus.Error.ServiceUnknown"
+            assert why(try ask(b, "Fail", [], 500)) == "org.example.Error.Why"
+            // Three at once share one limit; the silent one does not hold up the others.
+            let calls: Vec<Pending> = [b.start(Call { dest: S, path: "/o", iface: "org.example.I", member: "Silent" })
+                b.start(Call { dest: S, path: "/o", iface: "org.example.I", member: "Echo", args: [.U32(9)] })
+                b.start(Call { dest: S, path: "/o", iface: "org.example.I", member: "Fail" })]
+            let t1 = std.perf.now_ns()
+            assert !b.gather(mut calls, 200)
+            assert ms_since(t1) < 1500
+            assert calls[0].answer is .None
+            let .Some(.Ok(nine)) = calls[1].answer else { assert false; return }
+            assert nine == [Val.U32(9)]
+            assert calls[2].answer is .Some(.Err(_))
+            let _ = ask(b, "Quit", [], 2000)?
+        }
+    }
+}
+
+test "malformed names are refused instead of ending the program" {
+    provide { Sys, std.sys.Host } {
+        let d = daemon(temp()?)?
+        defer d.stop()
+        let b = Bus.open(d.at(), 2000)?
+            defer b.close()
+        let bad = "org.freedesktop.DBus.Error.InvalidArgs"
+        assert why(try b.call("not a name", "/o", "org.example.I", "M", [], 200)) == bad
+        assert why(try b.call(S, "no/slash", "org.example.I", "M", [], 200)) == bad
+        assert why(try b.call(S, "/o", "short", "M", [], 200)) == bad
+        assert why(try b.call(S, "/o", "org.example.I", "M-M", [], 200)) == bad
+        assert why(try b.call(S, "/o", "org.example.I", "M", [.Path("x y")], 200)) == bad
+        assert why(try b.call(S, "/o", "org.example.I", "M", [.Str("a\0b")], 200)) == bad
+        assert why(try b.call(S, "/o", "org.example.I", "M", [.Arr { of: "(", items: [] }], 200)) == bad
+        assert (try b.emit("/o", "org.example.I", "", [])) is .Err(_)
+        assert (try b.own_name("1")) is .Err(_)
+        assert b.connected()
+    }
+}
+
+test "signals arrive after a call read past them, and a bus that ends is noticed" {
+    provide { Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let d = daemon(temp()?)?
+        defer d.stop()
+        scope {
+            let peer = fork { service(d.at(), S) }
+            defer std.tasks.Task.join_ok(move peer)
+            let b = Bus.open(d.at(), 2000)?
+            defer b.close()
+            assert soon() { => b.available(S) }
+            b.add_match("type='signal',interface='org.example.I'")?
+            let _ = ask(b, "Shout", [], 1000)?
+            let _ = ask(b, "Echo", [], 1000)?
+            let m = loop {
+                let .Some(m) = b.next(1000) else { assert false; return }
+                if m.iface == "org.example.I" { break m }
+                m.drop() // the bus tells everyone its own name
+            }
+            assert m.member == "Heard" && m.path == "/o" && m.args == [Val.Str("one"), Val.U32(2)]
+            m.drop()
+            let t0 = std.perf.now_ns()
+            assert quiet(b, 100)
+            assert ms_since(t0) >= 95
+            assert b.connected() && b.fd() >= 0
+            d.stop()
+            assert quiet(b, 5000)
+            assert !b.connected() && ms_since(t0) < 4000
+            assert why(try ask(b, "Echo", [], 1000)) != "ok"
+            let late: Vec<Pending> = [b.start(Call { dest: S, path: "/o", iface: "org.example.I", member: "Echo" })]
+            assert b.gather(mut late, 1000)
+            assert late[0].answer is .Some(.Err(_))
+        }
+    }
+}
+
+test "a file descriptor travels, and is closed when nobody wants it" {
+    provide { Sys, std.sys.Host, std.tasks.PoolTasks } {
+        let d = daemon(temp()?)?
+        defer d.stop()
+        std.sys.Fs.write("${d.dir}/f", b"hello")?
+        scope {
+            let peer = fork { service(d.at(), S) }
+            defer std.tasks.Task.join_ok(move peer)
+            let b = Bus.open(d.at(), 2000)?
+            defer b.close()
+            assert soon() { => b.available(S) }
+            let f = std.sys.Fs.open("${d.dir}/f", .Read)?
+            defer std.sys.Fs.close_quiet(move f)
+            let count = std.sys.Fs.list("/proc/self/fd")?.len()
+            for _ in 0..20u64 {
+                let r = ask(b, "Echo", [.Fd(f.borrow().raw_fd())], 1000)?
+                let .Fd(got) = r[0] else { assert false; return }
+                assert got != f.borrow().raw_fd()
+                assert std.sys.Fs.read_text("/proc/self/fd/$got")? == "hello"
+                close_fds(r)
+            }
+            // The service is a thread of this process, and frees its copies after it has answered.
+            assert soon() { => (std.sys.Fs.list("/proc/self/fd") ?? []).len() == count }
+            let _ = ask(b, "Quit", [], 2000)?
+        }
+    }
+}
+
+test "no bus is an error at once, and no second bus is started" {
+    provide { Sys } {
+        for at in ["unix:path=/nonexistent/bus", "rubbish"] {
+            let opened = match move try Bus.open(at, 500) { .Ok(b) => { b.close(); true }, .Err(_) => false }
+            assert !opened
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a bus that stopped reading holds nobody longer than asked" {
+    provide { Sys, std.sys.Host } {
+        let d = daemon(temp()?)?
+        defer d.stop()
+        let b = Bus.open(d.at(), 2000)?
+        defer b.close()
+        d.tell("-STOP")
+        defer d.tell("-CONT")
+        for (what, most) in [("small", 1500u64), ("large", 1500), ("match", 3000), ("own", 3000)] {
+            let t0 = std.perf.now_ns()
+            let refused = match what {
+                "small" => (try b.call(BUS, BUS_PATH, BUS, "ListNames", [], 300)) is .Err(_)
+                "large" => (try ask(b, "Echo", [.Bytes(Vec.filled<u8>(3_000_000, 1))], 300)) is .Err(_)
+                "match" => (try b.add_match("type='signal',interface='org.example.I'")) is .Err(_)
+                _ => (try b.own_name("org.example.Mine")) is .Err(_)
+            }
+            assert refused
+            let took = ms_since(t0)
+            std.test.assert_eq("$what within $most ms, took $took", took < most, true)
+        }
+    }
+}

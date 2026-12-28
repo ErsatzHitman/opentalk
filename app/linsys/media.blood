@@ -1,50 +1,107 @@
-/// Pausing other players on Linux: MPRIS over the session bus.
+/// Pausing other players: MPRIS over the session bus. All players are asked at the same time, so one that
+/// hangs costs nothing but its own silence. Everything here runs on the thread of [[linsys.MprisPlayers]].
 namespace linsys.media
 
 priv const PATH: str = "/org/mpris/MediaPlayer2"
 priv const PLAYER: str = "org.mpris.MediaPlayer2.Player"
+priv const PREFIX: str = "org.mpris.MediaPlayer2."
 
-/// A player we paused. `owner` is its unique bus name: a player that was restarted meanwhile is another one.
-pub struct Paused { name: str, owner: str }
+/// The start of a recording waits this long for an answer; what plays on after that is left alone.
+pub const BUDGET_MS: u64 = 100
+/// A player that answers later than this is not paused any more.
+priv const LATE_MS: u64 = 600
 
-priv fn bus_call(b: dbus.Bus, member: str, args: Vec<dbus.Val>) -> Vec<dbus.Val> needs { dbus.Sys } fails { dbus.Failed } {
-    b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", member, args, 500)?
+/// One player being asked. `owner` is the unique name on the bus: a player restarted meanwhile is another one.
+priv struct Asked { status: dbus.Pending, can: dbus.Pending, owner: dbus.Pending, pause: Vec<dbus.Pending> = [], done: bool = false }
+
+priv fn daemon(member: str, args: Vec<dbus.Val>) -> dbus.Call {
+    dbus.Call { dest: "org.freedesktop.DBus", path: "/org/freedesktop/DBus", iface: "org.freedesktop.DBus", member: member.clone(), args: args.clone() }
 }
-
-priv fn status(b: dbus.Bus, dest: str) -> str needs { dbus.Sys } {
-    let v = b.property(dest, PATH, PLAYER, "PlaybackStatus", 300) catch { _ => return "" }
-    v.text() ?? ""
+priv fn get(dest: str, what: str) -> dbus.Call {
+    dbus.Call { dest: dest.clone(), path: PATH, iface: "org.freedesktop.DBus.Properties", member: "Get", args: [.Str(PLAYER), .Str(what.clone())] }
 }
+priv fn order(dest: str, member: str) -> dbus.Call { dbus.Call { dest: dest.clone(), path: PATH, iface: PLAYER, member: member.clone() } }
 
-/// Pause everything that is playing and can be paused; the answer goes to [[resume]].
-/// A silent player costs at most 300 ms, so run it on a task of its own, never on the start path.
-pub fn pause_playing(b: dbus.Bus) -> Vec<Paused> needs { dbus.Sys } {
-    let out: Vec<Paused> = []
-    let names = bus_call(b, "ListNames", []) ?? []
-    if names.len() == 0 { return out }
-    for v in names[0].items() {
+priv fn first(p: dbus.Pending) -> Option<dbus.Val> {
+    if p.answer is .Some(.Ok(v)) { if v.len() > 0 { return .Some(v[0].clone()) } }
+    .None
+}
+priv fn text_of(p: dbus.Pending) -> str { match first(p) { .Some(v) => v.text() ?? "", .None => "" } }
+
+/// Pauses everything that plays and lets itself be paused, and adds who that was to `paused`. `report` is called
+/// once, with "something was paused", when all have answered or the budget is over; after a "no" nothing more is
+/// paused. When it returns false nobody waits for the answer any more, and all is undone.
+pub fn pause(b: dbus.Bus, mut paused: Vec<str>, report: |bool| -> bool) needs { dbus.Sys } {
+    let t0 = linsys.os.now_ms()
+    let players = ask_all(b)
+    let fresh: Vec<str> = []
+    let said = false
+    while true {
+        let open = false
+        for i in 0..players.len() {
+            if !players[i].done { step(b, mut players[i], mut fresh) }
+            if !players[i].done { open = true }
+        }
+        let t = linsys.os.now_ms() - t0
+        if !said && (!open || t >= BUDGET_MS) {
+            said = true
+            let any = !fresh.is_empty()
+            if !report(any) { play(b, fresh); return }
+            if !any { return }
+        }
+        if !open || t >= LATE_MS { break }
+        wait(b, mut players)
+    }
+    for p in fresh { if !paused.contains(p) { paused.push(p.clone()) } }
+}
+priv fn ask_all(b: dbus.Bus) -> Vec<Asked> needs { dbus.Sys } {
+    let out: Vec<Asked> = []
+    let names: Vec<dbus.Pending> = [b.start(daemon("ListNames", []))]
+    let _ = b.gather(mut names, BUDGET_MS.to_i32())
+    for v in (first(names[0]) ?? return out).items() {
         let name = v.text() ?? ""
-        // playerctld is a proxy for the player used last: pausing it as well would pause one twice.
-        if !name.starts_with("org.mpris.MediaPlayer2.") || name == "org.mpris.MediaPlayer2.playerctld" { continue }
-        if status(b, name) != "Playing" { continue }
-        let can = b.property(name, PATH, PLAYER, "CanPause", 300) catch { _ => continue }
-        if can.truth() != Option.Some(true) { continue }
-        let who = bus_call(b, "GetNameOwner", [.Str(name.clone())]) catch { _ => continue }
-        let owner = if who.len() > 0 { who[0].text() ?? "" } else { "" }
-        if owner.len() == 0 { continue }
-        let _ = b.call(owner, PATH, PLAYER, "Pause", [], 500) catch { _ => continue }
-        out.push(Paused { name, owner })
+        // playerctld stands in for the player used last, which is in the list itself.
+        if !name.starts_with(PREFIX) || name == "org.mpris.MediaPlayer2.playerctld" { continue }
+        out.push(Asked { status: b.start(get(name, "PlaybackStatus")), can: b.start(get(name, "CanPause")), owner: b.start(daemon("GetNameOwner", [.Str(name)])) })
     }
     out
 }
-
-/// Continue what [[pause_playing]] paused, unless the user did something with it since.
-pub fn resume(b: dbus.Bus, players: Vec<Paused>) -> u64 needs { dbus.Sys } {
-    let n: u64 = 0
-    for p in players {
-        if status(b, p.owner) != "Paused" { continue }
-        let _ = b.call(p.owner, PATH, PLAYER, "Play", [], 500) catch { _ => continue }
-        n += 1
+/// Once a player has told all three things: pause it, or be done with it.
+priv fn step(b: dbus.Bus, mut p: Asked, mut fresh: Vec<str>) needs { dbus.Sys } {
+    if p.pause.len() > 0 { p.done = !(p.pause[0].answer is .None); return }
+    if p.status.answer is .None || p.can.answer is .None || p.owner.answer is .None { return }
+    let owner = text_of(p.owner)
+    let can = if first(p.can) is .Some(v) { v.truth() == Option.Some(true) } else { false }
+    if text_of(p.status) != "Playing" || !can || owner.len() == 0 { p.done = true; return }
+    p.pause.push(b.start(order(owner, "Pause")))
+    // From here on it counts as paused: a slow answer does not mean that it did not obey.
+    fresh.push(owner)
+}
+/// Collect what came, for a few milliseconds when something is still missing.
+priv fn wait(b: dbus.Bus, mut players: Vec<Asked>) needs { dbus.Sys } {
+    let open: Vec<dbus.Pending> = []
+    for p in players { open.push(p.status.clone()); open.push(p.can.clone()); open.push(p.owner.clone()); for q in p.pause { open.push(q.clone()) } }
+    let _ = b.gather(mut open, 10)
+    let at: u64 = 0
+    for i in 0..players.len() {
+        players[i].status = open[at].clone()
+        players[i].can = open[at + 1].clone()
+        players[i].owner = open[at + 2].clone()
+        at += 3
+        if players[i].pause.len() > 0 { players[i].pause[0] = open[at].clone(); at += 1 }
     }
-    n
+}
+
+/// Continue the players in `owners`, unless the user stopped or closed them. "Playing" gets the order too: some
+/// players change their status a moment after they obeyed, and one that really plays does nothing. At most 600 ms.
+pub fn play(b: dbus.Bus, owners: Vec<str>) needs { dbus.Sys } {
+    let asked: Vec<dbus.Pending> = []
+    for o in owners { asked.push(b.start(get(o, "PlaybackStatus"))) }
+    let _ = b.gather(mut asked, 300)
+    let told: Vec<dbus.Pending> = []
+    for i in 0..owners.len() {
+        let s = text_of(asked[i])
+        if s == "Paused" || s == "Playing" { told.push(b.start(order(owners[i], "Play"))) }
+    }
+    let _ = b.gather(mut told, 300)
 }

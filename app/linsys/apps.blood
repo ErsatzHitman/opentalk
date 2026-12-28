@@ -1,89 +1,192 @@
-/// Name and icon of another program on Linux, from its desktop entry and the icon theme.
+/// Name and icon of another program, from its desktop entry and the icon themes. Everything read here belongs to
+/// somebody else, so every file has a size limit.
 namespace linsys.apps
 
-pub struct App { name: str, desktop_id: str, icon_path: Option<str> }
+pub struct App { pub name: str, pub id: str, pub icon: str }
 
-priv fn data_dirs() -> Vec<str> needs { std.sys.Env } {
+priv fn data_dirs() -> Vec<str> needs { linsys.os.Libc } {
     let out: Vec<str> = []
-    if (try linsys.place.base("XDG_DATA_HOME", ".local/share")) is .Ok(d) { out.push(d) }
-    let more = std.sys.Env.var("XDG_DATA_DIRS") ?? ""
+    if (try linsys.place.base("XDG_DATA_HOME", ".local/share")) is .Ok(d) { out.push(d.clone()); out.push("$d/flatpak/exports/share") }
+    let more = linsys.os.env("XDG_DATA_DIRS")
     if more.len() == 0 { more = "/usr/local/share:/usr/share" }
-    for d in more.split(":") { if d.starts_with("/") { out.push(d.clone()) } }
+    for d in more.split(":") { if d.starts_with("/") && !out.contains(d) { out.push(d.clone()) } }
     // Flatpak and Snap export here; a program started outside the desktop session lacks them in XDG_DATA_DIRS.
     for d in ["/var/lib/flatpak/exports/share", "/var/lib/snapd/desktop"] { if !out.contains(d) { out.push(d.clone()) } }
     out
 }
+priv fn read(path: str, most: u64) -> str needs { std.sys.Fs } {
+    let file = std.sys.Fs.read_regular_bounded(path, most) ?? return ""
+    file.to_str() ?? ""
+}
 
-/// `/proc/<pid>/exe`: the program behind a window's process.
-pub fn exe_of(pid: u32) -> Option<str> needs { std.sys.Fs } {
-    let p = std.sys.Fs.read_link("/proc/$pid/exe") catch { _ => return .None }
+/// `/proc/<pid>/exe`: the program behind a window's process. Empty when it is gone or not ours to see.
+pub fn exe_of(pid: u32) -> str needs { std.sys.Fs } {
+    if pid == 0 { return "" }
+    let p = std.sys.Fs.read_link("/proc/$pid/exe") ?? return ""
     // The kernel adds this when an update replaced the file under a running program.
-    .Some(p.strip_suffix(" (deleted)") ?? p)
+    p.strip_suffix(" (deleted)") ?? p
 }
 
-priv fn read_entry(path: str, id: str) -> Option<App> needs { std.sys.Env, std.sys.Fs } {
-    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
-    let name = linsys.autostart.value(text, "Name") ?? return .None
-    let icon = linsys.autostart.value(text, "Icon") ?? ""
-    .Some(App { name, desktop_id: id.clone(), icon_path: find_icon(icon) })
+/// Programs that run other programs: their file name says nothing about the app.
+priv fn is_runner(base: str) -> bool {
+    if base.starts_with("python") || base.starts_with("wine") || base.starts_with("electron") { return true }
+    let known: Vec<str> = ["node", "java", "ruby", "perl", "bash", "sh", "dash", "gjs", "gjs-console", "mono", "dotnet", "bwrap", "flatpak", "snap"]
+    known.contains(base)
 }
 
-/// By application id: the Wayland `app_id`, or the X11 `WM_CLASS` class. The file `<id>.desktop` first, then
-/// an entry whose `StartupWMClass` is the id, then one whose program is `exe`.
-pub fn find(app_id: str, exe: str) -> Option<App> needs { std.sys.Env, std.sys.Fs } {
-    let base = std.path.file_name(exe) ?? ""
-    let ids = [app_id.clone(), std.text.ascii_lower_str(app_id), base.clone()]
+priv fn read_entry(path: str, id: str) -> Option<(App, Map<str, str>)> needs { linsys.os.Libc, std.sys.Fs } {
+    let g = linsys.desktop.entry(read(path, 262144))
+    // `Hidden` means deleted. One that menus do not show is still an app's.
+    if linsys.desktop.value(g, "Type") != "Application" || linsys.desktop.value(g, "Hidden") == "true" { return .None }
+    let locale = ""
+    for v in ["LC_ALL", "LC_MESSAGES", "LANG"] { if locale.len() == 0 { locale = linsys.os.env(v) } }
+    let name = linsys.desktop.localized(g, "Name", locale)
+    if name.len() == 0 { return .None }
+    .Some((App { name, id: id.clone(), icon: linsys.desktop.value(g, "Icon") }, g))
+}
+
+/// By application id (the Wayland `app_id`, or the X11 `WM_CLASS` class) and program. First the file `<id>.desktop`,
+/// then an entry that names the id as its window class, then one that starts the program. `exe`: a path or a name.
+pub fn find(app_id: str, exe: str) -> Option<App> needs { linsys.os.Libc, std.sys.Fs } {
+    let base = (std.path.file_name(exe) ?? "").clone()
+    if is_runner(base) { base = "" }
     let dirs = data_dirs()
-    for d in dirs {
-        for id in ids {
-            if id.len() == 0 || id.contains("/") { continue }
-            if read_entry("$d/applications/$id.desktop", id) is .Some(a) { return .Some(a) }
-        }
+    for id in [app_id.clone(), std.text.ascii_lower_str(app_id), base.clone()] {
+        if id.len() == 0 || id.contains("/") { continue }
+        for d in dirs { if read_entry("$d/applications/$id.desktop", id) is .Some(a) { return .Some(a.0.clone()) } }
     }
     let by_exe: Option<App> = .None
     for d in dirs {
-        let list = std.sys.Fs.list("$d/applications") catch { _ => continue }
-        for e in list {
-            let id = e.name.strip_suffix(".desktop") ?? continue
-            let path = "$d/applications/${e.name}"
-            let text = std.sys.Fs.read_text(path) catch { _ => continue }
-            let class = linsys.autostart.value(text, "StartupWMClass") ?? ""
-            if app_id.len() > 0 && std.text.eq_ignore_ascii_case(class, app_id) { return read_entry(path, id) }
-            if by_exe is .None && base.len() > 0 && program(linsys.autostart.value(text, "Exec") ?? "") == base { by_exe = read_entry(path, id) }
+        for (path, id) in entries("$d/applications") {
+            let .Some((app, g)) = read_entry(path, id) else { continue }
+            let ours = std.text.eq_ignore_ascii_case(linsys.desktop.value(g, "StartupWMClass"), app_id) || std.text.eq_ignore_ascii_case(id, app_id)
+            if app_id.len() > 0 && ours { return .Some(app) }
+            if by_exe is .None && base.len() > 0 && starts(linsys.desktop.value(g, "Exec"), base, exe) { by_exe = .Some(app) }
         }
     }
     by_exe
 }
-
-/// The program's file name in an `Exec` line.
-priv fn program(exec: str) -> str {
-    let first = ""
-    let quoted = exec.trim().starts_with("\"")
-    for c in exec.trim().chars() {
-        if c == '"' && first.len() == 0 { continue }
-        if c == '"' || (c == ' ' && !quoted) { break }
-        first.push_char(c)
+/// The entries of a folder and its direct subfolders, whose name becomes part of the id.
+priv fn entries(dir: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if (try e.name.strip_suffix(".desktop")) is .Ok(id) { out.push(("$dir/${e.name}", id.clone())); continue }
+        if !(e.kind is .Dir) { continue }
+        for f in std.sys.Fs.list("$dir/${e.name}") ?? [] {
+            if (try f.name.strip_suffix(".desktop")) is .Ok(id) { out.push(("$dir/${e.name}/${f.name}", "${e.name}-$id")) }
+        }
     }
-    (std.path.file_name(first) ?? "").clone()
+    out
+}
+/// Does this `Exec` line start `exe`? `/usr/bin/firefox` is often a link to where the program really lies.
+priv fn starts(exec: str, base: str, exe: str) -> bool needs { std.sys.Fs } {
+    let p = linsys.desktop.program(exec)
+    let name = std.path.file_name(p) ?? ""
+    if name.len() == 0 || is_runner(name) { return false }
+    // The name in a `Target` is in lower case.
+    if std.text.eq_ignore_ascii_case(name, base) { return true }
+    if !exe.starts_with("/") { return false }
+    let places: Vec<str> = if p.starts_with("/") { [p] } else { ["/usr/bin/$p", "/usr/local/bin/$p"] }
+    for at in places {
+        if ((try std.sys.Fs.resolve(at)) is .Ok(real)) && real == exe { return true }
+    }
+    false
 }
 
-/// A PNG or SVG for an `Icon=` value: an absolute path, or a name in the hicolor theme (every application must
-/// install its icon there), then `pixmaps`. Big ones first: the card draws at up to 64 px.
-pub fn find_icon(icon: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if icon.len() == 0 { return .None }
-    if icon.starts_with("/") { return if std.sys.Fs.exists(icon) ?? false { .Some(icon.clone()) } else { .None } }
+// --- pictures
+
+priv enum Look { Pixels, Drawing }
+/// `px`: its size in pixels.
+priv struct Candidate { path: str, look: Look, px: u32 }
+
+/// Files for an `Icon=` value, the best first: pixels of at least `size`, then a drawing, then smaller pixels.
+priv fn candidates(icon: str, size: u32) -> Vec<Candidate> needs { linsys.os.Libc, std.sys.Fs } {
+    if icon.len() == 0 { return [] }
+    if icon.starts_with("/") { return [Candidate { path: icon.clone(), look: if icon.ends_with(".svg") { .Drawing } else { .Pixels }, px: size }] }
+    if icon.contains("..") { return [] }
+    // An old habit: a file name where the name of an icon should be.
+    let name = icon.strip_suffix(".png") ?? icon.strip_suffix(".svg") ?? icon
     let dirs = data_dirs()
+    for theme in themes(dirs) {
+        let found = in_theme(dirs, theme, name, size)
+        if !found.is_empty() { return found }
+    }
+    let out: Vec<Candidate> = []
     for d in dirs {
-        for s in ["128x128", "96x96", "64x64", "scalable", "256x256", "512x512", "48x48", "32x32"] {
-            let p = "$d/icons/hicolor/$s/apps/$icon.${if s == "scalable" { "svg" } else { "png" }}"
-            if std.sys.Fs.exists(p) ?? false { return .Some(p) }
+        for (x, look) in [("png", Look.Pixels), ("svg", Look.Drawing)] {
+            let p = "$d/pixmaps/$name.$x"
+            if std.sys.Fs.exists(p) ?? false { out.push(Candidate { path: p, look, px: size }) }
         }
     }
-    for d in dirs {
-        for x in ["png", "svg"] {
-            let p = "$d/pixmaps/$icon.$x"
-            if std.sys.Fs.exists(p) ?? false { return .Some(p) }
+    out
+}
+/// `hicolor` first: every app has to install its icon there. Programs of the desktop itself use names that only its
+/// theme has, so then come the user's theme and whatever else is installed.
+priv fn themes(dirs: Vec<str>) -> Vec<str> needs { linsys.os.Libc, std.sys.Fs } {
+    let out = ["hicolor"].to_vec()
+    if (try linsys.place.base("XDG_CONFIG_HOME", ".config")) is .Ok(c) {
+        for (file, group, key) in [("gtk-4.0/settings.ini", "Settings", "gtk-icon-theme-name"), ("gtk-3.0/settings.ini", "Settings", "gtk-icon-theme-name"), ("kdeglobals", "Icons", "Theme")] {
+            let t = linsys.desktop.value(linsys.desktop.group(read("$c/$file", 262144), group), key)
+            if t.len() > 0 && !t.contains("/") && !out.contains(t) { out.push(t) }
         }
+    }
+    let rest: Vec<str> = []
+    for d in dirs { for e in std.sys.Fs.list("$d/icons") ?? [] { if !out.contains(e.name) && !rest.contains(e.name) { rest.push(e.name.clone()) } } }
+    rest.sort()
+    for t in rest { out.push(t.clone()) }
+    out
+}
+priv fn in_theme(dirs: Vec<str>, theme: str, name: str, size: u32) -> Vec<Candidate> needs { std.sys.Fs } {
+    let (large, drawn, small): (Vec<Candidate>, Vec<Candidate>, Vec<Candidate>) = ([], [], [])
+    let folders = theme_folders(dirs, theme)
+    for d in dirs {
+        for (sub, px) in folders {
+            let at = "$d/icons/$theme/$sub/$name"
+            if std.sys.Fs.exists("$at.png") ?? false {
+                let c = Candidate { path: "$at.png", look: .Pixels, px }
+                if px >= size { large.push(c) } else { small.push(c) }
+            }
+            if drawn.is_empty() && (std.sys.Fs.exists("$at.svg") ?? false) { drawn.push(Candidate { path: "$at.svg", look: .Drawing, px }) }
+        }
+    }
+    large.sort_by() { a, b => a.px.cmp(b.px) }
+    small.sort_by() { a, b => b.px.cmp(a.px) }
+    for c in drawn { large.push(c.clone()) }
+    for c in small { large.push(c.clone()) }
+    large
+}
+/// The theme's folders for app icons with their size in pixels, from the first `index.theme` there is.
+priv fn theme_folders(dirs: Vec<str>, theme: str) -> Vec<(str, u32)> needs { std.sys.Fs } {
+    let out: Vec<(str, u32)> = []
+    for d in dirs {
+        let text = read("$d/icons/$theme/index.theme", 262144)
+        if text.len() == 0 { continue }
+        for (sub, g) in linsys.desktop.groups(text) {
+            let ours = linsys.desktop.value(g, "Context") == "Applications" || sub.contains("apps")
+            if !ours || sub.contains("symbolic") || sub.contains("..") { continue }
+            let px = std.text.parse_u64(linsys.desktop.value(g, "Size")) ?? 0
+            let scale = std.text.parse_u64(linsys.desktop.value(g, "Scale")) ?? 1
+            if px > 0 && px <= 1024 { out.push((sub.clone(), (px * std.num.clamp(scale, 1, 4)).to_u32())) }
+        }
+        return out
+    }
+    // The user's own folder often lacks the index.
+    if theme == "hicolor" { for px in [16u32, 24, 32, 48, 64, 96, 128, 256, 512] { out.push(("${px}x$px/apps", px)) }; out.push(("scalable/apps", 128)) }
+    out
+}
+
+/// The picture of `app`, at most `size` pixels, or its drawing. `None`: nothing that can be read.
+pub fn picture(app: App, size: u32) -> Option<plat.Icon> needs { linsys.os.Libc, std.sys.Fs } {
+    for c in candidates(app.icon, size) {
+        if c.look is .Drawing {
+            let text = read(c.path, 524288)
+            if text.contains("<svg") { return .Some(plat.Icon { name: app.name.clone(), size, rgba: [], svg: text }) }
+            continue
+        }
+        let file = std.sys.Fs.read_regular_bounded(c.path, 4194304) ?? continue
+        let .Some(p) = linsys.png.decode(file.view_of()) else { continue }
+        let fit = linsys.png.fit(p, size.to_u64())
+        return .Some(plat.Icon { name: app.name.clone(), size: fit.w.to_u32(), rgba: fit.rgba })
     }
     .None
 }
