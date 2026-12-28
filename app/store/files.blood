@@ -12,10 +12,19 @@ pub fn save_config(dir: str, c: conf.Config) needs { std.sys.Fs, Guard } fails {
 /// nothing else (06, section 4.1). Fails with the first error after trying all.
 pub fn wipe(dir: str) needs { std.sys.Fs, Guard } fails { std.sys.IoError } {} // STUB store
 
-/// One log line: date and time, level, area, text; `log_line` hides secrets. Rotation at 5 MB.
-pub shareable service Log { fn say(area: str, text: str)
+/// One line: time since the start, level, area, text. An empty area leaves only the text. Every line goes
+/// through `hide_keys`; dictated text does not belong here at all.
+pub shareable service Log {
+    fn say(area: str, text: str)
     fn warn(area: str, text: str)
-    fn flush() }
+    fn error(area: str, text: str) { Log.warn(area, text) }
+    /// Written only after `show_debug(true)`.
+    fn debug(_area: str, _text: str) {}
+    /// What `OPENTALK_LOG=debug` asks for.
+    fn show_debug(_on: bool) {}
+    /// Until this is over the log is on the disk, not only in the system's memory.
+    fn flush()
+}
 
 /// `logs/<mode>.log` in `dir`; line format of 06, section 4.6.
 pub layer FileLog(dir: str, mode: str): Log needs { std.sys.Fs, std.sys.Clock } {
