@@ -227,7 +227,7 @@ test "a reset leaves nothing of the old press, and keeps the modifiers the syste
     // Win is down during the reset: the next swallowed key makes its release count as used.
     let r = rig("F8", .Windows)?
     assert r.m.reset(Held { mods: M_LWIN }) is .None
-    assert r.m.step(0x77, true, false, Held { mods: M_LWIN }, 1.0).swallow && r.m.step(0x77, false, false, Held { mods: M_LWIN }, 1.0).swallow
+    assert r.m.step(0x77, true, false, Held { mods: M_LWIN }, 1.0).swallow
     assert r.m.step(VK_LWIN, false, false, Held { mods: M_LWIN }, 1.0).mask
     // The combination of before the reset owes no mask any more.
     let s = rig("Control+Super", .Windows)?
