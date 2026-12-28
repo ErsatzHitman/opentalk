@@ -1,0 +1,210 @@
+/// The benchmark against an app that does what a script says, on a clock that jumps.
+namespace cmd
+
+/// What the app does with one dictation.
+priv enum Way {
+    Fine
+    /// The recognizer failed; the entry says so.
+    Fails
+    /// Somebody else ends it after 200 ms.
+    EndsEarly
+    NeverStarts
+    /// Works on it until it is cancelled.
+    Hangs
+    /// The same, and no cancel helps.
+    Dead
+}
+
+priv shareable service Script {
+    /// From the beginning, with other dictations. `absent` is how often the app does not answer first.
+    fn play(ways: Vec<Way>, absent: u64)
+    fn orders() -> Vec<nav.Order>
+}
+priv struct Played { ways: Vec<Way> = [], phase: u64 = 1, since: u64 = 0, left: u64 = 0, way: Way = .Fine, orders: Vec<nav.Order> = [], absent: u64 = 0 }
+
+/// Answers like the real app.
+priv layer Played.App(): plat.Host, Script needs { std.sys.Fs, std.sys.Clock, store.Guard } {
+    let state: std.sync.Mutex<Played> = std.sync.Mutex.new(Played {})
+    fn claim() -> plat.Claim { .Taken }
+    fn next(wait_ms: u64) -> Option<plat.HostEvent> { .None }
+    fn set_phase(code: u64) {}
+    fn release() {}
+    fn send(order: nav.Order, wait_ms: u64) -> Option<u64> {
+        let now = std.sys.Clock.now() / 1_000_000
+        let (code, entry) = state.with { mut s => s.play(order, now) }
+        if entry is .Some(status) { remember(status) }
+        code
+    }
+    fn play(ways: Vec<Way>, absent: u64) { state.with { mut s => s = Played { ways: ways.clone(), absent } } }
+    fn orders() -> Vec<nav.Order> { state.with { mut s => s.orders.clone() } }
+}
+
+/// The answer, and the entry that the order brought into the history.
+priv fn Played.play(mut s: Played, order: nav.Order, now: u64) -> (Option<u64>, Option<hist.Status>) {
+    if s.absent > 0 { s.absent -= 1; return (.None, .None) }
+    let entry: Option<hist.Status> = .None
+    let age = now - s.since
+    if s.phase == 2 && age >= 30 { s.phase = 3 }
+    if s.phase == 3 && s.way is .EndsEarly && age >= 200 { s.phase = 1; entry = .Some(.Ok) }
+    if s.phase == 4 && s.way is .Fine && age >= 30 { s.phase = 1 }
+    match order {
+        .QueryPhase => return (.Some(s.phase), entry)
+        .Start => {
+            s.way = if s.ways.is_empty() { .Fine } else { s.ways.remove(0) ?? .Fine }
+            if !(s.way is .NeverStarts) { s.phase = 2; s.since = now }
+        }
+        .Stop => {
+            s.phase = 4
+            s.since = now
+            match s.way { .Fine => entry = .Some(.Ok), .Fails => { entry = .Some(.Failed); s.phase = 1 }, _ => {} }
+        }
+        .Cancel => if !(s.way is .Dead) { s.phase = 1 }
+        _ => {}
+    }
+    s.orders.push(order)
+    (.Some(0), entry)
+}
+
+/// As `work` does it: the entry, then the line of the log.
+priv fn remember(status: hist.Status) needs { std.sys.Fs, store.Guard } {
+    let _ = try store.append("/data", hist.Entry { ts: 5, text: "x", status })
+    if !(status is .Ok) { return }
+    std.sys.Fs.make_dir_all("/data/logs") ?? ()
+    let old = std.text.from_utf8_lossy(std.sys.Fs.read("/data/logs/daemon.log") ?? [])
+    std.sys.Fs.write("/data/logs/daemon.log", std.slice.to_vec(std.bytes.of_str("$old[1.0] INFO  latency seq=1 stt=10.0 total=20.5 audio_ms=1500 bytes=48044 provider=openai model=whisper-1\n"))) ?? ()
+}
+
+/// Runs the benchmark: exit code, what it printed, its errors, the orders the app got.
+priv fn played(ways: Vec<Way>, absent: u64, args: Vec<str>) -> (i32, Vec<str>, str, Vec<nav.Order>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Stdio.CaptureControl, plat.Host, plat.Shell, Script, Win } fails { std.sys.IoError } {
+    Script.play(ways, absent)
+    std.sys.Fs.remove("/data/history.jsonl") ?? ()
+    std.sys.Fs.remove("/data/logs/daemon.log") ?? ()
+    let (said, wrong) = (std.sys.Stdio.CaptureControl.stdout_text() ?? "", std.sys.Stdio.CaptureControl.stderr_text() ?? "")
+    // 1.5 s
+    std.sys.Fs.write("/a.wav", (mic.Audio { samples: Vec.filled(24_000, 0), sample_rate: 16_000 }).to_wav())?
+    std.sys.Fs.write("/no.wav", std.slice.to_vec(std.bytes.of_str("RIFF")))?
+    let code = bench(args, "1.2.3")
+    let all = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+    let new = all[said.len()..].clone()
+    let out = [l.clone() for l in new.split("\n") if l != ""]
+    (code, out, (std.sys.Stdio.CaptureControl.stderr_text() ?? "")[wrong.len()..].clone(), Script.orders())
+}
+
+test "rounds that go well" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, fake.Guard(), fake.Shell(), Played.App(), Win } {
+        let (code, out, err, orders) = played([.Fine, .Fine], 0, ["dictate", "2", "/a.wav"])?
+        assert code == 0 && err == "" && orders == [.Start, .Stop, .Start, .Stop]
+        assert out == [
+            "{\"attempt\":1,\"audio_ms\":1500,\"cancelled_stale\":false,\"prev_entry_missing\":false,\"recorded_ms\":2130.0,\"round\":1,\"status\":\"ok\",\"stop_to_history_ms\":0.0,\"upload_bytes\":48044,\"waited_idle_ms\":0.0}"
+            "{\"attempt\":1,\"audio_ms\":1500,\"cancelled_stale\":false,\"prev_entry_missing\":false,\"recorded_ms\":2130.0,\"round\":2,\"status\":\"ok\",\"stop_to_history_ms\":0.0,\"upload_bytes\":48044,\"waited_idle_ms\":0.0}"
+        ]
+    }
+}
+
+test "a failed dictation is a line and the exit code, without waiting for sizes" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, fake.Guard(), fake.Shell(), Played.App(), Win } {
+        let (code, out, _, _) = played([.Fails], 0, ["dictate", "1", "/a.wav"])?
+        assert code == 1 && out.len() == 1 && out[0].contains("\"audio_ms\":null,") && out[0].contains("\"status\":\"failed\"") && out[0].contains("\"upload_bytes\":null")
+    }
+}
+
+test "a round that something else ended is done again, three times at most" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, fake.Guard(), fake.Shell(), Played.App(), Win } {
+        let (code, out, _, orders) = played([.EndsEarly, .NeverStarts, .Fine], 0, ["dictate", "1", "/a.wav"])?
+        assert code == 0 && out.len() == 3 && orders == [.Start, .Start, .Start, .Stop]
+        assert out[0].contains("\"attempt\":1,") && out[0].contains("\"status\":\"disturbed\"") && out[0].ends_with(",\"why\":\"phase idle when the bench went to stop\"}")
+        assert out[0].contains("\"retry\":true,\"round\":1,") && out[1].contains("start did not begin a recording (phase idle)") && out[2].contains("\"attempt\":3,")
+        // The entry of the round that was ended early came and is no missing one
+        for line in out { assert line.contains("\"prev_entry_missing\":false") }
+        let (never, lines, _, _) = played([.NeverStarts, .NeverStarts, .NeverStarts, .Fine], 0, ["dictate", "1", "/a.wav"])?
+        assert never == 1 && lines.len() == 3 && lines[2].contains("\"retry\":false")
+    }
+}
+
+test "an app that hangs is cancelled before the next round" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, fake.Guard(), fake.Shell(), Played.App(), Win } {
+        let (code, out, err, orders) = played([.Hangs, .Fine], 0, ["dictate", "2", "/a.wav", "3"])?
+        assert code == 1 && out.len() == 2 && err == "daemon still thinking after 10 s; cancelling it\n" && orders == [.Start, .Stop, .Cancel, .Start, .Stop]
+        assert out[0].contains("\"status\":\"timeout\",\"stop_to_history_ms\":3000.0,") && out[1].contains("\"cancelled_stale\":true") && out[1].contains("\"status\":\"ok\"")
+    }
+}
+
+test "an app that never gets ready ends the benchmark" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, fake.Guard(), fake.Shell(), Played.App(), Win } {
+        let (code, out, err, orders) = played([.Dead], 0, ["dictate", "3", "/a.wav", "1"])?
+        assert code == 1 && orders == [.Start, .Stop, .Cancel]
+        assert out.len() == 2 && out[1] == "{\"attempt\":1,\"error\":\"the daemon is not idle (phase thinking)\",\"round\":2,\"status\":\"not-idle\"}"
+        assert err.ends_with("round 2: the daemon is not idle (phase thinking)\n")
+    }
+}
+
+test "what dictate cannot do" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, fake.Guard(), fake.Shell(), Played.App(), Win } {
+        let use = "usage: opentalk --bench dictate <n> <wav> [secs]\n"
+        for line in ["dictate", "dictate x /a.wav", "dictate 2"] { let r = played([], 0, line.split(" "))?; assert r.0 == WRONG_USE && r.2 == use }
+        for wav in ["/no.wav", "/missing.wav"] { let r = played([], 0, ["dictate", "1", wav.clone()])?; assert r.0 == 2 && r.2 == "cannot read $wav as a PCM16 WAV\n" }
+        // No round is no failure
+        assert played([], 0, ["dictate", "0", "/a.wav"])? == (0, [], "", [])
+        let r = played([], 99, ["dictate", "1", "/a.wav"])?
+        assert r.0 == 1 && r.2 == "no OpenTalk daemon is running (start it with OPENTALK_INJECT_WAV=/a.wav)\n" && r.1.is_empty()
+    }
+}
+
+test "an app that runs and has no phase to tell yet is not taken for none" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, fake.Shell(), fake.Host() } {
+        fake.HostCtl.answers(.Some(0))
+        std.sys.Fs.write("/a.wav", (mic.Audio { samples: [1, 2], sample_rate: 16_000 }).to_wav())?
+        assert dictate(["1", "/a.wav"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "round 1: the daemon does not answer phase queries\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"attempt\":1,\"error\":\"the daemon does not answer phase queries\",\"round\":1,\"status\":\"not-idle\"}\n"
+    }
+}
+
+test "phase, waiting for the start, and orders" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, fake.Guard(), fake.Shell(), Played.App(), Win } {
+        assert played([], 0, ["phase"])? == (0, ["{\"phase\":\"idle\"}"], "", [])
+        assert played([], 9, ["phase"])? == (1, [], "no OpenTalk daemon is running\n", [])
+        // The scripted app is asked every 5 ms and does not take time itself
+        assert played([], 4, ["wait-ready"])? == (0, ["{\"ready_ms\":20.0}"], "", [])
+        assert played([], 1000, ["wait-ready", "0.5"])? == (1, [], "daemon did not appear within 0.5 s\n", [])
+        assert played([], 100_000, ["wait-ready", "soon"])?.2 == "daemon did not appear within 15 s\n"
+    }
+    provide { fake.Host(), std.sys.Stdio.Capture } {
+        assert tell_or_complain(.Toggle) == 1 && std.sys.Stdio.Capture.stderr_text()? == "no OpenTalk daemon is running\n"
+        fake.HostCtl.answers(.Some(0))
+        assert tell_or_complain(.Quit) == 0 && fake.HostCtl.sent().contains(.Quit)
+        for (code, word) in [(1u64, "idle"), (2, "arming"), (3, "recording"), (4, "thinking"), (0, "none"), (5, "none")] {
+            fake.HostCtl.answers(.Some(code))
+            assert (phase_now() ?? "none") == word
+            assert phase() == (if word == "none" { 1 } else { 0 })
+        }
+        // It runs, so the words must not say that there is none
+        assert std.sys.Stdio.Capture.stderr_text()?.ends_with("running\nthe daemon did not answer (busy or hung)\nthe daemon did not answer (busy or hung)\n")
+    }
+}
+
+test "latency counts the last n, and unknown words list what there is" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, fake.Guard(), fake.Shell(), Played.App(), Win } {
+        let r = played([], 0, ["latency", "5"])?
+        assert r.0 == 0 && r.1 == [std.json.encode(summary([]))]
+        for line in ["", "what"] { let r = played([], 0, line.split(" "))?; assert r.0 == WRONG_USE && r.2 == "$BENCH_USAGE\n" }
+    }
+    provide { std.sys.MemFs(), fake.Shell(), std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/data/logs")?
+        let log = ""
+        for i in 1..=6u64 { log.push("[1.0] INFO  latency seq=$i stt=$i.0 total=${i * 2}.0 provider=openai model=m$i\n[1.1] WARN  other\n") }
+        std.sys.Fs.write("/data/logs/daemon.log", std.slice.to_vec(std.bytes.of_str(log)))?
+        assert latency(["2"]) == 0 && latency([]) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?.split("\n")
+        assert out[0].contains("\"count\":2,") && out[0].contains("\"stt\":{\"median\":5.0,\"p95\":6.0}") && out[0].contains("\"model\":\"m6\"") && out[1].contains("\"count\":6,")
+    }
+}
+
+test "info is for the program and not for the system" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, fake.Guard(), fake.Shell(), Played.App(), Win } {
+        let r = played([], 0, ["info"])?
+        assert r.0 == 0 && r.1.len() == 1 && r.1[0].ends_with("\"version\":\"1.2.3\"}") && (try std.json.Value.parse(r.1[0])) is .Ok(_)
+        if std.os.target() is .Windows { assert r.1[0] == "{\"acp\":65001,\"per_monitor_v2\":true,\"version\":\"1.2.3\"}" }
+    }
+}

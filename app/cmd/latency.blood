@@ -1,0 +1,115 @@
+/// `--bench latency`: the `latency` lines of the log, added up. `work` writes them, one for each dictation; all times
+/// are in ms.
+namespace cmd
+
+/// Fields and their order as in the JSON of the Rust app.
+@derive(std.Json, Eq, Show)
+pub struct Sample {
+    pub audio_ms: u64 = 0
+    pub cleanup: f64 = 0.0
+    /// Below zero: no sound came.
+    pub hotkey_audio: f64 = 0.0
+    pub hotkey_pill: f64 = 0.0
+    pub model: str = ""
+    pub paste: f64 = 0.0
+    pub prep: f64 = 0.0
+    pub provider: str = ""
+    pub seq: u64 = 0
+    pub streamed: bool = false
+    pub stt: f64 = 0.0
+    pub total: f64 = 0.0
+    pub upload_bytes: u64 = 0
+}
+
+/// `.None`: another line, or one that was cut.
+pub fn Sample.parse(line: str) -> Option<Sample> {
+    let from = line.find("latency seq=") ?? return .None
+    let s = Sample {}
+    for word in kit.words(line[from + "latency ".len()..]) {
+        let pair = word.split_once("=") ?? return .None
+        try { s.set(pair.before, pair.after)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    }
+    .Some(s)
+}
+
+priv fn Sample.set(mut s: Sample, name: str, value: str) fails { std.Malformed, std.Overflow } {
+    match name {
+        "seq" => s.seq = std.num.parse_u64(value)?
+        "hotkey_pill" => s.hotkey_pill = std.num.parse_f64(value)?
+        "hotkey_audio" => s.hotkey_audio = std.num.parse_f64(value)?
+        "prep" => s.prep = std.num.parse_f64(value)?
+        "stt" => s.stt = std.num.parse_f64(value)?
+        "cleanup" => s.cleanup = std.num.parse_f64(value)?
+        "paste" => s.paste = std.num.parse_f64(value)?
+        "total" => s.total = std.num.parse_f64(value)?
+        "audio_ms" => s.audio_ms = std.num.parse_u64(value)?
+        "bytes" => s.upload_bytes = std.num.parse_u64(value)?
+        "streamed" => s.streamed = value == "1"
+        "provider" => s.provider = value.clone()
+        "model" => s.model = value.clone()
+        _ => {}
+    }
+}
+
+/// Every sample in the log of the app that uses `dir`, oldest first.
+priv fn samples_in(dir: str) -> Vec<Sample> needs { std.sys.Fs } {
+    let path = std.path.join(std.path.join(dir, "logs"), "daemon.log")
+    let bytes = std.sys.Fs.read(path) ?? return []
+    let all: Vec<Sample> = []
+    for line in std.text.from_utf8_lossy(bytes).split("\n") { if Sample.parse(line) is .Some(s) { all.push(s) } }
+    all
+}
+
+@derive(std.Json, Copy, Eq, Show)
+priv struct Spread { median: f64, p95: f64 }
+
+/// Fields in the order of the Rust app. `.None`: no sample had a value.
+@derive(std.Json, Eq, Show)
+priv struct Summary {
+    cleanup: Option<Spread>
+    count: u64
+    hotkey_audio: Option<Spread>
+    hotkey_pill: Option<Spread>
+    local_before_paste: Option<Spread>
+    local_overhead: Option<Spread>
+    /// Of the last dictation.
+    model: Option<str>
+    paste: Option<Spread>
+    prep: Option<Spread>
+    provider: Option<str>
+    stt: Option<Spread>
+    total: Option<Spread>
+    upload_bytes: Option<Spread>
+}
+
+priv fn summary(all: Vec<Sample>) -> Summary {
+    let last = if all.is_empty() { Sample {} } else { all[all.len() - 1].clone() }
+    let some = !all.is_empty()
+    Summary {
+        cleanup: spread([s.cleanup for s in all])
+        count: all.len()
+        hotkey_audio: spread([s.hotkey_audio for s in all])
+        hotkey_pill: spread([s.hotkey_pill for s in all])
+        local_before_paste: spread([s.prep + s.cleanup for s in all])
+        local_overhead: spread([s.total - s.stt for s in all])
+        model: if some { .Some(last.model.clone()) } else { .None }
+        paste: spread([s.paste for s in all])
+        prep: spread([s.prep for s in all])
+        provider: if some { .Some(last.provider.clone()) } else { .None }
+        stt: spread([s.stt for s in all])
+        total: spread([s.total for s in all])
+        upload_bytes: spread([s.upload_bytes.to_f64() for s in all])
+    }
+}
+
+/// Median and 95th percentile by nearest rank. Values below zero say that nothing was measured.
+priv fn spread(values: Vec<f64>) -> Option<Spread> {
+    let v = [x for x in values if x >= 0.0]
+    if v.is_empty() { return .None }
+    v.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    .Some(Spread { median: round1(ranked(v, 0.5)), p95: round1(ranked(v, 0.95)) })
+}
+priv fn ranked(v: Vec<f64>, q: f64) -> f64 { v[std.num.clamp((v.len().to_f64() * q).ceil().to_u64(), 1, v.len()) - 1] }
+
+/// One decimal, as all times are printed.
+priv fn round1(x: f64) -> f64 { (x * 10.0).round() / 10.0 }

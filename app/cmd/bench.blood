@@ -1,0 +1,103 @@
+/// `--bench`: orders to the running app and what it measured, for scripts. The mock provider is in `mock.blood`.
+namespace cmd
+
+priv const BENCH_USAGE: str = "usage: opentalk --bench dictate <n> <wav> [secs] | latency [n] | start | stop | phase | toggle | cancel | quit | retry | reload | settings [page] | wait-ready [secs] | info | mock-stt [--port P] [--delay-ms D] [--status S] [--text T] [--llm-text L] [--llm-status S] [--llm-delay-ms D]"
+priv const NOBODY: str = "no OpenTalk daemon is running"
+
+/// The running app answers from a thread of its own, so this is long. An app that is just starting is waited for.
+priv const ORDER_MS: u64 = 1_000
+
+/// `--toggle`, `--quit` and so on: hands `order` to the running app. False: there is none.
+pub fn tell(order: nav.Order) -> bool needs { plat.Host } { plat.Host.send(order, ORDER_MS).is_some() }
+
+/// [[tell]] with the message and the exit code of the program.
+pub fn tell_or_complain(order: nav.Order) -> i32 needs { plat.Host, std.sys.Stdio } {
+    if tell(order) { return 0 }
+    std.sys.Stdio.eprintln(NOBODY)
+    1
+}
+
+/// What `parse` leaves to it: all of `--bench` but the orders and the mock server. `version` is that of the program.
+pub fn bench(args: Vec<str>, version: str) -> i32 needs { plat.Host, plat.Shell, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Win } {
+    let rest = if args.is_empty() { [] } else { args[1..].to_vec() }
+    match args.get(0) ?? "" {
+        "dictate" => dictate(rest)
+        "latency" => latency(rest)
+        "phase" => phase()
+        "wait-ready" => wait_ready(rest)
+        "info" => { say(info(version)); 0 }
+        _ => { std.sys.Stdio.eprintln(BENCH_USAGE); WRONG_USE }
+    }
+}
+
+/// One line on standard output, on its way at once: scripts read it while we go on.
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+priv fn latency(args: Vec<str>) -> i32 needs { plat.Shell, std.sys.Fs, std.sys.Stdio } {
+    let dir = plat.Shell.data_dir() ?? ""
+    let all = samples_in(dir)
+    let keep = number(try args.get(0)) ?? all.len()
+    if all.len() > keep { all.drop_front(all.len() - keep) }
+    say(std.json.encode(summary(all)))
+    0
+}
+
+/// What the running app does. `.None`: it is not there, did not answer in time, or does not know yet.
+priv fn phase_now() -> Option<str> needs { plat.Host } { phase_named(plat.Host.send(.QueryPhase, ORDER_MS) ?? return .None) }
+priv fn phase_named(code: u64) -> Option<str> {
+    match code {
+        1 => .Some("idle")
+        2 => .Some("arming")
+        3 => .Some("recording")
+        4 => .Some("thinking")
+        _ => .None
+    }
+}
+
+priv fn phase() -> i32 needs { plat.Host, std.sys.Stdio } {
+    let .Some(code) = plat.Host.send(.QueryPhase, ORDER_MS) else { std.sys.Stdio.eprintln(NOBODY); return 1 }
+    let .Some(p) = phase_named(code) else { std.sys.Stdio.eprintln("the daemon did not answer (busy or hung)"); return 1 }
+    say("{\"phase\":\"$p\"}")
+    0
+}
+
+priv fn wait_ready(args: Vec<str>) -> i32 needs { plat.Host, std.sys.Stdio, std.sys.Clock } {
+    let word = args.get(0) ?? ""
+    let secs = std.num.parse_f64(word) ?? 15.0
+    let start = std.sys.Clock.now()
+    while ms_since(start) < secs * 1000.0 {
+        // Short, for the time that is printed
+        if plat.Host.send(.QueryPhase, 25).is_some() {
+            say("{\"ready_ms\":${std.json.encode(round1(ms_since(start)))}}")
+            return 0
+        }
+        nap(5)
+    }
+    std.sys.Stdio.eprintln("daemon did not appear within ${kit.shortest(secs)} s")
+    1
+}
+
+priv fn ms_since(from_ns: u64) -> f64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_sub(from_ns).to_f64() / 1_000_000.0 }
+priv fn nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+
+/// Windows: whether the manifest inside the program did its work.
+priv fn info(version: str) -> str needs { Win } {
+    let v = std.json.encode(version)
+    if std.os.target() is .Windows { return windows_info(v) }
+    let arch = if std.os.host_cpu() is .Aarch64 { "aarch64" } else { "x86_64" }
+    "{\"arch\":\"$arch\",\"os\":\"${if std.os.target() is .MacOs { "macos" } else { "linux" }}\",\"version\":$v}"
+}
+
+priv fn windows_info(version: str) -> str needs { Win } {
+    let sharp = Win.same_awareness(Win.awareness(), PER_MONITOR_V2) != 0
+    "{\"acp\":${Win.code_page()},\"per_monitor_v2\":$sharp,\"version\":$version}"
+}
+
+/// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`, -4 as a handle.
+priv const PER_MONITOR_V2: u64 = 0xFFFF_FFFF_FFFF_FFFC
+/// What only Windows has. `main` provides it everywhere; nothing else calls it.
+pub extern service Win {
+    priv fn code_page() -> u32 = "GetACP"
+    priv fn awareness() -> u64 = "GetThreadDpiAwarenessContext"
+    priv fn same_awareness(a: u64, b: u64) -> i32 = "AreDpiAwarenessContextsEqual"
+}
