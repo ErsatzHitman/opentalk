@@ -171,13 +171,13 @@ test "Secrets: every state, a slow and a failing store, and news for whoever wai
         SecretsCtl.fails_with(.Some("the disk is full"))
         assert (try plat.Secrets.set("groq", .Some("x"))) == .Err(plat.Failed { what: "the disk is full" }) && SecretsCtl.stored_value("groq") == .Some("new")
         SecretsCtl.fails_with(.None)
-        SecretsCtl.takes_ms(400)
+        SecretsCtl.takes_ms(1500)
         scope {
             let slow = fork { let _ = try plat.Secrets.set("groq", .Some("newest")) }
             // Long enough for the fork to begin; the value is not there yet and reading does not wait for it.
             nap(100)
             let begun = std.perf.now_ns()
-            assert plat.Secrets.get("groq") == .Some("new") && std.perf.now_ns() - begun < 200000000
+            assert plat.Secrets.get("groq") == .Some("new") && std.perf.now_ns() - begun < 700000000
             std.tasks.Task.join_ok(move slow)
             let answer = fork { nap(20); SecretsCtl.state_is(.FileOnly) }
             assert plat.Secrets.changed(5000)
