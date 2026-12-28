@@ -1,0 +1,168 @@
+/// Speakers and players. The sessions of Windows are played by numbers here; Wine has none.
+namespace winsys
+
+/// Sessions by name: what each of them reports and how long it takes to obey a pause.
+priv struct Act { name: str, status: u64, can: bool = true, slow_ms: u32 = 0 }
+/// `held`: how many managers and sessions were not given back. `broken`: the manager is of no use any more.
+priv struct Stage { acts: Vec<Act>, log: Vec<str> = [], held: i64 = 0, managers: u64 = 0, broken: bool = false }
+/// The thread starts with nothing of the test, so the stage stands in a box whose address is in the environment.
+priv fn act(a: winsys.media.Ask) -> Option<Vec<u64>> needs { winsys.sys.W } {
+    if a is .Pause { s } { winsys.sys.W.Sleep(on() { mut p => p.acts[s - 1].slow_ms }) }
+    on() { mut p =>
+        match a {
+            .Manager => { p.held += 1; p.managers += 1; p.broken = false; .Some([1000]) }
+            .All { boss } => {
+                if p.broken || boss != 1000 { return .None }
+                p.held += p.acts.len().to_i64()
+                .Some([i + 1 for i in 0..p.acts.len()])
+            }
+            .Status { s } => .Some([p.acts[s - 1].status])
+            .CanPause { s } => .Some([if p.acts[s - 1].can { 1 } else { 0 }])
+            .Play { s } => { p.log.push("play ${p.acts[s - 1].name}"); p.acts[s - 1].status = winsys.media.PLAYING; .Some([1]) }
+            .Pause { s } => { p.log.push("pause ${p.acts[s - 1].name}"); p.acts[s - 1].status = winsys.media.PAUSED; .Some([1]) }
+            .Drop { .. } => { p.held -= 1; .None }
+        }
+    }
+}
+/// [[WinPlayers]] with a thread that plays on the stage.
+priv layer StagePlayers(): plat.Players needs { winsys.sys.W, std.sys.Threads } {
+    let players: Players = no_thread_yet()
+    defer end_players(move players)
+
+    fn warm() { post(players, .Warm) { move j => stage_thread(move j) } }
+    fn pause() -> bool { pause(players) { move j => stage_thread(move j) } }
+    fn resume() { resume(players) { move j => stage_thread(move j) } }
+}
+priv fn stage_thread(move job: MediaJob) needs { winsys.sys.W } { serve(job) { a => act(a) }; forget_job(move job) }
+priv fn set_stage(acts: Vec<Act>) needs { bench.C } {
+    match move std.hot.try_box_new_shared<Stage>(Stage { acts: acts.clone() }) { .Ok(at) => bench.set("OPENTALK_TEST_STAGE", "$at"), .Err(_) => assert false }
+}
+priv fn on<T>(work: |mut Stage| -> T) -> T needs { winsys.sys.W } {
+    let at = std.text.parse_u64(winsys.sys.env("OPENTALK_TEST_STAGE")) ?? 0
+    let got = std.hot.try_box_claim<Stage>(at)
+    if (move got) is .Claimed(s) {
+        let out = work(mut s)
+        std.hot.box_put<Stage>(at, move s)
+        return move out
+    }
+    winsys.sys.W.Sleep(1)
+    on(work)
+}
+priv fn told() -> str needs { winsys.sys.W } { on() { mut s => std.text.join(s.log, ", ") } }
+priv fn change(i: u64, status: u64) needs { winsys.sys.W } { on() { mut s => s.acts[i].status = status } }
+priv fn left() -> i64 needs { winsys.sys.W } { on() { mut s => s.held } }
+
+@target(os: "windows") @timeout(ms: 60000)
+test "what plays is paused and continued, everything else is left alone" {
+    provide { winsys.sys.W, bench.C, std.sys.Threads.Live } {
+        set_stage([Act { name: "a", status: 4 }, Act { name: "b", status: 5 }, Act { name: "c", status: 3 }, Act { name: "d", status: 4, can: false }, Act { name: "e", status: 4 }])
+        provide { StagePlayers() } {
+            plat.Players.warm()
+            assert plat.Players.pause()
+            assert told() == "pause a, pause e"
+            change(4, 3) // the user stops one of them meanwhile
+            change(0, 4) // the status lags behind the pause
+            plat.Players.resume()
+            assert told() == "pause a, pause e, play a"
+            plat.Players.resume()
+            assert told() == "pause a, pause e, play a"
+            // Nothing plays: nothing was paused.
+            change(0, 5)
+            assert !plat.Players.pause()
+            plat.Players.resume()
+            assert told() == "pause a, pause e, play a"
+            // The service behind the manager was restarted: this time nothing, next time a new one.
+            change(0, 4)
+            on() { mut s => s.broken = true }
+            assert !plat.Players.pause()
+            assert plat.Players.pause()
+            assert on() { mut s => s.managers } == 2
+            // Never resumed: it stays paused when the program ends.
+        }
+        assert left() == 0
+    }
+}
+
+@target(os: "windows") @timeout(ms: 60000)
+test "a slow player costs a dictation its budget once, and its late pause is undone" {
+    provide { winsys.sys.W, bench.C, std.sys.Threads.Live } {
+        assert winsys.media.BUDGET_MS < 150
+        set_stage([Act { name: "slow", status: 4, slow_ms: 400 }, Act { name: "next", status: 4 }])
+        provide { StagePlayers() } {
+            plat.Players.warm()
+            winsys.sys.W.Sleep(50)
+            let from = bench.now()
+            assert !plat.Players.pause()
+            let first = bench.now() - from
+            assert first >= 110 && first < 300
+            // It still has not answered: the next dictation does not wait at all.
+            assert !plat.Players.pause()
+            assert bench.now() - from - first < 60
+            winsys.sys.W.Sleep(600)
+            assert told() == "pause slow, play slow"
+            plat.Players.resume()
+            assert told() == "pause slow, play slow"
+        }
+        assert left() == 0
+    }
+}
+
+@target(os: "windows")
+test "after the deadline nothing is asked of any player" {
+    provide { winsys.sys.W, bench.C } {
+        set_stage([Act { name: "a", status: 4 }])
+        let paused: Vec<u64> = []
+        let boss: u64 = 0
+        assert winsys.media.pause_playing(mut boss, mut paused, bench.now() - 1) { a => act(a) } == 0
+        assert boss == 0 && paused.is_empty() && told() == ""
+    }
+}
+
+/// With no sessions or without the feature (Wine, old Windows) nothing happens, in good time.
+@target(os: "windows") @timeout(ms: 60000)
+test "the real sessions answer in time" {
+    provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, WinPlayers(), std.sys.Threads.Live } {
+        plat.Players.warm()
+        winsys.sys.W.Sleep(500)
+        let from = bench.now()
+        let paused = plat.Players.pause()
+        assert bench.now() - from < 300
+        if paused { winsys.sys.W.Sleep(100) }
+        plat.Players.resume()
+    } }
+}
+
+@target(os: "windows")
+test "the default output is muted and unmuted again" {
+    provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, std.sys.Host } { provide { WinOutput } {
+        assert !plat.Output.unmute("{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}")
+        assert plat.Output.margin_ms() == 60
+        let marked: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+        let token = plat.Output.mute() { id => marked.with { mut m => m.push(id.clone()) } }
+        match token {
+            .Some(id) => {
+                assert marked.with { mut m => m.clone() } == [id.clone()]
+                assert winsys.mute.is_muted(id) ?? false
+                // Muted already: not ours.
+                assert plat.Output.mute() { id => marked.with { mut m => m.push(id.clone()) } } == Option.None
+                assert plat.Output.unmute(id) && !(winsys.mute.is_muted(id) ?? true)
+                assert plat.Output.unmute(id)
+                assert marked.with { mut m => m.len() } == 1
+            }
+            .None => std.sys.Stdio.eprintln("SKIPPED: this computer has no output, or it is muted")
+        }
+        let _ = std.sync.Mutex.into_inner(move marked)
+    } } }
+}
+
+@target(os: "windows")
+test "the marker file holds one device to a line" {
+    provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V } { provide { WinOutput } {
+        let id = "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}"
+        assert plat.Output.tokens(id) == [id.clone()] // as the Rust app writes it
+        assert plat.Output.file([id.clone()]) == id
+        assert plat.Output.tokens(" $id\r\n\r\nother\n") == [id.clone(), "other"]
+        assert plat.Output.tokens(plat.Output.file([id.clone(), "other"])) == [id.clone(), "other"]
+        assert plat.Output.tokens("").is_empty()
+    } } }
+}

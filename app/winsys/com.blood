@@ -75,8 +75,8 @@ pub fn activate(me: u64, iid: winsys.sys.Guid, what: str) -> u64 needs { winsys.
     out
 }
 
-/// Runs `body` on a thread in an apartment of the kind `sta`; for threads of our own. What `body` creates it must
-/// release.
+/// Runs `body` on a thread in an apartment, one of its own when `sta`; for threads of our own. What `body` creates it
+/// must release.
 pub fn inside<T>(sta: bool, body: () -> T) -> T needs { winsys.sys.W } {
     // COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE, or multithreaded
     let hr = winsys.sys.W.CoInitializeEx(0, if sta { 6 } else { 0 })
@@ -93,7 +93,7 @@ pub fn keep() -> u64 needs { winsys.sys.W } {
 pub fn let_go(cookie: u64) needs { winsys.sys.W } { if cookie != 0 { let _ = winsys.sys.W.CoDecrementMTAUsage(cookie) } }
 
 /// A picture file as straight RGBA, through the decoders of Windows (WIC). `None` for anything damaged or with a side
-/// over 4096. Call inside [[inside]].
+/// over 4096. Needs [[keep]], or a thread inside [[inside]].
 pub fn picture(path: str) -> Option<(u64, u64, Vec<u8>)> needs { winsys.sys.W, V } { decode(path) ?? .None }
 priv const WIC: winsys.sys.Guid = winsys.sys.Guid { a: 0xcacaf262, b: 0x9370, c: 0x4615, d: 0x0a4cda39559f3ba1 }
 priv const I_WIC: winsys.sys.Guid = winsys.sys.Guid { a: 0xec5ec8a9, b: 0xc395, c: 0x4314, d: 0x70ff35a9d754779c }

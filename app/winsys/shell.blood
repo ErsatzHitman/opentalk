@@ -48,15 +48,24 @@ pub fn attach_console() -> bool needs { winsys.sys.W } { winsys.sys.W.AttachCons
 
 /// Seconds east of UTC at that moment, with the summer time rules of that year. 0 when Windows cannot say.
 pub fn utc_offset(ts_ms: i64) -> i64 needs { winsys.sys.W } {
-    // 100 ns since 1601; the end is the year 30827, the last one Windows knows.
-    let ms = std.num.clamp(ts_ms, -11_644_473_600_000, 910_000_000_000_000) + 11_644_473_600_000
-    let utc: u64 = (ms / 1000).to_u64() * 10_000_000
-    let (a, b) = (Vec.filled<u16>(8, 0), Vec.filled<u16>(8, 0))
-    let there: u64 = 0
-    if winsys.sys.W.FileTimeToSystemTime(mut utc, mut a) == 0 { return 0 }
-    if winsys.sys.W.SystemTimeToTzSpecificLocalTimeEx(0, a, mut b) == 0 { return 0 }
-    if winsys.sys.W.SystemTimeToFileTime(b, mut there) == 0 { return 0 }
-    (there.to_i64() - utc.to_i64()) / 10_000_000
+    let zone = Vec.filled<u8>(172, 0) // TIME_ZONE_INFORMATION
+    let year = system_time(ticks(ts_ms))[0]
+    if winsys.sys.W.GetTimeZoneInformationForYear(year, 0, mut zone) == 0 { 0 } else { offset_in(zone, ts_ms) }
+}
+pub fn offset_in(zone: Vec<u8>, ts_ms: i64) -> i64 needs { winsys.sys.W } {
+    let utc = ticks(ts_ms)
+    let there = Vec.filled<u16>(8, 0)
+    let local: u64 = 0
+    if winsys.sys.W.SystemTimeToTzSpecificLocalTime(zone, system_time(utc), mut there) == 0 { return 0 }
+    if winsys.sys.W.SystemTimeToFileTime(there, mut local) == 0 { return 0 }
+    (local.to_i64() - utc.to_i64()) / 10_000_000
+}
+/// `FILETIME`, to the second: 100 ns since 1601. Limited to the years Windows knows, less a day at each end.
+priv fn ticks(ts_ms: i64) -> u64 { (std.num.clamp(ts_ms / 1000, -11_644_387_200, 910_000_000_000) + 11_644_473_600).to_u64() * 10_000_000 }
+priv fn system_time(t: u64) -> Vec<u16> needs { winsys.sys.W } {
+    let (at, out) = (t, Vec.filled<u16>(8, 0))
+    let _ = winsys.sys.W.FileTimeToSystemTime(mut at, mut out)
+    out
 }
 
 /// `OPENTALK_HOME`: a test or benchmark copy, which leaves the user's own data and settings of Windows alone.

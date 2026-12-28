@@ -20,16 +20,17 @@ priv fn second_start() -> bool needs { plat.Host } {
 @target(os: "windows") @timeout(ms: 60000)
 test "a second start hands its orders over and leaves" {
     provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, HostEntry, bench.C, std.sys.Host, std.sys.Threads.Live } {
-        if bench.is_child() {
+        if bench.part() == "second" {
             assert provide { WinHost() } { second_start() }
             return
         }
+        bench.alone()
         provide { WinHost() } {
             assert plat.Host.send(.Reload, 0) == Option.None
             assert plat.Host.claim() is .First
             assert plat.Host.claim() is .First
             plat.Host.set_phase(3)
-            let (said, ok) = bench.again()?
+            let (said, ok) = bench.again("second")?
             if !ok { std.sys.Stdio.eprintln(said) }
             assert ok
             assert heard(1000) == Option.Some(landing(.OpenPage { route: .Dictionary }))
@@ -49,6 +50,7 @@ test "a second start hands its orders over and leaves" {
 @target(os: "windows") @timeout(ms: 60000)
 test "the names of the Rust app are taken, and its messages understood" {
     provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, HostEntry, std.sys.Host, std.sys.Threads.Live } {
+        bench.alone()
         // The old version runs: its mutex, and no window yet.
         let old = winsys.sys.W.CreateMutexW(0, 0, winsys.sys.wide("Local\\OpenTalk.Daemon"))
         provide { WinHost() } {
@@ -69,6 +71,7 @@ test "the names of the Rust app are taken, and its messages understood" {
 @target(os: "windows") @timeout(ms: 60000)
 test "lock, sleep, theme, layout and devices are announced" {
     provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, HostEntry, bench.C, std.sys.Host, std.sys.Threads.Live } {
+        bench.alone()
         provide { WinHost() } {
             assert plat.Host.claim() is .First
             while heard(400) is .Some(_) {} // Wine may announce its devices at the start
@@ -99,6 +102,7 @@ test "lock, sleep, theme, layout and devices are announced" {
 @target(os: "windows") @timeout(ms: 60000)
 test "a burst of device changes is one event" {
     provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, HostEntry, std.sys.Host, std.sys.Threads.Live } {
+        bench.alone()
         provide { WinHost() } {
             assert plat.Host.claim() is .First
             while heard(400) is .Some(_) {}
@@ -134,6 +138,7 @@ priv fn log_off(move l: LogOff) needs { bench.C } {
 @target(os: "windows") @timeout(ms: 60000)
 test "a log-off waits until everything is saved, but not for ever" {
     provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, HostEntry, bench.C, std.sys.Host, std.sys.Threads.Live } {
+        bench.alone()
         for work in [300u32, 4500u32] {
             let crew: std.sync.Channel<std.sys.Thread<()>> = std.sync.Channel.new(0)
             let took: std.sync.Channel<(i64, u64)> = std.sync.Channel.new(0)
@@ -158,6 +163,7 @@ test "a log-off waits until everything is saved, but not for ever" {
 @target(os: "windows") @timeout(ms: 60000)
 test "sleep waits a moment for a recording to end" {
     provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, HostEntry, bench.C, std.sys.Host, std.sys.Threads.Live } {
+        bench.alone()
         provide { WinHost() } {
             assert plat.Host.claim() is .First
             while heard(400) is .Some(_) {}

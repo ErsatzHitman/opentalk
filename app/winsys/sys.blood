@@ -78,7 +78,8 @@ pub shareable extern service W {
     fn AttachConsole(pid: u32) -> i32 = "AttachConsole"
     fn FileTimeToSystemTime(mut t: u64, @ptr mut out: [u16]) -> i32 = "FileTimeToSystemTime"
     fn SystemTimeToFileTime(@ptr t: [u16], mut out: u64) -> i32 = "SystemTimeToFileTime"
-    fn SystemTimeToTzSpecificLocalTimeEx(zone: u64, @ptr utc: [u16], @ptr mut local: [u16]) -> i32 = "SystemTimeToTzSpecificLocalTimeEx"
+    fn SystemTimeToTzSpecificLocalTime(@ptr zone: [u8], @ptr utc: [u16], @ptr mut local: [u16]) -> i32 = "SystemTimeToTzSpecificLocalTime"
+    fn GetTimeZoneInformationForYear(year: u16, zone: u64, @ptr mut out: [u8]) -> i32 = "GetTimeZoneInformationForYear"
 
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
     fn QueryFullProcessImageNameW(process: u64, flags: u32, @ptr mut out: [u16], mut n: u32) -> i32 = "QueryFullProcessImageNameW"
@@ -194,19 +195,23 @@ pub fn disband(move crew: std.sync.Channel<std.sys.Thread<()>>) { crew.close_dra
 /// Waits for the threads that have been started so far.
 pub fn gather(crew: std.sync.Channel<std.sys.Thread<()>>) { while (move crew.try_recv()) is .Ok(t) { std.sys.Thread.join(move t) } }
 
+/// A thread of its own, or `job` back when the system gives none.
+pub fn spawn<A: ?Discard + std.Portable, T: std.Portable>(name: str, move job: A, work: (move A) -> T) -> Result<std.sys.Thread<T>, A> needs { std.sys.Threads } {
+    match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some(name.clone()), stack_bytes: .Some(1048576) }, work) {
+        .Ok(t) => .Ok(move t)
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, error: _ } = move e; .Err(move arg) }
+    }
+}
 /// Runs `work` on a thread of its own and waits for it: for shell functions, which want an apartment of their own and
 /// bring extensions of other programs along. `None`: the system gave no thread.
 pub fn aside<A: Clone + std.Portable, T: std.Portable>(name: str, job: A, work: (move A) -> T) -> Option<T> needs { std.sys.Threads } {
-    match move std.sys.Thread.spawn(job.clone(), std.sys.Thread.Options { name: .Some(name.clone()), stack_bytes: .Some(1048576) }, work) {
-        .Ok(t) => .Some(std.sys.Thread.join(move t))
-        .Err(_) => .None
-    }
+    match move spawn(name, job.clone(), work) { .Ok(t) => .Some(std.sys.Thread.join(move t)), .Err(_) => .None }
 }
 
 /// A thread of its own, for calls that block and for what Windows ties to one thread. `crew` holds it until it is
 /// joined. When the system gives none, `job` comes back and did not run.
 pub fn start<A: ?Discard + std.Portable>(name: str, crew: std.sync.Channel<std.sys.Thread<()>>, move job: A, entry: (move A) -> ()) -> Option<A> needs { std.sys.Threads } {
-    match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some(name.clone()), stack_bytes: .Some(1048576) }, entry) {
+    match move spawn(name, move job, entry) {
         .Ok(t) => {
             // `crew` is open as long as its layer lives; otherwise there is nothing to do but wait here.
             if (move crew.send(move t)) is .Err(e) {
@@ -214,6 +219,6 @@ pub fn start<A: ?Discard + std.Portable>(name: str, crew: std.sync.Channel<std.s
             }
             .None
         }
-        .Err(e) => { let std.sys.Thread.SpawnError { arg, error: _ } = move e; .Some(move arg) }
+        .Err(j) => .Some(move j)
     }
 }

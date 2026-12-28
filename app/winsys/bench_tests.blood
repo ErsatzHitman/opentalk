@@ -5,6 +5,7 @@ pub shareable extern service C {
     priv fn SetEnvironmentVariableW(@ptr name: [u16], @ptr value: [u16]) -> i32 = "SetEnvironmentVariableW"
     pub fn SendMessageW(h: u64, id: u32, w: u64, l: u64) -> i64 = "SendMessageW"
     pub fn RegDeleteTreeW(root: u64, @ptr sub: [u16]) -> i32 = "RegDeleteTreeW"
+    priv fn GetCommandLineW() -> u64 = "GetCommandLineW"
     pub fn WriteFile(h: u64, @ptr b: [u8], n: u32, mut done: u32, over: u64) -> i32 = "WriteFile"
 }
 pub fn set(name: str, value: str) needs { C } { let _ = C.SetEnvironmentVariableW(winsys.sys.wide(name), winsys.sys.wide(value)) }
@@ -15,15 +16,28 @@ pub fn home() -> str needs { C, winsys.sys.W, std.sys.Fs, std.sys.Process } fail
     set("OPENTALK_HOME", dir)
     dir
 }
-/// Whether this process is the second one, made by [[again]].
-pub fn is_child() -> bool needs { winsys.sys.W } { winsys.sys.env("OPENTALK_TEST_CHILD").len() > 0 }
-/// Runs this test in a second process, where [[is_child]] is true; what it wrote to stderr, and whether it passed.
-pub fn again() -> (str, bool) needs { C, std.sys.Process } fails { std.sys.IoError } {
-    set("OPENTALK_TEST_CHILD", "1")
+/// Waits until no other test uses the names that the whole session shares; they are ours until this process ends.
+pub fn alone() needs { winsys.sys.W } {
+    for _ in 0..2500u64 {
+        let h = winsys.sys.W.CreateMutexW(0, 0, winsys.sys.wide("Local\\OpenTalk.Tests"))
+        if winsys.sys.W.GetLastError() != 183 { return }
+        let _ = winsys.sys.W.CloseHandle(h)
+        winsys.sys.W.Sleep(20)
+    }
+}
+/// The part this process plays, when [[again]] made it; empty in the first one.
+pub fn part() -> str needs { winsys.sys.W } { winsys.sys.env("OPENTALK_TEST_PART") }
+/// Runs this test in a second process, with a [[part]]; what it wrote to stderr, and whether it passed.
+pub fn again(part: str) -> (str, bool) needs { C, winsys.sys.W, std.sys.Process } fails { std.sys.IoError } {
+    set("OPENTALK_TEST_PART", part)
     let c = std.sys.command(std.sys.Process.self_path()?)
+    // Which test to run stands on the command line, and `std.os.args` leaves it out.
+    let line = winsys.sys.wide_at(C.GetCommandLineW())
+    let end = if line.starts_with("\"") { (line.find_from("\"", 1) ?? 0) + 1 } else { line.find(" ") ?? line.len() }
+    c.raw_win_args = .Some(line[end..].clone())
     c.timeout_ns = 30_000_000_000
     let out = std.sys.Process.run_status(c)?
-    set("OPENTALK_TEST_CHILD", "")
+    set("OPENTALK_TEST_PART", "")
     (out.stderr.clone(), out.status == std.sys.Exit.Code(0))
 }
 pub fn nap(ms: u32) needs { winsys.sys.W } { winsys.sys.W.Sleep(ms) }

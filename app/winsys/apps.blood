@@ -8,29 +8,30 @@ priv const MOST_BYTES: u64 = 1_048_576
 priv struct Shelf { items: Vec<(str, plat.Icon)> = [] }
 
 pub layer WinApps: plat.Apps needs { winsys.sys.W, winsys.com.V, std.sys.Fs, std.sys.Threads } {
+    let com: u64 = winsys.com.keep()
+    defer winsys.com.let_go(com)
     let shelf: std.sync.Mutex<Shelf> = std.sync.Mutex.new(Shelf {})
 
     fn icon(target: plat.Target, size: u32) -> Option<plat.Icon> {
         let path = if target.path.len() > 0 { target.path.clone() } else { find_exe(target.exe) ?? return .None }
         let px = std.num.clamp(size, 16, 256)
         let key = "$px ${path.lower()}" // ascii
-        if shelf.with({ mut s => s.take(key) }) is .Some(i) { return .Some(i) }
-        let found = winsys.sys.aside("ot-icon", (path, target.pid, px), { move job => winsys.com.inside(true) { => look_up(job.0, job.1, job.2) } }) ?? return .None
-        let icon = found ?? return .None
-        shelf.with { mut s => s.put(key, icon) }
+        if shelf.with({ mut s => take_icon(mut s, key) }) is .Some(i) { return .Some(i) }
+        let icon = look_up(path, target.pid, px) ?? return .None
+        shelf.with { mut s => keep_icon(mut s, key, icon) }
         .Some(icon)
     }
 }
-priv fn Shelf.take(mut s: Shelf, key: str) -> Option<plat.Icon> {
+priv fn take_icon(mut s: Shelf, key: str) -> Option<plat.Icon> {
     for i in 0..s.items.len() {
         if s.items[i].0 != key { continue }
         let icon = s.items[i].1.clone()
-        s.put(key, icon)
+        keep_icon(mut s, key, icon)
         return .Some(icon)
     }
     .None
 }
-priv fn Shelf.put(mut s: Shelf, key: str, icon: plat.Icon) {
+priv fn keep_icon(mut s: Shelf, key: str, icon: plat.Icon) {
     s.items = [i.clone() for i in s.items if i.0 != key]
     s.items.push((key.clone(), icon.clone()))
     // From the newest back, as many as fit.
@@ -44,10 +45,21 @@ priv fn Shelf.put(mut s: Shelf, key: str, icon: plat.Icon) {
 }
 
 /// Without a process, a row of the History page asks: not worth the shell's image factory and its 35 DLLs.
-priv fn look_up(path: str, pid: u32, px: u32) -> Option<plat.Icon> needs { winsys.sys.W, winsys.com.V, std.sys.Fs } {
+priv fn look_up(path: str, pid: u32, px: u32) -> Option<plat.Icon> needs { winsys.sys.W, winsys.com.V, std.sys.Fs, std.sys.Threads } {
     let n = px.to_u64()
-    compose(path, px, { => winsys.icon.cheap(path, n) }, { => if pid == 0 { .None } else { winsys.icon.by_shell(path, n) } },
+    compose(path, px, { => cheap_icon(path, n) }, { => if pid == 0 { .None } else { on_shell_thread(path, n, true) } },
         { => winsys.pack.look(path, pid, n) }, { => winsys.icon.description(path) })
+}
+/// The icon of just this size in the program, else the large icon that the system shows for the file.
+priv fn cheap_icon(path: str, px: u64) -> Option<Vec<u8>> needs { winsys.sys.W, winsys.com.V, std.sys.Threads } {
+    if winsys.icon.extract(path, px) is .Some(v) { return .Some(v) }
+    on_shell_thread(path, px, false)
+}
+/// The functions of the shell want an apartment of their own.
+priv fn on_shell_thread(path: str, px: u64, factory: bool) -> Option<Vec<u8>> needs { winsys.sys.W, winsys.com.V, std.sys.Threads } {
+    winsys.sys.aside("ot-icon", (path.clone(), px, factory), { move j =>
+        winsys.com.inside(true) { => if j.2 { winsys.icon.by_shell(j.0, j.1) } else { winsys.icon.shown(j.0, j.1) } }
+    }) ?? return .None
 }
 /// Which source is asked, and in which order. A packaged app never reaches `shell`.
 priv fn compose(path: str, px: u32, cheap: () -> Option<Vec<u8>>, shell: () -> Option<Vec<u8>>, packaged: () -> Option<(Vec<u8>, str)>, description: () -> Option<str>) -> Option<plat.Icon> {

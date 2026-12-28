@@ -1,0 +1,157 @@
+/// Launch at login, the lock of the history, the shell and the time zone.
+namespace winsys
+
+@target(os: "windows")
+test "launch at login: on, switched off in Task Manager, moved, off" {
+    provide { winsys.sys.W, bench.C, std.sys.Host } {
+        let root = "Software\\OpenTalkTest-${std.sys.Process.pid()}"
+        defer { let _ = bench.C.RegDeleteTreeW(0xFFFFFFFF80000001, winsys.sys.wide(root)) }
+        let k = winsys.autostart.Keys { run: "$root\\Run", approved: "$root\\Approved" }
+        let exe = "C:\\Temp\\open talk\\opentalk.exe"
+        assert !winsys.autostart.is_enabled(k) && !winsys.autostart.sync(k, exe)?
+        winsys.autostart.set_enabled(k, false, exe)? // off twice is fine
+        winsys.autostart.set_enabled(k, true, exe)?
+        assert winsys.autostart.is_enabled(k)
+        assert winsys.autostart.entry(k) == "\"C:\\Temp\\open talk\\opentalk.exe\" --hidden"
+        winsys.autostart.write(k.approved, 3, [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])?
+        assert !winsys.autostart.is_enabled(k)
+        // A moved program is followed, and the user's switch stays as it is.
+        assert !winsys.autostart.sync(k, exe)? && winsys.autostart.sync(k, "D:\\elsewhere\\opentalk.exe")?
+        assert winsys.autostart.entry(k) == "\"D:\\elsewhere\\opentalk.exe\" --hidden" && !winsys.autostart.is_enabled(k)
+        // Switched on here: that takes the switch in Task Manager back.
+        winsys.autostart.set_enabled(k, true, exe)?
+        assert winsys.autostart.is_enabled(k)
+        for (byte, on) in [(2u8, true), (6u8, true), (7u8, false)] {
+            winsys.autostart.write(k.approved, 3, [byte, 0, 0, 0])?
+            assert winsys.autostart.is_enabled(k) == on
+        }
+        winsys.autostart.write(k.run, 1, [0, 0])? // an empty entry starts nothing
+        assert !winsys.autostart.is_enabled(k)
+        winsys.autostart.set_enabled(k, false, exe)?
+        assert !winsys.autostart.is_enabled(k) && !winsys.autostart.sync(k, exe)?
+    }
+}
+
+@target(os: "windows")
+test "a test copy leaves the entry of the user alone, the real one makes it" {
+    provide { winsys.sys.W, bench.C, std.sys.Host, std.sys.Threads.Live } { provide { WinLogin } {
+        bench.alone()
+        let before = winsys.autostart.entry(winsys.autostart.keys())
+        let dir = bench.home()?
+        assert plat.Login.state() is .Unsupported
+        assert (try plat.Login.set(true)) is .Err(_)
+        plat.Login.sync()
+        assert winsys.autostart.entry(winsys.autostart.keys()) == before
+        std.sys.Fs.remove_tree(dir)?
+        if before.len() > 0 { std.sys.Stdio.eprintln("SKIPPED: OpenTalk starts at login here, and that stays"); return }
+        bench.set("OPENTALK_HOME", "")
+        assert plat.Login.state() is .Off
+        plat.Login.set(true)?
+        defer { let _ = try plat.Login.set(false) }
+        assert plat.Login.state() is .On
+        assert winsys.autostart.entry(winsys.autostart.keys()) == "\"${std.sys.Process.self_path()?}\" --hidden"
+    } }
+}
+
+@target(os: "windows") @timeout(ms: 60000)
+test "the lock of the history holds off other processes and other callers" {
+    provide { winsys.sys.W, bench.C, std.sys.Host, std.sys.Threads.Live } { provide { WinGuard } {
+        let from = bench.now()
+        if bench.part() == "shut out" { assert !store.Guard.enter() && bench.now() - from >= 1900; return }
+        if bench.part() == "let in" { assert store.Guard.enter() && bench.now() - from < 1000; return } // and ends without leaving
+        bench.alone()
+        assert store.Guard.enter()
+        let (_, kept) = bench.again("shut out")?
+        assert kept
+        assert !store.Guard.enter()
+        store.Guard.leave()
+        let (_, free) = bench.again("let in")?
+        assert free
+        assert store.Guard.enter()
+        store.Guard.leave()
+        store.Guard.leave()
+    } }
+}
+
+@target(os: "windows") @timeout(ms: 60000)
+test "what a crash prints goes to the file" {
+    provide { winsys.sys.W, bench.C, std.sys.Host, std.sys.Threads.Live } { provide { WinShell } {
+        if bench.part() == "crash" {
+            assert plat.Shell.stderr_to(winsys.sys.env("OPENTALK_TEST_LOG"))
+            std.sys.Stdio.eprintln("a last word")
+            let none: Vec<u64> = []
+            assert none[std.sys.Process.pid().to_u64()] == 1
+            return
+        }
+        let dir = bench.home()?
+        assert plat.Shell.data_dir()? == dir
+        let log = "$dir\\crash größe.log"
+        bench.set("OPENTALK_TEST_LOG", log)
+        for n in 1..3u64 {
+            let (said, ok) = bench.again("crash")?
+            assert !ok && !said.contains("a last word")
+            let text = std.sys.Fs.read_text(log)?
+            assert text.count("a last word") == n // appended
+            assert text.count("small_tests.blood") >= n // and the reason of the crash
+        }
+        // Too large: it starts anew.
+        std.sys.Fs.write(log, Vec.filled<u8>(1_000_001, 65))?
+        let _ = bench.again("crash")?
+        assert std.sys.Fs.stat(log)?.len < 10000
+        assert !plat.Shell.stderr_to("$dir\\no such folder\\x.log")
+        std.sys.Fs.remove_tree(dir)?
+    } }
+}
+
+@target(os: "windows")
+test "the data folder is made" {
+    provide { winsys.sys.W, bench.C, std.sys.Host, std.sys.Threads.Live } { provide { WinShell } {
+        let dir = bench.home()?
+        std.sys.Fs.remove_tree(dir)?
+        assert plat.Shell.data_dir()? == dir && std.sys.Fs.exists(dir)?
+        bench.set("OPENTALK_HOME", "")
+        bench.set("APPDATA", "$dir\\roaming")
+        assert plat.Shell.data_dir()? == "$dir\\roaming\\OpenTalk" && std.sys.Fs.exists("$dir\\roaming\\OpenTalk")?
+        std.sys.Fs.remove_tree(dir)?
+    } }
+}
+
+@target(os: "windows")
+test "the time zone of a moment is that of its season" {
+    provide { winsys.sys.W } {
+        // Central Europe: bias -60, winter from the last Sunday of October at 3, and -60 more from the last Sunday of
+        // March at 2.
+        let zone: Vec<u8> = []
+        zone.push_u32_le(0xFFFFFFC4)
+        for (month, hour, more) in [(10u16, 3u16, 0u32), (3u16, 2u16, 0xFFFFFFC4u32)] {
+            for _ in 0..64u64 { zone.push(0) }
+            for v in [0u16, month, 0u16, 5u16, hour, 0u16, 0u16, 0u16] { zone.push_u16_le(v) }
+            zone.push_u32_le(more)
+        }
+        assert zone.len() == 172
+        assert winsys.shell.offset_in(zone, 1_768_478_400_000) == 3600 // 15 January 2026
+        assert winsys.shell.offset_in(zone, 1_784_116_800_000) == 7200 // 15 July 2026
+        assert winsys.shell.offset_in(zone, 1_774_745_999_999) == 3600 && winsys.shell.offset_in(zone, 1_774_746_000_000) == 7200 // 29 March 2026, 1:00 UTC
+        assert winsys.shell.offset_in(zone, -1_000) == 3600
+        for ts in [0i64, -99_999_999_999_999_999, 99_999_999_999_999_999, 1_784_116_800_000] {
+            let o = winsys.shell.utc_offset(ts)
+            assert o % 60 == 0 && o >= -50400 && o <= 50400
+        }
+    }
+}
+
+test "only links and paths that start nothing are opened" {
+    for t in ["https://opentalk.example/a?b=c", "HTTP://localhost:1234", "C:\\Users\\me\\AppData\\Roaming\\OpenTalk", "d:\\logs\\today.txt", "C:\\a.exe\\"] { assert winsys.shell.may_open(t) }
+    for t in ["", "file:///C:/Windows", "ms-settings:startupapps", "notepad", "notepad.exe", "\\\\server\\share", "C:", "C:relative", "C:/x", "C:\\x.EXE", "C:\\x.exe. .", "C:\\run.bat", "C:\\a.lnk", "https://a\nb", "https://a\" b", "javascript:1"] { assert !winsys.shell.may_open(t) }
+}
+@target(os: "windows")
+test "what is not there cannot be opened" {
+    provide { winsys.sys.W, std.sys.Host, std.sys.Threads.Live } { provide { WinShell } {
+        assert !plat.Shell.open("C:\\no such folder\\at all.txt")
+        assert !plat.Shell.open("notepad.exe")
+    } }
+}
+
+test "Windows asks nobody for a permission" {
+    provide { WinConsent } { assert plat.Consent.now() == plat.Permissions { microphone: .Granted, control: .Granted, pane: "" } }
+}

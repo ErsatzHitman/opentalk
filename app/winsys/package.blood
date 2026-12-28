@@ -18,7 +18,7 @@ Package {
             "FindWindowExW", "FindWindowW", "FormatMessageW", "GdiFlush", "GetApplicationUserModelId",
             "GetDIBits", "GetEnvironmentVariableW", "GetFileVersionInfoSizeW", "GetFileVersionInfoW",
             "GetLastError", "GetMessageW", "GetModuleFileNameW", "GetModuleHandleW", "GetObjectW",
-            "GetPackageFullName", "GetPackagePathByFullName", "GetPropW", "GetTickCount64",
+            "GetPackageFullName", "GetPackagePathByFullName", "GetPropW", "GetTickCount64", "GetTimeZoneInformationForYear",
             "GetWindowThreadProcessId", "KillTimer", "LocalAlloc", "LocalFree", "OpenProcess", "PostMessageW",
             "PostQuitMessage", "PrivateExtractIconsW", "Process32FirstW", "Process32NextW",
             "QueryFullProcessImageNameW", "RegCloseKey", "RegCreateKeyExW", "RegDeleteValueW", "RegGetValueW",
@@ -26,11 +26,11 @@ Package {
             "RegisterWindowMessageW", "ReleaseMutex", "RoGetActivationFactory", "RtlMoveMemory",
             "RtlZeroMemory", "SHCreateItemFromParsingName", "SHGetFileInfoW", "SelectObject",
             "SendMessageTimeoutW", "SetEvent", "SetPropW", "SetStdHandle", "SetTimer", "ShellExecuteExW",
-            "Sleep", "SystemTimeToFileTime", "SystemTimeToTzSpecificLocalTimeEx", "UnregisterClassW",
+            "Sleep", "SystemTimeToFileTime", "SystemTimeToTzSpecificLocalTime", "UnregisterClassW",
             "VerQueryValueW", "WTSRegisterSessionNotification", "WTSUnRegisterSessionNotification",
             "WaitForSingleObject", "WindowsCreateString", "WindowsDeleteString", "lstrcmpW",
             // The tests: an environment of their own, messages of Windows, a scratch key of the registry.
-            "SetEnvironmentVariableW", "SendMessageW", "RegDeleteTreeW", "GetFileType", "WriteFile",
+            "SetEnvironmentVariableW", "SendMessageW", "RegDeleteTreeW", "GetCommandLineW", "WriteFile",
         ]
         windows: Link { libs: ["user32", "gdi32", "crypt32", "ole32", "advapi32", "shell32", "version", "wtsapi32", "runtimeobject"] }
     }

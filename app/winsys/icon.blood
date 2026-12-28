@@ -1,5 +1,5 @@
-/// Pictures and names out of program files, on Windows. The functions of the shell need COM: call them inside
-/// [[winsys.com.inside]].
+/// Pictures and names out of program files, on Windows. [[shown]] and [[by_shell]] belong inside [[winsys.com.inside]],
+/// in an apartment of their own.
 namespace winsys.icon
 
 /// Straight RGBA, any size.
@@ -40,12 +40,7 @@ pub fn solve(k: Vec<u8>, w: Vec<u8>) -> Vec<u8> {
     out
 }
 
-/// The picture of a program without the shell's image factory: its icon of just this size, else the large icon that the
-/// system shows for the file.
-pub fn cheap(path: str, px: u64) -> Option<Vec<u8>> needs { winsys.sys.W } {
-    if extract(path, px) is .Some(v) { return .Some(v) }
-    shown(path, px)
-}
+/// The icon of just this size in the program. No COM.
 pub fn extract(path: str, px: u64) -> Option<Vec<u8>> needs { winsys.sys.W } {
     let p = winsys.sys.wide(path)
     if p.len() > 260 { return .None } // the function takes a buffer of MAX_PATH
@@ -55,6 +50,7 @@ pub fn extract(path: str, px: u64) -> Option<Vec<u8>> needs { winsys.sys.W } {
     if n == 0 || n == 0xFFFFFFFF || h == 0 { return .None }
     taken(h, px)
 }
+/// The large icon that the system shows for the file, scaled.
 pub fn shown(path: str, px: u64) -> Option<Vec<u8>> needs { winsys.sys.W } {
     // SHFILEINFOW: the icon first, 696 bytes in all. SHGFI_ICON | SHGFI_LARGEICON.
     let info = Vec.filled<u8>(696, 0)
