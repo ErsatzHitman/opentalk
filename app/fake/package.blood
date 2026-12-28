@@ -2,6 +2,10 @@
 Package {
     name: "fake"
     deps: [
+        Dep { name: "flow" }
+        Dep { name: "hotkey" }
+        Dep { name: "nav" }
         Dep { name: "plat" }
+        Dep { name: "store", caps: [.Clock, .Fs] }
     ]
 }

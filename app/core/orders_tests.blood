@@ -1,0 +1,171 @@
+/// The commands of each way through a dictation, all of them and in order. A command too many, too
+/// few or for the wrong number is a mute that stays, a clipboard kept in memory or a job that goes on.
+namespace core
+
+priv fn all_on(change: |mut conf.Config| -> ()) -> State {
+    let c = conf.Config { audio_cues: true, mute_system_audio: true, pause_media: true, auto_paste: true, show_app_bubble: true }
+    change(mut c)
+    State.new(c, .Windows)
+}
+priv fn editor() -> plat.Target { plat.Target { id: 5, pid: 5, exe: "gedit", path: "/bin/gedit" } }
+priv fn sorry(title: str) -> Card { Card { title: title.clone(), body: "why" } }
+
+test "from the key to the text" {
+    let s = all_on() { _ => () }
+    let _ = step(mut s, .Front { target: editor() })
+    assert step(mut s, .KeyDown) == [.PillHere, .Pill { mode: .Preparing }, .OpenMic { seq: 1 }, .SaveClipboard, .PillApp { seq: 1, target: editor() },
+        .SetTimer { timer: .Cap, turn: 1, ms: 300000 }, .EscCapture { on: true }, .Phase { phase: .Recording { hold: false } }]
+    assert step(mut s, .MicLive { seq: 1 }) == [.Pill { mode: .Recording }, .RoomBegin { seq: 1, cue: true, pause: true, mute: true }]
+    let ticket = Ticket { history: true, audio: true, history_epoch: 0, audio_epoch: 0 }
+    assert step(mut s, .KeyDown) == [.Pill { mode: .Thinking }, .CloseMic { seq: 1 }, .RoomEnd { seq: 1, cue: true },
+        .RunJob { seq: 1, source: .Live, ticket, target: .Some(editor()) }, .Phase { phase: .Thinking }]
+    let entry = hist.Entry { id: 9 }
+    assert step(mut s, .JobDone { seq: 1, ticket, outcome: .Done { card: .None, copied: true }, entry: .Some(entry.clone()) }) ==
+        [.AddEntry { entry }, .ForgetClipboard, .Pill { mode: .Idle }, .ToastCopied, .EscCapture { on: false }, .Phase { phase: .Idle }]
+}
+
+test "the stop cue is heard after every stop and after no cancel, also when the microphone was not live yet" {
+    let s = all_on() { mut c => { c.mute_system_audio = false; c.pause_media = false } }
+    let _ = step(mut s, .Start)
+    assert step(mut s, .Stop) == [.Pill { mode: .Thinking }, .Phase { phase: .Thinking }]
+    assert step(mut s, .MicLive { seq: 1 })[0..2] == [.CloseMic { seq: 1 }, .RoomEnd { seq: 1, cue: true }]
+    let quiet = all_on() { mut c => c.audio_cues = false }
+    let _ = step(mut quiet, .Start)
+    let _ = step(mut quiet, .MicLive { seq: 1 })
+    assert step(mut quiet, .Stop)[2] == .RoomEnd { seq: 1, cue: false }
+    let silent = all_on() { mut c => { c.audio_cues = false; c.mute_system_audio = false; c.pause_media = false } }
+    let _ = step(mut silent, .Start)
+    assert step(mut silent, .MicLive { seq: 1 }) == [.Pill { mode: .Recording }]
+    for c in step(mut silent, .Stop) { assert !(c is .RoomEnd { .. }) }
+}
+
+test "cancel takes back what was begun, wherever the dictation stands" {
+    let idle: Vec<Cmd> = [.Pill { mode: .Idle }, .EscCapture { on: false }, .Phase { phase: .Idle }]
+    for how in [Msg.Escape, Msg.Cancel, Msg.CancelClick] {
+        let s = all_on() { _ => () }
+        let _ = step(mut s, .Start)
+        // The microphone is still opening: nothing was muted and nothing is heard.
+        assert step(mut s, how.clone()) == joined([.DropMic { seq: 1 }, .ForgetClipboard], idle)
+        let _ = step(mut s, .Start)
+        let _ = step(mut s, .MicLive { seq: 2 })
+        assert step(mut s, how.clone()) == joined([.RoomEnd { seq: 2, cue: false }, .DropMic { seq: 2 }, .ForgetClipboard], idle)
+        let _ = step(mut s, .Start)
+        let _ = step(mut s, .Stop)
+        assert step(mut s, how.clone()) == joined([.DropMic { seq: 3 }, .ForgetClipboard], idle)
+        let _ = step(mut s, .Start)
+        let _ = step(mut s, .MicLive { seq: 4 })
+        let _ = step(mut s, .Stop)
+        assert step(mut s, how.clone()) == joined([.CancelJob { seq: 4 }, .ForgetClipboard], idle)
+    }
+}
+
+priv fn joined(a: Vec<Cmd>, b: Vec<Cmd>) -> Vec<Cmd> {
+    let out = a.clone()
+    for c in b { out.push(c.clone()) }
+    out
+}
+
+test "a microphone that does not start is said without a cue" {
+    for refused in [true, false] {
+        let s = all_on() { _ => () }
+        let _ = step(mut s, .Start)
+        let m: Msg = if refused { .Refused { seq: 1, card: sorry("Add your Groq key") } } else { .MicFailed { seq: 1, card: sorry("Add your Groq key") } }
+        assert step(mut s, m) == [.ForgetClipboard, .Pill { mode: .Idle }, .Toast { card: sorry("Add your Groq key"), retry: false },
+            .EscCapture { on: false }, .Phase { phase: .Idle }]
+    }
+}
+
+test "a retry backs the clipboard up, shows the app and sends the old sound" {
+    let s = all_on() { _ => () }
+    let _ = step(mut s, .Front { target: editor() })
+    let _ = failure(mut s, true)
+    let ticket = Ticket { history: true, audio: true, history_epoch: 0, audio_epoch: 0 }
+    assert step(mut s, .Retry) == [.PillHere, .Pill { mode: .Thinking }, .SaveClipboard, .PillApp { seq: 2, target: editor() },
+        .RunJob { seq: 2, source: .Kept { seq: 1 }, ticket, target: .Some(editor()) }, .EscCapture { on: true }, .Phase { phase: .Thinking }]
+}
+
+test "the clipboard is only read when it will be put back" {
+    for (paste, keep, reads) in [(true, false, true), (true, true, false), (false, false, false), (false, true, false)] {
+        let s = all_on() { mut c => { c.auto_paste = paste; c.keep_in_clipboard = keep } }
+        assert step(mut s, .Start).contains(.SaveClipboard) == reads
+        let _ = step(mut s, .Cancel)
+        let _ = failure(mut s, true)
+        assert step(mut s, .Retry).contains(.SaveClipboard) == reads
+    }
+}
+
+test "the cards say what the Rust app said" {
+    let s = all_on() { _ => () }
+    let first = step(mut s, .Start)
+    let _ = step(mut s, .MicLive { seq: 1 })
+    let t = ticket_of(step(mut s, .TimerFired { timer: .Cap, turn: armed(first, .Cap) }))
+    let limit = Card { title: "Recording limit reached", body: "OpenTalk stops a recording after 5 minutes; everything up to then was transcribed." }
+    assert step(mut s, job_done(1, t, .Done { card: .None, copied: false })).contains(.Toast { card: limit, retry: false })
+    let _ = step(mut s, .Start)
+    let _ = step(mut s, .MicLive { seq: 2 })
+    let u = ticket_of(step(mut s, .Stop))
+    let unheard = Card { title: "We didn't catch that", body: "Try speaking a little closer to the microphone." }
+    assert step(mut s, job_done(2, u, .Nothing)).contains(.Toast { card: unheard, retry: false })
+    assert step(mut s, with(s) { mut c => c.hotkey = "Banana" })[0] == .Say { text: "That hotkey cannot be used; keeping Ctrl + Win" }
+}
+
+test "settings are applied and saved, history orders are passed on" {
+    let s = all_on() { _ => () }
+    let same = conf.Diff.between(s.cfg, s.cfg)
+    assert step(mut s, with(s) { _ => () }) == [.Apply { diff: same }, .SaveConfig]
+    // Read again from disk: applied, not written back.
+    let f9 = s.cfg.clone()
+    f9.hotkey = "F9"
+    let diff = conf.Diff.between(s.cfg, f9)
+    assert step(mut s, .Settings { cfg: f9, save: false }) == [.SetHotkey { spec: hotkey.parse("F9", .Windows)? }, .Apply { diff }]
+    assert step(mut s, .ClearHistory) == [.ClearHistory] && step(mut s, .DeleteEntry { id: 3 }) == [.DeleteEntry { id: 3 }]
+}
+
+test "switching kept recordings off drops the one that is kept" {
+    let s = all_on() { _ => () }
+    let _ = failure(mut s, true)
+    assert s.can_retry()
+    assert step(mut s, with(s) { mut c => c.keep_failed_audio = false }).contains(.DropKept { seq: 1 }) && !s.can_retry()
+}
+
+test "a reset covers a job that still runs" {
+    let s = all_on() { _ => () }
+    let _ = step(mut s, .Start)
+    let _ = step(mut s, .MicLive { seq: 1 })
+    let ticket = ticket_of(step(mut s, .Stop))
+    let _ = step(mut s, .WasReset)
+    let entry = hist.Entry { text: "said before the reset" }
+    assert !step(mut s, .JobDone { seq: 1, ticket, outcome: .Done { card: .None, copied: false }, entry: .Some(entry.clone()) }).contains(.AddEntry { entry })
+}
+
+test "a hotkey lost while it is held is said" {
+    let s = all_on() { mut c => c.activation_mode = .Hold }
+    let _ = step(mut s, .KeyDown)
+    assert step(mut s, .HotkeyLost { why: "x" }).len() == 1
+}
+
+test "each of cue, pause and mute alone is worth a RoomBegin, and the second answer of a microphone nothing" {
+    for i in 0..3 {
+        let s = all_on() { mut c => { c.audio_cues = i == 0; c.pause_media = i == 1; c.mute_system_audio = i == 2 } }
+        let _ = step(mut s, .Start)
+        assert step(mut s, .MicLive { seq: 1 }) == [.Pill { mode: .Recording }, .RoomBegin { seq: 1, cue: i == 0, pause: i == 1, mute: i == 2 }]
+        assert step(mut s, .MicLive { seq: 1 }) == []
+    }
+}
+
+test "the limit that a failed microphone never used up is not told after a retry" {
+    let s = all_on() { _ => () }
+    let _ = failure(mut s, true)
+    let first = step(mut s, .Start)
+    let _ = step(mut s, .TimerFired { timer: .Cap, turn: armed(first, .Cap) })
+    let _ = step(mut s, .MicFailed { seq: 2, card: sorry("No microphone") })
+    let t = ticket_of(step(mut s, .Retry))
+    assert toast(step(mut s, job_done(3, t, .Done { card: .None, copied: false }))) is .None
+}
+
+test "history is pruned once a day, by the newest timer only" {
+    let s = all_on() { mut c => c.history_retention_days = 7 }
+    let turn = armed(s.begin(), .Prune)
+    assert step(mut s, .TimerFired { timer: .Prune, turn }) == [.Prune { days: 7 }, .SetTimer { timer: .Prune, turn: turn + 1, ms: 86400000 }]
+    assert step(mut s, .TimerFired { timer: .Prune, turn }) == []
+}

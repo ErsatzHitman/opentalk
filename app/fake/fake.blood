@@ -1,4 +1,9 @@
-/// In-memory systems. A test sets what happens and reads what the app did.
+/// In-memory systems. Each layer gives one service of `plat` and beside it a service whose name ends
+/// in `Ctl`: with that a test makes things happen and reads what the app did.
+///
+///     provide { fake.Keys(), fake.Board() } { fake.KeysCtl.type_keys("+LC +LW -LW -LC") }
+///
+/// All of them may be used from several forks. `next` and `changed` really wait, as the real ones do.
 namespace fake
 
 /// Nothing works and nothing fails: the base for tests that care about another service.
@@ -25,4 +30,12 @@ pub layer NoLogin: plat.Login {
     fn set(on: bool) fails { plat.Failed } { fail plat.Failed { what: "no login items" } }
     fn sync() {}
     fn open_settings() {}
+}
+
+/// Sleeps without a clock service.
+priv fn nap(ms: u64) {
+    if ms == 0 { return }
+    let c: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    let _ = c.recv_timeout(ms * 1000000)
+    std.sync.Channel.release(move c)
 }

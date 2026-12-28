@@ -1,0 +1,270 @@
+/// The rules of the matcher one by one, in the script language of `hotkey_tests.blood`.
+namespace hotkey
+
+test "every spelling of a modifier and of a key is read" {
+    for s in ["CommandOrControl", "CmdOrCtrl", "Ctrl", "Control", "control", "CTRL", "\u{2003}ctrl\u{A0}"] { assert parse(s, .Windows)? == Spec { ctrl: true } }
+    for s in ["Super", "Meta", "Win", "Command", "Cmd", "Windows"] { assert parse(s, .Linux)? == Spec { win: true } }
+    assert parse("Alt", .Mac)? == Spec { alt: true } && parse("Option", .Windows)? == Spec { alt: true } && parse("Shift", .Mac)? == Spec { shift: true }
+    assert parse(" Ctrl + Alt + F11 ", .Windows)? == Spec { ctrl: true, alt: true, vk: 0x7A } && parse("0x00000075", .Windows)?.vk == 0x75
+    for i in 1u32..25u32 { assert parse("F$i", .Windows)?.vk == 0x6F + i }
+    for row in KEY_ROWS { for w in row.alias.split(" ") { if w.len() > 0 && w != "+" { assert parse(w, .Windows)?.vk == row.vk } } }
+}
+
+test "a key without a name is labelled by its number" {
+    assert label("Ctrl+0x07", .Windows) == "Ctrl + 0x07" && label("0xE8", .Mac) == "0xE8" && hex(0) == "00" && hex(0x1234ABCD) == "1234ABCD"
+    assert label("Control+Fn", .Mac) == "Ctrl + Fn" && label("Globe", .Mac) == "Fn" && label("Super+Delete", .Mac) == "Cmd + Forward Delete"
+    assert label("Control+Enter", .Mac) == "Ctrl + Return" && label("RightCommand", .Mac) == "Right Cmd" && label("RightWin", .Windows) == "Right Win" && label("\u{3000}x y\u{2028}", .Mac) == "x y"
+}
+
+test "Linux names the Super key the same alone and in a combination" {
+    assert label("RightWin", .Linux) == "Right Super" && label("Ctrl+LeftWin", .Linux) == "Ctrl + Left Super" && label("Super+F8", .Linux) == "Super + F8"
+}
+
+test "a modifier as the main key fires on its own side only and always passes" {
+    for os in [Os.Windows, Os.Mac, Os.Linux] {
+        assert go("RightAlt", os, "+LA -LA +RA +RA -RA")? == ". . D . U"
+        assert go("RightControl", os, "+LC +RC -RC")? == ". D U"
+        assert go("RightShift", os, "+RS -RS")? == "D U"
+        assert go("RightWin", os, "+LW -LW +RW -RW")? == ". . D Um"
+        assert go("Ctrl+RightAlt", os, "+RA -RA +LC +RA -LC")? == ". . . D U"
+        assert go("Alt", os, "+LA -LA +RA")? == "D U D"
+    }
+    // Holding AltGr repeats as left Ctrl, right Alt, left Ctrl, right Alt.
+    assert go("RightAlt", .Windows, "+LC +RA +LC +RA +LC +RA -LC -RA")? == ". D . . . . . U"
+}
+
+test "extra modifiers do not matter, missing ones do" {
+    for os in [Os.Windows, Os.Mac, Os.Linux] {
+        assert go("Control+Space", os, "+LC +LA +Space")? == ". . Ds"
+        assert go("Control+Space", os, "+LC +A -A")? == ". . ."
+        assert go("F8", os, "+LC +F8 -F8 +F9")? == ". Ds Us ."
+        assert go("Control+Shift+Space", os, "+LC +Space -Space -LC +Space -Space")? == ". . . . . ."
+        assert go("F8", os, "+LS +F8 -LS +F8 -F8")? == ". Ds . s Us"
+    }
+}
+
+test "modifiers reported without a side count as the left ones" {
+    let m = Matcher.new(.Windows, parse("Control+Shift+Space", .Windows)?)
+    let _ = m.step(VK_CONTROL, true, false, Held {}, 1.0)
+    let _ = m.step(VK_SHIFT, true, false, Held { mods: M_LCTRL }, 1.0)
+    assert m.step(VK_SPACE, true, false, Held { mods: M_LCTRL | M_LSHIFT }, 1.0).events() == [Event.Down]
+}
+
+test "releases that nobody saw end a press at the next event" {
+    // The system says that Win is up: a letter ends the press, and Win alone never starts one.
+    let r = rig("Control+Super", .Windows)?
+    assert r.play("+LC +LW") == ". D"
+    r.down.retain({ x => x != VK_LWIN })
+    assert r.play("+X") == "U" && !r.m.is_active()
+    let s = rig("Control+Super", .Windows)?
+    assert s.play("+LW") == "."
+    s.down.clear()
+    assert s.play("+LC +C") == ". ."
+    // The repeat of the main key finds Ctrl up.
+    let t = rig("Control+Space", .Windows)?
+    assert t.play("+LC +Space") == ". Ds"
+    t.down.clear()
+    assert t.play("+Space") == "Us" && !t.m.is_active()
+    // Win+L over a held F8: L ends the press, and the F8 after the unlock is a new one.
+    let u = rig("F8", .Windows)?
+    assert u.play("+F8 +LW +L") == "Ds . U"
+    u.down.clear()
+    assert u.play("+F8 +F8 -F8") == "Ds s Us"
+    // A swallowed key that was released unseen does not eat the next plain press.
+    let v = rig("Control+Space", .Windows)?
+    assert v.play("+LC +Space") == ". Ds"
+    v.down.clear()
+    assert v.play("+A -A +Space -Space") == "U . . ."
+}
+
+test "only a real new press ends one whose release was missed" {
+    let r = rig("F8", .Mac)?
+    assert r.play("+F8") == "Ds" && r.m.new_press(0x78) is .None && r.m.new_press(0x77) == Option.Some(Event.Up)
+    assert r.play("+F8 -F8") == "Ds Us" && r.m.new_press(0x77) is .None
+    let _ = r.m.begin_capture(Held {}, 0.0)
+    assert r.m.new_press(0x77) is .None
+}
+
+test "the menu mask follows Win and Alt from press to release" {
+    let w = Os.Windows
+    assert go("Control+Super", w, "+LW +LC -LC -LW +LW -LW")? == ". D U m . ."
+    assert go("Control+Super", w, "+LC +RW -RW")? == ". D Um" && go("Win+Space", w, "+LW +Space -Space -LW")? == ". Ds Us m"
+    assert go("Control+Shift+Space", w, "+LW +LC +Space -Space -LW")? == ". . . . ."
+    assert go("Control+Shift+Space", w, "+LW +LC +LS +Space -Space -LW")? == ". . . Ds Us m"
+    assert go("Control+Shift+Space", w, "+LC +LS +Space -Space -LS -LC")? == ". . Ds Us . ." && go("Alt+F9", w, "+LA +A -A -LA")? == ". . . ."
+    // The switch is about the Start menu; the menu bar needs its mask always.
+    let r = rig("Alt+F9", w)?
+    r.m.mask_enabled = false
+    assert r.play("+LA +F9 -F9 -LA +LW +F9 -F9 -LW") == ". Ds Us m . . . ."
+    let s = rig("F8", w)?
+    s.m.mask_enabled = false
+    assert s.play("+LW +F8 -F8 -LW") == ". Ds Us ."
+    // Win went up unseen: its next tap is a plain one.
+    let t = rig("Control+Super", w)?
+    assert t.play("+LC +LW") == ". D"
+    t.down.retain({ x => x != VK_LWIN })
+    assert t.play("-LC +A -A +LW -LW") == "U . . . ."
+}
+
+test "a reset forgets the press, the swallowed keys and the menu mask" {
+    for os in [Os.Windows, Os.Mac, Os.Linux] {
+        let r = rig("F8", os)?
+        assert r.play("+F8") == "Ds" && r.m.reset(Held {}) == Option.Some(Event.Up) && r.m.reset(Held {}) is .None
+        assert r.play("-F8 +F8 -F8") == ". Ds Us" && r.m.reset(Held {}) is .None
+    }
+    let r = rig("F8", .Windows)?
+    assert r.play("+F8") == "Ds" && r.m.set_spec(parse("F9", .Windows)?, r.held()) == Option.Some(Event.Up)
+    assert r.play("-F8 +F8 +F9") == ". . Ds"
+    // Modifiers held during the reset count; which combination they make, the next key tells.
+    let s = rig("Control+Super", .Windows)?
+    let _ = s.m.reset(Held { mods: M_LCTRL | M_LWIN })
+    s.down.push(VK_LCONTROL)
+    s.down.push(VK_LWIN)
+    assert s.play("+A") == "D"
+    let e = Matcher.new(.Windows, Spec {})
+    assert e.step(0x41, true, false, Held {}, 1.0) == Outcome {} && e.step(VK_LCONTROL, true, false, Held {}, 1.0) == Outcome {}
+}
+
+test "keys of other programs change nothing, whatever the mode" {
+    let r = rig("F8", .Windows)?
+    r.m.esc_capture = true
+    assert r.play("!F8 !Esc") == ". ."
+    let s = rig("Control+Space", .Windows)?
+    assert s.key(VK_LCONTROL, true, true, true) == "." && s.play("+Space") == "."
+    let _ = r.m.begin_capture(Held {}, 0.0)
+    assert r.play("!A") == "." && r.m.capture_preview() == ""
+}
+
+test "Esc during a held combination reports and keeps the press" {
+    let r = rig("Control+Super", .Windows)?
+    r.m.esc_capture = true
+    assert r.play("+LC +LW +Esc -Esc +Esc") == ". D Es s Es" && r.m.is_active()
+}
+
+test "interruptions: once, not by modifiers, not late, only for modifiers and Fn" {
+    let r = rig("Control+Super", .Mac)?
+    assert r.play("+LC +LW +Q -LW +LW +F") == ". D I Um D I"
+    assert r.m.reset(r.held()) == Option.Some(Event.Up) && r.play("+N") == "."
+    // Space is lost when Q goes down: that ends the press and is no interruption.
+    assert go("Control+Shift+Space", .Mac, "+LC +LS +Space +Q")? == ". . Ds U"
+}
+
+test "Fn brushed during a hold changes nothing on a Mac and is nothing special elsewhere" {
+    assert go("Control+Super", .Mac, "+LC +LW +Fn -Fn +LW -LW")? == ". D . . . Um"
+    assert go("Control+F9", .Mac, "+LC +F9 +Fn -Fn +F9 -F9")? == ". Ds . . s Us"
+    // A Fn release that was missed shows in the next key.
+    let r = rig("Fn", .Mac)?
+    assert r.play("+Fn") == "Ds"
+    r.down.clear()
+    assert r.play("+A") == "U"
+    let m = Matcher.new(.Windows, parse("F8", .Windows)?)
+    let _ = m.step(0x77, true, false, Held {}, 1.0)
+    assert m.step(VK_FN, true, false, Held {}, 1.0).events() == [Event.Up]
+}
+
+/// Presses in order, releases in reverse; the recorded combination.
+fn record(os: Os, keys: [u32]) -> Option<str> fails { BadHotkey } {
+    let r = rig("F8", os)?
+    let _ = r.m.begin_capture(Held {}, 0.0)
+    for vk in keys { let _ = r.key(vk, true, false, false) }
+    for i in 0..keys.len() { let _ = r.key(keys[keys.len() - 1 - i], false, false, false) }
+    r.m.capture_result()
+}
+
+test "recorded combinations have one spelling and are read back" {
+    assert record(.Windows, [VK_RWIN, VK_RSHIFT, VK_RCONTROL, VK_SPACE])? == Option.Some("Control+Shift+Super+Space")
+    assert record(.Windows, [0x77])? == Option.Some("F8") && record(.Windows, [VK_MENU, 0x52])? == Option.Some("Alt+R")
+    assert record(.Mac, [VK_FN])? == Option.Some("Fn") && record(.Mac, [VK_FN, 0x78])? == Option.Some("F9") && record(.Windows, [VK_FN])? is .None
+    let .Some(all) = record(.Linux, [VK_LCONTROL, VK_LSHIFT, VK_LMENU, VK_LWIN, 0x41])? else { assert false; return }
+    assert parse(all, .Linux)? == Spec { ctrl: true, alt: true, shift: true, win: true, vk: 0x41 } && validate(all, .Linux) is .None
+    for vk in 1u32..256u32 {
+        if mod_bit(vk) == 0 && vk != VK_ESCAPE && is_nameable(vk, .Windows) {
+            let .Some(a) = record(.Windows, [VK_RCONTROL, vk])? else { assert vk == 0; continue }
+            assert parse(a, .Windows)? == Spec { ctrl: true, vk }
+        }
+    }
+}
+
+test "the recorder shows the newest main key, takes all keys and starts again when asked" {
+    let r = rig("Control+Super", .Windows)?
+    let _ = r.m.begin_capture(Held {}, 0.0)
+    // A release without a press of ours belongs to the system.
+    assert r.play("-LC +LC +LC") == ". us s" && r.m.capture_preview() == "Control"
+    assert r.play("+LW +B") == "us us" && r.m.capture_preview() == "Control+Super+B"
+    assert r.play("+C") == "us" && r.m.capture_preview() == "Control+Super+C" && r.m.capture_result() is .None && r.m.capture_busy()
+    assert r.play("-C -B -LW -LC") == "s s s ds" && r.m.capture_result() == Option.Some("Control+Super+C") && !r.m.capture_busy()
+    // Refused by the app: once more, with a key of the refused gesture still down.
+    assert r.play("+A") == "s"
+    r.m.capture_rearm()
+    assert r.m.capture_result() is .None && r.play("+LC -A -LC") == "us s ds" && r.m.capture_result() == Option.Some("Control")
+}
+
+test "a capture cuts a press, never starts one, and ends by itself" {
+    let r = rig("F8", .Windows)?
+    assert r.play("+F8") == "Ds" && r.m.begin_capture(Held {}, 0.0) == Option.Some(Event.Up) && !r.m.is_active()
+    assert r.play("+F8") == "us" && !r.m.is_active()
+    let _ = r.m.end_capture(Held {})
+    assert !r.m.capture_active() && r.play("-F8 +F8 -F8") == "s Ds Us"
+    let _ = r.m.begin_capture(Held {}, 5.0)
+    r.now = 5.0 + CAPTURE_LIMIT_MS
+    assert r.play("+LC") == "us"
+    r.now += 1.0
+    assert r.play("+A") == "c" && !r.m.capture_active()
+}
+
+test "events and stamps survive their trip through a message" {
+    for e in [Event.Down, Event.Up, Event.Escape, Event.CaptureUpdate, Event.CaptureDone, Event.CaptureCancel, Event.Interrupted] { assert Event.from_code(e.code()) == Option.Some(e) }
+    assert Event.from_code(0) is .None && Event.from_code(8) is .None
+    for ms in [0.001f64, 1.0, 1234.5678, 3.6e6, 1.0e12] { assert decode_stamp(encode_stamp(ms)) == Option.Some(ms) }
+    for ms in [0.0f64, -5.0, std.f64.from_bits(0x7FF8_0000_0000_0000), std.f64.from_bits(0x7FF0_0000_0000_0000)] { assert encode_stamp(ms) == 0 }
+    for word in [0u64, 0xFFFF_FFFF_FFFF_FFFF, 0x7FF8_0000_0000_0000, 0x7FF0_0000_0000_0000] { assert decode_stamp(word) is .None }
+    let now: u64 = 50000000000
+    assert event_time(now - 9500000, now) == now - 9500000 && event_time(now, now) == now && event_time(now - STAMP_MAX_AGE_NS, now) == now - STAMP_MAX_AGE_NS
+    assert event_time(0, now) == now && event_time(now + 1, now) == now && event_time(now - STAMP_MAX_AGE_NS - 1, now) == now
+}
+
+test "a reset leaves nothing of the old press, and keeps the modifiers the system reports" {
+    // Win is down during the reset: the next swallowed key makes its release count as used.
+    let r = rig("F8", .Windows)?
+    assert r.m.reset(Held { mods: M_LWIN }) is .None
+    assert r.m.step(0x77, true, false, Held { mods: M_LWIN }, 1.0).swallow
+    assert r.m.step(VK_LWIN, false, false, Held { mods: M_LWIN }, 1.0).mask
+    // The combination of before the reset owes no mask any more.
+    let s = rig("Control+Super", .Windows)?
+    assert s.play("+LC +LW") == ". D" && s.m.reset(s.held()) == Option.Some(Event.Up) && s.play("-LW") == "."
+    let t = rig("F8", .Windows)?
+    t.m.esc_capture = true
+    assert t.play("+Esc") == "Es" && t.m.reset(Held {}) is .None && t.play("-Esc") == "."
+    // Nor can a new hotkey be interrupted because the old one could.
+    let u = rig("Control+Super", .Mac)?
+    assert u.play("+LC +LW") == ". D" && u.m.set_spec(parse("RightAlt", .Mac)?, u.held()) == Option.Some(Event.Up) && u.play("+RA +Q") == "D ."
+}
+
+test "a new press of a swallowed key whose modifier went first is an ordinary key" {
+    let r = rig("Control+Space", .Mac)?
+    assert r.play("+LC +Space -LC") == ". Ds U" && r.m.new_press(VK_SPACE) is .None && r.play("+Space -Space") == ". ."
+}
+
+test "a capture that timed out gives all keys back" {
+    let r = rig("F8", .Windows)?
+    let _ = r.m.begin_capture(Held {}, 0.0)
+    assert r.play("+LC") == "us"
+    r.now = CAPTURE_LIMIT_MS
+    assert r.play("+B") == "us"
+    r.now += 1.0
+    assert r.play("+A -LC -B") == "c . ." && r.m.capture_result() is .None && r.play("+F8") == "Ds"
+}
+
+test "Win released unseen under a held key owes no mask, and a cancelled capture lasts until Esc is up" {
+    let r = rig("F8", .Windows)?
+    assert r.play("+LW +F8") == ". Ds"
+    r.down.clear()
+    assert r.play("-F8 +LW -LW") == "Us . ."
+    // A synthetic release of a key that the recorder took is taken as well.
+    let _ = r.m.begin_capture(Held {}, 0.0)
+    assert r.play("+A") == "us"
+    let _ = r.m.end_capture(Held {})
+    assert r.key(0x41, false, true, false) == "s" && r.key(0x41, false, true, false) == "."
+    let _ = r.m.begin_capture(Held {}, 0.0)
+    assert r.play("+Esc") == "cs" && r.m.capture_busy() && r.play("-Esc") == "s" && !r.m.capture_busy() && r.m.capture_active()
+}
