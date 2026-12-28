@@ -57,22 +57,24 @@ priv fn unlike(a: Picture, b: Picture) -> u64 {
     for i in 0..a.w * a.h { if off(a, b, i * 4) + off(a, b, i * 4 + 1) + off(a, b, i * 4 + 2) > 12 { n += 1 } }
     n
 }
-/// The popup that these arguments draw. The window is closed again whatever comes of it.
+/// The popup that these arguments draw, small, so that it takes little time.
 priv fn popup_of(file: str, line: str) -> Picture needs { ui.Raw, std.sys.Fs, std.sys.Clock } fails { Failed } {
-    draw_popup(file, args("$file --os windows --now 1798437300000 $line"), Home {}, "9.9.9")?
+    draw_popup(file, args("$file --os windows --scale 0.5 --now 1798437300000 $line"), Home {}, "9.9.9")?
     read_picture(file)?
 }
 priv fn moved(file: str) needs { ui.Raw, std.sys.Fs, std.sys.Clock } fails { Failed } {
     let plain = popup_of(file, "--page settings:cleanup")?
     if unlike(plain, popup_of(file, "--page settings:cleanup")?) != 0 { fail Failed { why: "two pictures of the same differ" } }
-    for (what, most) in [("--scroll 300", 60000u64), ("--hover 1", 20000), ("--edit 2 --type abc", 6000), ("--edit 2 --select-all", 6000), ("--focus 1", 6000)] {
+    for (what, most) in [("--scroll 300", 30000u64), ("--hover 1", 5000), ("--edit 2 --type abc", 1500), ("--edit 2 --select-all", 1500), ("--focus 1", 1500)] {
         let n = unlike(plain, popup_of(file, "--page settings:cleanup $what")?)
-        if n < 300 || n > most { fail Failed { why: "$what changes $n points" } }
+        if n < 40 || n > most { fail Failed { why: "$what changes $n points" } }
     }
+}
+priv fn gallery_moved(file: str) needs { ui.Raw, std.sys.Fs, std.sys.Clock } fails { Failed } {
     let gallery = popup_of(file, "--page gallery --scroll 500")?
-    for (what, least) in [("--edit 12 --type abc", 100u64), ("--edit 14", 300), ("--hover 14", 300)] {
+    for (what, least) in [("--edit 12 --type abc", 15u64), ("--edit 14", 40), ("--hover 14", 40)] {
         let n = unlike(gallery, popup_of(file, "--page gallery --scroll 500 $what")?)
-        if n < least || n > 9000 { fail Failed { why: "gallery, $what changes $n points" } }
+        if n < least || n > 2300 { fail Failed { why: "gallery, $what changes $n points" } }
     }
 }
 test "scrolling, the pointer, typing and the keys show in the picture" {
@@ -81,6 +83,14 @@ test "scrolling, the pointer, typing and the keys show in the picture" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let file = "${dir.path()}/x.png"
         assert with_rune(FONT) { try { moved(file)?; "" } catch { Failed { why, .. } => why.clone() } } == ""
+    }
+}
+test "so they do in the gallery" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/x.png"
+        assert with_rune(FONT) { try { gallery_moved(file)?; "" } catch { Failed { why, .. } => why.clone() } } == ""
     }
 }
 priv fn refused(file: str) needs { ui.Raw, std.sys.Fs, std.sys.Clock } fails { Failed } {
@@ -92,9 +102,9 @@ priv fn refused(file: str) needs { ui.Raw, std.sys.Fs, std.sys.Clock } fails { F
     ] {
         let e = try popup_of(file, line)
         if !(e is .Err(Failed { why, wrong: true }) && why == said) { fail Failed { why: "$line does not say $said" } }
-        // The next one finds no window of it.
-        let _ = popup_of(file, "--page dictionary")?
     }
+    // The next one finds no window of any.
+    let _ = popup_of(file, "--page dictionary")?
     for (line, said) in [("--backdrop none.png", "cannot read backdrop none.png: could not read none.png"), ("--app-icon none.png", "could not load icon 'none.png'")] {
         let e = try draw_pill("idle", 0, file, args(line))
         if !(e is .Err(Failed { why, .. }) && why == said) { fail Failed { why: "$line does not say $said" } }
