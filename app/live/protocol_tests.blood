@@ -41,11 +41,35 @@ test "assemblyai: the copy of an earlier turn does not end the open one" {
     assert hear(mut q, turn_says("Yes.", true, true, 0)) == over("Yes.")
 }
 
+test "assemblyai: who says the same word twice gets it twice" {
+    let p = assembly()
+    let _ = hear(mut p, turn_says("Yes.", true, true, 0))
+    let _ = hear(mut p, turn_says("yes", true, false, 1))
+    let _ = finish(mut p)
+    assert hear(mut p, turn_says("Yes.", true, true, 1)) == over("Yes. Yes.")
+    // Without a number only the words tell that it is a copy.
+    let q = assembly()
+    let _ = hear(mut q, r#"{"type":"Turn","end_of_turn":true,"transcript":"yes"}"#)
+    let _ = finish(mut q)
+    assert hear(mut q, turn_says("Yes.", true, true, 0)) == over("Yes.")
+}
+
 test "a session the server ends in the middle of the sound has no text" {
     let p = assembly()
     let _ = hear(mut p, turn_says("Half of it.", true, true, 0))
-    assert hear(mut p, r#"{"type":"Termination"}"#) == []
+    // Also when it does not hang up: the end of the sound must not make a text of this.
+    let r = hear(mut p, r#"{"type":"Termination"}"#)
+    assert r.len() == 1 && r[0] is .Broken { fault } && fault.code == .Unreachable
     assert hung_up(mut p, 1000, "") is .Broken { fault } && fault.code == .Unreachable
+}
+
+test "assemblyai: a raw copy can close the last open turn" {
+    let p = assembly()
+    let _ = hear(mut p, turn_says("hello there", true, false, 0))
+    let _ = hear(mut p, turn_says("hello", false, false, 0))
+    let _ = finish(mut p)
+    assert hear(mut p, r#"{"type":"Termination"}"#) == []
+    assert hear(mut p, turn_says("hello there", true, false, 0)) == over("hello there")
 }
 
 priv fn results_say(t: str, final: bool, last: bool) -> str {
@@ -78,15 +102,17 @@ test "openai puts items in the order they were committed" {
     assert hear(mut p, item_says("conversation.item.input_audio_transcription.completed", "a", ",\"transcript\":\"first\"")) == over("first second")
 }
 
-test "openai: an item that fails holds nothing up, a partial one is not lost" {
+test "openai: a partial item is not lost, and one that fails is a hole in the text" {
     let p = realtime()
+    p.key = "k-3f9a1c77b25e"
     let _ = hear(mut p, item_says("input_audio_buffer.committed", "a", ""))
     let _ = hear(mut p, item_says("conversation.item.input_audio_transcription.completed", "a", ",\"transcript\":\"first part\""))
     for d in ["second", " part"] { let _ = hear(mut p, item_says("conversation.item.input_audio_transcription.delta", "b", ",\"delta\":\"$d\"")) }
     assert Protocol.text(p) == "first part second part"
     let _ = finish(mut p)
     assert hear(mut p, item_says("input_audio_buffer.committed", "b", "")) == []
-    assert hear(mut p, item_says("conversation.item.input_audio_transcription.failed", "b", "")) == over("first part")
+    let r = hear(mut p, item_says("conversation.item.input_audio_transcription.failed", "b", ",\"error\":{\"message\":\"no luck with k-3f9a1c77b25e\"}"))
+    assert r == [.Broken { fault: api.Fault { code: .Other, message: "OpenAI could not transcribe a part of the recording.", detail: "no luck with [redacted]" } }]
 }
 
 test "gemini replaces partial text and takes the finished turns off it" {

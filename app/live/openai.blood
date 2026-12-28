@@ -13,6 +13,8 @@ pub struct Realtime {
     priv finalize_sent: bool = false
     /// The last commit was answered, if only with "there was nothing left".
     priv commit_answered: bool = false
+    /// The server's words about an item it has no text for.
+    priv failed: Option<str> = .None
     priv fault: Option<api.Fault> = .None
 }
 priv struct Item {
@@ -70,6 +72,7 @@ priv fn Realtime.transcription(mut r: Realtime, what: str, v: std.json.Value) ->
         }
         "failed" => {
             for i in 0..r.items.len() { if r.items[i].id == id { r.items[i].partial = ""; r.items[i].waiting = false } }
+            r.failed = .Some(words_at(v, ["error", "message"]))
             true
         }
         _ => false
@@ -116,6 +119,7 @@ impl Protocol for Realtime {
     fn finalized(x: Self) -> bool { x.finalize_sent }
     fn done(x: Self) -> bool { x.finalize_sent && x.commit_answered && !x.items.any() { i => i.waiting } }
     fn pending(x: Self) -> bool { x.items.any() { i => i.waiting || i.partial != "" } }
+    fn hole(x: Self) -> Option<str> { x.failed.clone() }
     fn text(x: Self) -> str {
         let all: Vec<str> = []
         for i in x.items { let t = if i.text != "" { i.text.clone() } else { kit.trim(i.partial).clone() }; if t != "" { all.push(t) } }

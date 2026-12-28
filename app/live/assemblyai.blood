@@ -17,7 +17,8 @@ pub struct Assembly {
     priv terminated: bool = false
     priv fault: Option<api.Fault> = .None
 }
-/// A turn comes twice, as heard and with capitals and commas. `plain` tells that it is the same.
+/// A turn comes twice, as heard and with capitals and commas. Where a number is missing, `plain` tells
+/// that it is the same; two numbers tell better, because a word can be said twice.
 priv struct Turn { order: Option<u64>, plain: str, text: str }
 
 priv const ASSEMBLY_HINTS: u64 = 100
@@ -62,9 +63,8 @@ priv fn Assembly.turn(mut a: Assembly, v: std.json.Value) -> bool {
     // The formatted copy of an earlier turn says nothing about the one that is being spoken.
     let earlier = if order is .Some(n) && a.partial_order is .Some(open) { n < open } else { false }
     if !earlier { a.partial = ""; a.partial_order = .None }
-    let ends = a.finalize_sent && formatted && a.partial == "" && !a.flushed
-    if ends { a.flushed = true }
-    a.keep_turn(order, words, text, formatted) || ends
+    if a.finalize_sent && formatted && a.partial == "" { a.flushed = true }
+    a.keep_turn(order, words, text, formatted)
 }
 
 /// Each turn once, formatted if it came so.
@@ -72,7 +72,7 @@ priv fn Assembly.keep_turn(mut a: Assembly, order: Option<u64>, words: str, text
     let same: Option<u64> = .None
     if order is .Some { for i in 0..a.turns.len() { if a.turns[i].order == order { same = .Some(i) } } }
     let n = a.turns.len()
-    if same is .None && n > 0 && a.turns[n - 1].plain == words { same = .Some(n - 1) }
+    if same is .None && n > 0 && a.turns[n - 1].plain == words && (order is .None || a.turns[n - 1].order is .None) { same = .Some(n - 1) }
     let .Some(i) = same else {
         a.turns.push(Turn { order, plain: words.clone(), text: text.clone() })
         return true

@@ -19,7 +19,7 @@
 ///   openai_realtime_session_update..: oa-flow. openai_realtime_error_event..: oa-error
 ///   gemini_live_setup_first..: ge-flow. gemini_unfinalized_turn..: ge-partial
 ///   gemini_rejected_key..: ge-close-1008. never_ready_provider..: ge-mute
-///   desktop_tls_loopback..: the certificates of `net`. desktop_session_cpu_budget: "a session costs little"
+///   desktop_tls_loopback..: "over a checked secure connection". desktop_session_cpu_budget: "a session costs little"
 /// Those of the single protocols and of util.rs are in `protocol_tests` and `vectors_tests`.
 namespace live
 
@@ -146,6 +146,8 @@ priv fn deepgram_server(name: str, a: net.Asked, first: bool, stop: bool) -> Vec
     if name.starts_with("dg-noise-") && first { return [.Raw { bytes: noise(name[9..].parse_u64() ?? 0) }] }
     match name {
         "dg-flow" => if first { [dg("hel", false, false), dg("hello", true, false), dg("wor", false, false)] } else if stop { [dg("world", true, true)] } else { [] }
+        // Pauses longer than the engine waits for a socket at a time.
+        "dg-tls" => if first { [.Wait { ms: 300 }, dg("secure", false, false)] } else if stop { [.Wait { ms: 300 }, dg("secure channel", true, true)] } else { [] }
         "dg-late" => if first { [dg("first words", true, false)] } else if stop { [.Wait { ms: 500 }, dg("last words", true, true)] } else { [] }
         "dg-error" => if first { [dg("first words", true, false), say_text("{\"type\":\"Error\",\"description\":\"Invalid credentials. Token $KEY1\"}")] } else { [] }
         "dg-unconfirmed" => if first { [dg("just one segment", true, false)] } else { [] }
@@ -468,13 +470,60 @@ test "a sign of life when the microphone stalls" {
             let engine = fork { net.Http.run() }
             let server = fork { net.serve(answers) }
             let one: Vec<Cue> = [.Pcm { pcm: tone(800, 100) }]
-            let m = meet(1, "dg-alive", opts("nova-3"), Limits {}, then(then(one, [.Pause { ms: 3300 }]), one))
+            // The limits for the opening are long over then, and are none for the recording.
+            let m = meet(1, "dg-alive", opts("nova-3"), Limits { open_ms: 2500, ready_ms: 2500 }, then(then(one, [.Pause { ms: 3300 }]), one))
             assert m.text() == "all"
             assert texts("dg-alive")[..2] == [r#"{"type":"KeepAlive"}"#, r#"{"type":"Finalize"}"#]
             net.Http.stop()
             net.Mock.stop()
             std.tasks.Task.join_ok(move engine)
             std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+/// The secure front of `net`'s tests before the server here; its line of ports.
+priv fn front_says(mut c: std.sys.IoChild) -> str {
+    let line = std.bytes.Bytes.new()
+    while !(line.to_str() ?? "").contains("\n") { if (c.read_stdout_within(mut line, 20_000_000_000) ?? 0) == 0 { break } }
+    line.to_str() ?? ""
+}
+priv fn port_of(line: str, name: str) -> str {
+    for one in line.split(" ") { if one.starts_with("$name=") { return kit.trim(one[name.len() + 1..]).clone() } }
+    "0"
+}
+
+priv fn secure(ports: str, name: str, scene: str) -> stt.Login { stt.Login { key: KEY1, base_url: "wss://localhost:${port_of(ports, name)}/$scene" } }
+
+test "over a checked secure connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, api.Cancels.Live(), net.Mock.Live(0) } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let command = std.sys.Command { args: ["-I", "net/testdata/front.py", net.Mock.url()[17..].clone(), dir.path().clone()], ..std.sys.command("python3") }
+        let front = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: false })?
+        let ports = front_says(mut front)
+        defer std.sys.IoChild.abort(move front)
+        provide { net.Http.Live(net.Config { ca_file: .Some("${dir.path()}/ca.pem") }), Voice.Live() } {
+            scope {
+                let engine = fork { net.Http.run() }
+                let server = fork { net.serve(answers) }
+                Voice.load(1, then(pieces(tone(2400, 900), 800), [.Pause { ms: 400 }]))
+                let r = try session_in(calm(), 1, .Deepgram, opts("nova-3"), secure(ports, "good", "dg-tls"), { || Voice.next(1) })
+                assert r is .Ok(t) && t.text == "secure channel"
+                assert [a.body.len() for a in sound_messages("dg-tls")] == [1600, 1600, 1600]
+                assert soon({ || texts("dg-tls").len() == 2 })
+                for (seq, bad) in [(2u64, "self"), (3, "wronghost"), (4, "expired")] {
+                    Voice.load(seq, pieces(tone(800, 900), 800))
+                    let f = try session_in(Limits {}, seq, .Deepgram, opts("nova-3"), secure(ports, bad, "dg-$bad"), { || Voice.next(seq) })
+                    assert f is .Err(x) && x.code == .Unreachable && x.message.starts_with("Secure connection to Deepgram failed: ")
+                    // The key did not get out.
+                    assert seen("dg-$bad").is_empty()
+                }
+                net.Http.stop()
+                net.Mock.stop()
+                std.tasks.Task.join_ok(move engine)
+                std.tasks.Task.join_ok(move server)
+            }
         }
     }
 }

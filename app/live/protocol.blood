@@ -21,7 +21,7 @@ pub trait Protocol {
     fn pads(x: Self) -> bool { false }
     /// What to say after how many ms without sound, to keep the line open.
     fn keep_alive(x: Self) -> Option<(u64, str)> { .None }
-    /// One message of the server; replies go to `out`. True when it changed what the session knows.
+    /// One message of the server; replies go to `out`. True when it brought something new.
     fn heard(mut x: Self, v: std.json.Value, mut out: Vec<Act>) -> bool
     /// The sound is over: asks for the rest of the text.
     fn finalize(mut x: Self) -> Act
@@ -32,6 +32,8 @@ pub trait Protocol {
     fn done(x: Self) -> bool
     /// Words were heard whose final form is still missing.
     fn pending(x: Self) -> bool
+    /// The server gave up on a part of the sound, and this is why: the text would have a hole.
+    fn hole(x: Self) -> Option<str> { .None }
     /// What is known so far, the words of [[pending]] included.
     fn text(x: Self) -> str
     fn goodbye(x: Self) -> Option<str> { .None }
@@ -45,7 +47,8 @@ pub trait Protocol {
 /// What to do about one message of the server. `Final` or `Broken`, if any, comes last.
 pub fn hear<P: Protocol>(mut p: P, text: str) -> Vec<Act> {
     let out: Vec<Act> = []
-    if digest(mut p, text, mut out) && verdict(p) is .Some(a) { out.push(a) }
+    let _ = digest(mut p, text, mut out)
+    if verdict(p) is .Some(a) { out.push(a) }
     out
 }
 
@@ -64,10 +67,11 @@ pub fn finish<P: Protocol>(mut p: P) -> Vec<Act> {
 /// The server closed the socket before it confirmed the text, so some of it may be missing.
 pub fn hung_up<P: Protocol>(mut p: P, code: u16, reason: str) -> Act {
     note_close(mut p, code, reason)
-    let name = Protocol.name(p)
-    .Broken { fault: Protocol.fault(p) ?? api.Fault {
-        code: .Unreachable, message: "$name closed before confirming the final transcript.", detail: "connection lost; transcript may be incomplete"
-    } }
+    .Broken { fault: Protocol.fault(p) ?? unconfirmed(p) }
+}
+
+priv fn unconfirmed<P: Protocol>(p: P) -> api.Fault {
+    api.Fault { code: .Unreachable, message: "${Protocol.name(p)} closed before confirming the final transcript.", detail: "connection lost; transcript may be incomplete" }
 }
 
 /// 1000 and 1005 are an ordinary end, and net's 1006 is none at all.
@@ -81,7 +85,11 @@ priv fn note_close<P: Protocol>(mut p: P, code: u16, reason: str) {
 /// The session ends here: with an error the server told of, or with all of the text.
 priv fn verdict<P: Protocol>(p: P) -> Option<Act> {
     if Protocol.fault(p) is .Some(fault) { return .Some(.Broken { fault: fault.clone() }) }
-    if !Protocol.finalized(p) || !Protocol.done(p) || Protocol.pending(p) { return .None }
+    if Protocol.hole(p) is .Some(why) { return .Some(.Broken { fault: told(p, "${Protocol.name(p)} could not transcribe a part of the recording.", why) }) }
+    if !Protocol.done(p) { return .None }
+    // It takes no more sound, and there is some.
+    if !Protocol.finalized(p) { return .Some(.Broken { fault: unconfirmed(p) }) }
+    if Protocol.pending(p) { return .None }
     .Some(.Final { t: stt.Transcript { text: kit.trim(Protocol.text(p)).clone() } })
 }
 
