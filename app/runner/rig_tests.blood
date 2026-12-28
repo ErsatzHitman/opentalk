@@ -147,17 +147,21 @@ priv layer Hearing: stt.Speech needs { Diary } {
 /// The local engine: what is installed is there at once, and `changed` tells it.
 priv shareable service ModelsCtl { fn hangs(on: bool) }
 @derive(Eq)
-priv struct ModelsState { installed: Vec<str> = [], news: bool = false, stuck: bool = false }
+priv struct ModelsState { installed: Vec<str> = [], stuck: bool = false }
 priv layer Models(): local.Engine, ModelsCtl needs { Diary } {
     let state: std.sync.Mutex<ModelsState> = std.sync.Mutex.new(ModelsState {})
+    let news: std.sync.Channel<bool> = std.sync.Channel.new(0)
+    defer drop_waves(move news)
     fn installed() -> Vec<str> { state.with { mut s => s.installed.clone() } }
     fn progress() -> Vec<catalog.Progress> { [catalog.Progress { model: m.clone(), stage: .Done } for m in state.with { mut s => s.installed.clone() }] }
-    fn install(model: str) { Diary.note("install $model"); state.with { mut s => { s.installed.push(model.clone()); s.news = true } } }
+    fn install(model: str) { Diary.note("install $model"); state.with { mut s => s.installed.push(model.clone()) }; let _ = news.send(true) }
     fn cancel_install(model: str) { Diary.note("cancel $model") }
-    fn remove(model: str) { Diary.note("remove $model"); state.with { mut s => { s.installed.retain({ m => m != model }); s.news = true } } }
+    fn remove(model: str) { Diary.note("remove $model"); state.with { mut s => s.installed.retain({ m => m != model }) }; let _ = news.send(true) }
     fn changed(wait_ms: u64) -> bool {
-        for _ in 0..wait_ms { if state.with({ mut s => { let n = s.news; s.news = false; n } }) { return true }; nap(1) }
-        false
+        // One wait: a thousand of a millisecond take 15 seconds on Windows, whose clock ticks 64 times a second.
+        let yes = news.recv_timeout(wait_ms * 1000000).ok() is .Some(_)
+        while news.recv_timeout(0).ok() is .Some(_) {}
+        yes
     }
     fn warm(model: str) { Diary.note("warm $model") }
     fn transcribe(seq: u64, audio: mic.Audio, o: stt.Options) -> stt.Transcript fails { api.Fault } { fail api.Fault { code: .Other, message: "" } }
@@ -324,9 +328,10 @@ pub fn Rig.new(cfg: conf.Config, os: hotkey.Os = .Linux) -> Rig needs { System, 
     r.until({ a => a.keys_known && a.data.history_limit > 0 && a.data.permissions is .Some(_) })
     r
 }
-/// Runs the loop until `ready`; a trap after some seconds.
+/// Runs the loop until `ready`; a trap after 20 seconds, before the test runner gives up and nobody knows why.
 pub fn Rig.until(mut r: Rig, ready: |App| -> bool) needs { System, Inside, LinesCtl, Diary } {
-    for _ in 0..4000 {
+    let end = std.perf.now_ns() + 20000000000
+    while std.perf.now_ns() < end {
         if ready(r.a) { return }
         r.a.turn(2)
     }

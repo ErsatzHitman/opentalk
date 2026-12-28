@@ -203,3 +203,17 @@ mod wayland {
         }
     }
 }
+
+/// Whether overlays are drawn by the processor from the start. Without a graphics card (a virtual machine, some remote
+/// sessions) Direct3D 12 draws with WARP: slowly, and on Windows Server 2022 its device was gone before the first
+/// picture. Rune then paints them itself and shows them as layered windows, which every Windows can. An ordinary window
+/// it paints itself there anyway. Whoever names an adapter gets that one.
+#[cfg(windows)]
+pub fn no_graphics_card() -> bool {
+    std::env::var_os("WGPU_ADAPTER_NAME").is_none() && rune::gpu::pick::dxgi_has_hardware_adapter() != Some(true)
+}
+/// Rune has no such overlays elsewhere.
+#[cfg(not(windows))]
+pub fn no_graphics_card() -> bool {
+    false
+}

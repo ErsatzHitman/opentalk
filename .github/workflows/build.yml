@@ -40,7 +40,16 @@ jobs:
       - shell: pwsh
         run: |
           Expand-Archive dl\OpenTalk-windows-x64.zip app-unpacked
-          # No GPU here: Direct3D 12 draws on the processor (WARP)
+          # No graphics card here: Rune paints the windows itself, on the processor
+          tools\ci\selftest.ps1 app-unpacked\OpenTalk\opentalk.exe
+      # As on a computer whose card is too old for Direct3D 12 or fails: named like this, Windows' own renderer WARP counts
+      # as the card. On windows-2022 its device is gone before the first picture, and the bridge has to help itself.
+      - name: With a graphics card that may fail
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        env: { WGPU_ADAPTER_NAME: Microsoft Basic Render Driver, RUNE_GPU_LOG: "1" }
+        run: |
+          foreach ($dll in "d3d10warp.dll", "d3d12.dll", "d3dcompiler_47.dll") { "$dll $((Get-Item "$env:SystemRoot\System32\$dll").VersionInfo.ProductVersion)" }
           tools\ci\selftest.ps1 app-unpacked\OpenTalk\opentalk.exe
 
   linux:

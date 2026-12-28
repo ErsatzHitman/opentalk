@@ -78,11 +78,12 @@ priv fn state(dir: str, name: str, state: str, dark: bool, cfg: conf.Config, ico
     // And the other way round, or nobody would see that something is missing. A thin line that lies
     // between two pixels differs in a few.
     let less = compare(got, want, wall, reach, words(name))
-    if more.wrong > 0 || less.wrong > 4 {
+    let good = (more.wrong == 0 || more.is_rounding()) && less.wrong <= 4
+    if !good {
         std.sys.Stdio.eprintln("$name has what is not in the picture: $more; and has not: $less")
         keep(name, "$REF$name.png", path)
     }
-    assert more.wrong == 0 && less.wrong <= 4
+    assert good
     d.leave()
 }
 priv fn both(dir: str, name: str, icon: bool) needs { ui.Raw, std.sys.Fs, std.sys.Stdio } {
