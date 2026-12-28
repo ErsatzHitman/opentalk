@@ -2,7 +2,7 @@
 namespace cmd
 
 /// Runs `job` with the address of a server that answers like `m`; gives its answer and the bodies of all chat requests.
-/// `job` cannot assert, because it could run in another task.
+/// `job` cannot assert, because it could run in another task. Once per test: an engine that was stopped does not run again.
 priv fn with_mock<T>(m: Mock, job: |str| -> T) -> (T, Vec<str>)
     needs { net.Curl, net.Http, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?

@@ -1,0 +1,246 @@
+/// `--transcribe-file` against the mock provider: a real recording, real sockets, the real way of a dictation.
+namespace cmd
+
+priv layer NoEngine: local.Engine {
+    fn installed() -> Vec<str> { [] }
+    fn progress() -> Vec<catalog.Progress> { [] }
+    fn install(model: str) {}
+    fn cancel_install(model: str) {}
+    fn remove(model: str) {}
+    fn changed(wait_ms: u64) -> bool { false }
+    fn warm(model: str) {}
+    fn transcribe(seq: u64, audio: mic.Audio, o: stt.Options) -> stt.Transcript fails { api.Fault } {
+        stt.Transcript { text: "Heard by ${o.model} here." }
+    }
+    fn stream(seq: u64, o: stt.Options, next: || -> Vec<i16>) -> stt.Transcript fails { api.Fault } { stt.Transcript { text: "" } }
+    fn run() {}
+    fn shutdown() {}
+}
+priv layer NoLog: store.Log {
+    fn say(area: str, text: str) {}
+    fn warn(area: str, text: str) {}
+    fn flush() {}
+}
+
+/// Where the mock server of this test listens; both kinds of providers are there.
+priv shareable service Place { fn is(url: str) }
+priv layer Place.Of(): work.Servers, Place {
+    let at: std.sync.Mutex<str> = std.sync.Mutex.new("")
+    fn speech() -> str { at.with { mut u => u.clone() } }
+    fn live() -> str { at.with { mut u => u.replace("http://", "ws://") } }
+    fn ai() -> str { at.with { mut u => u.clone() } }
+    fn is(url: str) { at.with { mut u => u = url.clone() } }
+}
+
+/// Speaks `audio` into a live session, five times as fast as it was recorded: what was heard, and whether that was live.
+priv fn dictated(audio: mic.Audio, c: conf.Config) -> (str, bool) needs { stt.Speech, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let lane = fork { stt.Speech.run() }
+        let _ = stt.Speech.begin(1, c)
+        let at: u64 = 0
+        while at < audio.samples.len() {
+            let to = std.num.min(at + 1_600, audio.samples.len())
+            stt.Speech.feed(1, std.slice.to_vec(audio.samples[at..to]))
+            at = to
+            nap(20)
+        }
+        // The recording is over
+        stt.Speech.feed(1, [])
+        let r = try stt.Speech.finish(1, c, audio)
+        stt.Speech.stop()
+        std.tasks.Task.join_ok(move lane)
+        match move r { .Ok(t) => (t.0.text.clone(), t.1), .Err(f) => (f.message.clone(), false) }
+    }
+}
+
+priv fn fixture(name: str) -> str { "../tests/fixtures/$name.wav" }
+
+priv const WORDY: str = "So I was thinking that maybe we could possibly move the meeting from Thursday to Friday afternoon if that works for everyone because the client is out on Thursday."
+
+/// The options of the end-to-end tests of the Rust app.
+priv const OPENAI: Vec<str> = ["--provider", "openai", "--model", "whisper-1", "--no-llm"]
+
+/// Exit code, the line on standard output, standard error and the requests to the chat model.
+priv struct Printed { code: i32, out: str, err: str, chats: Vec<str> }
+priv fn Printed.field(p: Printed, name: str) -> std.json.Value { (std.json.Value.parse(p.out) ?? std.json.Value.Null).get(name) ?? .Null }
+priv fn Printed.said(p: Printed, name: str) -> str { p.field(name).as_str() ?? "" }
+
+/// One `--transcribe-file` with the speech and the chat provider both served by `m`.
+priv fn run_file(m: Mock, path: str, options: Vec<str>, c: conf.Config) -> Printed
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.tasks.Tasks, net.Curl, stt.Speech, Place, work.Net } fails { std.sys.IoError } {
+    let before = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+    let errors = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
+    let (code, chats) = with_mock(m, { url => Place.is(url); transcribe_file(path, options, c) })?
+    let out = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+    let err = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
+    Printed { code, out: out[before.len()..].clone(), err: err[errors.len()..].clone(), chats }
+}
+
+test "the whole way of a file" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, net.Curl, fake.Secrets(), NoLog, NoEngine, Place.Of() } {
+        provide { net.Http.Live(net.Config {}), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live, work.Sessions.Live() } {
+            provide { work.SpeechLive() } {
+                fake.SecretsCtl.has("openai", "e2e-dummy-key-123456")
+                let r = run_file(Mock { delay_ms: 15 }, fixture("tts_fillers"), OPENAI, conf.Config {})?
+                assert r.code == 0 && r.err == "" && r.chats.is_empty() && r.out.ends_with("}\n")
+                assert r.said("raw") == FILLER_SENTENCE && r.said("text").contains("ship the new release on Friday")
+                let low = kit.lower(r.said("text"))
+                for filler in ["um,", " uh,", "you know", "the the", " like "] { assert !low.contains(filler) }
+                assert r.said("provider") == "openai" && r.said("model") == "whisper-1" && r.said("rewrite") == "none"
+                // Fields and their order as in Rust; the times change
+                let shape = r.out.clone()
+                for name in ["cleanup_ms", "stt_ms", "total_ms"] {
+                    let ms = r.field(name).as_f64() ?? -1.0
+                    assert ms >= (if name == "cleanup_ms" { 0.0 } else { 15.0 }) && r.out.contains("\"$name\":${kit.fixed(ms, 1)}")
+                    shape = shape.replace("\"$name\":${kit.fixed(ms, 1)}", "\"$name\":0")
+                }
+                assert shape == "{\"ai_cleaned\":false,\"cleanup_error\":null,\"cleanup_ms\":0,\"model\":\"whisper-1\",\"original\":null,\"provider\":\"openai\",\"raw\":${std.json.encode(FILLER_SENTENCE)},\"rewrite\":\"none\",\"rewrite_error\":null,\"rewritten\":false,\"stt_ms\":0,\"text\":${std.json.encode(r.said("text"))},\"total_ms\":0}\n"
+            }
+        }
+    }
+}
+
+test "a dictation that ends with the phrase is rewritten" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, net.Curl, fake.Secrets(), NoLog, NoEngine, Place.Of() } {
+        provide { net.Http.Live(net.Config {}), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live, work.Sessions.Live() } {
+            provide { work.SpeechLive() } {
+                fake.SecretsCtl.has("openai", "e2e-dummy-key-123456")
+                fake.SecretsCtl.has("openrouter", "e2e-dummy-key-123456")
+
+                let r = run_file(Mock { text: "$WORDY Rewrite this concisely." }, fixture("tts_fillers"), OPENAI, conf.Config {})?
+                assert r.code == 0 && r.said("rewrite") == "done" && r.field("rewritten") == .Bool(true) && r.field("rewrite_error") == .Null && r.field("ai_cleaned") == .Bool(false)
+                assert r.said("raw").ends_with("Rewrite this concisely.") && r.said("original").ends_with("Thursday.")
+                let text = r.said("text")
+                assert text.starts_with("So I was thinking") && !kit.lower(text).contains("rewrite") && kit.words(text).len() * 10 < kit.words(WORDY).len() * 7
+                assert r.chats.len() == 1
+                let sent = transcript_in(r.chats[0]) ?? ""
+                assert sent.starts_with("So I was thinking") && sent.ends_with("on Thursday.") && !kit.lower(sent).contains("concisely")
+            }
+        }
+    }
+}
+
+test "a model that fails leaves the dictation and says why" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, net.Curl, fake.Secrets(), NoLog, NoEngine, Place.Of() } {
+        provide { net.Http.Live(net.Config {}), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live, work.Sessions.Live() } {
+            provide { work.SpeechLive() } {
+                fake.SecretsCtl.has("openai", "e2e-dummy-key-123456")
+                fake.SecretsCtl.has("openrouter", "e2e-dummy-key-123456")
+
+                let r = run_file(Mock { text: "$WORDY Rewrite this concisely.", llm_status: 500 }, fixture("tts_fillers"), OPENAI, conf.Config {})?
+                assert r.code == 0 && r.said("rewrite") == "failed" && r.field("rewritten") == .Bool(false) && r.said("rewrite_error").contains("500")
+                assert r.said("text").contains("client is out on Thursday.") && r.chats.len() >= 1
+            }
+        }
+    }
+}
+
+test "the options change the settings for this one time" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, net.Curl, fake.Secrets(), NoLog, NoEngine, Place.Of() } {
+        provide { net.Http.Live(net.Config {}), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live, work.Sessions.Live() } {
+            provide { work.SpeechLive() } {
+                fake.SecretsCtl.has("openai", "e2e-dummy-key-123456")
+                fake.SecretsCtl.has("openrouter", "e2e-dummy-key-123456")
+
+                let said = "$WORDY Make it snappy."
+                let own = run_file(Mock { text: said }, fixture("tts_fillers"), ["--provider", "OpenAI", "--no-llm", "--rewrite-trigger", "make it snappy"], conf.Config {})?
+                assert own.said("rewrite") == "done" && own.chats.len() == 1
+            }
+        }
+    }
+}
+
+test "without the rewrite the phrase is text" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, net.Curl, fake.Secrets(), NoLog, NoEngine, Place.Of() } {
+        provide { net.Http.Live(net.Config {}), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live, work.Sessions.Live() } {
+            provide { work.SpeechLive() } {
+                fake.SecretsCtl.has("openai", "e2e-dummy-key-123456")
+                fake.SecretsCtl.has("openrouter", "e2e-dummy-key-123456")
+
+                let r = run_file(Mock { text: "$WORDY Rewrite this concisely." }, fixture("tts_fillers"), ["--provider", "openai", "--no-llm", "--no-rewrite"], conf.Config {})?
+                assert r.said("rewrite") == "none" && r.said("text").ends_with("Rewrite this concisely.") && r.chats.is_empty()
+            }
+        }
+    }
+}
+
+test "the AI cleanup on request" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, net.Curl, fake.Secrets(), NoLog, NoEngine, Place.Of() } {
+        provide { net.Http.Live(net.Config {}), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live, work.Sessions.Live() } {
+            provide { work.SpeechLive() } {
+                fake.SecretsCtl.has("openai", "e2e-dummy-key-123456")
+                fake.SecretsCtl.has("openrouter", "e2e-dummy-key-123456")
+
+                let r = run_file(Mock { llm_text: .Some("So I think we should ship the release on Friday because the client waits.") }, fixture("tts_fillers"), ["--provider", "openai", "--llm", "--no-rewrite"], conf.Config {})?
+                assert r.said("text") == "So I think we should ship the release on Friday because the client waits." && r.field("ai_cleaned") == .Bool(true)
+                assert r.said("raw") == FILLER_SENTENCE && r.chats.len() == 1
+            }
+        }
+    }
+}
+
+test "a provider that refuses is an error with its detail" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, net.Curl, fake.Secrets(), NoLog, NoEngine, Place.Of() } {
+        provide { net.Http.Live(net.Config {}), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live, work.Sessions.Live() } {
+            provide { work.SpeechLive() } {
+                fake.SecretsCtl.has("openai", "e2e-dummy-key-123456")
+
+                let r = run_file(Mock { status: 401 }, fixture("tts_fillers"), OPENAI, conf.Config {})?
+                assert r.code == 1 && r.err == "error: ${r.said("error")}\n" && r.said("error").contains(" [") && r.said("error").contains("mock stt error") && !r.out.contains("e2e-dummy")
+            }
+        }
+    }
+}
+
+test "what fails before anything is sent" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, net.Curl, fake.Secrets(), NoLog, NoEngine, Place.Of() } {
+        provide { net.Http.Live(net.Config {}), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live, work.Sessions.Live() } {
+            provide { work.SpeechLive() } {
+                fake.SecretsCtl.has("openai", "e2e-dummy-key-123456")
+
+                Place.is("http://127.0.0.1:1")
+                let missing = transcribe_file("definitely-missing.wav", [], conf.Config {})
+                let silent = transcribe_file(fixture("silence_2s"), OPENAI, conf.Config {})
+                let provider = transcribe_file(fixture("tts_clean"), ["--provider", "nope"], conf.Config {})
+                let model = transcribe_file(fixture("tts_clean"), ["--local", "nope"], conf.Config {})
+                let no_wav = transcribe_file("../Cargo.toml", [], conf.Config {})
+                assert [missing, silent, provider, model, no_wav] == [1, 1, 1, 1, 1]
+                let lines = std.sys.Stdio.Capture.stdout_text()?.split("\n")
+                assert lines[0].starts_with("{\"error\":\"definitely-missing.wav: ") && lines[1] == "{\"error\":\"no speech detected in the recording\"}"
+                assert lines[2] == "{\"error\":\"unknown provider 'nope'\"}" && lines[3].starts_with("{\"error\":\"unknown local model 'nope' (one of: ") && lines[4] == "{\"error\":\"../Cargo.toml: not a PCM16 WAV file\"}"
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("error: no speech detected in the recording\n")
+            }
+        }
+    }
+}
+
+test "a local model hears the file" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, net.Curl, fake.Secrets(), NoLog, NoEngine, Place.Of() } {
+        provide { net.Http.Live(net.Config {}), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live, work.Sessions.Live() } {
+            provide { work.SpeechLive() } {
+                let id = catalog.local_models()[0].id.clone()
+                let code = transcribe_file(fixture("tts_clean"), ["--local", id.clone(), "--no-llm"], conf.Config {})
+                let v = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+                assert code == 0 && (v.get("model")?.as_str() ?? "") == id && (v.get("text")?.as_str() ?? "").starts_with("Heard by")
+            }
+        }
+    }
+}
+
+test "a live session with the mock, as while recording" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, net.Curl, fake.Secrets(), NoLog, NoEngine, Place.Of() } {
+        provide { net.Http.Live(net.Config {}), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live, work.Sessions.Live() } {
+            provide { work.SpeechLive() } {
+                fake.SecretsCtl.has("deepgram", "dg-test-key-123456")
+                let audio = mic.Audio.from_wav(std.sys.Fs.read(fixture("tts_fillers"))?) ?? mic.Audio.empty()
+                let c = conf.Config {}
+                c.stt.provider = .Deepgram
+                c.stt.prefer_streaming = true
+                let (heard, _) = with_mock(Mock { delay_ms: 5 }, { url => Place.is(url); dictated(audio, c) })?
+                assert heard.0 == FILLER_SENTENCE
+                assert heard.1
+                assert work.polish(1, c, stt.Transcript { text: FILLER_SENTENCE }, 4_000).text.starts_with("So I think we should ship")
+            }
+        }
+    }
+}

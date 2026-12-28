@@ -27,7 +27,7 @@ pub fn Sample.parse(line: str) -> Option<Sample> {
     let s = Sample {}
     for word in kit.words(line[from + "latency ".len()..]) {
         let pair = word.split_once("=") ?? return .None
-        try { s.set(pair.before, pair.after)? } catch { _ => return .None }
+        try { s.set(pair.before, pair.after)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
     }
     .Some(s)
 }

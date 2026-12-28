@@ -76,4 +76,24 @@ priv fn wav_file(path: str) -> mic.Audio needs { std.sys.Fs } fails { Unusable }
     mic.Audio.from_wav(bytes) ?? { fail Unusable { why: "$path: not a PCM16 WAV file" } }
 }
 
-priv fn hear(c: conf.Config, move audio: mic.Audio) -> FileText needs { stt.Speech, work.Net } fails { Unusable } { fail Unusable { why: "" } }
+/// The steps of `work.run` that a file needs. The one job of this process has the number 1.
+priv fn hear(c: conf.Config, move audio: mic.Audio) -> FileText needs { stt.Speech, work.Net } fails { Unusable } {
+    let start = std.sys.Clock.now()
+    let vad = mic.analyze(audio)
+    if vad.is_silent() { fail Unusable { why: "no speech detected in the recording" } }
+    // The mark is for tools/dev/rules.py, which takes every `trim` for one of text
+    let sound = mic.trim(move audio, PAD_MS) // ascii
+    let asked = std.sys.Clock.now()
+    let heard = stt.Speech.finish(1, c, sound) catch { f => fail Unusable { why: "${f.message} [${f.detail}]" } }
+    let stt_ms = round1(ms_since(asked))
+    let t = work.polish(1, c, heard.0, vad.speech_ms)
+    let (provider, model) = work.engine(c)
+    FileText {
+        raw: t.raw, text: t.text, provider, model, stt_ms, cleanup_ms: round1(t.ms), total_ms: round1(ms_since(start))
+        ai_cleaned: t.ai_cleaned, cleanup_error: t.cleanup_error, rewrite: t.rewrite.label(), rewritten: t.rewrite is .Done
+        rewrite_error: if t.rewrite is .Failed { fault } { .Some(work.ai_reason(fault)) } else { .None }, original: t.original
+    }
+}
+
+/// Silence left around the speech, as in a dictation.
+priv const PAD_MS: u64 = 150
