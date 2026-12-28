@@ -1,59 +1,59 @@
 /// What pointer and keys mean for a control. The frame's own controls are the popup's business.
 namespace look
 
+/// The control that `e` presses, by the pointer, Space or Return: `BACK` and `Part.Frame` as well.
+pub fn pressed(e: tree.Event) -> Option<(u32, Part)> {
+    let t = match e { .Press { token: t, .. } => t, .Key { token: t, mods: 0, name: "Enter", .. } => t, _ => return .None }
+    // These two hear the keys of all that lies in them.
+    if t == token(PAGE, .Frame) || t == token(DISMISS, .Frame) { .None } else { .Some(from_token(t)) }
+}
+/// The name of a key without Ctrl, Shift and the like, pressed while item `id` has the keys.
+priv fn key_on(e: tree.Event, id: u32) -> str { if e is .Key { token: t, mods: 0, name, .. } && t == token(id, .Main) { name.clone() } else { "" } }
+
 /// What the page hears when `e` comes for `i`: the number the event is for, which in a line of
 /// tools is the tool's, and the event. `.None`: it is not for `i`, or means nothing.
 pub fn answer(i: page.Item, e: tree.Event) -> Option<(u32, page.Event)> {
-    let (id, part) = match e {
-        .Press { token: t, .. } | .Edit { token: t, .. } | .Submit { token: t, .. } | .Key { token: t, .. } => from_token(t)
-        _ => return .None
-    }
-    let what: Option<page.Event> = match i {
-        .Toggle { id: mine, on, .. } if mine == id => pressed(e, .Toggled { on: !on })
-        .Segmented { id: mine, options, selected, .. } if mine == id => picked(e, part, options.len().to_u32(), selected)
-        .Radio { id: mine, on, .. } if mine == id => if on { .None } else { pressed(e, .Toggled { on: true }) }
-        .Choice { id: mine, .. } if mine == id => pressed(e, .Pressed)
-        .Press { id: mine, enabled, .. } if mine == id => if enabled { pressed(e, .Pressed) } else { .None }
-        .Tools { tools, .. } => if tools.any({ t => t.id == id && t.enabled }) { pressed(e, .Pressed) } else { .None }
-        .Field { id: mine, .. } if mine == id => match e {
-            .Edit { text, .. } => .Some(.Edited { text: text.clone() })
-            .Submit { text, .. } => .Some(.Committed { text: text.clone() })
-            _ => pressed(e, .Pressed)
+    let on = pressed(e)
+    match i {
+        .Toggle { id, on: now, .. } => if is_on(on, id) { .Some((id, .Toggled { on: !now })) } else { .None }
+        .Radio { id, on: now, .. } => if is_on(on, id) && !now { .Some((id, .Toggled { on: true })) } else { .None }
+        .Segmented { id, options, selected, .. } => picked(e, id, options.len().to_u32(), selected)
+        .Choice { id, .. } => if is_on(on, id) { .Some((id, .Pressed)) } else { .None }
+        .Press { id, enabled, .. } => if enabled && is_on(on, id) { .Some((id, .Pressed)) } else { .None }
+        .Tools { tools, .. } => {
+            for t in tools { if t.enabled && is_on(on, t.id) { return .Some((t.id, .Pressed)) } }
+            .None
         }
-        .Line { row } => return answer_row(row, e)
+        .Field { id, kind, .. } => match e {
+            .Edit { token: t, text, .. } => if t == token(id, .Main) { .Some((id, .Edited { text: text.clone() })) } else { .None }
+            .Submit { token: t, text, .. } => if t == token(id, .Main) { .Some((id, .Committed { text: text.clone() })) } else { .None }
+            _ => if kind is .Hotkey && is_on(on, id) { .Some((id, .Pressed)) } else { .None }
+        }
+        .Line { row } => answer_row(row, e)
         _ => .None
     }
-    what.map() { move x => (id, move x) }
 }
+priv fn is_on(on: Option<(u32, Part)>, id: u32) -> bool { on == Option<(u32, Part)>.Some((id, .Main)) }
 
 pub fn answer_row(r: page.Row, e: tree.Event) -> Option<(u32, page.Event)> {
-    match e {
-        .Press { token: t, .. } => {
-            let (id, part) = from_token(t)
-            if id != r.id { return .None }
-            .Some((id, match part { .Delete => .Deleted, .Copy => .Copy, _ => .Pressed }))
-        }
-        // `Delete` is also what `row_now` puts on the keys of a row that can be deleted.
-        .Key { token: t, mods, name, .. } => if t == token(r.id, .Delete) && mods == 0 && name == "Delete" { .Some((r.id, .Deleted)) } else { .None }
-        _ => .None
-    }
+    if r.trailing is .Delete && key_on(e, r.id) == "Delete" { return .Some((r.id, .Deleted)) }
+    let (id, part) = pressed(e)?
+    if id != r.id { return .None }
+    match part { .Main => .Some((id, .Pressed)), .Delete => .Some((id, .Deleted)), .Copy => .Some((id, .Copy)), _ => .None }
 }
 
-priv fn pressed(e: tree.Event, move what: page.Event) -> Option<page.Event> { if e is .Press { .. } { .Some(move what) } else { .None } }
-
-/// A press picks what it is on, Enter and Space the next one round, the arrows stop at the ends.
-priv fn picked(e: tree.Event, part: Part, count: u32, selected: u32) -> Option<page.Event> {
-    let to: u32 = match (e, part) {
-        (.Press { .. }, .Option { index }) => index
-        (.Press { .. }, _) => if selected + 1 < count { selected + 1 } else { 0 }
-        (.Key { name, mods: 0, .. }, _) => match name {
-            "Left" => if selected > 0 { selected - 1 } else { return .None }
-            "Right" => selected + 1
-            _ => return .None
+/// A press picks what it is on, Return and Space the next one round, the arrows stop at the ends.
+priv fn picked(e: tree.Event, id: u32, count: u32, selected: u32) -> Option<(u32, page.Event)> {
+    let to: u32 = match key_on(e, id) {
+        "Left" => if selected > 0 { selected - 1 } else { return .None }
+        "Right" => selected + 1
+        _ => {
+            let (at, part) = pressed(e)?
+            if at != id { return .None }
+            match part { .Option { index } => index, .Main => if selected + 1 < count { selected + 1 } else { 0 }, _ => return .None }
         }
-        _ => return .None
     }
-    if to == selected || to >= count { .None } else { .Some(.Picked { index: to }) }
+    if to == selected || to >= count { .None } else { .Some((id, .Picked { index: to })) }
 }
 
 /// The controls of a page in the order of Tab, as keys for `tree.focus`; rows of a list have

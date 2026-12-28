@@ -1,8 +1,8 @@
 /// The page `gallery` of the Rust app (`daemon/tray/page/gallery.rs`): every control once.
 namespace lookdraw
 
-priv fn plain(id: u32, primary: str, height: f32, trailing: page.Trailing) -> page.Row { page.Row { id, primary: primary.clone(), height, trailing: trailing.clone() } }
-priv fn text_field(id: u32, label: str, hint: str, value: str, kind: page.FieldKind, error: Option<str>, max: u32) -> page.Item {
+pub fn plain(id: u32, primary: str, height: f32, trailing: page.Trailing) -> page.Row { page.Row { id, primary: primary.clone(), height, trailing: trailing.clone() } }
+pub fn text_field(id: u32, label: str, hint: str, value: str, kind: page.FieldKind, error: Option<str>, max: u32) -> page.Item {
     .Field { id, label: label.clone(), hint: hint.clone(), value: value.clone(), rev: 0, kind, error: error.clone(), max }
 }
 

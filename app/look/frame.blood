@@ -55,7 +55,7 @@ pub fn header(mut u: tree.Ui, p: Palette, now: Now, title: str) {
 /// As `control`, for the buttons that belong to no page.
 priv fn frame_button(mut u: tree.Ui, p: Palette, now: Now, id: u32, name: str, radius: f32) {
     let t = token(id, .Frame)
-    u.key(key(id, .Frame)); u.role("button"); u.label(name); u.focusable(); u.on_press(t); u.on_focus(t); u.pointer(.Hand)
+    u.key(key(id, .Frame)); u.role("button"); u.label(name); u.focusable(); u.on_press(t); u.on_key(t, false); u.on_focus(t); u.pointer(.Hand)
     u.radius(radius); u.focus_ring(RING, RING_AT, p.accent)
     if now.ring && now.frame == Option<u32>.Some(id) { ring(mut u, p, radius) }
 }
@@ -72,7 +72,8 @@ pub fn scroll(mut u: tree.Ui, f: |mut tree.Ui| -> ()) {
 }
 
 /// A page in its scrolling part. The rows of `b` are those of list `list`: `Visible` with
-/// `token(ROWS, .Frame)` says which to send with `put_row`.
+/// `token(ROWS, .Frame)` says which to send with `put_row`. Before a page with a new list,
+/// send its first rows, and the page by `tree_at_once`: Rune lets rows that come later slide in.
 pub fn body(mut u: tree.Ui, p: Palette, b: page.Body, now: Now, list: u32) {
     scroll(mut u) { mut u =>
         for i in 0..b.head.len() { if i == 0 && b.head[0] is .Group { text } { group(mut u, p, text, false) } else { item_now(mut u, p, b.head[i], now) } }
@@ -82,7 +83,7 @@ pub fn body(mut u: tree.Ui, p: Palette, b: page.Body, now: Now, list: u32) {
 }
 /// Row `index` of the list, for a batch of its own.
 pub fn put_row(mut u: tree.Ui, p: Palette, list: u32, index: u32, r: page.Row, now: Now) {
-    u.row_put(list, index, key(r.id, .Main)) { mut u => row_now(mut u, p, r, now) }
+    u.row_put(list, index, "l${r.id}") { mut u => row_now(mut u, p, r, now) }
 }
 
 /// The toast: 28 high, at the bottom of the card. Screen readers read it.
@@ -90,7 +91,11 @@ pub fn strip(mut u: tree.Ui, p: Palette, text: str) {
     u.row { mut u =>
         u.key("strip"); u.role("status"); u.label(text); u.read_changes()
         u.fill_w(); u.h(28.0); u.pad4(14.0, 1.0, 14.0, 1.0); u.items(.Center)
-        u.box { mut u => u.pin(.Some(1.0), .Some(0.0), .Some(1.0), .Some(1.0)); u.bg(fade(p.hover, 0.7)) }
+        // Round below only, as the card is.
+        u.box { mut u =>
+            u.pin(.Some(1.0), .Some(0.0), .Some(1.0), .Some(1.0)); u.clip()
+            u.box { mut u => u.pin(.Some(0.0), .Some(-20.0), .Some(0.0), .Some(0.0)); u.radius(9.0); u.bg(fade(p.hover, 0.7)) }
+        }
         u.box { mut u => u.pin(.Some(1.0), .Some(0.0), .Some(1.0), .None); u.h(1.0); u.bg(p.divider) }
         words(mut u, text, NOTE, fade(p.text, 0.9))
     }
@@ -99,8 +104,8 @@ pub fn strip(mut u: tree.Ui, p: Palette, text: str) {
 /// How high a card must be for a dialog with this text, as `least` of `card`.
 pub fn dialog_room(text: str) -> f32 { 198.0 + 17.0 * (text.len() / 40 + 1).to_f32() }
 
-/// A question over the whole card; the last child of `card`. Escape comes as `Dismiss` with
-/// `token(DISMISS, .Frame)`, the arrow keys as keys with the same token, a press beside the question not at all.
+/// A question over the whole card; the last child of `card`. `token(DISMISS, .Frame)` comes with
+/// Escape and a press beside the question, as `Dismiss`, and with the keys, as `Key`.
 pub fn dialog(mut u: tree.Ui, p: Palette, now: Now, title: str, text: str, action: str, destructive: bool) {
     let t = token(DISMISS, .Frame)
     let edge: f32 = if p.glass { 0.0 } else { 1.0 }

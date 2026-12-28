@@ -1,23 +1,44 @@
+/// The controls against the pictures that the Rust app draws of the same content. The dark gallery
+/// is not among those in `tests/ref`; its program drew it with the arguments of `tall_gallery.png`
+/// and `--dark`.
 namespace lookdraw
 
-test "try" {
-    provide { ui.Raw, std.tasks.PoolTasks } {
-        with_rune() {
-            let d = Desk.new(412.0, 1993.0)
+pub const REF: str = "../tests/ref/tray/"
+
+/// What lies inside `from` and `to`, both `(x, y)`: colours at most 3 of 255 apart, edges `moved` pixels.
+pub fn matches(want: Picture, got: Picture, from: (u64, u64), to: (u64, u64), moved: u64) {
+    let g = compare(want, got, from, to)
+    assert g.color <= 3
+    assert g.moved <= moved
+    // The comparison found something to compare.
+    assert g.flat > 1000 && g.edges > 2
+}
+/// The card without its edge: the desktop around it is another one.
+pub fn whole(want: Picture, got: Picture) { matches(want, got, (32, 32), (792, want.h - 34), 2) }
+
+test "every control looks as in the Rust app, in light and dark" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let ended = with_rune() {
+            let d = Desk.new(412.0, 1993.0, false, at)
             for dark in [false, true] {
-                let p = look.palette(dark, .Windows)
-                d.u.tree(1, if dark { 2 } else { 1 }) { mut u =>
-                    u.box { mut u =>
-                        u.bg(if dark { 0x202226FF } else { 0xE4E6EAFF })
-                        look.card(mut u, p, "Gallery", look.PAGE_W, look.PAGE_LEAST, 2000.0) { mut u =>
-                            look.header(mut u, p, look.Now {}, "Gallery")
-                            look.body(mut u, p, page.Body { head: all_kinds() }, look.Now {}, 9)
-                        }
+                d.turn(412.0, 1993.0, dark)
+                d.show() { mut u, p =>
+                    look.card(mut u, p, "Gallery", look.PAGE_W, look.PAGE_LEAST, 2000.0) { mut u =>
+                        look.header(mut u, p, look.Now {}, "Gallery")
+                        look.body(mut u, p, page.Body { head: all_kinds() }, look.Now {}, 1)
                     }
                 }
-                d.step(0.5)
-                d.picture("/tmp/claude-0/s/600662639169/scratchpad/tmp/look/our${if dark { "--dark" } else { "" }}.png")
+                let (want, got) = (load(if dark { "look/draw/testdata/tall_gallery_dark.png" } else { "${REF}tall_gallery.png" }), d.picture())
+                // A button is as wide as its text. Rune moves "T" and "e" of "Test transcription"
+                // together, the Rust app did not: its right edge is one point further left.
+                matches(want, got, (32, 32), (792, 2110), 2)
+                matches(want, got, (32, 2110), (792, 2190), 3)
+                matches(want, got, (32, 2190), (792, want.h - 34), 2)
             }
         }
+        assert ended
     }
 }

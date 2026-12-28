@@ -4,8 +4,10 @@ Package {
     name: "lookdraw"
     deps: [
         Dep { name: "assets" }
+        Dep { name: "hotkey" }
         Dep { name: "look" }
         Dep { name: "page" }
+        Dep { name: "plat" }
         Dep { name: "tree" }
         Dep { name: "ui", allow_ffi: true }
     ]

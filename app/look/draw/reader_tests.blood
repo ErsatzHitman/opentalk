@@ -1,0 +1,237 @@
+/// What a screen reader is told, and what comes back from pointer and keys.
+namespace lookdraw
+
+@derive(std.Json)
+pub struct Said {
+    role: str = "", name: str = "", key: str = "", value: str = "", placeholder: str = ""
+    states: Vec<str> = [], actions: Vec<str> = [], children: Vec<Said> = []
+}
+/// Everything in the window, in the order in which it is read.
+priv fn said(dump: str) -> Vec<Said> {
+    let all: Vec<Said> = []
+    flatten(std.json.decode<Said>(dump) catch { _ => { assert false; Said {} } }, mut all)
+    all
+}
+priv fn flatten(s: Said, mut all: Vec<Said>) { all.push(s.clone()); for c in s.children { flatten(c, mut all) } }
+priv fn at(all: Vec<Said>, key: str) -> Said {
+    for s in all { if s.key == key { return s.clone() } }
+    Said {}
+}
+priv fn has(all: Vec<Said>, role: str, name: str) -> bool { all.any({ s => s.role == role && s.name == name }) }
+
+priv fn gallery(mut d: Desk, now: look.Now) needs { ui.Raw } {
+    d.show() { mut u, p =>
+        look.card(mut u, p, "Gallery", look.PAGE_W, look.PAGE_LEAST, 2000.0) { mut u => look.header(mut u, p, now, "Gallery"); look.body(mut u, p, page.Body { head: all_kinds() }, now, 1) }
+    }
+}
+
+/// `(key, role, start of the name, state)` of what an item must tell.
+priv fn told(i: page.Item) -> Vec<(str, str, str, str)> {
+    match i {
+        .Toggle { id, label, on, .. } => [(look.key(id, .Main), "switch", label.clone(), if on { "checked" } else { "unchecked" })]
+        .Radio { id, label, on, .. } => [(look.key(id, .Main), "radio-button", label.clone(), if on { "checked" } else { "unchecked" })]
+        .Segmented { id, label, options, selected } => {
+            let all: Vec<(str, str, str, str)> = [(look.key(id, .Main), "radio-group", if label.is_empty() { options[selected.to_u64()].clone() } else { label.clone() }, "")]
+            for o in 0..options.len() { all.push((look.key(id, .Option { index: o.to_u32() }), "radio-button", options[o].clone(), if o == selected.to_u64() { "checked" } else { "unchecked" })) }
+            all
+        }
+        .Choice { id, label, value } => [(look.key(id, .Main), "button", "$label: $value", "")]
+        .Field { id, label, kind, .. } => [(look.key(id, .Main), match kind { .Secret => "password-input", .Multiline { .. } => "multiline-text-input", .Hotkey => "button", _ => "text-input" }, label.clone(), "")]
+        .Press { id, label, enabled, .. } => [(look.key(id, .Main), "button", label.clone(), if enabled { "" } else { "disabled" })]
+        .Line { row } => {
+            let all: Vec<(str, str, str, str)> = [(look.key(row.id, .Main), "button", row.primary.clone(), "")]
+            if row.trailing is .Delete { all.push((look.key(row.id, .Delete), "button", "Delete ${row.primary}", "")) }
+            if row.trailing is .Copy { all.push((look.key(row.id, .Copy), "button", "Copy ${row.primary}", "")) }
+            all
+        }
+        _ => []
+    }
+}
+
+priv fn all_named(dump: str) {
+    let all = said(dump)
+    let checked: u32 = 0
+    for i in all_kinds() {
+        for (key, role, name, state) in told(i) {
+            let s = at(all, key)
+            assert s.role == role && s.name.starts_with(name)
+            assert state == "" || s.states.contains(state)
+            checked += 1
+        }
+        if i is .Group { text } { assert has(all, "heading", text) }
+        if i is .Banner { tone, text } { assert has(all, if tone is .Err { "alert" } else { "status" }, text) }
+        if i is .Result { ok, badge, text } { assert has(all, if ok { "status" } else { "alert" }, "$badge. $text") }
+        if i is .Note { text } { assert has(all, "label", text) }
+    }
+    assert checked == 32
+    // What can be pressed has a name and a key, whether the table above knows it or not.
+    for s in all { if s.actions.contains("click") { assert s.name != "" && s.key != "" } }
+    assert has(all, "button", "Back") && has(all, "group", "Gallery")
+    // An error belongs to its field, and a key is told to nobody.
+    assert at(all, "i12").name == "Base URL, invalid" && has(all, "alert", "Enter a URL that starts with https://")
+    assert !dump.contains("sk-or-v1")
+    // The keys as their names, a row with all that stands in it.
+    assert at(all, "i14").name == "Dictation hotkey: Ctrl + Win"
+    assert at(all, "i22").name == "AI cleanup, On"
+}
+
+test "a screen reader hears every control of the gallery" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let ended = with_rune() {
+            let d = Desk.new(412.0, 1993.0, false, "")
+            gallery(mut d, look.Now {})
+            all_named(d.dump())
+        }
+        assert ended
+    }
+}
+
+priv fn frame_named(dump: str) {
+    let all = said(dump)
+    assert at(all, look.key(look.BACK, .Frame)).name == "Back"
+    assert has(all, "button", "Copy all") && has(all, "button", "Clear all")
+    // The tool under the pointer says what it does, in place of the second line.
+    assert has(all, "label", "Copy all") && !has(all, "label", "Of this computer")
+    assert has(all, "text-input", "Search dictations") && has(all, "button", "New hotkey: Click to set")
+    assert has(all, "status", "Added 3 words") && has(all, "label", "Nothing here yet")
+}
+priv fn dialog_named(dump: str) {
+    let all = said(dump)
+    assert has(all, "dialog", "Clear history?") && has(all, "heading", "Clear history?") && has(all, "label", "It cannot be undone.")
+    assert at(all, look.key(look.CANCEL, .Frame)).name == "Cancel" && at(all, look.key(look.CONFIRM, .Frame)).name == "Clear"
+}
+
+test "and what the gallery leaves out: tools, search, toast, question, an empty list" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let ended = with_rune() {
+            let d = Desk.new(412.0, 632.0, false, "")
+            let b = page.Body { head: [
+                tools(1, "Entries", "Of this computer", [(.Copy, "Copy all", .Plain, true), (.Trash, "Clear all", .Danger, true)])
+                text_field(5, "", "Search dictations", "", .Search, .None, 0)
+                text_field(6, "New hotkey", "", "", .Hotkey, .None, 0)
+                .Text { text: "Said as it is." }
+            ] }
+            for os in [hotkey.Os.Windows, .Mac, .Linux] {
+                // On macOS the card is the system's material; without a screen only its place shows.
+                d.p = look.palette(false, os)
+                let now = look.Now { hovered: .Some((1, .Main)) }
+                d.show() { mut u, p =>
+                    look.card(mut u, p, "History", look.PAGE_W, look.PAGE_LEAST, look.PAGE_MOST) { mut u =>
+                        look.header(mut u, p, now, "History"); look.body(mut u, p, b, now, 1)
+                        look.empty(mut u, p, .History, "Nothing here yet", "What you say appears here.")
+                        look.strip(mut u, p, "Added 3 words")
+                    }
+                }
+                frame_named(d.dump())
+                d.show() { mut u, p =>
+                    look.card(mut u, p, "History", look.PAGE_W, look.dialog_room("It cannot be undone."), look.PAGE_MOST) { mut u => look.header(mut u, p, now, "History"); look.dialog(mut u, p, now, "Clear history?", "It cannot be undone.", "Clear", true) }
+                }
+                dialog_named(d.dump())
+            }
+        }
+        assert ended
+    }
+}
+
+/// What the page hears of the events since the last call.
+priv fn heard(mut d: Desk) -> Vec<(u32, page.Event)> {
+    let all: Vec<(u32, page.Event)> = []
+    for e in d.seen { for i in all_kinds() { if look.answer(i, e) is .Some(a) { all.push(a) } } }
+    d.seen.clear()
+    all
+}
+/// Which controls of the frame were pressed, and what else came for it: Escape and the arrows.
+priv fn framed(mut d: Desk) -> Vec<(u32, str)> {
+    let all: Vec<(u32, str)> = []
+    for e in d.seen {
+        if look.pressed(e) is .Some((id, .Frame)) { all.push((id, "")) }
+        else if e is .Dismiss { token: t, .. } { all.push((look.from_token(t).0, "Dismiss")) }
+        else if e is .Escape { token: t, .. } { all.push((look.from_token(t).0, "Escape")) }
+        else if e is .Key { token: t, name, .. } && t == look.token(look.PAGE, .Frame) { all.push((look.PAGE, name.clone())) }
+    }
+    d.seen.clear()
+    all
+}
+priv fn to(mut d: Desk, id: u32) needs { ui.Raw } { d.u.focus(1, look.key(id, .Main)); d.step(0.1); d.seen.clear() }
+priv fn is(got: Vec<(u32, page.Event)>, want: [(u32, page.Event)]) { assert got == want.to_vec() }
+
+test "pointer and keys become the events of the page" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let ended = with_rune() {
+            let d = Desk.new(412.0, 1993.0, false, "")
+            gallery(mut d, look.Now {})
+            for (key, id, what) in [("i1", 1u32, page.Event.Toggled { on: false }), ("i2", 2, .Toggled { on: true }), ("i4.0", 4, .Picked { index: 0 }), ("i6", 6, .Pressed)
+                ("i9", 9, .Toggled { on: true }), ("i14", 14, .Pressed), ("i15", 15, .Pressed), ("i18", 18, .Pressed), ("i20", 20, .Pressed), ("i25", 25, .Pressed)
+                // Without the row that lies under it.
+                ("i23.delete", 23, .Deleted), ("i25.copy", 25, .Copy)] {
+                d.press(key)
+                is(heard(mut d), [(id, what.clone())])
+            }
+            // What is so already does not change.
+            d.press("i4.2"); d.press("i8")
+            is(heard(mut d), [])
+            // Left and Right stop at the ends, Enter goes round.
+            to(mut d, 4)
+            for (key, want) in [("Left", 1u32), ("Enter", 0)] { d.key(key); is(heard(mut d), [(4, .Picked { index: want })]) }
+            d.key("Right"); is(heard(mut d), [])
+            to(mut d, 1); d.key(" "); is(heard(mut d), [(1, .Toggled { on: false })])
+            to(mut d, 24); d.key("Enter"); is(heard(mut d), [(24, .Pressed)])
+            to(mut d, 24); d.key("Delete"); is(heard(mut d), [])
+            to(mut d, 23); d.key("Delete"); is(heard(mut d), [(23, .Deleted)])
+            to(mut d, 12); d.type_in("ab"); d.key("Enter")
+            is(heard(mut d), [(12, .Edited { text: "a" }), (12, .Edited { text: "ab" }), (12, .Committed { text: "ab" })])
+        }
+        assert ended
+    }
+}
+
+test "Escape, the arrows and Back reach the frame, and a question keeps the keys" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let ended = with_rune() {
+            let d = Desk.new(412.0, 1993.0, false, "")
+            gallery(mut d, look.Now {})
+            d.press(look.key(look.BACK, .Frame))
+            expect(framed(mut d) == [(look.BACK, "")])
+            d.u.focus(1, look.key(look.BACK, .Frame)); d.step(0.1); d.key("Enter")
+            expect(framed(mut d).contains((look.BACK, "")))
+            to(mut d, 1); d.key("Down"); expect(framed(mut d) == [(look.PAGE, "Down")])
+            d.key("Escape"); expect(framed(mut d).contains((look.PAGE, "Escape")))
+            // The page gets keys too when no control has them.
+            d.u.focus(1, look.key(look.PAGE, .Frame)); d.step(0.1); d.seen.clear(); d.key("Down")
+            expect(framed(mut d) == [(look.PAGE, "Down")])
+            // Escape in a field that has the keys says so with the field's token.
+            gallery(mut d, look.Now { focused: .Some(10) }); to(mut d, 10); d.key("Escape")
+            expect(d.seen.any({ e => e is .Escape { token: t, .. } && look.from_token(t) == (10, look.Part.Main) }))
+            d.seen.clear()
+            // The safe answer has the keys first.
+            d.show() { mut u, p => look.card(mut u, p, "Page", look.PAGE_W, 300.0, 600.0) { mut u => look.header(mut u, p, look.Now {}, "Page"); look.dialog(mut u, p, look.Now {}, "Sure?", "Really.", "Delete", true) } }
+            d.seen.clear(); d.key("Enter")
+            expect(framed(mut d) == [(look.CANCEL, "")])
+            d.key("Tab"); d.key(" "); expect(framed(mut d) == [(look.CONFIRM, "")])
+            d.key("Tab"); d.key("Enter"); expect(framed(mut d) == [(look.CANCEL, "")])
+            d.key("Escape"); expect(framed(mut d) == [(look.DISMISS, "Dismiss")])
+        }
+        assert ended
+    }
+}
+
+test "with reduced motion nothing fades" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let ended = with_rune() {
+            let d = Desk.new(412.0, 1993.0, false, at)
+            let n = d.next()
+            d.u.t_env(n, false, 2.0, true); let _ = d.wait()
+            gallery(mut d, look.Now {})
+            let m = d.next()
+            d.u.t_hover(m, 1, "i2"); let _ = d.wait()
+            d.step(0.02)
+            let soon = d.picture()
+            d.step(1.0)
+            expect(soon.at == d.picture().at)
+        }
+        assert ended
+    }
+}

@@ -104,9 +104,9 @@ pub fn rule(mut u: tree.Ui, c: u32) { u.box { mut u => u.fill_w(); u.h(1.0); u.b
 pub fn gap(mut u: tree.Ui) { u.box { mut u => u.grow() } }
 
 /// What every control has: its key, role and name, that it can have the keys, and how it says that
-/// it has them.
+/// it has them. Rune presses a control by Space alone; Return and the rest come as keys, for `answer`.
 pub fn control(mut u: tree.Ui, p: Palette, now: Now, id: u32, role: str, name: str, radius: f32) {
-    u.key(key(id, .Main)); u.role(role); u.label(name); u.focusable(); u.on_focus(token(id, .Main))
+    u.key(key(id, .Main)); u.role(role); u.label(name); u.focusable(); u.on_focus(token(id, .Main)); u.on_key(token(id, .Main), false)
     u.radius(radius); u.focus_ring(RING, RING_AT, p.accent)
     if now.rings(id) { ring(mut u, p, radius) }
 }

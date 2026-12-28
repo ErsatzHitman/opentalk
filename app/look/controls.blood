@@ -28,8 +28,7 @@ priv fn knob(mut u: tree.Ui, p: Palette, on: bool, hot: bool) {
     }
 }
 
-/// One stop for Tab. Left and Right come as keys, Enter and Space as a press; `answer` turns all of
-/// them into another option.
+/// One stop for Tab. `answer` makes another option of Left, Right, Return and Space.
 pub fn segmented(mut u: tree.Ui, p: Palette, now: Now, id: u32, label: str, options: Vec<str>, selected: u32) {
     let value = if options.get_view(selected.to_u64()) is .Some(o) { o.to_owned() } else { "" }
     u.col { mut u =>
@@ -40,7 +39,7 @@ pub fn segmented(mut u: tree.Ui, p: Palette, now: Now, id: u32, label: str, opti
         }
         u.row { mut u =>
             control(mut u, p, now, id, "radiogroup", named(label, value), 8.0)
-            u.on_press(token(id, .Main)); u.on_key(token(id, .Main), false)
+            u.on_press(token(id, .Main))
             u.fill_w(); u.h(28.0); u.bg(fade(p.hover | 0xFF, if p.dark { 0.07 } else { 0.06 })); u.border(1.0, p.card_line)
             for i in 0..options.len() { segment(mut u, p, id, i.to_u32(), options[i], i == selected.to_u64()) }
         }

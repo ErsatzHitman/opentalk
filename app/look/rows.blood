@@ -6,18 +6,20 @@ pub fn row_now(mut u: tree.Ui, p: Palette, r: page.Row, now: Now) {
     let app = r.lead is .App { .. }
     let shown = now.over(r.id) || now.has(r.id)
     u.box { mut u =>
-        u.fill_w(); u.h(r.height); u.pad(0.5, 0.5)
+        u.on_hover(token(r.id, .Main)); u.fill_w(); u.h(r.height); u.pad(0.5, 0.5)
         if app { u.box { mut u => u.pin(.Some(INSET + 30.0), .None, .Some(INSET), .Some(0.0)); u.h(1.0); u.bg(fade(p.divider, 0.7)) } }
         u.row { mut u =>
             control(mut u, p, now, r.id, "button", row_name(r), 7.0)
-            u.on_press(token(r.id, .Main)); u.on_hover(token(r.id, .Main)); washes(mut u, p)
-            if now.rings(r.id) { u.bg(p.hover) }
-            if r.trailing is .Delete { u.on_key(token(r.id, .Delete), false) }
+            u.on_press(token(r.id, .Main)); washes(mut u, p)
+            if now.rings(r.id) || now.over(r.id) { u.bg(p.hover) }
             u.fill_w(); u.h(r.height - 1.0); u.pad(INSET - 0.5, 0.0)
             if !(r.lead is .None) { u.box { mut u => u.w(30.0); u.h(r.height - 1.0); lead(mut u, p, r, now) } }
             texts(mut u, p, r, app)
-            u.row { mut u => u.h(r.height - 1.0); u.items(.Center); trailing(mut u, p, r, shown) }
+            u.row { mut u => u.h(r.height - 1.0); u.items(.Center); trailing(mut u, p, r) }
         }
+        // Beside the row and not in it: what lies in a button has no place of its own for a screen reader.
+        if r.trailing is .Delete { row_button(mut u, p, r, .Delete, "Delete", .Close, shown) }
+        if r.trailing is .Copy { row_button(mut u, p, r, .Copy, "Copy", .Copy, shown) }
     }
 }
 
@@ -90,7 +92,7 @@ priv fn chip(mut u: tree.Ui, p: Palette, text: str, t: page.Tone) {
     u.row { mut u => u.h(16.0); u.pad(6.0, 0.0); u.radius(8.0); u.items(.Center); u.bg(fade(c, 0.16)); words(mut u, text, tree.Font { size: 10.5, weight: 600.0, line: 16.0 }, c) }
 }
 
-priv fn trailing(mut u: tree.Ui, p: Palette, r: page.Row, shown: bool) {
+priv fn trailing(mut u: tree.Ui, p: Palette, r: page.Row) {
     match r.trailing {
         .None => ()
         .Chevron => u.box { mut u => u.pad4(8.0, 0.0, 2.0, 0.0); picture(mut u, .ChevronRight, p.muted) }
@@ -101,19 +103,16 @@ priv fn trailing(mut u: tree.Ui, p: Palette, r: page.Row, shown: bool) {
             picture(mut u, .ChevronRight, p.muted)
         }
         .Badge { text, tone: t } => u.box { mut u => u.pad4(10.0, 0.0, 2.0, 0.0); chip(mut u, p, text, t) }
-        .Delete => row_button(mut u, p, r, .Delete, "Delete", .Close, shown)
-        .Copy => row_button(mut u, p, r, .Copy, "Copy", .Copy, shown)
+        .Delete | .Copy => u.box { mut u => u.w(34.0) }
     }
 }
 /// Seen only while the row has the pointer or the keys; a screen reader always finds it.
 priv fn row_button(mut u: tree.Ui, p: Palette, r: page.Row, part: Part, what: str, icon: assets.Icon, shown: bool) {
-    u.box { mut u =>
-        u.pad4(4.0, 0.0, 4.0, 0.0)
-        u.row { mut u =>
-            u.key(key(r.id, part)); u.role("button"); u.label("$what ${if r.primary.is_empty() { "entry" } else { r.primary.clone() }}")
-            u.on_press(token(r.id, part)); u.no_tab(); u.keep_focus(); u.opacity(if shown { 1.0 } else { 0.0 })
-            u.size(26.0, 26.0); u.radius(6.0); u.items(.Center); u.justify(.Center); washes(mut u, p)
-            picture(mut u, icon, p.muted)
-        }
+    u.row { mut u =>
+        u.key(key(r.id, part)); u.role("button"); u.label("$what ${if r.primary.is_empty() { "entry" } else { r.primary.clone() }}")
+        u.on_press(token(r.id, part)); u.no_tab(); u.keep_focus()
+        u.pin(.None, .Some(r.height * 0.5 - 13.0), .Some(INSET + 4.0), .None); u.size(26.0, 26.0); u.radius(6.0); u.items(.Center); u.justify(.Center); u.pointer(.Hand)
+        if shown { u.hover_bg(p.hover); u.press_bg(p.press) }
+        picture(mut u, icon, if shown { p.muted } else { fade(p.muted, 0.0) })
     }
 }
