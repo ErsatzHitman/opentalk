@@ -1,0 +1,25 @@
+/// Deepgram: `POST {base}/listen` with the bare recording; everything else is in the address.
+namespace stt
+
+priv fn deepgram(seq: u64, audio: mic.Audio, o: Options, l: Login) -> Transcript needs { net.Http, api.Cancels } fails { api.Fault } {
+    let model = model_or(o, "nova-3")
+    let c = new_caller(seq, .Deepgram, model, o, l)?
+    let r = net.Request.post("${c.base}/listen?${deepgram_query(model, o)}", "audio/wav", wav(c, audio, UPLOAD_LIMIT)?)
+    let body = ask(c, r.with("Authorization", "Token ${own_key(l)}"))?.text()
+    let v = json(c, body)?
+    let heard: Option<Transcript> = try {
+        let channel = v.get("results")?.get("channels")?.at(0)?
+        let text = channel.get("alternatives")?.at(0)?.get("transcript")?.as_str()
+        text.map() { move text => Transcript { text, language: text_at(channel, "detected_language") } }
+    } catch { std.NotFound { .. } => .None }
+    heard ?? { fail unusable(c, "no transcript", body) }
+}
+
+priv fn deepgram_query(model: str, o: Options) -> str {
+    let q = "model=${net.percent_encode_query(model)}&smart_format=true&punctuate=true"
+    if spoken(o) is .Some(l) { q.push("&language=${net.percent_encode_query(l)}") }
+    // Older models know hints by another name.
+    let name = if model.starts_with("nova-3") { "keyterm" } else { "keywords" }
+    for t in key_terms(o.hints) { q.push("&$name=${net.percent_encode_query(t)}") }
+    q
+}

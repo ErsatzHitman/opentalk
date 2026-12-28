@@ -313,6 +313,8 @@ Choosing a layer: `if std.os.target() is .Windows { provide { winput.WinKeys(), 
 | Real desktop | Xvfb and openbox, sway; Windows and macOS runners | `tests/desktop` | pull requests |
 | All targets | `--emit ir` for five targets; `P/check-targets.sh` with Wine | CI, locally | every change |
 
+`blood test` runs the tests of one package at the same time, each in a process of its own. What a machine has only once (the clipboard, a named mutex, a window class, a fixed port or path) therefore belongs to a single test, as in `winput`, or behind a lock, as `bench.alone` in `winsys`. Files go into the test's own temporary folder; `/dev/null` does not exist on Windows.
+
 Cleanup is not idempotent, in Rust either; that property holds only with filler mode Off and line breaks off (09 §6). A Tear model or property counts only if a planted bug makes it fail. Tear is pinned: commit 1e5ab1d, `@anomaly/tear@0.4.0`; its 17 to 27 MB library is fetched, not committed.
 
 "Tear until it finds nothing" means: all models and properties run with new seeds, 100,000 runs each and at least 30 minutes together, three rounds in a row without a finding (wave 9). Every finding becomes a fixed test first, then a fix.

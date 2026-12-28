@@ -1,0 +1,82 @@
+/// What the protocols share: addresses, languages, hint words, sound as bytes, JSON.
+namespace live
+
+priv fn key_of(l: stt.Login, provider: str) -> str fails { api.Fault } {
+    let key = kit.trim(l.key).clone()
+    if key == "" { fail api.live_not_configured(provider) }
+    key
+}
+
+/// Where the provider listens. Tests put a server on this computer into the login; nothing else may
+/// get the key unencrypted.
+priv fn server(l: stt.Login, usual: str) -> str {
+    let u = kit.trim(l.base_url).clone()
+    while u.ends_with("/") { u = u[..u.len() - 1].clone() }
+    let here = net.host_of(u) is "127.0.0.1" | "localhost" | "::1"
+    if u.starts_with("wss://") || (u.starts_with("ws://") && here) { u } else { usual.clone() }
+}
+
+/// `None` when the provider is to find out by itself.
+priv fn chosen_language(o: stt.Options) -> Option<str> {
+    let l = kit.trim(o.language ?? "")
+    if l == "" || net.eq_ignore_case(l, "auto") { .None } else { .Some(l.clone()) }
+}
+
+/// `pt-BR` -> `pt`
+priv fn base_language(l: str) -> str {
+    let end = 0u64
+    while end < l.len() && !(l.byte(end) is '-' | '_') { end += 1 }
+    kit.lower(l[..end])
+}
+
+/// At most `max`, each once whatever its case.
+priv fn hint_words(hints: Vec<str>, max: u64) -> Vec<str> {
+    let seen: Vec<str> = []
+    let out: Vec<str> = []
+    for h in hints {
+        if out.len() == max { break }
+        let word = kit.trim(h)
+        let low = kit.lower(word)
+        if word == "" || seen.contains(low) { continue }
+        seen.push(low)
+        out.push(word.clone())
+    }
+    out
+}
+
+/// 16 bit, little endian.
+priv fn pcm_bytes(pcm: [i16]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(pcm.len * 2)
+    for s in pcm { let u = s.to_u16(); out.push(u.to_u8()); out.push((u >> 8).to_u8()) }
+    out
+}
+
+/// Three samples for every two, on the line between their neighbours.
+priv fn to_24k(pcm: [i16]) -> Vec<i16> {
+    let n = pcm.len * 3 / 2
+    let out = Vec.with_capacity<i16>(n)
+    for i in 0..n {
+        let low = 2 * i / 3
+        let a = pcm[low].to_i32()
+        let b = pcm[std.num.min(low + 1, pcm.len - 1)].to_i32()
+        // Thirds, to the nearest whole; 300000 keeps the division above zero.
+        let thirds = 3 * a + (b - a) * (2 * i % 3).to_i32()
+        out.push(((thirds + 300_001) / 3 - 100_000).to_i16())
+    }
+    out
+}
+
+/// 0 to 1.
+priv fn rms(pcm: [i16]) -> f32 {
+    if pcm.len == 0 { return 0.0 }
+    let sum = 0.0f64
+    for s in pcm { let x = s.to_f64() / 32768.0; sum += x * x }
+    std.f64.sqrt(sum / pcm.len.to_f64()).to_f32()
+}
+
+/// The text at the end of `path`; empty if there is none.
+priv fn words_at(v: std.json.Value, path: [str]) -> str {
+    if path.len == 0 { return v.as_str() ?? "" }
+    match v.get_view(path[0]) { .Some(x) => words_at(x, path[1..]), .None => "" }
+}
+priv fn says_yes(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(x) && x.as_bool() == .Some(true) }

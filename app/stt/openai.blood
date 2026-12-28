@@ -1,0 +1,100 @@
+/// `POST {base}/audio/transcriptions` as OpenAI defined it: OpenAI, Groq, Tinfoil and servers of the user's own.
+namespace stt
+
+/// OpenAI refuses forms of more than about 1,000 parts; further hints go into `prompt`.
+priv const MOST_KEYWORDS: u64 = 900
+
+/// How the providers of this form differ.
+priv struct Form {
+    url: str
+    /// The header that logs in, if any.
+    auth: Option<net.Header>
+    model: str
+    prompt_chars: u64
+    /// Ask for events instead of one JSON answer.
+    stream: bool = false
+    /// Hints as `keywords[]`.
+    keywords: bool = false
+}
+
+priv fn bearer(key: str) -> Option<net.Header> { .Some(net.Header { name: "Authorization", value: "Bearer ${kit.trim(key)}" }) }
+
+priv fn openai(seq: u64, audio: mic.Audio, o: Options, l: Login) -> Transcript needs { net.Http, api.Cancels, std.sys.Random } fails { api.Fault } {
+    let model = model_or(o, "gpt-4o-mini-transcribe")
+    let c = new_caller(seq, .Openai, model, o, l)?
+    let prompt_chars = clean.prompt_limit(false, model)
+    let (stream, keywords) = (should_stream(model), model == "gpt-transcribe")
+    upload(c, audio, o, Form { url: "${c.base}/audio/transcriptions", auth: bearer(l.key), model, prompt_chars, stream, keywords })?
+}
+
+priv fn groq(seq: u64, audio: mic.Audio, o: Options, l: Login) -> Transcript needs { net.Http, api.Cancels, std.sys.Random } fails { api.Fault } {
+    let model = model_or(o, "whisper-large-v3-turbo")
+    let c = new_caller(seq, .Groq, model, o, l)?
+    upload(c, audio, o, Form { url: "${c.base}/audio/transcriptions", auth: bearer(l.key), model, prompt_chars: clean.prompt_limit(true, "") })?
+}
+
+priv fn tinfoil(seq: u64, audio: mic.Audio, o: Options, l: Login) -> Transcript needs { net.Http, api.Cancels, std.sys.Random } fails { api.Fault } {
+    let model = model_or(o, "voxtral-small-24b")
+    let c = new_caller(seq, .Tinfoil, model, o, l)?
+    let prompt_chars = clean.prompt_limit(false, model)
+    upload(c, audio, o, Form { url: "${c.base}/audio/transcriptions", auth: bearer(l.key), model, prompt_chars })?
+}
+
+/// Models that answer with events.
+priv fn should_stream(model: str) -> bool {
+    let m = kit.trim(model)
+    m == "gpt-transcribe" || m == "gpt-4o-transcribe" || m == "gpt-4o-transcribe-diarize" || m.starts_with("gpt-4o-mini-transcribe")
+}
+
+priv fn upload(c: Caller, audio: mic.Audio, o: Options, f: Form) -> Transcript needs { net.Http, api.Cancels, std.sys.Random } fails { api.Fault } {
+    let m = net.Multipart.new()
+    m.file("file", "audio.wav", "audio/wav", wav(c, audio, UPLOAD_LIMIT)?)
+    m.text("model", f.model)
+    if short_language(o) is .Some(l) { m.text("language", l) }
+    let words = if f.keywords { split_terms(o.hints) } else { o.hints.clone() }
+    let direct = if f.keywords { std.num.min(words.len(), MOST_KEYWORDS) } else { 0 }
+    let prompt = clean.hint_prompt(words.view_of()[direct..].to_vec(), f.prompt_chars)
+    if prompt != "" { m.text("prompt", prompt) }
+    for w in words.view_of()[..direct] { m.text("keywords[]", w) }
+    if f.stream { m.text("stream", "true") }
+    let (kind, body) = m.finish()
+    let r = net.Request.post(f.url, kind, move body)
+    if f.auth is .Some(h) { r = r.with(h.name, h.value) }
+    let answer = ask(c, move r)?
+    let said = answer.text()
+    let events = kit.lower(answer.header("Content-Type") ?? "").contains("text/event-stream") || kit.trim_start(said).starts_with("data:")
+    // A server may answer with plain JSON all the same.
+    if f.stream && events { Transcript { text: event_text(said) } } else { plain(c, said)? }
+}
+
+/// Hints as single terms: cut at commas and line breaks, without `<` and `>`.
+priv fn split_terms(hints: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in hints {
+        for part in h.replace("\r", ",").replace("\n", ",").replace("<", "").replace(">", "").split(",") {
+            if kit.trim(part) != "" { out.push(kit.trim(part).clone()) }
+        }
+    }
+    out
+}
+
+/// The text of `data:` lines: that of the `done` event, or all pieces one after the other.
+priv fn event_text(body: str) -> str {
+    let pieces = ""
+    let done: Option<str> = .None
+    for line in body.split("\n") {
+        let l = kit.trim(line)
+        if !l.starts_with("data:") { continue }
+        let data = kit.trim(l["data:".len()..])
+        if data == "[DONE]" { if done is .None { done = .Some(pieces.clone()) }; continue }
+        // Anything that is no event is left out.
+        let .Ok(e) = try std.json.decode<std.json.Value>(data) else { continue }
+        match text_at(e, "type") ?? "" {
+            "transcript.text.delta" => pieces.push(text_at(e, "delta") ?? "")
+            "transcript.text.segment" => pieces.push(text_at(e, "text") ?? "")
+            "transcript.text.done" => if text_at(e, "text") is .Some(t) { done = .Some(t) }
+            _ => {}
+        }
+    }
+    done ?? pieces
+}

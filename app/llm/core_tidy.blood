@@ -1,0 +1,167 @@
+/// What a model puts around the text it was asked for: its thoughts, a code fence, "Here is the cleaned transcript:",
+/// quotes.
+namespace llm
+
+/// The answer without all that. `raw` is the text it was given: a quote or a label that the speaker dictated stays.
+priv fn bare_text(answer: str, raw: str) -> str {
+    let said = kit.trim(raw)
+    let said_low = kit.lower(said)
+    let s = without_thoughts(answer)
+    // One wrapper can hide another
+    for _ in 0..4 {
+        let before = s.clone()
+        s = without_quotes(without_labels(without_tags(without_fence(s)), said_low), said)
+        if s == before { break }
+    }
+    s
+}
+
+priv const OPENS: str = "<think>"
+priv const CLOSES: str = "</think>"
+
+/// Everything between a pair of tags goes, the innermost pair first, then what an open one is followed by, then lone
+/// closing ones. What a removal brings together can be a tag again, except after the last step.
+priv fn without_thoughts(s: str) -> str {
+    let out = Vec.with_capacity<u8>(s.len())
+    // Where in `out` the thoughts begin that are not over yet
+    let open: Vec<u64> = []
+    for b in std.bytes.of_str(s) {
+        out.push(b)
+        if b != '>' { continue }
+        let from = if open.is_empty() { 0 } else { open[open.len() - 1] }
+        if ends_with_tag(out, from, OPENS) { out.truncate(out.len() - OPENS.len()); open.push(out.len()) }
+        else if !open.is_empty() && ends_with_tag(out, from, CLOSES) { out.truncate(open.pop() ?? 0) }
+    }
+    if !open.is_empty() { out.truncate(open[0]) }
+    kit.trim(std.text.from_utf8(without_closing(out)) ?? "").clone()
+}
+
+priv fn without_closing(text: Vec<u8>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(text.len())
+    let from = 0u64
+    for b in text {
+        out.push(b)
+        if b == '>' && ends_with_tag(out, from, CLOSES) { out.truncate(out.len() - CLOSES.len()); from = out.len() }
+    }
+    out
+}
+
+priv fn ends_with_tag(b: Vec<u8>, from: u64, tag: str) -> bool {
+    if b.len() < from + tag.len() { return false }
+    let at = b.len() - tag.len()
+    for i in 0..tag.len() {
+        let x = b[at + i]
+        if (if x >= 'A' && x <= 'Z' { x + 32 } else { x }) != tag.byte(i) { return false }
+    }
+    true
+}
+
+priv fn without_fence(s: str) -> str {
+    let t = kit.trim(s)
+    if t.len() <= 6 || !t.starts_with("```") || !t.ends_with("```") { return t.clone() }
+    let (first, rest) = line_and_rest(t[3..t.len() - 3].clone())
+    // The name of a language may stand behind the fence
+    if rest is .Some(r) && !first.contains(" ") { return kit.trim(r).clone() }
+    kit.trim(t[3..t.len() - 3]).clone()
+}
+
+priv fn line_and_rest(s: str) -> (str, Option<str>) {
+    let at = s.find("\n") ?? { return (s.clone(), .None) }
+    (s[..at].clone(), .Some(s[at + 1..].clone()))
+}
+
+priv fn without_tags(s: str) -> str {
+    let t = kit.trim(s)
+    let t = t.strip_prefix("<transcript>") ?? t
+    kit.trim(t.strip_suffix("</transcript>") ?? t).clone()
+}
+
+priv fn without_quotes(s: str, raw: str) -> str {
+    let t = kit.trim(s)
+    if t.is_empty() { return "" }
+    let opening = t.decode_char(0)
+    let last = t.char_start_before(t.len())
+    let closing = match opening.c { '"' => '"', '\u{201C}' => '\u{201D}', '\u{00AB}' => '\u{00BB}', '\u{201E}' => '\u{201C}', _ => return t.clone() }
+    if last == 0 || t.decode_char(last).c != closing || raw.starts_with(t[..opening.len]) { return t.clone() }
+    let inner = t[opening.len..last]
+    // Two quotes one after the other are no wrapper
+    for c in inner.chars() { if c == opening.c || c == closing { return t.clone() } }
+    kit.trim(inner).clone()
+}
+
+// --- labels
+
+priv const LABEL_STARTS: [str; 20] = [
+    "here is", "here's", "here are", "heres", "cleaned", "clean transcript", "clean-up", "cleanup", "output", "sure", "certainly", "of course"
+    "corrected", "transcript", "final", "result", "revised", "edited", "the cleaned", "the corrected",
+]
+priv const LABEL_WORDS: [str; 6] = ["transcript", "text", "version", "output", "result", "cleaned"]
+priv const INTERJECTIONS: [str; 4] = ["sure!", "sure,", "certainly!", "of course!"]
+
+/// `raw_low` is what the speaker said, in lower case.
+priv fn without_labels(s: str, raw_low: str) -> str {
+    let out = kit.trim(s).clone()
+    for _ in 0..3 { out = without_label(out, raw_low) ?? { break } }
+    out
+}
+
+/// `NotFound` if there is none.
+priv fn without_label(s: str, raw_low: str) -> str fails { NotFound } {
+    let (line, rest) = line_and_rest(s)
+    let plain = label_of(line)
+    if plain.ends_with(":") {
+        if !is_added_label(kit.trim(plain[..plain.len() - 1]), raw_low) { fail NotFound {} }
+        return kit.trim(rest ?? "").clone()
+    }
+    // "Cleaned transcript: Hello there."
+    let colon = line.find(":")?
+    let tail = line[colon + 1..]
+    if !is_added_label(label_of(line[..colon]), raw_low) || kit.trim(tail).is_empty() { fail NotFound {} }
+    let text = tail[blanks_and(tail, "*")..]
+    kit.trim(if rest is .Some(r) { "$text\n$r" } else { text.clone() }).clone()
+}
+
+/// In lower case, without markup around it and without "Sure!" before it.
+priv fn label_of(line: str) -> str {
+    let low = kit.lower(without_markup(line))
+    for word in INTERJECTIONS { if low.starts_with(word) { return kit.trim(low[word.len()..]).clone() } }
+    low
+}
+
+priv fn without_markup(s: str) -> str {
+    let start = s[blanks_and(s, "*_#>`")..]
+    let end = start.len()
+    while end > 0 {
+        let at = start.char_start_before(end)
+        if blanks_and(start[at..end], "*_#>`") == 0 { break }
+        end = at
+    }
+    start[..end].clone()
+}
+
+priv fn is_one_of(c: std.text.Char, set: str) -> bool {
+    for x in set.chars() { if x == c { return true } }
+    false
+}
+
+/// How many bytes of white space and `marks` begin `s`.
+priv fn blanks_and(s: str, marks: str) -> u64 {
+    for (at, c) in s.char_indices() { if !kit.is_whitespace(c) && !is_one_of(c, marks) { return at } }
+    s.len()
+}
+
+priv fn is_added_label(head: str, raw_low: str) -> bool { is_label(head) && !speaker_said(raw_low, head) }
+
+priv fn is_label(head: str) -> bool {
+    let n = kit.words(head).len()
+    if n == 0 || n > 10 || !LABEL_STARTS.any({ h => head.starts_with(h) }) { return false }
+    LABEL_WORDS.any() { w => head.contains(w) }
+}
+
+/// "output colon done" is meant to become "Output: done", and a text that opens with the words has them as its own.
+priv fn speaker_said(raw_low: str, label: str) -> bool {
+    if raw_low.contains("$label:") || raw_low.contains("$label colon") { return true }
+    let start = kit.trim_start(raw_low)
+    if !start.starts_with(label) { return false }
+    start.len() == label.len() || !kit.is_alphanumeric(start.decode_char(label.len()).c)
+}

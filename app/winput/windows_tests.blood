@@ -1,16 +1,39 @@
-/// On Windows or Wine. All that touches the clipboard is one test, because there is one clipboard.
+/// On Windows or Wine. All that touches the clipboard is one test: there is one clipboard, and `blood test`
+/// runs the tests of a package at the same time, each in a process of its own.
 namespace winput
 
 fn block(s: Vec<u8>) -> Body { .Block { bytes: s.clone() } }
 fn have(reps: Vec<Rep>, format: u32) -> Option<Body> { for r in reps { if r.format == format { return .Some(r.body.clone()) } }; .None }
 
-/// Puts these on the clipboard, as another program with the window `c` does.
-fn copies(c: Clip, reps: Vec<Rep>) needs { Win } {
-    assert c.enter(.Long, std.u64.MAX) && Win.empty_clipboard() != 0
-    for r in reps { assert put(r.format, r.body) }
-    assert Win.close_clipboard() != 0
+/// Ends the test and says what the clipboard looks like, and whose it is: other programs of the computer use it too.
+fn stop(why: str) needs { Win, std.sys.Stdio } {
+    let error = Win.last_error()
+    let owner = match describe(Win.clipboard_owner()) { .Some(t) => "${t.exe} (process ${t.pid}, class ${t.class_name})", .None => "nobody" }
+    std.sys.Stdio.eprintln("$why; error $error; we are process ${Win.process_id()}, the clipboard is of $owner, number ${Win.sequence()}")
+    assert false
 }
-fn backup(c: Clip) -> Vec<Rep> needs { Win } { match move c.read(flow.CAP, { => true }) { .Data { reps, .. } => reps, _ => { assert false; [] } } }
+/// Takes the clipboard with the long patience, so that no other program that looks at it for a moment
+/// (the history of Windows, a remote desktop) makes the next short try fail.
+fn mine(c: Clip) -> Clip needs { Win, std.sys.Stdio } { if !c.enter(.Long, std.u64.MAX) { stop("somebody has the clipboard open") }; c }
+
+/// Puts these on the clipboard, as another program with the window `c` does.
+fn copies(c: Clip, reps: Vec<Rep>) needs { Win, std.sys.Stdio } {
+    let _ = mine(c)
+    if Win.empty_clipboard() == 0 { stop("EmptyClipboard") }
+    for r in reps { if !put(r.format, r.body) { stop("SetClipboardData of format ${r.format}") } }
+    if Win.close_clipboard() == 0 { stop("CloseClipboard") }
+}
+fn formats(reps: Vec<Rep>) -> str { std.text.join(["${r.format}: ${r.body.size()} bytes" for r in reps], ", ") }
+/// Empty when these nanoseconds are between so many milliseconds, else what they are.
+fn misses(ns: u64, least: u64, most: u64) -> str { let ms = ns / 1000000; if ms >= least && ms <= most { "" } else { "$ms ms" } }
+fn told(r: ClipRead) -> str {
+    match r { .Data { reps, .. } => formats(reps), .TooBig => "too big", .Huge => "huge", .Failed => "failed" }
+}
+fn backup(c: Clip) -> Vec<Rep> needs { Win, std.sys.Stdio } {
+    let r = mine(c).read(flow.CAP, { => true })
+    if !(r is .Data { .. }) { stop("a backup: ${told(r)}") }
+    match move r { .Data { reps, .. } => reps, _ => [] }
+}
 
 fn word(n: u32) -> [u8; 4] { [(n & 255).to_u8(), ((n >> 8) & 255).to_u8(), ((n >> 16) & 255).to_u8(), (n >> 24).to_u8()] }
 fn words(list: [u32]) -> Vec<u8> { let out: Vec<u8> = []; for n in list { for b in word(n) { out.push(b) } }; out }
@@ -31,8 +54,8 @@ fn wmf() -> Vec<u8> {
 }
 
 @target(os: "windows")
-test "the clipboard: every kind of format, limits, and who may write over it" {
-    provide { std.Unsafe } { provide { std.sys.Threads.Live, Win, Com } {
+test "the clipboard: every kind of format, limits, who may write over it, and a copy while a paste waits" {
+    provide { std.Unsafe } { provide { std.sys.Threads.Live, Win, Com, std.sys.Host } {
         let me = Clip.open()
         let user = Clip.open()
         let custom = Win.register_format(wide("OpenTalkTestFormat"))
@@ -45,22 +68,25 @@ test "the clipboard: every kind of format, limits, and who may write over it" {
         copies(user, [Rep { format: CF_UNICODE, body: block(clip_text("user 😀")) }, Rep { format: custom, body: block(big) }, Rep { format: ole, body: block([1]) }])
         let was = backup(me)
         // Windows adds the language of the text (CF_LOCALE).
-        for r in was { assert r.format == CF_UNICODE || r.format == custom || r.format == 16 }
+        assert [r.format for r in was if r.format != CF_UNICODE && r.format != custom && r.format != 16] == []
         assert me.put_text("dictated\n", std.u64.MAX, { => true })
-        assert me.read_text() == .Some("dictated\r\n")
+        assert mine(me).read_text() == .Some("dictated\r\n")
         let seq = Win.sequence()
         // The history and the cloud leave it alone.
-        for n in PRIVATE_NAMES { assert have(backup(user), Win.register_format(wide(n))) is .Some(_) }
+        for n in PRIVATE_NAMES {
+            let there = backup(user)
+            if have(there, Win.register_format(wide(n))) is .None { stop("no $n in ${formats(there)}") }
+        }
         assert me.restore(was, seq, std.u64.MAX)
-        assert me.read_text() == .Some("user 😀")
+        assert mine(me).read_text() == .Some("user 😀")
         let again = backup(me)
         assert have(again, custom) == .Some(block(big))
         assert have(again, CF_UNICODE) == .Some(block(clip_text("user 😀")))
         assert have(again, ole) is .None
 
         // Over a cap; and nothing is asked further when the caller has had enough.
-        assert me.read(1000, { => true }) is .TooBig
-        assert me.read(flow.CAP, { => false }) is .Failed
+        assert told(mine(me).read(1000, { => true })) == "too big"
+        assert told(mine(me).read(flow.CAP, { => false })) == "failed"
 
         // Drawing objects.
         let pixels: Vec<u8> = [255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 255, 255, 255, 0]
@@ -72,27 +98,36 @@ test "the clipboard: every kind of format, limits, and who may write over it" {
         assert me.put_text("dictated", std.u64.MAX, { => true })
         assert me.restore(drawn, Win.sequence(), std.u64.MAX)
         let after = backup(me)
-        for f in [CF_BITMAP, CF_EMF, CF_METAFILE, CF_PALETTE] { assert have(drawn, f) is .Some(_); assert have(drawn, f) == have(after, f) }
+        for f in [CF_BITMAP, CF_EMF, CF_METAFILE, CF_PALETTE] {
+            if have(drawn, f) is .None { stop("no format $f in ${formats(drawn)}") }
+            assert have(after, f) == have(drawn, f)
+        }
         assert have(after, CF_PALETTE) == .Some(.Palette { colours: [0xFF, 0xFF00] })
         assert have(after, CF_METAFILE) == .Some(.Wmf { mode: 8, w: 100, h: 200, bits: wmf() })
-        if have(after, CF_BITMAP) is .Some(.Bitmap { w, h, bits }) { assert w == 2 && h == 2 && bits[0..3] == pixels[0..3] && bits[9..11] == pixels[9..11] } else { assert false }
+        if have(after, CF_BITMAP) is .Some(.Bitmap { w, h, bits }) {
+            assert (w, h) == (2, 2)
+            assert bits[0..3].to_vec() == pixels[0..3].to_vec()
+            assert bits[9..11].to_vec() == pixels[9..11].to_vec()
+        } else { assert false }
 
         // A format that only its owner can free: hands off.
         copies(user, [Rep { format: CF_UNICODE, body: block(clip_text("a")) }, Rep { format: 0x301, body: block([1, 2]) }])
-        assert me.read(flow.CAP, { => true }) is .Failed
+        assert told(mine(me).read(flow.CAP, { => true })) == "failed"
 
         // An empty clipboard comes back empty.
         copies(user, [])
         let nothing = backup(me)
-        assert nothing.is_empty() && me.put_text("x", std.u64.MAX, { => true }) && me.restore(nothing, Win.sequence(), std.u64.MAX) && backup(me).is_empty()
+        assert formats(nothing) == ""
+        assert me.put_text("x", std.u64.MAX, { => true }) && me.restore(nothing, Win.sequence(), std.u64.MAX)
+        assert formats(backup(me)) == ""
 
         // The user copies while the restore waits for the clipboard: theirs stays. The same when only
         // the number is right, because they copied right after we wrote.
         assert me.put_text("dictated", std.u64.MAX, { => true })
         let old = Win.sequence()
         copies(user, [Rep { format: CF_UNICODE, body: block(clip_text("newer")) }])
-        assert me.restore([Rep { format: CF_UNICODE, body: block(clip_text("stale")) }], old, std.u64.MAX) && me.read_text() == .Some("newer")
-        assert me.restore([Rep { format: CF_UNICODE, body: block(clip_text("stale")) }], Win.sequence(), std.u64.MAX) && me.read_text() == .Some("newer")
+        assert me.restore([Rep { format: CF_UNICODE, body: block(clip_text("stale")) }], old, std.u64.MAX) && mine(me).read_text() == .Some("newer")
+        assert me.restore([Rep { format: CF_UNICODE, body: block(clip_text("stale")) }], Win.sequence(), std.u64.MAX) && mine(me).read_text() == .Some("newer")
 
         // Somebody else has it: every wait ends.
         assert Win.open_clipboard(user.win) != 0
@@ -102,9 +137,36 @@ test "the clipboard: every kind of format, limits, and who may write over it" {
         assert !me.put_text("x", std.u64.MAX, { => true })
         let end = std.perf.now_ns()
         assert !me.restore([], 0, std.perf.now_ns())
+        let last = std.perf.now_ns()
         let _ = Win.close_clipboard()
-        assert mid - from < 900000000 && end - mid > 800000000 && end - mid < 3000000000 && std.perf.now_ns() - end < 100000000
+        assert misses(mid - from, 0, 900) == ""
+        assert misses(end - mid, 800, 3000) == ""
+        assert misses(last - end, 0, 100) == ""
         me.close()
+
+        // What the user copies while a paste waits for the clipboard is backed up too.
+        let bell = Bell.new()
+        let none = no_seqs()
+        let h = Hands.open(bell, none.share())
+        copies(user, [Rep { format: CF_UNICODE, body: block(clip_text("older")) }])
+        let _ = mine(h.clip)
+        if !(h.save(flow.CAP) is .Kept) { stop("no backup") }
+        copies(user, [Rep { format: CF_UNICODE, body: block(clip_text("newer")) }])
+        assert h.put_text("dictated") && mine(h.clip).read_text() == .Some("dictated")
+        assert h.clip.restore(h.saved, h.ours, std.u64.MAX) && mine(h.clip).read_text() == .Some("newer")
+
+        // One that cannot be backed up is not written over.
+        let _ = mine(h.clip)
+        if !(h.save(flow.CAP) is .Kept) { stop("no backup") }
+        copies(user, [Rep { format: 0x301, body: block([1, 2]) }])
+        assert !h.put_text("dictated") && Win.clipboard_owner() == user.win
+
+        // With nothing backed up the text replaces what is there: a copy, or a paste that keeps the text.
+        h.forget()
+        assert h.put_text("dictated") && mine(h.clip).read_text() == .Some("dictated")
+        h.close()
+        drop_seqs(move none)
+        bell.close()
         user.close()
     } }
 }
@@ -135,34 +197,6 @@ test "asking for the focused element ends in time and the thread goes away" {
             assert std.perf.now_ns() - from < 3000000000
         }
         e.close()
-        bell.close()
-    } }
-}
-
-@target(os: "windows")
-test "what the user copies while a paste waits for the clipboard is backed up too" {
-    provide { std.Unsafe } { provide { std.sys.Threads.Live, Win, Com } {
-        let bell = Bell.new()
-        let none = no_seqs()
-        let h = Hands.open(bell, none.share())
-        let user = Clip.open()
-        copies(user, [Rep { format: CF_UNICODE, body: block(clip_text("older")) }])
-        assert h.save(flow.CAP) is .Kept
-        copies(user, [Rep { format: CF_UNICODE, body: block(clip_text("newer")) }])
-        assert h.put_text("dictated") && h.clip.read_text() == .Some("dictated")
-        assert h.clip.restore(h.saved, h.ours, std.u64.MAX) && h.clip.read_text() == .Some("newer")
-
-        // One that cannot be backed up is not written over.
-        assert h.save(flow.CAP) is .Kept
-        copies(user, [Rep { format: 0x301, body: block([1, 2]) }])
-        assert !h.put_text("dictated") && Win.clipboard_owner() == user.win
-
-        // With nothing backed up the text replaces what is there: a copy, or a paste that keeps the text.
-        h.forget()
-        assert h.put_text("dictated") && h.clip.read_text() == .Some("dictated")
-        h.close()
-        user.close()
-        drop_seqs(move none)
         bell.close()
     } }
 }

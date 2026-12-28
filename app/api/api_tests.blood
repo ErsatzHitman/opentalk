@@ -153,3 +153,18 @@ test "a cancel ends a running call" {
         }
     }
 }
+
+test "a token is kept for its time" {
+    provide { std.sys.Clock.Test } { provide { Tokens.Live() } {
+        Tokens.keep("a", "t1", 1_000)
+        Tokens.keep("b", "t2", std.u64.MAX)
+        assert Tokens.find("a") == .Some("t1") && Tokens.find("b") == .Some("t2") && Tokens.find("c") is .None
+        Tokens.keep("a", "t3", 1_000)
+        assert Tokens.find("a") == .Some("t3")
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        assert Tokens.find("a") is .None && Tokens.find("b") == .Some("t2")
+        Tokens.forget("b")
+        Tokens.keep("a", "t4", 0)
+        assert Tokens.find("b") is .None && Tokens.find("a") is .None
+    } }
+}

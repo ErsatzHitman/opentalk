@@ -248,8 +248,8 @@ priv fn until(mut buf: std.bytes.Bytes, req: u32) -> Vec<tree.Event> needs { Raw
     }
 }
 
-/// Every property in a tree, and then every command.
-priv fn everything(doc: str) -> Vec<tree.Event> needs { Raw } {
+/// Every property in a tree, and then every command. The picture of the window goes to `png`.
+priv fn everything(doc: str, png: str) -> Vec<tree.Event> needs { Raw } {
     let u = tree.Ui.new()
     let buf = std.bytes.Bytes.new()
     for number in [1u8, 20, 21, 30, 31, 32, 33] { command(mut u, number) }
@@ -259,6 +259,7 @@ priv fn everything(doc: str) -> Vec<tree.Event> needs { Raw } {
             serial += 1
             u.tree(1, serial) { mut u => u.col { mut u =>
                 u.key("around")
+                if n.number == 8 { u.scroll() } // Rune complains about a list that nothing scrolls
                 node(mut u, n.number) { mut u => property(mut u, l.number) }
             } }
         }
@@ -269,7 +270,7 @@ priv fn everything(doc: str) -> Vec<tree.Event> needs { Raw } {
     u.tree(1, serial + 1) { mut u => u.input("field", "", 0) { mut u => u.size(100.0, 30.0); u.on_edit(3); u.on_submit(4) } }
     let later: Vec<tree.Event> = []
     for l in table(doc, "## Commands") { if l.number > 2 && l.number != 5 && l.number != 57 { command(mut u, l.number) } }
-    for l in table(doc, "### Headless only") { command(mut u, l.number) }
+    for l in table(doc, "### Headless only") { if l.number == 96 { u.t_png(96, 1, png) } else { command(mut u, l.number) } }
     send(mut u)
     later.append_move(move until(mut buf, 101))
     command(mut u, 5); command(mut u, 57); send(mut u)
@@ -290,14 +291,21 @@ test "the bridge takes every property and command, and answers" {
     provide { std.sys.Host, Raw, std.tasks.PoolTasks } {
         let doc = std.sys.Fs.read_text("../bridge/PROTOCOL.md")?
         assert Raw.abi_version() == ABI
+        let png = std.path.join(std.sys.temp_dir(), "opentalk-ui-${std.sys.Process.pid()}.png")
         scope {
             let ran = fork { run(true, "test", "Test") }
-            let seen = everything(doc)
+            let seen = everything(doc, png)
             assert std.tasks.Task.join_ok(move ran) == 0
+            let wrong: Vec<str> = []
             for e in seen {
-                if e is .Refused { why, .. } { assert why == "" }
+                if e is .Refused { why, .. } { wrong.push("refused: $why") }
                 // Without a graphics driver there is no picture, and that is said in words.
-                if e is .Test { req, ok, text } { assert ok || (req == 96 && text.contains("graphics driver")) }
+                if e is .Test { req, ok, text } { if !ok && !(req == 96 && text.contains("graphics driver")) { wrong.push("command $req: $text") } }
+            }
+            assert std.text.join(wrong, "; ") == ""
+            if seen.any(|e| e is .Test { req: 96, ok: true, .. }) {
+                assert std.sys.Fs.read(png)?[0..8].to_vec() == [0x89, 0x50, 0x4E, 0x47, 13, 10, 26, 10]
+                std.sys.Fs.remove(png)?
             }
             assert seen.contains(tree.Event.Able { win: 0, tray: .Yes, overlay: .Yes, position: .Yes, blur: .No })
             assert seen.contains(tree.Event.Clipboard { req: 51, text: "copied" })

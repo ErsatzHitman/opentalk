@@ -1,0 +1,35 @@
+/// Tokens that a provider hands out for some minutes in exchange for the user's keys.
+namespace api
+
+/// In memory only. `name` holds everything a login depends on, the secret included, so that a changed one asks
+/// for a new token.
+pub shareable service Tokens {
+    fn find(name: str) -> Option<str>
+    /// For `ms` from now on.
+    fn keep(name: str, token: str, ms: u64)
+    /// The provider refused it.
+    fn forget(name: str)
+}
+
+@derive(Eq)
+priv struct Kept { name: str, token: str, until_ns: i64 }
+
+/// By the wall clock: the time a computer sleeps counts.
+pub layer Tokens.Live(): Tokens needs { std.sys.Clock } {
+    let all: std.sync.Shared<std.sync.Mutex<Vec<Kept>>> = std.sync.Shared.new_mutex<Vec<Kept>>([])
+    fn find(name: str) -> Option<str> {
+        let now = std.sys.Clock.wall().ns
+        std.sync.Shared.with_mutex(all) { mut v =>
+            v.retain { k => k.until_ns > now }
+            v.find() { k => k.name == name }.map() { move k => k.token.clone() }
+        }
+    }
+    fn keep(name: str, token: str, ms: u64) {
+        let until_ns = std.sys.Clock.wall().ns + (std.num.min(ms, net.LONGEST_MS) * 1_000_000).to_i64()
+        std.sync.Shared.with_mutex(all) { mut v =>
+            v.retain { k => k.name != name }
+            v.push(Kept { name: name.clone(), token: token.clone(), until_ns })
+        }
+    }
+    fn forget(name: str) { std.sync.Shared.with_mutex(all) { mut v => v.retain { k => k.name != name } } }
+}

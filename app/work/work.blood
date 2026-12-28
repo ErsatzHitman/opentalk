@@ -26,7 +26,7 @@ pub struct Done {
     pub latency: str = ""
 }
 
-pub bundle Net = { net.Http, api.Cancels, crypt.Crypt, plat.Secrets, std.sys.Clock, std.sys.Random }
+pub bundle Net = { net.Http, api.Cancels, api.Tokens, crypt.Crypt, plat.Secrets, std.sys.Clock, std.sys.Random }
 
 pub fn run(move job: Job) -> Done needs { stt.Speech, plat.Board, plat.Apps, Net } { Done { outcome: .Nothing } } // STUB work
 /// May a recording start? The card says what is missing.

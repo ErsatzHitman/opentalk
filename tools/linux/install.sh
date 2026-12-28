@@ -28,7 +28,7 @@ fi
 [ -x "$here/opentalk" ] || { echo "run this from the unpacked OpenTalk folder" >&2; exit 1; }
 [ "$here" != "$lib" ] || { echo "run this from the downloaded folder, not from $lib" >&2; exit 1; }
 
-# Prints the command that installs what is missing: $1 libraries or vulkan
+# Prints the command that installs what is missing: $1 libraries or windows
 packages() {
   if command -v apt-get >/dev/null; then
     case $1 in
@@ -37,18 +37,18 @@ packages() {
         if apt-cache policy libasound2t64 2>/dev/null | grep -q 'Candidate: [0-9]'; then set -- libcurl4t64 libssl3t64 libasound2t64
         else set -- libcurl4 libssl3 libasound2; fi
         set -- "$@" libpulse0 libdbus-1-3 libxcb1 libxcb-xinput0 libxcb-xtest0 libxcb-xfixes0 ;;
-      vulkan) set -- libvulkan1 mesa-vulkan-drivers ;;
+      windows) set -- libvulkan1 mesa-vulkan-drivers libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 ;;
     esac
     echo "  sudo apt-get install $*"
   elif command -v dnf >/dev/null; then
     case $1 in
       libraries) echo "  sudo dnf install libcurl openssl-libs alsa-lib pulseaudio-libs dbus-libs libxcb" ;;
-      vulkan) echo "  sudo dnf install vulkan-loader mesa-vulkan-drivers" ;;
+      windows) echo "  sudo dnf install vulkan-loader mesa-vulkan-drivers libxkbcommon libxkbcommon-x11 libwayland-client" ;;
     esac
   elif command -v pacman >/dev/null; then
     case $1 in
       libraries) echo "  sudo pacman -S curl openssl alsa-lib libpulse dbus libxcb" ;;
-      vulkan) echo "  sudo pacman -S vulkan-icd-loader        and the Vulkan driver of your graphics card" ;;
+      windows) echo "  sudo pacman -S vulkan-icd-loader libxkbcommon libxkbcommon-x11 wayland        and the Vulkan driver of your graphics card" ;;
     esac
   else echo "  (use your package manager)"; fi
 }
@@ -69,9 +69,17 @@ if command -v ldd >/dev/null; then
   fi
 fi
 
-# Opened at run time, so ldd does not list it. Without Vulkan and a driver for it no window can be drawn.
-if command -v ldconfig >/dev/null && ! ldconfig -p 2>/dev/null | grep -q 'libvulkan\.so\.1'; then
-  echo "Note: OpenTalk draws with Vulkan, which seems to be missing. Install it with:" >&2; packages vulkan >&2
+# Opened at run time, so ldd does not list them. Without Vulkan and a driver for it no window can be drawn; the others
+# are for the keyboard (the second only on X11) and for Wayland. Any may be missing where the desktop does not use it.
+if command -v ldconfig >/dev/null; then
+  there=$(ldconfig -p 2>/dev/null || true) missing=''
+  for so in libvulkan.so.1 libxkbcommon.so.0 libxkbcommon-x11.so.0 libwayland-client.so.0; do
+    case $there in *"$so "*) ;; *) missing="$missing $so" ;; esac
+  done
+  if [ -n "$missing" ]; then
+    echo "Note: to open its windows OpenTalk needs libraries that seem to be missing:$missing. Install them with:" >&2
+    packages windows >&2
+  fi
 fi
 
 # Swapped in as a whole, so that a running copy keeps its files and a failure leaves the old version

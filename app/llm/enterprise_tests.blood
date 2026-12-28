@@ -1,0 +1,403 @@
+/// Settings, second requests, tokens and what is kept out of errors, without a network.
+namespace llm
+
+priv fn cloud_config(p: conf.LlmProvider) -> conf.Config {
+    let c = conf.Config {}
+    c.ai_cleanup.provider = p
+    c.ai_cleanup.azure_endpoint = "https://contoso.openai.azure.com/"
+    c.ai_cleanup.azure_deployment = "cleanup"
+    c
+}
+/// `model` counts for Bedrock and Vertex.
+priv fn cloud_ask(model: str = "gemini-3.5-flash-lite") -> Ask { Ask { system: "s", user: "u", model: model.clone(), max_tokens: 9_999, timeout_ms: 5_000 } }
+
+priv const AZURE_YES: str = "{\"choices\":[{\"message\":{\"content\":\"Hello.\"}}]}"
+priv const BEDROCK_YES: str = "{\"output\":{\"message\":{\"content\":[{\"text\":\"Hello.\"}]}}}"
+priv const VERTEX_YES: str = "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello.\"}]}}]}"
+
+priv fn urls_sent() -> Vec<str> needs { net.Script } { [s.request.url.clone() for s in net.Script.sent() if s.what == .Request] }
+priv fn body_sent(i: u64) -> str needs { net.Script } { std.text.from_utf8_lossy([s.request.body.clone() for s in net.Script.sent() if s.what == .Request][i]) }
+priv fn why_not(r: Result<str, api.Fault>) -> str { match r { .Ok(_) => "ok", .Err(f) => if f.code == .NotConfigured && f.message == "Add an AI key to rewrite" { f.detail.clone() } else { "$f" } } }
+
+test "the addresses of the clouds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypt.Crypt.Os, crypt.Crypt.Live, fake.Secrets(), api.Cancels.Live(), api.Tokens.Live() } {
+        cloud_keys()?
+        let c = cloud_config(.AzureOpenai)
+        c.ai_cleanup.rewrite_azure_deployment = "rewrite 2"
+        provide { net.Http.Scripted([net.answer(200, AZURE_YES), net.answer(200, AZURE_YES)]) } {
+            assert ask_enterprise(1, cloud_ask(), c, .Cleanup)? == "Hello."
+            assert ask_enterprise(1, cloud_ask(), c, .Rewrite)? == "Hello."
+            assert urls_sent() == [
+                "https://contoso.openai.azure.com/openai/deployments/cleanup/chat/completions?api-version=2024-10-21"
+                "https://contoso.openai.azure.com/openai/deployments/rewrite%202/chat/completions?api-version=2024-10-21"
+            ]
+        }
+        let b = cloud_config(.Bedrock)
+        b.ai_cleanup.bedrock_region = " eu-west-1 "
+        provide { net.Http.Scripted([net.answer(200, BEDROCK_YES)]) } {
+            assert ask_enterprise(1, cloud_ask(" amazon.nova-micro-v1:0 "), b, .Cleanup)? == "Hello."
+            assert urls_sent() == ["https://bedrock-runtime.eu-west-1.amazonaws.com/model/amazon.nova-micro-v1%3A0/converse"]
+        }
+        let v = cloud_config(.Vertex)
+        v.ai_cleanup.vertex_location = "global"
+        v.ai_cleanup.vertex_project = "my project"
+        provide { net.Http.Scripted([net.answer(200, "{\"access_token\":\"t\"}").at("https://oauth2.googleapis.com/token"), net.answer(200, VERTEX_YES), net.answer(200, VERTEX_YES)]) } {
+            assert ask_enterprise(1, cloud_ask(), v, .Cleanup)? == "Hello."
+            v.ai_cleanup.vertex_location = "  "
+            v.ai_cleanup.vertex_project = ""
+            assert ask_enterprise(1, cloud_ask(), v, .Cleanup)? == "Hello."
+            let sent = urls_sent()
+            assert sent[1] == "https://aiplatform.googleapis.com/v1/projects/my%20project/locations/global/publishers/google/models/gemini-3.5-flash-lite:generateContent"
+            assert sent[2] == "https://us-central1-aiplatform.googleapis.com/v1/projects/proj-1/locations/us-central1/publishers/google/models/gemini-3.5-flash-lite:generateContent"
+        }
+    }
+}
+
+/// Nothing is sent, and the log learns what is missing.
+test "what is not set up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypt.Crypt.Os, crypt.Crypt.Live, fake.Secrets(), api.Cancels.Live(), api.Tokens.Live(), net.Http.Scripted([]) } {
+        let (a, b, v) = (cloud_config(.AzureOpenai), cloud_config(.Bedrock), cloud_config(.Vertex))
+        assert why_not(try ask_enterprise(1, cloud_ask(), a, .Cleanup)) == "No API key is set for azure_openai. Add it in Settings."
+        assert why_not(try ask_enterprise(1, cloud_ask(), b, .Cleanup)) == "No API key is set for aws_access_key_id. Add it in Settings."
+        fake.SecretsCtl.has("aws_access_key_id", "AKIDEXAMPLE")
+        assert why_not(try ask_enterprise(1, cloud_ask(), b, .Cleanup)) == "No API key is set for aws_secret_access_key. Add it in Settings."
+        assert why_not(try ask_enterprise(1, cloud_ask(), v, .Cleanup)) == "No API key is set for vertex_service_account_json. Add it in Settings."
+        cloud_keys()?
+        assert why_not(try ask_enterprise(1, cloud_ask(), cloud_config(.Openai), .Cleanup)) == "not an enterprise provider"
+        for typed in ["", "http://contoso.openai.azure.com", "https://"] {
+            a.ai_cleanup.azure_endpoint = typed.clone()
+            assert why_not(try ask_enterprise(1, cloud_ask(), a, .Cleanup)) == "no https address of the Azure resource"
+        }
+        // The key would go to the second host.
+        a.ai_cleanup.azure_endpoint = "https://contoso.openai.azure.com@evil.test"
+        assert why_not(try ask_enterprise(1, cloud_ask(), a, .Cleanup)) == "the address cannot be used, or is not safe"
+        assert why_not(try ask_enterprise_at("http://evil.test", 1, cloud_ask(), a, .Cleanup)) == "the address cannot be used, or is not safe"
+        a = cloud_config(.AzureOpenai)
+        a.ai_cleanup.azure_deployment = " "
+        assert why_not(try ask_enterprise(1, cloud_ask(" "), a, .Cleanup)) == "no Azure deployment"
+        for place in ["", "us-east-1.evil.test/", "US-EAST-1", "a b"] {
+            b.ai_cleanup.bedrock_region = place.clone()
+            assert why_not(try ask_enterprise(1, cloud_ask(), b, .Cleanup)) == "no usable AWS region"
+            v.ai_cleanup.vertex_location = place.clone()
+            if place != "" { assert why_not(try ask_enterprise(1, cloud_ask(), v, .Cleanup)) == "no usable Vertex location" }
+        }
+        assert why_not(try ask_enterprise(1, cloud_ask(""), cloud_config(.Bedrock), .Cleanup)) == "no Bedrock model"
+        assert why_not(try ask_enterprise(1, cloud_ask(""), cloud_config(.Vertex), .Cleanup)) == "no Vertex model"
+        fake.SecretsCtl.state_is(.Asking { say: "Unlock your keyring." })
+        assert why_not(try ask_enterprise(1, cloud_ask(), cloud_config(.Bedrock), .Cleanup)) == "Unlock your keyring."
+        assert net.Script.sent().is_empty()
+    }
+}
+
+test "a broken service account is not quoted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypt.Crypt.Os, crypt.Crypt.Live, fake.Secrets(), api.Cancels.Live(), api.Tokens.Live(), net.Http.Scripted([]) } {
+        let whole = an_account(a_private_key()?)
+        let files: Vec<str> = [
+            whole[..whole.len() / 2].clone(), whole.replace("\"private_key\"", "\"private_kay\""), whole.replace("svc@", "\u{1}svc@"), a_private_key()?
+            "[$whole]", "null", "hunter2hunter2", "{\"client_email\":7,\"private_key\":\"hunter2hunter2\"}", "$whole hunter2hunter2",
+        ]
+        for f in files {
+            fake.SecretsCtl.has("vertex_service_account_json", f)
+            assert why_not(try ask_enterprise(1, cloud_ask(), cloud_config(.Vertex), .Cleanup)) == "the service account is not the JSON file that Google hands out"
+        }
+        for key in ["hunter2hunter2", "-----BEGIN PRIVATE KEY-----\nhunter2hunter2\n-----END PRIVATE KEY-----"] {
+            fake.SecretsCtl.has("vertex_service_account_json", an_account(key))
+            assert why_not(try ask_enterprise(1, cloud_ask(), cloud_config(.Vertex), .Cleanup)) == "the private key of the service account cannot be used"
+        }
+        fake.SecretsCtl.has("vertex_service_account_json", whole.replace("proj-1\"", "\"").replace("\"project_id\"", "\"project\""))
+        assert why_not(try ask_enterprise(1, cloud_ask(), cloud_config(.Vertex), .Cleanup)) == "no Google Cloud project"
+        assert net.Script.sent().is_empty()
+    }
+}
+
+priv const NO_TEMPERATURE: str = "{\"error\":{\"code\":\"unsupported_parameter\",\"message\":\"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.\"}}"
+priv const NO_EFFORT: str = "{\"error\":{\"message\":\"Unrecognized request argument supplied: reasoning_effort\"}}"
+
+test "azure is asked once more in the other form" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypt.Crypt.Os, crypt.Crypt.Live, fake.Secrets(), api.Cancels.Live(), api.Tokens.Live() } {
+        cloud_keys()?
+        let c = cloud_config(.AzureOpenai)
+        provide { net.Http.Scripted([net.answer(400, NO_TEMPERATURE), net.answer(200, AZURE_YES)]) } {
+            assert ask_enterprise(1, cloud_ask(), c, .Cleanup)? == "Hello."
+            assert body_sent(0) == azure_body(false, .None, "s", "u") && body_sent(1) == azure_body(true, .None, "s", "u")
+        }
+        // Only once
+        provide { net.Http.Scripted([net.answer(400, NO_TEMPERATURE), net.answer(400, NO_TEMPERATURE), net.answer(200, AZURE_YES)]) } {
+            assert (try ask_enterprise(1, cloud_ask(), c, .Cleanup)) is .Err(f) && f.status == .Some(400) && net.Script.unused() == 1
+        }
+        for (status, body) in [(400u32, "{\"error\":{\"message\":\"content filter\"}}"), (500, "temperature"), (429, NO_TEMPERATURE)] {
+            provide { net.Http.Scripted([net.answer(status, body), net.answer(200, AZURE_YES)]) } {
+                assert (try ask_enterprise(1, cloud_ask(), c, .Cleanup)) is .Err(f) && f.status == .Some(status) && net.Script.unused() == 1
+            }
+        }
+        // A model named by the user decides the first form, and an effort that is refused is left out.
+        c.ai_cleanup.azure_model = " gpt-5-mini "
+        c.ai_cleanup.azure_api_version = "2025-04-01-preview"
+        provide { net.Http.Scripted([net.answer(400, NO_EFFORT), net.answer(200, AZURE_YES)]) } {
+            assert ask_enterprise(1, cloud_ask(), c, .Cleanup)? == "Hello."
+            assert body_sent(0) == azure_body(true, .Some("minimal"), "s", "u") && body_sent(1) == azure_body(true, .None, "s", "u")
+        }
+        // The name looks like a model that thinks, but it is none.
+        c.ai_cleanup.azure_model = "o3-proxy"
+        provide { net.Http.Scripted([net.answer(400, "{\"error\":{\"message\":\"Unrecognized request argument supplied: max_completion_tokens\"}}"), net.answer(200, AZURE_YES)]) } {
+            assert ask_enterprise(1, cloud_ask(), c, .Cleanup)? == "Hello."
+            assert body_sent(1) == azure_body(false, .None, "s", "u")
+        }
+    }
+}
+
+test "a second request gets only the time that is left" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypt.Crypt.Os, crypt.Crypt.Live, fake.Secrets(), api.Cancels.Live(), api.Tokens.Live() } {
+        cloud_keys()?
+        provide { net.Http.Scripted([net.answer(400, NO_TEMPERATURE), net.silence()]) } {
+            let t0 = std.perf.now_ns()
+            let a = Ask { timeout_ms: 300, ..cloud_ask() }
+            assert (try ask_enterprise(1, a, cloud_config(.AzureOpenai), .Cleanup)) is .Err(f) && f.code == .Timeout && f.message == "Rewrite timed out"
+            let limits = [s.request.timeout_ms for s in net.Script.sent() if s.what == .Request]
+            assert limits.len() == 2 && limits[0] <= 300 && limits[1] <= limits[0] && std.perf.now_ns() - t0 < 1_500_000_000
+        }
+        provide { net.Http.Scripted([net.answer(200, AZURE_YES)]) } {
+            assert (try ask_enterprise(1, Ask { timeout_ms: 0, ..cloud_ask() }, cloud_config(.AzureOpenai), .Cleanup)) is .Err(f) && f.code == .Timeout
+            assert net.Script.sent().is_empty()
+        }
+    }
+}
+
+priv fn a_token(name: str, life: str) -> net.Reply { net.answer(200, "{\"access_token\":\"$name\"$life}").at("/token") }
+priv fn yes_from_vertex() -> net.Reply { net.answer(200, VERTEX_YES).at("/v1/") }
+/// "token" for a login, else the token that came with the request.
+priv fn logins() -> Vec<str> needs { net.Script } {
+    let out: Vec<str> = []
+    for s in net.Script.sent() {
+        if s.what != .Request { continue }
+        out.push(if s.request.url.ends_with("/token") { "login" } else { net.find_header(s.request.headers, "Authorization") ?? "none" })
+    }
+    out
+}
+
+/// Google's tokens last an hour; a new one is fetched a minute before that.
+test "a google token serves until a minute before its end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypt.Crypt.Os, crypt.Crypt.Live, fake.Secrets(), api.Cancels.Live() } { provide { std.sys.Clock.Test } {
+        cloud_keys()?
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let c = cloud_config(.Vertex)
+        let replies: Vec<net.Reply> = [a_token("one", ",\"expires_in\":3600"), a_token("two", ""), a_token("three", ",\"expires_in\":60"), a_token("four", ",\"expires_in\":60")]
+        for _ in 0..7u64 { replies.push(yes_from_vertex()) }
+        provide { api.Tokens.Live(), net.Http.Scripted(replies) } {
+            assert ask_enterprise(1, cloud_ask(), c, .Cleanup)? == "Hello."
+            // The time in the request is that of the clock.
+            let jwt = body_sent(0)
+            let claims = std.enc.base64_decode_vec(jwt.split(".")[1], .UrlNoPad)?
+            assert std.text.from_utf8_lossy(claims) == "{\"aud\":\"https://oauth2.googleapis.com/token\",\"exp\":1700003600,\"iat\":1700000000,\"iss\":\"svc@proj-1.iam.gserviceaccount.com\",\"scope\":\"https://www.googleapis.com/auth/cloud-platform\"}"
+            std.sys.Clock.Test.advance(std.time.seconds(3_539))
+            let _ = ask_enterprise(1, cloud_ask(), c, .Rewrite)?
+            assert logins() == ["login", "Bearer one", "Bearer one"]
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            let _ = ask_enterprise(1, cloud_ask(), c, .Cleanup)?
+            // Without a word about its end it lasts an hour.
+            std.sys.Clock.Test.advance(std.time.seconds(3_539))
+            let _ = ask_enterprise(1, cloud_ask(), c, .Cleanup)?
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            // Too short to be kept
+            let _ = ask_enterprise(1, cloud_ask(), c, .Cleanup)?
+            let _ = ask_enterprise(1, cloud_ask(), c, .Cleanup)?
+            assert logins() == ["login", "Bearer one", "Bearer one", "login", "Bearer two", "Bearer two", "login", "Bearer three", "login", "Bearer four"]
+        }
+    } }
+}
+
+test "a token that is refused is replaced once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypt.Crypt.Os, crypt.Crypt.Live, fake.Secrets(), api.Cancels.Live() } {
+        cloud_keys()?
+        let c = cloud_config(.Vertex)
+        let no = net.answer(401, "{\"error\":{\"message\":\"expired\"}}").at("/v1/")
+        provide { api.Tokens.Live(), net.Http.Scripted([a_token("one", ""), no.clone(), a_token("two", ""), yes_from_vertex(), yes_from_vertex()]) } {
+            assert ask_enterprise(1, cloud_ask(), c, .Cleanup)? == "Hello."
+            let _ = ask_enterprise(1, cloud_ask(), c, .Cleanup)?
+            assert logins() == ["login", "Bearer one", "login", "Bearer two", "Bearer two"]
+        }
+        provide { api.Tokens.Live(), net.Http.Scripted([a_token("one", ""), no.clone(), a_token("two", ""), no.clone(), a_token("three", ""), yes_from_vertex()]) } {
+            assert (try ask_enterprise(1, cloud_ask(), c, .Cleanup)) is .Err(f) && f.status == .Some(401) && f.detail == "expired" && f.message == "Check your AI key"
+            assert net.Script.unused() == 2
+        }
+    }
+}
+
+test "another key gets another token" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypt.Crypt.Os, crypt.Crypt.Live, fake.Secrets(), api.Cancels.Live(), api.Tokens.Live() } {
+        cloud_keys()?
+        let c = cloud_config(.Vertex)
+        provide { net.Http.Scripted([a_token("one", ""), a_token("two", ""), yes_from_vertex(), yes_from_vertex()]) } {
+            let _ = ask_enterprise(1, cloud_ask(), c, .Cleanup)?
+            fake.SecretsCtl.has("vertex_service_account_json", an_account(a_private_key()?).replace("svc@", "other@"))
+            let _ = ask_enterprise(1, cloud_ask(), c, .Cleanup)?
+            assert logins() == ["login", "Bearer one", "login", "Bearer two"]
+        }
+        // The same account with a new key, after the old one was withdrawn
+        let (old, new) = (service_account(an_account("one"))?, service_account(an_account("two"))?)
+        assert token_name(old, GOOGLE_TOKENS) != token_name(new, GOOGLE_TOKENS) && !token_name(old, GOOGLE_TOKENS).contains("one")
+    }
+}
+
+/// `Host` is without the usual port, and the server signs the whole path that it sees.
+test "a signature for an address with a port and a path" {
+    let l = AwsLogin { access: "AKIDEXAMPLE", secret: "hunter2hunter2" }
+    provide { std.sys.Host, crypt.Crypt.Os, crypt.Crypt.Live } {
+        for (base, host) in [("https://aws.test:443", "aws.test"), ("https://aws.test:80", "aws.test:80"), ("http://10.0.0.1:80", "10.0.0.1"), ("http://127.0.0.1:443", "127.0.0.1:443"), ("https://[fd00::1]", "[fd00::1]")] {
+            for before in ["", "/aws/bedrock"] {
+                let r = bedrock_request("$base$before", "us-east-1", "m:0", l, "20231114T221320Z", "{}")
+                let signed: Vec<(str, str)> = [("content-type", "application/json"), ("host", host.clone()), ("x-amz-date", "20231114T221320Z")]
+                let want = crypt.sigv4("POST", "$before/model/m%3A0/converse", "", signed, "{}", "us-east-1", "bedrock", "20231114T221320Z", l.access, l.secret)
+                assert r.url == "$base$before/model/m%3A0/converse" && net.find_header(r.headers, "authorization") == .Some(want.authorization)
+            }
+        }
+    }
+}
+
+test "answers of the token server that cannot be used" {
+    let all: Vec<(u32, str, str)> = [
+        (400, "{\"error\":\"invalid_grant\",\"error_description\":\"Invalid JWT Signature.\"}", "Invalid JWT Signature."), (200, "{}", "token response without access_token")
+        (200, "{\"access_token\":\"\"}", "token response without access_token"), (200, "{\"access_token\":7}", "token response without access_token")
+        (200, "<html>", "bad token JSON: expected value at line 1 column 1"), (200, "", "bad token JSON: EOF while parsing a value at line 1 column 0"),
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks, crypt.Crypt.Os, crypt.Crypt.Live, fake.Secrets(), api.Cancels.Live(), api.Tokens.Live() } {
+        cloud_keys()?
+        for (status, body, detail) in all {
+            provide { net.Http.Scripted([net.answer(status, body)]) } {
+                assert (try ask_enterprise(1, cloud_ask(), cloud_config(.Vertex), .Cleanup)) is .Err(f) && f.detail == detail && f.status == if status == 400 { .Some(400) } else { .None }
+            }
+        }
+        // More than a u64 of milliseconds
+        provide { net.Http.Scripted([a_token("one", ",\"expires_in\":18446744073709551615"), yes_from_vertex()]) } { assert ask_enterprise(1, cloud_ask(), cloud_config(.Vertex), .Cleanup)? == "Hello." }
+    }
+}
+
+// --- nothing secret in an error
+
+priv const PLANTED_AZURE: str = "azur/k3y+planted=="
+priv const PLANTED_ACCESS: str = "AKIAPLANTED0000"
+priv const PLANTED_SECRET: str = "wJalr/planted+K7MDENG/bPxRfiCY"
+priv const PLANTED_SESSION: str = "FwoGZXIvYXdzEplanted//////////wEaDNsession+token/x=="
+priv const PLANTED_TOKEN: str = "ya29.a0AfB_planted-token"
+
+/// The first secret that `f` holds in any notation, or "".
+priv fn found_in(f: api.Fault, secrets: Vec<str>) -> str {
+    let said = "$f ${f.message} ${f.detail}"
+    let easy = said.replace("\\", "").replace("u002f", "/").replace("u002b", "+").replace("u003d", "=").replace("%2F", "/").replace("%2B", "+").replace("%3D", "=")
+    for s in secrets {
+        // A half of it is too much as well.
+        for part_of in [s[..s.len() / 2].clone(), s[s.len() / 2..].clone()] { if easy.contains(part_of) { return "$part_of in $said" } }
+    }
+    ""
+}
+
+/// How a server may repeat `s`.
+priv fn echoes(s: str) -> Vec<(u32, str)> {
+    let json = std.json.encode("The value $s is not valid. Bearer $s, key=$s")
+    [
+        (400u32, "{\"error\":{\"message\":$json}}"), (403, "{\"message\":$json}"), (401, "{\"error\":$json}"), (400, "{\"error\":\"invalid_grant\",\"error_description\":$json}")
+        (500, "<html>$s</html>"), (502, "$s$s"), (400, "{\"fault\":${json.replace("/", "\\/").replace("+", "\\u002b").replace("=", "\\u003d")}}")
+        (503, "url: /?key=${crypt.percent_encode(s)}&x"), (200, "{\"$s"), (200, "$s"), (200, "{\"a\":\"$s\"}")
+        (200, "{\"candidates\":[{\"finishReason\":$json}],\"promptFeedback\":{\"blockReason\":$json}}"), (429, "${"x".repeat(290)}$s"),
+    ]
+}
+
+test "no secret is left in any error" {
+    let n = 0u64
+    provide { std.sys.Host, std.tasks.PoolTasks, crypt.Crypt.Os, crypt.Crypt.Live, fake.Secrets(), api.Cancels.Live() } {
+        let pem = a_private_key()?
+        let one_line = std.text.join(key_lines(pem), "")
+        fake.SecretsCtl.has("azure_openai", " $PLANTED_AZURE\n")
+        fake.SecretsCtl.has("aws_access_key_id", PLANTED_ACCESS)
+        fake.SecretsCtl.has("aws_secret_access_key", PLANTED_SECRET)
+        fake.SecretsCtl.has("aws_session_token", PLANTED_SESSION)
+        fake.SecretsCtl.has("vertex_service_account_json", an_account(pem))
+        let of_google = key_lines(pem)
+        of_google.push(PLANTED_TOKEN.clone())
+        let cases: Vec<(conf.LlmProvider, Vec<str>)> = [
+            (.AzureOpenai, [PLANTED_AZURE.clone()]), (.Bedrock, [PLANTED_ACCESS.clone(), PLANTED_SECRET.clone(), PLANTED_SESSION.clone()])
+            (.Vertex, [PLANTED_TOKEN.clone(), pem.clone(), one_line, an_account(pem)]),
+        ]
+        for (p, said) in cases {
+            for s in said {
+                let token = a_token(PLANTED_TOKEN, "")
+                for (status, body) in echoes(s) {
+                    let bad = net.answer(status, body)
+                    let scripts: Vec<Vec<net.Reply>> = [[bad.clone(), bad.clone()]]
+                    if p is .Vertex {
+                        scripts = [[token.clone(), bad.clone().at("/v1/"), token.clone(), bad.clone()]]
+                        // The token server does not know the token before it gives it.
+                        if s != PLANTED_TOKEN { scripts.push([bad.clone()]) }
+                    }
+                    for replies in scripts {
+                        provide { api.Tokens.Live(), net.Http.Scripted(replies) } {
+                            let r = try ask_enterprise(1, cloud_ask(), cloud_config(p), .Cleanup)
+                            assert r is .Err(f) && found_in(f, if p is .Vertex { of_google } else { said }) == ""
+                            n += 1
+                        }
+                    }
+                }
+                let broken = net.no_answer(.Network { msg: "cannot send $s to host" })
+                provide { api.Tokens.Live(), net.Http.Scripted(if p is .Vertex { [token.clone(), broken.clone()] } else { [broken.clone()] }) } {
+                    assert (try ask_enterprise(1, cloud_ask(), cloud_config(p), .Cleanup)) is .Err(f) && f.code == .Unreachable && found_in(f, if p is .Vertex { of_google } else { said }) == ""
+                }
+            }
+        }
+    }
+    assert n == (1 + 3 + 4 + 3) * 13
+}
+
+/// The assertion is good for an hour, for whoever has it.
+test "a login that comes back is not shown" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypt.Crypt.Os, crypt.Crypt.Live, fake.Secrets(), api.Cancels.Live(), api.Tokens.Live() } { provide { std.sys.Clock.Test } {
+        cloud_keys()?
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let account = service_account(an_account(a_private_key()?))?
+        let jwt = google_jwt(account, GOOGLE_TOKENS, 1_700_000_000) ?? ""
+        // The first 300 characters are what an error can show of it.
+        let pieces: Vec<str> = [jwt[i * 50..i * 50 + 50].clone() for i in 0..6u64]
+        for (status, body) in echoes(jwt) {
+            provide { net.Http.Scripted([net.answer(status, body)]) } {
+                let r = try ask_enterprise(1, cloud_ask(), cloud_config(.Vertex), .Cleanup)
+                assert body_sent(0).ends_with("&assertion=$jwt")
+                assert r is .Err(f) && found_in(f, pieces) == ""
+            }
+        }
+    } }
+}
+
+/// The limit of the call is over by then, and the dictation waits.
+test "a huge error answer is not read for long" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypt.Crypt.Os, crypt.Crypt.Live, fake.Secrets(), api.Cancels.Live(), api.Tokens.Live() } {
+        cloud_keys()?
+        let words = "every token of a page ".repeat(400_000)
+        for (before, body) in [("", words.clone()), ("{\"error\":{\"message\":\"", "$words\\n\"}}")] {
+            provide { net.Http.Scripted([a_token(PLANTED_TOKEN, ""), net.answer(500, "$before$PLANTED_TOKEN $body").at("/v1/")]) } {
+                let t0 = std.perf.now_ns()
+                assert (try ask_enterprise(1, cloud_ask(), cloud_config(.Vertex), .Cleanup)) is .Err(f) && f.status == .Some(500) && f.detail.starts_with("$before[redacted] every token") && f.detail.char_count() == 300
+                assert cloud_ms(t0) < 2_000
+                api.Tokens.forget(token_name(service_account(an_account(a_private_key()?))?, GOOGLE_TOKENS))
+            }
+        }
+    }
+}
+
+/// AWS repeats the whole request when a signature is wrong, the session token and all.
+test "a refused signature shows neither the token nor the signature" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypt.Crypt.Os, crypt.Crypt.Live, fake.Secrets(), api.Cancels.Live(), api.Tokens.Live() } { provide { std.sys.Clock.Test } {
+        cloud_keys()?
+        fake.SecretsCtl.has("aws_session_token", PLANTED_SESSION)
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let l = AwsLogin { access: "AKIDEXAMPLE", secret: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", session: PLANTED_SESSION.clone() }
+        let r = bedrock_request("https://bedrock-runtime.us-east-1.amazonaws.com", "us-east-1", "m", l, "20231114T221320Z", bedrock_body("m", "s", "u"))
+        let sent = ""
+        for h in r.headers { sent.push("${h.name}:${h.value}\n") }
+        assert sent.contains(PLANTED_SESSION) && sent.contains("Signature=")
+        let signature = sent.split("Signature=")[1].split("\n")[0].clone()
+        let said = std.json.encode("The request signature we calculated does not match. Yours: $signature. $sent")
+        provide { net.Http.Scripted([net.answer(403, "{\"message\":$said}")]) } {
+            let r = try ask_enterprise(1, cloud_ask("m"), cloud_config(.Bedrock), .Cleanup)
+            assert r is .Err(f) && f.status == .Some(403) && f.detail.starts_with("The request signature") && found_in(f, [signature, PLANTED_SESSION.clone(), "AKIDEXAMPLE"]) == ""
+        }
+    } }
+}
