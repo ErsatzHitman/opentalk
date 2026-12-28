@@ -117,8 +117,10 @@ test "what is not there is a wrong argument, and does not spoil the next picture
         defer std.r#test.TempDir.close_quiet(move dir)
         let file = "${dir.path()}/x.png"
         assert with_rune(FONT) { try { refused(file)?; "" } catch { Failed { why, .. } => why.clone() } } == ""
-        assert render_popup(["--os", file.clone(), "--page", "nonsense"]) == 2
     }
+}
+test "what is not there ends with 2" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert render_popup(["--dark", "/nowhere/at/all.png", "--page", "nonsense"]) == 2 }
 }
 priv fn cut(file: str) needs { ui.Raw, std.sys.Fs } fails { Failed } {
     let whole = draw_pill("idle", 0, file, args("--dark"))?
