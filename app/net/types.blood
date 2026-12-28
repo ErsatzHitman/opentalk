@@ -105,12 +105,13 @@ pub linear struct Call { priv id: u64, priv rx: std.sync.Channel<Event>, priv qu
 @derive(Eq, Show)
 pub struct Config {
     user_agent: str = "OpenTalk",
-    /// `None`: `https_proxy`, `http_proxy`, `all_proxy` and `no_proxy` if one is set, otherwise the
-    /// settings of the system (Windows and macOS: read for each request) or `desktop`.
+    /// `None`: `https_proxy`, `http_proxy`, `all_proxy` and `no_proxy` if one is set, otherwise
+    /// `system`.
     /// `Some("")`: no proxy at all. `Some("http://host:port")`: that one.
     proxy: Option<str> = .None,
-    /// Linux: [[desktop_proxies]], read once at the start.
-    desktop: Proxies = Proxies {},
+    /// The settings of the system. Leave it empty on Windows and macOS, they are read there for each
+    /// request; on Linux give it [[desktop_proxies]] once at the start.
+    system: Proxies = Proxies {},
     /// Seconds after which a kept connection is not used again: a router or a sleep may have dropped
     /// it silently, and a POST written to it would wait out its whole timeout.
     idle_s: u64 = 30,

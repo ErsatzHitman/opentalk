@@ -1,8 +1,8 @@
 /// The proxy settings of Linux desktops. Windows and macOS are asked in `proxy.blood`.
 namespace net
 
-/// What GNOME (and desktops that keep its settings) or KDE says. Only for [[Config]].desktop, and
-/// only used while the environment names no proxy. A script that decides cannot be run here.
+/// What GNOME (and desktops that keep its settings) or KDE says. For [[Config]].system, and only
+/// used while the environment names no proxy. A script that decides cannot be run here.
 /// Takes a few milliseconds, two seconds at most. Empty on other systems.
 pub fn desktop_proxies() -> Proxies needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if !(std.os.target() is .Linux) { return Proxies {} }

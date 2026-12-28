@@ -177,6 +177,8 @@ priv fn hear(mut g: Guest, answer: |Asked| -> Vec<Act> from { answer }) -> bool 
 
 priv fn next_request(mut g: Guest) -> Option<Asked> {
     let n = g.rx.len()
+    // The first byte of a TLS handshake: a request without a target, whose answer is not TLS.
+    if n > 0 && g.rx.byte(0) == 0x16 { g.rx.clear(); return .Some(Asked { conn: g.conn, what: .Request }) }
     let end = std.bytes.find(g.rx, 0, n, "\r\n\r\n")
     if end == n { return .None }
     let first = std.bytes.find(g.rx, 0, n, "\r\n")

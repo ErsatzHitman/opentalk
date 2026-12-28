@@ -50,6 +50,7 @@ priv fn answers(a: Asked) -> Vec<Act> {
         "/gone" => [reply(404, "no")]
         "/ws" => if a.header("Authorization") == "Token k" { [.Accept { headers: [Header { name: "Sec-WebSocket-Protocol", value: "realtime" }] }, .Say { text: "hello" }] }
             else { [raw("HTTP/1.1 401 No\r\nContent-Length: 13\r\n\r\n"), .Wait { ms: 30 }, raw("wrong api key")] }
+        "/script.pac" => [.Reply { status: 200, headers: [Header { name: "Content-Type", value: "application/x-ns-proxy-autoconfig" }], body: std.bytes.of_str("function FindProxyForURL(url, host) { return host == 'api.example.test' ? 'PROXY ${a.header("Host")}' : 'DIRECT'; }") }]
         "/ws-liar" => [raw("HTTP/1.1 101 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: AAAA\r\n\r\n")]
         "/ws-drop" => [.Accept { headers: [] }, .Say { text: "hello" }, .Cut]
         _ => [reply(404, "?")]
@@ -277,6 +278,34 @@ test "connections are kept, warmed and dropped" {
             Mock.stop()
             std.tasks.Task.join_ok(move engine)
             std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+/// Only where the environment names no proxy, which comes first.
+test "a script that names the proxy" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl, Mock.Live(0) } {
+        let system = Proxies { script: "${Mock.url()}/script.pac" }
+        provide { Http.Live(Config { system }) } {
+            scope {
+                let engine = fork { Http.run() }
+                let server = fork { serve(answers) }
+                if !in_environment() {
+                    let a = said_by(Request.get("http://api.example.test/one").timeout(9_000))
+                    let b = said_by(Request.get("http://api.example.test/two").timeout(9_000))
+                    if std.os.target() is .Linux { assert a.starts_with("network error") && Mock.asked().is_empty() }
+                    else {
+                        assert a == "404 ?" && b == "404 ?" && count_of(.Request, "http://api.example.test/two") == 1
+                        assert count_of(.Request, "/script.pac") >= 1
+                        // A name that no server has, and the script says `DIRECT`.
+                        assert said_by(Request.get("http://none.example.test/").timeout(9_000)).starts_with("network error")
+                    }
+                }
+                Http.stop()
+                Mock.stop()
+                std.tasks.Task.join_ok(move engine)
+                std.tasks.Task.join_ok(move server)
+            }
         }
     }
 }

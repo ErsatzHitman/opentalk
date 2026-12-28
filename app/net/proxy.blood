@@ -32,7 +32,8 @@ priv fn route(cfg: Config, url: str) -> Route needs { Curl } {
     if is_loopback(url) { return .Direct }
     if cfg.proxy is .Some(p) { return if p == "" { .Direct } else { .Via { proxy: p.clone() } } }
     if in_environment() { return .Environment }
-    pick(if std.os.target() is .Windows { windows_proxies() } else if std.os.target() is .MacOs { mac_proxies() } else { cfg.desktop.clone() }, url)
+    let p = if cfg.system != (Proxies {}) { cfg.system.clone() } else if std.os.target() is .Windows { windows_proxies() } else { mac_proxies() }
+    pick(p, url)
 }
 
 /// Curl ignores HTTP_PROXY in capitals, because a CGI server can be made to set it.

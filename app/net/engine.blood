@@ -61,6 +61,8 @@ priv linear struct Transfer {
     script: str = "",
     /// To be asked again elsewhere if a redirect comes; its `redirects` are what is left.
     again: Option<Request> = .None,
+    /// It has been redirected before.
+    moved: bool = false,
     url: str = "",
     /// The answer that is coming in is a redirect that will be followed.
     moving: bool = false,
@@ -202,7 +204,7 @@ priv fn begin(mut desk: Desk, mut asked: Vec<Question>, mut t: Transfer, move re
     }
     t.uploading = req.body.len() > 65_536
     let where_to = if t.ws is .Some { http_url(req.url) } else { req.url.clone() }
-    if req.redirects > 0 && (req.method == "GET" || req.method == "HEAD") && req.body.is_empty() { t.again = .Some(move req) }
+    if (req.redirects > 0 || t.moved) && (req.method == "GET" || req.method == "HEAD") && req.body.is_empty() { t.again = .Some(move req) }
     match if t.id == SCRIPT_ID { Route.Direct } else { route(desk.cfg, where_to) } {
         .Environment => go(desk, mut t)
         .Direct => { put(t.h, OPT_PROXY, ""); go(desk, mut t) }
@@ -239,6 +241,7 @@ priv fn follow(mut desk: Desk, mut asked: Vec<Question>, mut t: Transfer) -> boo
     req.redirects -= 1
     t.url = req.url.clone()
     t.moving = false
+    t.moved = true
     t.result = .None
     let_go(desk.multi, mut t)
     begin(mut desk, mut asked, mut t, move req)
