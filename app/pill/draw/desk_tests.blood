@@ -35,13 +35,14 @@ pub fn Desk.tell(mut d: Desk, i: pill.In) needs { ui.Raw } {
     ui.send(mut d.u)
     if i is .Mode { .. } { d.hear() }
 }
-/// Sends what was written and waits until the bridge has done `asked`. Its answer.
+/// Sends what was written and waits until the bridge has done `asked`. Its answer. Only the time limit of the test ends
+/// this: Windows without a graphics driver needs half a minute and more for a first picture.
 priv fn Desk.wait(mut d: Desk) -> str needs { ui.Raw } {
     ui.send(mut d.u)
     let all: Vec<tree.Event> = []
     let answer = ""
     loop {
-        let e = ui.next(mut d.buf, 30000)
+        let e = ui.next(mut d.buf, -1)
         assert !(e is .Closed) && !(e is .Woken)
         if e is .Refused { why, .. } { assert why == "" }
         if e is .Test { req, ok, text } && req == d.asked { assert ok; answer = text.clone(); break }

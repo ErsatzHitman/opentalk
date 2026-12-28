@@ -237,11 +237,12 @@ test "tree writes and reads every number of the protocol as the tables say" {
     }
 }
 
-/// Everything up to the answer to `req`.
+/// Everything up to the answer to `req`. Only the time limit of the test ends this: Windows without a graphics driver needs
+/// half a minute and more for a first picture.
 priv fn until(mut buf: std.bytes.Bytes, req: u32) -> Vec<tree.Event> needs { Raw } {
     let all: Vec<tree.Event> = []
     loop {
-        let e = next(mut buf, 20000)
+        let e = next(mut buf, -1)
         let last = match e { .Test { req: r, .. } => r == req, .Closed | .Woken => true, _ => false }
         all.push(move e)
         if last { return all }
@@ -275,7 +276,7 @@ priv fn everything(doc: str, png: str) -> Vec<tree.Event> needs { Raw } {
     later.append_move(move until(mut buf, 102))
     command(mut u, 5); command(mut u, 57); send(mut u)
     loop {
-        let e = next(mut buf, 20000)
+        let e = next(mut buf, -1)
         let over = e is .Closed || e is .Woken
         later.push(move e)
         if over { break }

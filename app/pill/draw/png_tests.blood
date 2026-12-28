@@ -2,6 +2,12 @@
 namespace pilldraw
 
 pub struct Picture { pub w: u64, pub h: u64, pub rgba: Vec<u8> }
+/// Keeps both pictures of a comparison that failed, `<name>.ours.png` beside `<name>.want.png`, in build/pictures of the
+/// repository. CI uploads that folder.
+pub fn keep(name: str, want: str, got: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("../build/pictures") ?? ()
+    for (from, whose) in [(got.clone(), "ours"), (want.clone(), "want")] { std.sys.Fs.write("../build/pictures/pill-$name.$whose.png", std.sys.Fs.read(from) ?? []) ?? () }
+}
 priv fn be32(b: [u8], at: u64) -> u64 { let n: u64 = 0; for i in 0u64..4 { n = n * 256 + b[at + i].to_u64() }; n }
 
 /// Ours and those of the Rust app: eight bits, red green blue alpha, not interlaced.

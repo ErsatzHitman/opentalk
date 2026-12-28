@@ -52,8 +52,9 @@ pub fn Stage.next(mut s: Stage) -> u32 { s.asked += 1; s.asked }
 pub fn Stage.wait(mut s: Stage) -> str needs { ui.Raw } fails { Failed } {
     ui.send(mut s.u)
     loop {
-        // A picture of a long page takes about a second on a slow machine.
-        let e = ui.next(mut s.buf, 60000)
+        // A picture of a long page takes about a second on a slow machine, but the first one half a minute and more on Windows
+        // without a graphics driver. shots.py gives up after 280 seconds.
+        let e = ui.next(mut s.buf, 240000)
         if e is .Test { req, ok, text } && req == s.asked { if ok { return text.clone() }; fail Failed { why: text.clone() } }
         if e is .Refused { why, .. } { fail Failed { why: why.clone() } }
         if e is .Closed { fail Failed { why: "Rune has ended" } }
