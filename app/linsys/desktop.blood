@@ -1,0 +1,75 @@
+/// Desktop entries and other files in their format (icon themes, settings of the desktops). Pure.
+namespace linsys.desktop
+
+/// Every group with its entries, as written. The first of two equal keys counts.
+pub fn groups(text: str) -> Vec<(str, Map<str, str>)> {
+    let out: Vec<(str, Map<str, str>)> = []
+    for l in text.lines() {
+        let line = l.trim() // ascii
+        if line.starts_with("[") && line.ends_with("]") { out.push((line[1..line.len() - 1].clone(), Map.new())); continue }
+        if out.is_empty() || line.starts_with("#") { continue }
+        let i = line.find("=") catch { _ => continue }
+        let key = line[0..i].trim().clone() // ascii
+        let last = out.len() - 1
+        if out[last].1.get_view(key) is .None { out[last].1.insert(key, line[i + 1..line.len()].trim().clone()) } // ascii
+    }
+    out
+}
+pub fn group(text: str, name: str) -> Map<str, str> {
+    for g in groups(text) { if g.0 == name { return g.1.clone() } }
+    Map.new()
+}
+pub fn entry(text: str) -> Map<str, str> { group(text, "Desktop Entry") }
+pub fn value(g: Map<str, str>, key: str) -> str { g.lookup(key.clone()) ?? "" }
+
+/// `Name` in the user's language. `locale`: `LC_ALL`, `LC_MESSAGES` or `LANG`, as `de_AT.UTF-8@euro`.
+pub fn localized(g: Map<str, str>, key: str, locale: str) -> str {
+    let at = locale.split("@")
+    let place = at[0].split(".")[0]
+    let lang = place.split("_")[0]
+    let mod = if at.len() > 1 { "@${at[1]}" } else { "" }
+    for l in ["$place$mod", "$place", "$lang$mod", "$lang"] {
+        if g.lookup("$key[$l]") is .Some(v) { return plain(v) }
+    }
+    plain(value(g, key))
+}
+/// Without the escapes of a string value.
+priv fn plain(v: str) -> str {
+    let out = ""
+    let back = false
+    for c in v.chars() {
+        if back {
+            back = false
+            match c { 's' => out.push(" "), 'n' => out.push("\n"), 't' => out.push("\t"), 'r' => out.push("\r"), '\\' => out.push("\\"), _ => { out.push("\\"); out.push_char(c) } }
+        }
+        else if c == '\\' { back = true }
+        else { out.push_char(c) }
+    }
+    out
+}
+
+/// The words of an `Exec` line, after both layers of quoting.
+pub fn words(exec: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let (open, quoted, back) = (false, false, false)
+    for c in plain(exec).chars() {
+        if back { word.push_char(c); back = false }
+        else if quoted && c == '\\' { back = true }
+        else if c == '"' { quoted = !quoted; open = true }
+        else if (c == ' ' || c == '\t') && !quoted { if open { out.push(word); word = "" }; open = false }
+        else { word.push_char(c); open = true }
+    }
+    if open { out.push(word) }
+    out
+}
+/// The program an `Exec` line starts: what comes behind `env NAME=value`.
+pub fn program(exec: str) -> str {
+    let w = words(exec)
+    let i: u64 = 0
+    if w.len() > 0 && (std.path.file_name(w[0]) ?? "") == "env" {
+        i = 1
+        while i < w.len() && (w[i].contains("=") || w[i].starts_with("-")) { i += if w[i] == "-u" || w[i] == "-C" { 2 } else { 1 } }
+    }
+    if i < w.len() { w[i].clone() } else { "" }
+}
