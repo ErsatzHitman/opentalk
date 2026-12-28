@@ -1,0 +1,96 @@
+namespace catalog
+
+test "every provider is in its table, in the order of the settings" {
+    assert [p.provider for p in stt_providers()] == [p for p in conf.STT_PROVIDERS] && [p.provider for p in llm_providers()] == [p for p in conf.LLM_PROVIDERS]
+    for p in conf.STT_PROVIDERS { let info = stt(p); assert info.provider == p && info.id == p.id() && SECRETS.any() { s => s == info.secret } }
+    for p in conf.LLM_PROVIDERS { let info = llm(p); assert info.provider == p && info.id == p.id() && SECRETS.any() { s => s == info.secret } }
+    assert stt(.Gemini).model("gemini-3.5-transcribe-live").map() { move m => m.streams_only } == .Some(true) && stt(.Gemini).model("nope") is .None
+}
+
+fn is_hex(s: str, digits: u64) -> bool {
+    if s.len() != digits { return false }
+    for i in 0..s.len() { let b = s.byte(i); if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+    true
+}
+
+test "everything that is fetched for the 15 local models has a hash and a size, and no source is a branch" {
+    let all = local_models()
+    assert all.len() == 15
+    let hashes: Vec<str> = []
+    for m in all {
+        let bytes: u64 = 0
+        match m.source {
+            .Release { archive, dir, sha256, size } => {
+                assert archive == "$dir.tar.bz2" && archive.starts_with("sherpa-onnx-") && is_hex(sha256, 64) && size > 0
+                hashes.push(sha256.clone())
+                bytes = size
+            }
+            .HuggingFace { repo, revision, files } => {
+                assert repo.contains("/") && is_hex(revision, 40) && files.len() == 7
+                for f in files {
+                    assert is_hex(f.sha256, 64) && f.size > 0 && !f.path.starts_with("/") && !f.path.contains("..")
+                    hashes.push(f.sha256.clone())
+                    bytes += f.size
+                }
+            }
+        }
+        // The size on screen is that of the download, give or take a tenth
+        let real = bytes / 1_048_576
+        assert m.size_mb.to_u64() * 10 <= real * 11 && m.size_mb.to_u64() * 10 >= real * 9
+    }
+    assert hashes.len() == 21
+    for i in 0..hashes.len() { for j in 0..i { assert hashes[i] != hashes[j] } }
+}
+
+test "each recommendation goes to one model, and only the streaming model streams" {
+    let badges: Vec<str> = []
+    for m in tagged_for(false) {
+        assert (local_model(m.id) ?? { assert false; return }).name == m.name
+        assert m.kind.streams() == m.tags.contains("Streaming") && m.community == m.tags.contains("Community build")
+        assert m.recommended == m.tags.any() { t => recommends(t) }
+        for t in m.tags { assert !badges.contains(t); badges.push(t.clone()) }
+    }
+    assert badges.len() == 9 && badges[0] == "Best overall" && local_model("nope") is .None
+}
+
+test "a badge names the computer it means" {
+    for mac in [false, true] {
+        let small = tagged_for(mac).find() { m => m.id == "whisper-small" } ?? { assert false; return }
+        assert small.tags == [if mac { "Low-end Macs" } else { "Low-end PCs" }] && small.recommended
+    }
+}
+
+test "sizes are rounded as in the Rust app" {
+    assert size_label(103) == "103 MB" && size_label(999) == "999 MB" && size_label(1020) == "1.0 GB" && size_label(4191) == "4.2 GB"
+    // 1.05 and 1.15 lie below the half in 32 bits, 1.25 on it
+    assert size_label(1050) == "1.0 GB" && size_label(1150) == "1.1 GB" && size_label(1250) == "1.2 GB"
+}
+
+test "cleanup and rewrite have a model each" {
+    let c = conf.Config {}
+    let first = llm(.Openrouter).models[0].clone()
+    assert llm_model(c, .Rewrite) == first && llm_model(c, .Cleanup) == first
+    set_llm_model(mut c, .Cleanup, "a/cleanup")
+    assert llm_model(c, .Cleanup) == "a/cleanup" && llm_model(c, .Rewrite) == first
+    set_llm_model(mut c, .Rewrite, " b/rewrite ")
+    assert llm_model(c, .Rewrite) == "b/rewrite" && llm_model(for_llm_task(c, .Rewrite), .Cleanup) == "b/rewrite" && for_llm_task(c, .Cleanup) == c
+    set_llm_model(mut c, .Rewrite, "\u{a0}")
+    assert llm_model(c, .Rewrite) == first && c.ai_cleanup.rewrite_models.is_empty()
+    c.ai_cleanup.azure_deployment = " clean "
+    assert azure_deployment(c, .Rewrite) == "clean"
+    c.ai_cleanup.rewrite_azure_deployment = "own"
+    assert azure_deployment(c, .Rewrite) == "own" && azure_deployment(c, .Cleanup) == "clean"
+}
+
+test "what transcribes is called by its name" {
+    let c = conf.Config {}
+    assert engine_name(c) == "OpenAI"
+    c.stt.engine = .Local
+    assert engine_name(c) == "Local model"
+    c.stt.local_model = "moonshine-tiny"
+    assert engine_name(c) == "Moonshine Tiny (local)"
+    c.stt.engine = .Cloud
+    c.stt.provider = .Custom
+    c.stt.custom_model = " "
+    assert engine_name(c) == "Custom" && stt_model(c) == "whisper-1"
+}

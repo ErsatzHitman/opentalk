@@ -50,7 +50,7 @@ def main():
     if sys.argv[1:] not in ([], ["--check"]): sys.exit(__doc__)
     new = text()
     if sys.argv[1:]:
-        if not target.exists() or target.read_bytes() != new.encode(): sys.exit(f"{target.relative_to(root)} is not what {sys.argv[0]} writes")
+        if not target.exists() or target.read_bytes() != new.encode(): sys.exit(f"{target.relative_to(root)} is not what tools/gen/unicode.py writes")
     else: target.write_bytes(new.encode())
 
 

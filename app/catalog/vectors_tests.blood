@@ -1,0 +1,97 @@
+namespace catalog
+
+priv fn config(json: str) -> conf.Config fails { std.json.Bad } { std.json.decode<conf.Config>(json)? }
+
+/// What `new` has otherwise than `plain`: the form in which the vectors hold settings.
+priv fn changes(new: std.json.Value, plain: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = new else { return new.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        match plain.get_view(keys[i]) {
+            .Some(there) => if values[i] != there { out.push(keys[i], changes(values[i], there)) }
+            .None => out.push(keys[i], values[i])
+        }
+    }
+    out.finish()
+}
+
+priv fn seen_by(c: conf.Config, task: conf.LlmTask) -> str fails { std.json.Bad } {
+    let own = std.json.decode<std.json.Value>(std.json.encode(for_llm_task(c, task)))?
+    let plain = std.json.decode<std.json.Value>(std.json.encode(conf.Config {}))?
+    "{\"model\":${std.json.encode(llm_model(c, task))},\"azure_deployment\":${std.json.encode(azure_deployment(c, task))},\"for_llm_task\":${changes(own, plain).encode()}}"
+}
+
+test "the models in use are those the Rust app uses" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("core/core.config.effective.json", { x =>
+            let c = config(x.get("config")?.encode())?
+            "{\"cleanup\":${seen_by(c, .Cleanup)?},\"rewrite\":${seen_by(c, .Rewrite)?},\"stt_model\":${std.json.encode(stt_model(c))},\"rewrite_trigger_effective\":${std.json.encode(c.rewrite_trigger_effective())}}"
+        })? == ""
+    }
+}
+
+priv fn stt_json(p: SttInfo) -> str {
+    let models = ["{\"id\":${std.json.encode(m.id)},\"name\":${std.json.encode(m.name)},\"description\":${std.json.encode(m.remark)},\"streaming\":${m.streams},\"streaming_only\":${m.streams_only}}" for m in p.models]
+    "{\"name\":${std.json.encode(p.name)},\"key_url\":${std.json.encode(p.key_url)},\"secret\":${std.json.encode(p.secret)},\"note\":${std.json.encode(p.note)},\"default_model\":${std.json.encode(p.default_model())},\"models\":[${std.text.join(models, ",")}]}"
+}
+priv fn llm_json(p: LlmInfo) -> str {
+    "{\"name\":${std.json.encode(p.name)},\"base_url\":${std.json.encode(p.base_url)},\"key_url\":${std.json.encode(p.key_url)},\"secret\":${std.json.encode(p.secret)},\"enterprise\":${p.enterprise},\"models\":${std.json.encode(p.models)}}"
+}
+
+test "providers and languages are those of the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("registry/registry.stt.json", { x => stt_json(stt_providers().find() { p => p.id == (x.as_str() ?? "") } ?? { return "null" }) })? == ""
+        assert golden.mismatches("registry/registry.llm.json", { x => llm_json(llm_providers().find() { p => p.id == (x.as_str() ?? "") } ?? { return "null" }) })? == ""
+        assert golden.mismatches("registry/registry.languages.json", { _ =>
+            "[${std.text.join(["[${std.json.encode(l.code)},${std.json.encode(l.name)}]" for l in languages()], ",")}]"
+        })? == ""
+        assert golden.mismatches("core/core.settings_logic.label_of.json", { x => std.json.encode(language_name(golden.text(x, "code")?)) })? == ""
+        // `aws_session_token` is new: temporary AWS keys need it
+        assert golden.mismatches("registry/registry.secret_names.json", { _ => std.json.encode([s.clone() for s in SECRETS if s != "aws_session_token"]) })? == ""
+    }
+}
+
+/// The tag of a badge in the Rust app.
+priv fn tag_json(label: str) -> str {
+    let tag = match label {
+        "Best overall" => "BestOverall", "Most accurate" => "MostAccurate", "Most languages" => "MostLanguages", "Low-end PCs" => "LowEnd"
+        "Best English-only" => "BestEnglishOnly", "Low-end · English" => "LowEndEnglish", "Fastest" => "Fastest", "Streaming" => "Streaming"
+        "Community build" => "Community", _ => "unknown"
+    }
+    "{\"label\":${std.json.encode(label)},\"tag\":\"$tag\",\"recommendation\":${recommends(label)}}"
+}
+
+priv fn local_json(m: LocalModel) -> str {
+    let source = match m.source {
+        .Release { archive, dir, .. } => "{\"release\":{\"archive\":${std.json.encode(archive)},\"dir\":${std.json.encode(dir)}}}"
+        .HuggingFace { repo, revision, .. } => "{\"huggingface\":{\"repo\":${std.json.encode(repo)},\"revision\":\"$revision\"}}"
+    }
+    let shown = "${m.kind}".split(".")
+    let limit = if m.kind.max_segment_s() is .Some(s) { kit.fixed(s, 1) } else { "null" }
+    let tags = std.text.join([tag_json(t) for t in m.tags], ",")
+    "{\"name\":${std.json.encode(m.name)},\"kind\":\"${shown[shown.len() - 1]}\",\"source\":$source,\"url\":${std.json.encode(m.source.url())},\"download_mb\":${m.size_mb},\"english_only\":${m.english_only()},\"languages\":${std.json.encode(m.languages)},\"streams\":${m.kind.streams()},\"max_segment_s\":$limit,\"summary\":${std.json.encode(m.summary())},\"tags\":[$tags]}"
+}
+
+/// Different on purpose, and checked here: two sizes that were wrong by more than a tenth, and the commit in
+/// place of a branch.
+test "local models are those of the Rust app, but for two sizes and a commit" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("registry/registry.local_models.json", { x =>
+            let id = x.as_str() ?? ""
+            let m = tagged_for(false).find() { m => m.id == id } ?? { return "null" }
+            if id == "nemotron-3.5-asr-streaming-0.6b" {
+                if m.size_mb != 453 { return "not the real size" }
+                m.size_mb = 650
+            }
+            if id == "qwen3-asr-1.7b" {
+                if m.size_mb != 4191 || m.summary() != "4.2 GB · 52 languages and dialects" { return "not the real size" }
+                m.size_mb = 2300
+                if m.source is .HuggingFace { repo, revision, files } {
+                    if revision != "455608654fe097e55cc9ecac65fd83e53d2347c1" { return "not the commit of the hashes" }
+                    m.source = .HuggingFace { repo: repo.clone(), revision: "main", files: files.clone() }
+                }
+            }
+            local_json(m)
+        })? == ""
+    }
+}
