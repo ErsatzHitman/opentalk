@@ -88,7 +88,10 @@ priv fn heard(ms: u64) -> u64 needs { Mic } {
     hum(pcm.view_of())
 }
 
-test "PulseAudio: records, streams, parks and follows its devices" { if std.os.target() is .Linux { provide { std.sys.Host, TestEnv, PulseSys, Capture.Pulse, Mic.Live(), std.tasks.PoolTasks } { hears_and_follows()? } } }
+test "PulseAudio: records, streams, parks and follows its devices" {
+    let ran = if std.os.target() is .Linux { provide { std.sys.Host, TestEnv, PulseSys, Capture.Pulse, Mic.Live(), std.tasks.PoolTasks } { hears_and_follows()? }; true } else { false }
+    assert ran == (std.os.target() is .Linux)
+}
 priv fn hears_and_follows() needs { Shell, TestEnv, std.sys.Random, Capture, Mic, std.tasks.Tasks } fails { std.sys.IoError } {
     let tmp = std.r#test.TempDir.new()?
     defer std.r#test.TempDir.close_quiet(move tmp)
@@ -182,7 +185,10 @@ priv fn hears_and_follows() needs { Shell, TestEnv, std.sys.Random, Capture, Mic
     }
 }
 
-test "PulseAudio: every cue is heard in full" { if std.os.target() is .Linux { provide { std.sys.Host, TestEnv, PulseSys, Speaker.Pulse, Cues.Live(), Capture.Pulse, Mic.Live(), std.tasks.PoolTasks } { plays_cues()? } } }
+test "PulseAudio: every cue is heard in full" {
+    let ran = if std.os.target() is .Linux { provide { std.sys.Host, TestEnv, PulseSys, Speaker.Pulse, Cues.Live(), Capture.Pulse, Mic.Live(), std.tasks.PoolTasks } { plays_cues()? }; true } else { false }
+    assert ran == (std.os.target() is .Linux)
+}
 priv fn plays_cues() needs { Shell, TestEnv, std.sys.Random, Capture, Mic, Cues, Speaker, std.tasks.Tasks } fails { std.sys.IoError } {
     let tmp = std.r#test.TempDir.new()?
     defer std.r#test.TempDir.close_quiet(move tmp)

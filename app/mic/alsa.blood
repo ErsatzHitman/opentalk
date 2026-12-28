@@ -77,7 +77,8 @@ pub layer Capture.OrAlsa: Capture needs { Capture, Alsa, Mem } {
 
     fn devices() -> Vec<Device> {
         let ds = Capture.devices()
-        if ds.is_empty() { alsa_devices() } else { ds }
+        // A sound server without a microphone has the last word.
+        if ds.is_empty() && (try Capture.resolve(.None)) is .Err(.System { .. }) { alsa_devices() } else { ds }
     }
 
     fn resolve(requested: Option<str>) -> str fails { MicError } {
@@ -114,8 +115,9 @@ pub layer Capture.OrAlsa: Capture needs { Capture, Alsa, Mem } {
         let got = Got {}
         if s.h[0] == 0 { return Got { health: .Dead } }
         let raw: Vec<u8> = Vec.filled(ALSA_FRAMES * 2, 0)
-        let w = Alsa.wait(s.h[0], wait_ms.to_i32())
-        while w != 0 {
+        if Alsa.wait(s.h[0], wait_ms.to_i32()) == 0 { return got }
+        // The buffer holds 100 ms: ten rounds only for a device that is not one.
+        for _round in 0..10 {
             let n = Alsa.readi(s.h[0], mut raw, ALSA_FRAMES)
             if n > 0 {
                 s.conv.push(raw.view_of()[0..n.to_u64() * 2], n.to_u64(), false, mut out)

@@ -9,6 +9,9 @@ priv struct Script {
     comes_back: bool = false
     slow: bool = false
     level: i16 = 1000
+    faint: bool = false
+    /// The first start delivers nothing more from here on, and reports no error.
+    stalls_at: u64 = 1_000_000
     start_fails: u64 = 0
     /// The first start blocks this long, as a stuck driver does.
     start_hangs_ms: u64 = 0
@@ -70,12 +73,12 @@ priv layer Capture.Scripted(p: Script): Capture, Bench {
         let ms = (std.perf.now_ns() - s.h[0]) / 1_000_000
         if ms > p.hangs_at && s.h[2] == 0 && s.h[3] == 0 { s.h[3] = 1; nap(p.read_hangs_ms) }
         if ms > p.dies_at && s.h[2] == p.start_fails { return Got { health: .Dead } }
-        if ms < p.first_ms { return Got {} }
+        if ms < p.first_ms || (ms > p.stalls_at && s.h[2] == 0) { return Got {} }
         let to = (ms - p.first_ms) * 16
         if to <= s.h[1] { return Got {} }
         for i in s.h[1]..to { out.push(if i % 2 == 0 { p.level } else { -p.level }) }
         s.h[1] = to
-        Got { packets: 1 }
+        Got { packets: 1, faint: p.faint }
     }
     fn park(mut s: Stream) -> bool { state.with { mut d => d.log.push("park ${s.id}") }; true }
     fn close(move s: Stream) { state.with { mut d => d.log.push("close ${s.id}") } }
@@ -182,6 +185,45 @@ test "a second of pure silence has a reason, less has none" {
             let (_f, last) = take(ms)
             let (_ms, s) = done(last)
             assert s.silence == why
+        }
+    }
+}
+
+test "sound that is only too quiet for 16 bits is not called silence" {
+    provide { Capture.Scripted(Script { level: 0, faint: true }), Mic.Live(), std.tasks.PoolTasks } {
+        let (_f, last) = take(1100)
+        assert done(last).1.silence == ""
+    }
+}
+
+test "a microphone that stalls without a word is opened again" {
+    provide { Capture.Scripted(Script { stalls_at: 200 }), Mic.Live(), std.tasks.PoolTasks } {
+        let (_f, last) = take(1800)
+        let (ms, s) = done(last)
+        // The stall itself is missing, about a second.
+        assert ms >= 500 && ms < 1300
+        assert !s.device_lost && s.gaps == 1 && s.max_gap_ms > 700.0
+        assert Bench.log() == ["open script", "start script", "close script", "open script", "start script", "park script", "close script"]
+    }
+}
+
+test "a microphone that dies before it is live fails, or ends quietly when nobody waits any more" {
+    for cancel in [false, true] {
+        provide { Capture.Scripted(Script { first_ms: 100_000, dies_at: 100 }), Mic.Live(), std.tasks.PoolTasks } {
+            scope {
+                let t = fork { run_recorder() }
+                Mic.start(Start { seq: 1, device: .None })
+                nap(250)
+                if cancel { Mic.stop(1) }
+                let e = Mic.event(3000)
+                if cancel {
+                    assert e is .Some(.Done { audio, .. }) && audio.samples.is_empty()
+                } else {
+                    assert e == .Some(.Failed { seq: 1, error: .System { what: "the microphone went away while it started" } })
+                }
+                Mic.quit()
+                std.tasks.Task.join_ok(move t)
+            }
         }
     }
 }

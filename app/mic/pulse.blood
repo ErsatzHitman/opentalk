@@ -61,8 +61,8 @@ priv const PA_DONT_MOVE: u32 = 0x0200
 /// The server's name for whatever source is the default at the moment.
 priv const PA_DEFAULT: str = "@DEFAULT_SOURCE@"
 priv const PA_NO_VALUE: u32 = 0xFFFF_FFFF
-/// How long the server may take to answer.
-priv const PA_PATIENCE_NS: u64 = 3_000_000_000
+/// How long the server may take to answer: both tries of a start fit into the 5 s the app waits.
+priv const PA_PATIENCE_NS: u64 = 2_200_000_000
 
 /// Copied out of a callback: the callback's memory is gone when it returns.
 priv struct PaFound {

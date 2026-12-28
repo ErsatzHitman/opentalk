@@ -547,7 +547,7 @@ priv fn record(mut parked: Option<Stream>, move req: Start, t0: u64) needs { Mic
     } else {
         stats.device_lost = true
     }
-    if !live && failed is .None && stats.device_lost { failed = .Some(.System { what: "the microphone went away while it started" }) }
+    if !live && failed is .None && stats.device_lost && !Mic.stopped(seq) { failed = .Some(.System { what: "the microphone went away while it started" }) }
     if failed is .Some(error) {
         Mic.hush()
         Mic.emit(.Failed { seq, error: error.clone() })
