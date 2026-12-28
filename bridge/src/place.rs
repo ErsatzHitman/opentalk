@@ -188,8 +188,7 @@ fn by_tray(a: &Area, icon: Option<[f32; 4]>, size: (f32, f32), gap: f32) -> [f32
     [within(x, wx, ww, w), within(y, wy, wh, h), w, h]
 }
 
-/// The top left corner a placement comes down to on `a`, in points from its top left. For the
-/// runs without a screen, where no window system does it.
+/// The top left corner a placement comes down to on `a`, in points from its top left.
 pub fn corner_on(a: &Area, at: OverlayPlacement, size: (f32, f32), pointer: (f32, f32)) -> (f32, f32) {
     let (w, h) = a.size();
     match at {
@@ -207,6 +206,22 @@ pub fn corner_on(a: &Area, at: OverlayPlacement, size: (f32, f32), pointer: (f32
         }
         _ => (0.0, 0.0),
     }
+}
+
+/// Where an overlay will be, for the one case in which nobody says it afterwards. In desktop units;
+/// `None` where only the window system knows the pointer.
+pub fn foreseen(q: Ask) -> Option<(f32, f32)> {
+    let (all, size, a) = (q.all, q.size, pick(q.all, q.display, q.pointer)?);
+    let t = resolve(q);
+    let a = match &t.display {
+        DisplayTarget::Id(id) => all.iter().find(|a| a.id.as_ref() == Some(id)).unwrap_or(a),
+        _ => a,
+    };
+    if matches!(t.at, OverlayPlacement::AtPointer { .. }) {
+        return None;
+    }
+    let (x, y) = corner_on(a, t.at, size, (0.0, 0.0));
+    Some((a.at[0] + x * a.unit, a.at[1] + y * a.unit))
 }
 
 /// In desktop units.

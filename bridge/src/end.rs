@@ -23,6 +23,9 @@ pub fn answer() -> bool {
 mod xlib {
     use super::Duration;
     use std::ffi::{c_int, c_void};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static LOST: AtomicBool = AtomicBool::new(false);
 
     /// How long the rest of the program may take to save and send `quit`.
     const HOLD: Duration = Duration::from_secs(5);
@@ -34,12 +37,43 @@ mod xlib {
         // Not `eprintln!`: it may panic when standard error is gone too, and nothing here may.
         let text = c"runebridge: the connection to the X server is lost\n".to_bytes();
         unsafe { libc::write(2, text.as_ptr().cast(), text.len()) };
+        LOST.store(true, Ordering::Release);
         crate::guard((), || crate::close_and_hold(HOLD));
         0
     }
 
+    /// The session bus often goes with the X server, a moment earlier or later, and GLib then sends
+    /// SIGTERM to its own process. That must not end a program that is about to save.
+    unsafe extern "C" fn terminated(_: c_int, info: *mut libc::siginfo_t, _: *mut c_void) {
+        // SAFETY: the system gives a valid `info`; all three calls are allowed in a handler. The
+        // signal is held back until this returns, and ends the process then.
+        unsafe {
+            if (*info).si_pid() != libc::getpid() && !LOST.load(Ordering::Acquire) {
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                libc::raise(libc::SIGTERM);
+            }
+        }
+    }
+
+    /// A program with a handler of its own keeps it.
+    fn watch_term() {
+        // SAFETY: plain calls with structures that live long enough; the handler has the signature
+        // that SA_SIGINFO asks for.
+        unsafe {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut now);
+            if now.sa_sigaction != libc::SIG_DFL {
+                return;
+            }
+            now.sa_sigaction = terminated as *const () as usize;
+            now.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+            libc::sigaction(libc::SIGTERM, &now, std::ptr::null_mut());
+        }
+    }
+
     /// For the whole process, and before or after Rune loads the same library.
     pub fn watch() {
+        watch_term();
         // SAFETY: the library stays loaded, so the pointer stays good; the signature is Xlib's.
         unsafe {
             let lib = libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);

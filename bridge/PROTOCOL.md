@@ -27,6 +27,11 @@ anything but 0:
 | 2 | options of another version or broken ones, or the UI runs already |
 | 3 | an internal error |
 
+When the X server is lost, `rb_run` cannot return: Xlib ends the process with exit code 1. Before
+that `rb_next_event` says -1 and the other threads have until their `quit`, at most 5 s. A SIGTERM
+that the process sends itself (GLib does, for a lost session bus) is ignored on Linux, unless the
+program has a handler of its own.
+
 `rb_submit`, from any thread, takes a batch whole or not at all: 0, or `-1 - offset` of the first
 byte that is wrong. Commands sent before `rb_run` wait for it. Once the UI has ended every batch is
 accepted and dropped with 0, `quit` included.
@@ -233,7 +238,7 @@ and else Rune's own short one.
 Flags of `open`: 1 hidden, 2 transparent, 4 borderless, 8 on top, 16 resizable, 32 not in captures,
 64 follows the pointer to another display, 128 may take keys, 256 not in the taskbar, 512 as high as
 its content, 1024 tells of presses outside it (Wayland; elsewhere it loses the keys). An overlay is
-always transparent, borderless and on top, so 2 to 16 and 256 are for windows, 64, 512 and 1024 for
+always transparent, borderless and on top, so 2 to 16 and 256 are for windows, 64 and 1024 for
 overlays.
 
 Ops of a live shape: `1` move `f32 x, f32 y`; `2` line `f32 x, f32 y`; `3` cubic `f32*6`; `4` close;
@@ -301,8 +306,10 @@ Displays: `[{"name","x","y","w","h","scale","primary","work":[x,y,w,h]}]` in pix
 
 ## What the systems cannot do
 
-- Wayland does not say where a window is, so event 24 comes only for overlays on layer-shell, and
+- Wayland does not say where a window is, so event 24 comes only for overlays, and
   the corner in event 21 is otherwise 0, 0.
+- On Wayland without layer-shell (GNOME) an overlay is an ordinary window that the compositor places,
+  and event 22 says so, unless it takes no keys and `x11 overlays` is on.
 - On X11 a new window is told to be at 0, 0 until the window manager has placed it.
 - Linux trays do not say where the icon is: a popup beside it goes to the corner on the panel's side.
 - There is no native menu on Linux: command 55 is refused, and a program opens an overlay at the

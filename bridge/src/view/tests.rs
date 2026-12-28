@@ -167,7 +167,7 @@ fn a_drag_told_relative_to_the_overlay_adds_up() {
     let mut win = Win::new(8);
     let kept = last.clone();
     win.mover = Some(Arc::new(move |_, to, _| *lock(&kept) = to.at));
-    win.follows = true;
+    win.drags = Drags::Here;
     let mut rt = runtime(win, (200.0, 100.0));
     rt.set_window_origin((300.0, 200.0));
     show(&mut rt, read(&keyed(&[113])));

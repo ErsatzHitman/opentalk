@@ -1,10 +1,9 @@
 //! The real thing: one Rune app without a window of its own, and windows and overlays on demand.
-use crate::lock;
 use crate::{
-    end,
+    end, lock,
     place::{self, Ask, Target, displays_json},
     push, reg, system, take_cmds,
-    view::{Mover, Spot, Win, view},
+    view::{Drags, Mover, Spot, Win, view},
     wire::{Able, Cmd, Ev, Options, Place},
 };
 use rune::*;
@@ -194,19 +193,14 @@ impl Hub {
     fn look(&self) {
         place::set_areas(displays().iter().map(place::area).collect())
     }
-    fn resolve(&self, place: Place, size: (f32, f32), display: u8, follow: bool) -> Target {
+    fn ask<T>(&self, place: Place, size: (f32, f32), display: u8, follow: bool, f: impl FnOnce(Ask) -> T) -> T {
         let all = place::areas();
         let icon = self.tray.as_ref().and_then(|t| t.rect());
-        place::resolve(Ask {
-            all: &all,
-            place,
-            display,
-            size,
-            pointer: system::pointer_area(&all),
-            icon,
-            follow,
-            from_work_area: cfg!(windows),
-        })
+        let pointer = system::pointer_area(&all);
+        f(Ask { all: &all, place, display, size, pointer, icon, follow, from_work_area: cfg!(windows) })
+    }
+    fn resolve(&self, place: Place, size: (f32, f32), display: u8, follow: bool) -> Target {
+        self.ask(place, size, display, follow, place::resolve)
     }
     /// A step of a drag: `to` is the corner the overlay should have.
     fn drag_to(&mut self, win: u32, to: Spot, done: bool) {
@@ -272,6 +266,7 @@ impl Hub {
         let (win, shown, outside) = (w.win, !on(flag::HIDDEN), on(flag::OUTSIDE));
         let follow = w.overlay && on(flag::FOLLOW);
         let target = self.resolve(w.place, w.size, w.display, follow);
+        let plain = w.overlay && self.must_be_plain(on(flag::KEYS));
         let slot = Slot {
             size: w.size,
             place: w.place,
@@ -281,7 +276,7 @@ impl Hub {
             follow,
             outside,
             able: Able::default(),
-            host: if w.overlay { self.overlay(&w, target, follow) } else { self.window(w, target) },
+            host: if w.overlay && !plain { self.overlay(&w, target, follow) } else { self.window(w, target, plain) },
         };
         if let (true, Host::Overlay(h)) = (shown, &slot.host) {
             slot.show(h, false)
@@ -291,27 +286,42 @@ impl Hub {
         if shown {
             state(win, 1)
         }
+        if plain {
+            let able = Able { tray: self.able.tray, overlay: system::NO, position: system::NO, blur: self.able.blur };
+            push(Ev::Able { win, able })
+        }
     }
 
-    fn window(&self, w: Want, t: Target) -> Host {
+    /// Without layer-shell Rune falls back to a window of its own, and commits to it before the
+    /// compositor has answered, which ends the connection. An ordinary window does the same better.
+    fn must_be_plain(&self, keys: bool) -> bool {
+        system::on_wayland() && !system::layer_shell() && (keys || !system::beside_wayland(self.x11_overlays))
+    }
+
+    /// `plain`: in place of an overlay.
+    fn window(&self, w: Want, t: Target, plain: bool) -> Host {
         let on = |f: u32| w.flags & f != 0;
-        let app = App::new(AppSpec::new(w.title, w.size, || unreachable!("state is given"), view))
+        let always = |f: u32| plain || on(f);
+        let mut app = App::new(AppSpec::new(w.title, w.size, || unreachable!("state is given"), view))
             .with_state(Win::new(w.win))
             .app_id(self.app_id.clone())
             .on_window_geometry(geometry)
             .on_focus(focus)
             .on_close(closed);
+        if on(flag::FIT_HEIGHT) {
+            app = app.fit_content_height()
+        }
         let handle = app.handle();
         let options = WindowOptions::default()
-            .transparent(on(flag::TRANSPARENT))
-            .borderless(on(flag::BORDERLESS))
-            .always_on_top(on(flag::TOP))
+            .transparent(always(flag::TRANSPARENT))
+            .borderless(always(flag::BORDERLESS))
+            .always_on_top(always(flag::TOP))
             .resizable(on(flag::RESIZABLE))
             .visible(!on(flag::HIDDEN))
             // Rune's own least width is 420 points.
             .min_size(if w.min.0 > 0.0 { w.min } else { (1.0, 1.0) })
             .windows(|w| w.skip_taskbar(on(flag::NO_TASKBAR)).exclude_from_capture(on(flag::NO_CAPTURE)))
-            .linux(|l| l.skip_taskbar(on(flag::NO_TASKBAR)));
+            .linux(|l| l.skip_taskbar(always(flag::NO_TASKBAR)));
         let window = open_window(WindowSpec::from_app(format!("w{}", w.win), app.window_options(options)));
         // The middle of the primary display is where Rune puts a window anyway.
         if w.place != Place::Center || w.display != 0 {
@@ -332,6 +342,8 @@ impl Hub {
             input: if on(flag::KEYS) { OverlayInput::All } else { OverlayInput::Regions },
             ..Default::default()
         };
+        let beside = system::beside_wayland(self.x11_overlays);
+        let at = if beside { self.ask(w.place, w.size, w.display, follow, place::foreseen) } else { None };
         let (win, size, fit, catch) = (w.win, w.size, on(flag::FIT_HEIGHT), on(flag::OUTSIDE));
         let me = self.me.clone().expect("the hub runs");
         let hub = me.clone();
@@ -352,7 +364,14 @@ impl Hub {
             }
             let mut w = Win::new(win);
             w.mover = Some(mover);
-            w.follows = system::drags_follow();
+            w.drags = match () {
+                _ if beside => Drags::HereAndUp,
+                _ if system::drags_follow() => Drags::Here,
+                _ => Drags::Start,
+            };
+            if let Some(at) = at {
+                w.moved_to(at, Some(size))
+            }
             (spec, w)
         }))
     }
@@ -386,6 +405,12 @@ impl Hub {
                     OverlayPlacement::Rect { width, height, .. } => (width, height),
                     _ => s.size,
                 })
+            }
+        }
+        if system::beside_wayland(self.x11_overlays) && matches!(s.host, Host::Overlay(_)) {
+            let (place, size, display, follow) = (s.place, s.size, s.display, s.follow);
+            if let Some(at) = self.ask(place, size, display, follow, place::foreseen) {
+                self.with(win, move |w, _| w.moved_to(at, None))
             }
         }
     }

@@ -31,7 +31,7 @@ pub struct Spot {
 /// A press that may become a move of the whole overlay.
 #[derive(Clone, Copy, Default)]
 struct Grab {
-    /// The overlay's corner when the pointer went down; with [`Win::follows`] the one it has now.
+    /// The overlay's corner when the pointer went down; unless [`Drags::Start`] the one it has now.
     from: (f32, f32),
     moving: bool,
     /// The pointer moved and the overlay has not followed yet.
@@ -46,8 +46,7 @@ pub struct Win {
     pub serial: u32,
     /// Moves and reports overlays; a window needs neither, a headless one has its own.
     pub mover: Option<Mover>,
-    /// A drag is told relative to where the overlay is now, not to where it began.
-    pub follows: bool,
+    pub drags: Drags,
     root: Arc<Node>,
     fields: HashMap<Arc<str>, Field>,
     spot: Cell<Spot>,
@@ -63,6 +62,17 @@ pub struct Win {
 /// The last argument is false for the steps of a drag and true for its end.
 pub type Mover = Arc<dyn Fn(u32, Spot, bool) + Send + Sync>;
 
+/// What a drag that moves its own overlay is counted from.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Drags {
+    /// From where the overlay was when the button went down.
+    Start,
+    /// From where it is now. The release has no place of its own and repeats the last one.
+    Here,
+    /// From where it is now, the release too.
+    HereAndUp,
+}
+
 /// Below this many points a press stays a press.
 const DRAG_STARTS: f32 = 5.0;
 /// Between two moves the window system must have time to show the first: until it has, the pointer
@@ -76,7 +86,7 @@ impl Win {
             id,
             serial: 0,
             mover: None,
-            follows: false,
+            drags: Drags::Start,
             root: Arc::new(root),
             fields: HashMap::new(),
             spot: Cell::default(),
@@ -142,10 +152,11 @@ impl Win {
         }
         self.grab.last = Some(Instant::now());
         let from = self.grab.from;
-        let by = if self.follows && !self.grab.behind { (0.0, 0.0) } else { (d.dx, d.dy) };
+        let old = self.drags == Drags::Here && !self.grab.behind;
+        let by = if old { (0.0, 0.0) } else { (d.dx, d.dy) };
         let to = Spot { at: (from.0 + by.0, from.1 + by.1), ..self.spot.get() };
         self.grab.behind = false;
-        if self.follows {
+        if self.drags != Drags::Start {
             self.grab.from = to.at
         }
         mover(self.id, to, done);

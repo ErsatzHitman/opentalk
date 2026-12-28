@@ -28,6 +28,13 @@ pub fn layer_shell() -> bool {
     false
 }
 
+/// On Wayland without layer-shell (GNOME) an overlay that takes no keys can be a window of the X
+/// server beside the compositor, if the program wants that.
+pub fn beside_wayland(x11_overlays: bool) -> bool {
+    let server = || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+    on_wayland() && !layer_shell() && x11_overlays && server()
+}
+
 /// Whether the pointer that drags an overlay is told relative to where the overlay is now. KWin and
 /// Hyprland do; wlroots and Smithay keep to where it was when the button went down, which is what
 /// everybody else means by a drag.
@@ -51,8 +58,7 @@ pub fn able(x11_overlays: bool) -> Able {
         return Able { tray: UNKNOWN, overlay: UNKNOWN, position: UNKNOWN, blur: UNKNOWN };
     };
     let has = |name: &str| globals.iter().any(|g| g == name);
-    let x11 = x11_overlays && std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
-    let overlay = (layer_shell() || x11) as u8;
+    let overlay = (layer_shell() || beside_wayland(x11_overlays)) as u8;
     let blur = (has("ext_background_effect_manager_v1") || has("org_kde_kwin_blur_manager")) as u8;
     Able { tray: UNKNOWN, overlay, position: overlay, blur }
 }
