@@ -1,33 +1,67 @@
-/// A tear model host (`tear test --host CMD`, protocol v4) for a pure Blood state machine.
+/// A tear model host (`tear test --host CMD`, protocol v4). A model is an ordinary function that plays one trial:
 ///
-/// One process serves one [[tearkit.host.Model]]. tear owns every random choice, so the model must
-/// not read a clock, a random source or the network; offer the passing of time as an action.
+/// ```blood
+/// fn counter(o: tearkit.host.Open) needs { tearkit.host.Stage } {
+///     let n = 0u64
+///     let t = tearkit.host.Turn {}
+///     loop {
+///         t.choices.op(1, "Up")
+///         t.check.that(n < 100, "small", "n is $n")
+///         t.seen = "$n"
+///         let a = tearkit.host.Stage.turn(move t) ?? { return }
+///         t = tearkit.host.Turn {}
+///         if a.op() == "Up" { n += 1 }
+///     }
+/// }
+/// ```
+///
+/// `turn` may be called from anywhere, so a fake service deep inside the code under test can ask what happens
+/// next. tear owns every random choice: a model reads no clock, random source or network, and offers the passing
+/// of time as an action.
+///
+/// One process serves one model: `while Stage.begin(info) is .Some(o) { counter(o) }`, then [[Stage.problem]].
 namespace tearkit.host
 
 /// What `describe` says about a model.
 pub struct Info {
-    pub id: str,
-    pub description: str = "",
-    pub max_steps: u64 = 20,
-    /// The name of the bug `--plant-bug` switches on; empty when the model has none.
-    pub bug: str = "",
+    pub id: str
+    pub description: str = ""
+    pub max_steps: u64 = 20
+    /// The name of the bug `--plant-bug` switches on. `--bug-name` can name others.
+    pub bug: str = ""
     /// Labels some passing trials must hit, with the least percentage of trials that must.
-    pub cover: Vec<Cover> = [],
+    pub cover: Vec<Cover> = []
 }
 
 pub struct Cover { pub label: str, pub min_percent: u64 }
 
 /// What a trial starts with.
 pub struct Open {
-    pub seed: u64,
-    /// The planted bug to run with, when tear asked for one.
-    pub bug: Option<str>,
-    /// A directory of the trial's own; empty when tear gave none.
-    pub data_dir: str,
+    pub seed: u64 = 0
+    /// The planted bug to run with; empty for none.
+    pub bug: str = ""
 }
 
+/// The state after an action, and what may come next.
+pub struct Turn {
+    pub choices: Choices = Choices {}
+    /// What the last action broke, and the rules that hold after every action.
+    pub check: Check = Check {}
+    /// For `tear view` and failure reports, as JSON.
+    pub seen: str = "null"
+    /// The answer to the last action, as JSON.
+    pub reply: str = "null"
+}
+
+/// One action as tear chose it: a JSON object with `op`.
+pub struct Action { priv raw: Vec<u8> }
+pub fn Action.op(a: Action) -> str { a.text("op") }
+/// Of a missing member "" and 0.
+pub fn Action.text(a: Action, name: str) -> str { std.json.Cursor.new(a.raw).str_or(name, "") ?? "" }
+pub fn Action.num(a: Action, name: str) -> u64 { std.json.Cursor.new(a.raw).u64_or(name, 0) ?? 0 }
+
 /// Collects the actions offered for the next step, in a stable order.
-pub struct Choices { priv out: std.bytes.Bytes, priv n: u64 }
+pub struct Choices { priv out: std.bytes.Bytes = std.bytes.Bytes.new(), priv n: u64 = 0 }
 
 /// Offers one exact action: `action` is a whole JSON value, `{"op":"KeyDown"}` by convention.
 pub fn Choices.add(mut c: Choices, weight: u64, action: str) {
@@ -37,6 +71,15 @@ pub fn Choices.add(mut c: Choices, weight: u64, action: str) {
     c.out.push_str(",\"action\":")
     c.out.push_str(action)
     c.out.push_byte('}')
+}
+
+/// Offers `{"op":"NAME"}`.
+pub fn Choices.op(mut c: Choices, weight: u64, name: str) { c.add(weight, "{\"op\":\"$name\"}") }
+/// Offers an action with one number.
+pub fn Choices.with(mut c: Choices, weight: u64, name: str, key: str, n: u64) { c.add(weight, "{\"op\":\"$name\",\"$key\":$n}") }
+/// Offers an action whose number tear draws from `0..=max` and shrinks towards 0.
+pub fn Choices.upto(mut c: Choices, weight: u64, name: str, key: str, max: u64) {
+    c.generated(weight, name, "{\"kind\":\"object\",\"fields\":{\"op\":{\"kind\":\"const\",\"value\":\"$name\"},\"$key\":{\"kind\":\"int\",\"min\":0,\"max\":$max}}}")
 }
 
 /// Offers a family of actions tear draws and shrinks itself; `gen` is a generator description
@@ -61,8 +104,8 @@ priv fn Choices.sep(mut c: Choices) {
 
 /// Collects the first broken assertion and the labels of one request.
 pub struct Check {
-    priv failed: Option<Failure>,
-    priv labels: Vec<str>,
+    priv failed: Option<Failure> = .None
+    priv labels: Vec<str> = []
 }
 
 priv struct Failure { name: str, message: str, expected: str, observed: str }
@@ -82,26 +125,9 @@ pub fn Check.same(mut c: Check, name: str, expected: str, observed: str) {
     })
 }
 
-/// Records a label for the coverage report. Only [[Model.check]] may do this.
+/// Records a label for the coverage report.
 pub fn Check.label(mut c: Check, tag: str) {
     if !c.labels.contains(tag) { c.labels.push(tag.clone()) }
-}
-
-/// One model. Blood traits are pure, so a model does no I/O: give the code under test its files,
-/// clock and network as state of the model, or as an in-memory layer. The implementing type is a trial's whole state: the app under test plus whatever the
-/// oracle remembers. Serve it with `tearkit.host.serve<MyModel>()`.
-pub trait Model {
-    fn info() -> Info;
-    /// A fresh trial. [[Model.check]] runs on it once before the first step.
-    fn open(o: Open) -> Self;
-    /// The actions possible now, always in the same order; none ends the trial.
-    fn choices(t: Self, mut out: Choices);
-    /// Performs one action (its raw JSON) and returns the reply as JSON (`"null"` for none).
-    fn act(mut t: Self, action: [u8], mut c: Check) -> str;
-    /// The snapshot `tear view` and failure reports show, as JSON.
-    fn observe(t: Self) -> str;
-    /// The invariants that hold after every step.
-    fn check(t: Self, mut c: Check);
 }
 
 /// tear refuses a longer line, and this host does not split one.
@@ -118,95 +144,104 @@ pub enum HostError {
     Protocol(str),
 }
 
-/// Serves the model `M` on the channel tear gave this process, until tear hangs up.
-pub fn serve<M: Model + std.Storable>() needs { std.sys.Fs, std.sys.Net, std.sys.Env } fails { HostError } {
-    let ch = Channel.connect()?
-    try { serve_on<M>(mut ch)? } catch { e => {
-        Channel.close(move ch)
-        fail e
-    } }
-    Channel.close(move ch)
+/// tear's side of the trials.
+pub shareable service Stage {
+    /// Answers tear until it opens the next trial; `.None` once it hung up.
+    fn begin(info: Info) -> Option<Open>
+    /// Shows the state, and returns the action that comes next. `.None`: the trial is over, and stays so; the
+    /// model lets go of what it has and returns.
+    fn turn(move t: Turn) -> Option<Action>
+    /// Why [[Stage.begin]] said `.None`, if not because tear was done.
+    fn problem() -> Option<HostError>
 }
 
-priv fn serve_on<M: Model + std.Storable>(mut ch: Channel) needs { std.sys.Fs, std.sys.Net } fails { HostError } {
-    let trial: Option<M> = .None
-    let node = "main"
-    let info = Model.info<M>()
-    while ch.next_line()? is .Some(line) {
-        if line.is_empty() { continue }
+priv struct Desk {
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    at: u64 = 0
+    info: Info = Info { id: "" }
+    node: str = "main"
+    /// The request that the next turn answers.
+    owed: u64 = 0
+    owed_open: bool = false
+    playing: bool = false
+    problem: Option<HostError> = .None
+}
+
+/// `ch`: [[Channel.connect]], which the caller closes in the end.
+pub layer Stage.On(ch: Channel): Stage needs { std.sys.Fs, std.sys.Net } {
+    let desk: std.sync.Mutex<Desk> = std.sync.Mutex.new(Desk {})
+    fn begin(info: Info) -> Option<Open> { desk.with { mut d => d.info = info.clone(); waiting(ch, mut d) } }
+    fn turn(move t: Turn) -> Option<Action> { desk.with { mut d => played(ch, mut d, t) } }
+    fn problem() -> Option<HostError> { desk.with { mut d => d.problem.clone() } }
+}
+
+priv fn waiting(ch: Channel, mut d: Desk) -> Option<Open> needs { std.sys.Fs, std.sys.Net } {
+    try {
+        // The model returned although tear had not closed its trial: that is a mistake in the model.
+        if d.playing { fail HostError.Protocol("the model ended the trial by itself") }
+        while next_line(ch, mut d)? is .Some(line) {
+            let r = Reply.new()
+            let req = std.json.Cursor.new(line)
+            r.id = req.field("id")?.as_u64()?
+            let op = req.field("op")?.as_str()?
+            if op == "describe" { d.node = "main"; r.result = describe(d.info) }
+            else if op != "open" { r.fail_kind("not-open", "a trial starts with 'open' (got $op)") }
+            else if req.opt_str("test")? is .Some(t) && t != d.info.id { r.fail_kind("protocol", "no test named '$t' (this host serves: ${d.info.id})") }
+            else {
+                // Always the same name between trials, or `--twice` sees a difference
+                d.node = req.field("nodes")?.index(0)?.as_str()?
+                d.owed = r.id
+                d.owed_open = true
+                d.playing = true
+                return .Some(Open { seed: seed_of(req.field("seed")?.as_str()?), bug: req.opt_str("bug")? ?? "" })
+            }
+            send(ch, r.line(d.node))?
+        }
+    } catch {
+        std.json.Bad { .. } => { d.problem = .Some(.Protocol("a malformed frame")); d.playing = false }
+        e => { d.problem = .Some(e); d.playing = false }
+    }
+    .None
+}
+
+priv fn played(ch: Channel, mut d: Desk, t: Turn) -> Option<Action> needs { std.sys.Fs, std.sys.Net } {
+    if !d.playing { return .None }
+    try {
         let r = Reply.new()
-        try { answer<M>(info, line, mut trial, mut node, mut r)? } catch {
-            std.json.Bad { .. } => { fail HostError.Protocol("malformed frame: ${std.text.from_utf8_lossy(line)}") },
-        }
-        ch.send(r.line(node))?
-    }
-}
-
-/// Answers one request line into `r`. Exactly one reply per request, in order.
-priv fn answer<M: Model + std.Storable>(
-    info: Info, line: [u8], mut trial: Option<M>, mut node: str, mut r: Reply,
-) fails { std.json.Bad } {
-    let req = std.json.Cursor.new(line)
-    r.id = req.field("id")?.as_u64()?
-    let op = req.field("op")?.as_str()?
-    if op == "describe" {
-        // Between trials the node has no name from tear: always say the same one, or
-        // `--twice` sees the describe before the second replay as a difference.
-        if trial.is_none() { node = "main" }
-        r.result = describe(info)
-        return
-    }
-    if op == "open" {
-        if trial.is_some() { return r.fail_kind("protocol", "the trial is already open") }
-        let nodes = req.field("nodes")?
-        node = nodes.index(0)?.as_str()?
-        if req.opt_str("test")? is .Some(t) && t != info.id {
-            return r.fail_kind("protocol", "no test named '$t' (this host serves: ${info.id})")
-        }
-        let o = Open {
-            seed: seed_of(req.field("seed")?.as_str()?),
-            bug: req.opt_str("bug")?,
-            data_dir: req.str_or("dataDir", "")?,
-        }
-        let t = Model.open<M>(o)
-        let c = Check { failed: .None, labels: [] }
-        t.check(mut c)
+        r.id = d.owed
+        if !d.owed_open { r.result.push_str(t.reply) }
+        r.checked(t.check, d.owed_open)
+        send(ch, r.line(d.node))?
         // A failed open leaves no trial, so tear sends no `close` for it.
-        if c.failed.is_none() { trial = .Some(t) }
-        r.checked(move c, true)
-        return
+        if d.owed_open && t.check.failed.is_some() { d.playing = false; return .None }
+        d.owed_open = false
+        while next_line(ch, mut d)? is .Some(line) {
+            let r = Reply.new()
+            let req = std.json.Cursor.new(line)
+            r.id = req.field("id")?.as_u64()?
+            let op = req.field("op")?.as_str()?
+            if op == "act" {
+                d.owed = r.id
+                return .Some(Action { raw: req.field("action")?.raw()?.to_vec() })
+            }
+            if op == "choices" {
+                r.result.push_str("{\"choices\":[")
+                r.result.push_bytes(t.choices.out)
+                r.result.push_str("]}")
+            } else if op == "settle" { r.result.push_str(t.seen) }
+            else if op == "check" { r.checked(t.check, true) }
+            else if op == "describe" { r.result = describe(d.info) }
+            else if op == "close" { d.playing = false }
+            else if op != "reply" && op != "turn" { r.fail_kind("protocol", "unsupported op '$op'") }
+            send(ch, r.line(d.node))?
+            if !d.playing { d.node = "main"; return .None }
+        }
+    } catch {
+        std.json.Bad { .. } => { d.problem = .Some(.Protocol("a malformed frame")) }
+        e => { d.problem = .Some(e) }
     }
-    if op == "close" {
-        if trial.is_none() { return r.fail_kind("not-open", "a trial starts with 'open'") }
-        trial = .None
-        return
-    }
-    let .Some(t) = std.mem.replace(mut trial, .None) else { return r.fail_kind("not-open", "a trial starts with 'open' (got $op)") }
-    if req.opt_str("node")? is .Some(n) && n != node {
-        trial = .Some(t)
-        return r.fail_kind("unknown-node", "no node '$n' on this host (it holds '$node')")
-    }
-    if op == "choices" {
-        let out = Choices { out: std.bytes.Bytes.new(), n: 0 }
-        t.choices(mut out)
-        r.result.push_str("{\"choices\":[")
-        r.result.push_bytes(out.out)
-        r.result.push_str("]}")
-    } else if op == "act" {
-        let c = Check { failed: .None, labels: [] }
-        let reply = t.act(req.field("action")?.raw()?, mut c)
-        r.result.push_str(reply)
-        r.checked(move c, false)
-    } else if op == "settle" {
-        r.result.push_str(t.observe())
-    } else if op == "check" {
-        let c = Check { failed: .None, labels: [] }
-        t.check(mut c)
-        r.checked(move c, true)
-    } else if op != "reply" && op != "turn" {
-        r.fail_kind("protocol", "unsupported op '$op'")
-    }
-    trial = .Some(t)
+    d.playing = false
+    .None
 }
 
 /// A `u64` from its decimal text; the protocol sends clock values and seeds as strings.
@@ -264,9 +299,9 @@ priv fn Reply.fail_kind(mut r: Reply, kind: str, message: str) {
 }
 
 /// Carries what a check collected: a failure, or (where the protocol allows them) labels.
-priv fn Reply.checked(mut r: Reply, move c: Check, may_label: bool) {
+priv fn Reply.checked(mut r: Reply, c: Check, may_label: bool) {
     let .Some(f) = c.failed else {
-        if may_label { r.labels = c.labels }
+        if may_label { r.labels = c.labels.clone() }
         return
     }
     r.error.clear()
@@ -320,12 +355,12 @@ priv fn Reply.line(r: Reply, node: str) -> std.bytes.Bytes {
 
 // The line channel between tear and this process: two descriptors, or one loopback socket.
 
-priv linear struct Channel {
-    /// Requests; also the way out when `output` is `None` (a socket).
-    input: std.os.Fd,
-    output: Option<std.os.Fd>,
-    buf: std.bytes.Bytes,
-    at: u64,
+/// Made by [[Channel.connect]]. Plain numbers, so that a layer can hold it; whoever connects also closes.
+@derive(Copy)
+pub struct Channel {
+    /// Requests; also the way out when `output` is negative (a socket).
+    priv input: i32
+    priv output: i32 = -1
 }
 
 /// Opens the channel the environment names, in the order tear's own helpers try them.
@@ -333,21 +368,17 @@ priv linear struct Channel {
 /// - `TEAR_CHANNEL_FDS=3,4`: descriptors `tear test --host` made (Linux, macOS).
 /// - `TEAR_CHANNEL_ADDR=127.0.0.1:PORT`: the same thing on Windows, over loopback TCP.
 /// - `TEAR_SOCKET=127.0.0.1:PORT` with `TEAR_SOCKET_TOKEN`: `tear test --listen`; says hello.
-priv fn Channel.connect() -> Channel needs { std.sys.Fs, std.sys.Net, std.sys.Env } fails { HostError } {
+pub fn Channel.connect() -> Channel needs { std.sys.Fs, std.sys.Net, std.sys.Env } fails { HostError } {
     if std.sys.Env.var("TEAR_CHANNEL_FDS") is .Some(fds) {
         let parts = fds.split(",")
-        if parts.len() != 2 { fail HostError.NoChannel("TEAR_CHANNEL_FDS is '$fds', not two descriptors") }
-        let r = std.num.parse_u64(parts[0].trim()) ?? 0
-        let w = std.num.parse_u64(parts[1].trim()) ?? 0
+        let r = std.num.parse_u64(parts[0]) ?? 0
+        let w = if parts.len() == 2 { std.num.parse_u64(parts[1]) ?? 0 } else { 0u64 }
         if r < 3 || w < 3 { fail HostError.NoChannel("TEAR_CHANNEL_FDS is '$fds', not two descriptors") }
-        return Channel {
-            input: std.os.from_raw(r.to_i32()), output: .Some(std.os.from_raw(w.to_i32())),
-            buf: std.bytes.Bytes.new(), at: 0,
-        }
+        return Channel { input: r.to_i32(), output: w.to_i32() }
     }
-    if std.sys.Env.var("TEAR_CHANNEL_ADDR") is .Some(addr) { return Channel.dial(addr)? }
+    if std.sys.Env.var("TEAR_CHANNEL_ADDR") is .Some(addr) { return dial(addr)? }
     if std.sys.Env.var("TEAR_SOCKET") is .Some(target) {
-        let ch = Channel.dial(target.replace("tcp://", ""))?
+        let ch = dial(target.replace("tcp://", ""))?
         let hello = std.bytes.Bytes.new()
         hello.push_str("{\"v\":4,\"hello\":\"host\",\"name\":")
         std.json.push_str(mut hello, std.sys.Env.var("TEAR_HOST") ?? "main")
@@ -356,66 +387,63 @@ priv fn Channel.connect() -> Channel needs { std.sys.Fs, std.sys.Net, std.sys.En
             std.json.push_str(mut hello, token)
         }
         hello.push_str("}\n")
-        try { std.sys.Net.send(ch.input, hello)? } catch { e => {
-            Channel.close(move ch)
-            fail HostError.Io("saying hello: $e")
+        try { send(ch, hello)? } catch { e => {
+            ch.close()
+            fail e
         } }
         return ch
     }
     fail HostError.NoChannel("run this with: tear test --host '<this program> <model>'")
 }
 
-priv fn Channel.dial(target: str) -> Channel needs { std.sys.Net } fails { HostError } {
+priv fn dial(target: str) -> Channel needs { std.sys.Net } fails { HostError } {
     let addr = try { std.sys.SocketAddr.parse(target.replace("localhost:", "127.0.0.1:"))? } catch {
         _ => { fail HostError.NoChannel("'$target' is not a loopback HOST:PORT") },
     }
     let fd = try { std.sys.Net.connect(addr, .None)? } catch { e => { fail HostError.Io("dialing $target: $e") } }
-    Channel { input: move fd, output: .None, buf: std.bytes.Bytes.new(), at: 0 }
+    Channel { input: std.os.into_raw(move fd) }
 }
 
 /// The next line without its newline, or `None` once tear hung up.
-priv fn Channel.next_line(mut ch: Channel) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Net } fails { HostError } {
-    let scanned = ch.at
+priv fn next_line(ch: Channel, mut d: Desk) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Net } fails { HostError } {
+    let scanned = d.at
     loop {
-        for i in scanned..ch.buf.len() {
-            if ch.buf.byte(i) == '\n' {
-                let line = ch.buf.view_range(ch.at, i).to_vec()
-                ch.at = i + 1
+        for i in scanned..d.buf.len() {
+            if d.buf.byte(i) == '\n' {
+                let line = d.buf.view_range(d.at, i).to_vec()
+                d.at = i + 1
                 return .Some(line)
             }
         }
-        scanned = ch.buf.len()
-        if ch.at > 0 {
-            let rest = ch.buf.view_range(ch.at, ch.buf.len()).to_vec()
-            ch.buf = std.bytes.Bytes.from_vec(move rest)
-            scanned -= ch.at
-            ch.at = 0
+        scanned = d.buf.len()
+        if d.at > 0 {
+            let rest = d.buf.view_range(d.at, d.buf.len()).to_vec()
+            d.buf = std.bytes.Bytes.from_vec(move rest)
+            scanned -= d.at
+            d.at = 0
         }
-        let n = try {
-            if ch.output.is_some() { std.sys.Fs.read_some(ch.input, mut ch.buf)? }
-            else { std.sys.Net.recv(ch.input, mut ch.buf)? }
-        } catch { e => { fail HostError.Io("reading from tear: $e") } }
-        if n == 0 { return .None }
+        let fd = std.os.from_raw(ch.input)
+        let n = try { if ch.output >= 0 { std.sys.Fs.read_some(fd, mut d.buf)? } else { std.sys.Net.recv(fd, mut d.buf)? } }
+        let _ = std.os.into_raw(move fd)
+        match n {
+            .Ok(0) => return .None
+            .Ok(_) => {}
+            .Err(e) => fail HostError.Io("reading from tear: $e")
+        }
     }
 }
 
-priv fn Channel.send(ch: Channel, line: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Net } fails { HostError } {
+priv fn send(ch: Channel, line: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Net } fails { HostError } {
     if line.len() > MAX_LINE { fail HostError.Protocol("a reply of ${line.len()} bytes; keep snapshots small") }
-    try {
-        match ch.output {
-            .Some(fd) => std.sys.Fs.write_all(fd, line)?,
-            .None => std.sys.Net.send(ch.input, line)?,
-        }
-    } catch { e => { fail HostError.Io("writing to tear: $e") } }
+    let fd = std.os.from_raw(if ch.output >= 0 { ch.output } else { ch.input })
+    let sent = try { if ch.output >= 0 { std.sys.Fs.write_all(fd, line)? } else { std.sys.Net.send(fd, line)? } }
+    let _ = std.os.into_raw(move fd)
+    if sent is .Err(e) { fail HostError.Io("writing to tear: $e") }
 }
 
-priv fn Channel.close(move ch: Channel) needs { std.sys.Fs, std.sys.Net } {
-    let Channel { input, output, .. } = move ch
-    match move output {
-        .Some(fd) => {
-            std.sys.Fs.close(move fd) ?? ()
-            std.sys.Fs.close(move input) ?? ()
-        },
-        .None => std.sys.Net.close_quiet(move input),
-    }
+/// Once.
+pub fn Channel.close(ch: Channel) needs { std.sys.Fs, std.sys.Net } {
+    if ch.output < 0 { std.sys.Net.close_quiet(std.os.from_raw(ch.input)); return }
+    std.sys.Fs.close(std.os.from_raw(ch.output)) ?? ()
+    std.sys.Fs.close(std.os.from_raw(ch.input)) ?? ()
 }
