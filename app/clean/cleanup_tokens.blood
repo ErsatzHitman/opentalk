@@ -1,0 +1,197 @@
+/// A transcript as words and marks. Each keeps the blank in front of it, so that text nobody touches comes out as it
+/// was, except that a run of white space becomes one blank.
+namespace clean
+
+@derive(Copy, Eq, Show)
+priv enum Gap {
+    Glued
+    Blank
+    /// A single no-break or thin blank, kept as it is (French puts one before "!").
+    Hard(std.text.Char)
+    Lines(u8)
+}
+
+priv struct Part {
+    priv text: str
+    /// `text` in lower case, for comparing.
+    priv key: str
+    priv gap: Gap
+    /// The first character of a mark; none for a word.
+    priv mark: Option<std.text.Char>
+}
+
+priv struct Doc {
+    priv parts: Vec<Part>
+    /// Line breaks behind the last part.
+    priv end_lines: u8
+}
+
+
+priv fn set_text(mut p: Part, move text: str) {
+    p.key = fold_word(text)
+    p.text = move text
+}
+
+priv fn is_word(p: Part) -> bool { p.mark is .None }
+priv fn is_comma(p: Part) -> bool { p.mark is .Some(',' | '、' | '，') }
+priv fn is_dash(p: Part) -> bool { p.mark is .Some(c) && is_dash_char(c) }
+/// Three full stops or more, or the character for them.
+priv fn is_ellipsis(p: Part) -> bool { p.mark is .Some('…') || (p.mark is .Some('.') && p.text.len() >= 3) }
+priv fn is_sentence_end(p: Part) -> bool { p.mark is .Some('.' | '!' | '?' | '。' | '！' | '？') && !is_ellipsis(p) }
+priv fn is_colon(p: Part) -> bool { p.mark is .Some(':' | ';') }
+
+/// A mark that belongs to the word before it.
+priv fn is_closing(p: Part) -> bool {
+    p.mark is .Some(',' | '.' | ';' | ':' | '!' | '?' | '…' | ')' | ']' | '}' | '»' | '”' | '。' | '、' | '，' | '！' | '？' | '；' | '：' | '）' | '」' | '』' | '】')
+}
+
+/// A mark that belongs to the word after it.
+priv fn is_opening(p: Part) -> bool { p.mark is .Some('(' | '[' | '{' | '«' | '“' | '¿' | '¡' | '（' | '「' | '『' | '【') }
+
+/// A word of digits and what stands between and around them.
+priv fn is_number(p: Part) -> bool {
+    if !is_word(p) { return false }
+    let digits = false
+    for c in p.text.chars() {
+        if is_digit(c) { digits = true } else if !(c is '.' | ',' | ':' | '%' | '$' | '€' | '£' | '-' | '+') { return false }
+    }
+    digits
+}
+
+/// Lower case, with the curly apostrophe as the straight one ("I’ve" is "i've").
+priv fn fold_word(s: str) -> str {
+    for c in s.chars() { if kit.is_uppercase(c) || c == '’' { return kit.lower(s).replace("’", "'") } }
+    s.clone()
+}
+
+priv fn is_digit(c: std.text.Char) -> bool { c >= '0' && c <= '9' }
+/// U+2010 and U+2011 are the hyphen and the one that does not break.
+priv fn is_dash_char(c: std.text.Char) -> bool { c is '-' | '–' | '—' | '\u{2010}' | '\u{2011}' }
+
+priv fn is_mark_char(c: std.text.Char) -> bool {
+    if c < 0x80 { return c is ',' | '.' | ';' | ':' | '!' | '?' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '-' }
+    is_dash_char(c) || c is '…' | '。' | '、' | '，' | '！' | '？' | '；' | '：' | '“' | '”' | '‘' | '’' | '«' | '»' | '¿' | '¡' |
+        '（' | '）' | '「' | '」' | '『' | '』' | '【' | '】'
+}
+
+/// Characters of scripts that put no blank between words.
+priv fn is_spaceless(c: std.text.Char) -> bool {
+    (c >= 0x0E00 && c <= 0x0EFF) || (c >= 0x1780 && c <= 0x17FF) || (c >= 0x3040 && c <= 0x30FF) || (c >= 0x3400 && c <= 0x9FFF) ||
+        (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x20000 && c <= 0x2FFFF)
+}
+
+priv fn first_char(s: str) -> Option<std.text.Char> { if s.is_empty() { .None } else { .Some(s.decode_char(0).c) } }
+priv fn last_char(s: str) -> Option<std.text.Char> { if s.is_empty() { .None } else { .Some(s.decode_char(s.char_start_before(s.len())).c) } }
+
+priv fn tokenize(s: str) -> Doc {
+    let parts: Vec<Part> = Vec.with_capacity(s.len() / 5 + 4)
+    let gap: Gap = .Glued
+    let at: u64 = 0
+    while at < s.len() {
+        let d = s.decode_char(at)
+        if kit.is_whitespace(d.c) {
+            let end = blank_end(s, at)
+            gap = if end == at + d.len && d.c is '\u{A0}' | '\u{202F}' | '\u{2009}' { .Hard(d.c) } else { .Blank }
+            at = end
+            continue
+        }
+        let mark: Option<std.text.Char> = if is_mark_char(d.c) { .Some(d.c) } else { .None }
+        let end = if mark is .Some(c) { mark_end(s, at, c, d.len) } else { word_end(s, at) }
+        let text = s[at..end].clone()
+        parts.push(Part { key: fold_word(text), text: move text, gap, mark })
+        gap = .Glued
+        at = end
+    }
+    Doc { parts, end_lines: 0 }
+}
+
+priv fn blank_end(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() {
+        let d = s.decode_char(at)
+        if !kit.is_whitespace(d.c) { break }
+        at += d.len
+    }
+    at
+}
+
+/// Hyphens in a row are one mark, and so are full stops, but two of them are a slip and stay two.
+priv fn mark_end(s: str, at: u64, c: std.text.Char, len: u64) -> u64 {
+    if c != '.' && c != '-' { return at + len }
+    let same = s.byte(at)
+    let end = at + 1
+    while end < s.len() && s.byte(end) == same { end += 1 }
+    // ".." again from its second one: that one is alone and ends the run
+    if c == '.' && end == at + 2 { at + 1 } else { end }
+}
+
+/// A word goes on over a mark between two letters or digits ("don't", "node.js", "well-known") or digits ("10:30").
+priv fn word_end(s: str, from: u64) -> u64 {
+    let before = s.decode_char(from)
+    let at = from + before.len
+    while at < s.len() {
+        let d = s.decode_char(at)
+        if kit.is_whitespace(d.c) { return at }
+        if is_mark_char(d.c) {
+            let after = at + d.len
+            if after >= s.len() || !joins(before.c, d.c, s.decode_char(after).c) { return at }
+        }
+        at += d.len
+        before = d
+    }
+    at
+}
+
+priv fn joins(before: std.text.Char, mark: std.text.Char, after: std.text.Char) -> bool {
+    if mark is '\'' | '’' | '-' | '\u{2011}' | '.' { return kit.is_alphanumeric(before) && kit.is_alphanumeric(after) }
+    mark is ',' | ':' && is_digit(before) && is_digit(after)
+}
+
+priv fn has_word(d: Doc) -> bool { d.parts.any() { p => is_word(p) } }
+
+priv fn render(d: Doc) -> str {
+    let out = ""
+    let first = true
+    for p in d.parts {
+        if !first {
+            match p.gap {
+                .Glued => {}
+                .Blank => out.push(" ")
+                .Hard(c) => out.push_char(c)
+                .Lines(n) => out.push("\n".repeat(n.to_u64()))
+            }
+        }
+        first = false
+        out.push(p.text)
+    }
+    out.push("\n".repeat(d.end_lines.to_u64()))
+    out
+}
+
+/// Takes the parts out whose `drop` is set. Two words that would now touch get a blank between them.
+priv fn drop_parts(mut d: Doc, drop: Vec<bool>) {
+    if !drop.contains(true) { return }
+    let kept: Vec<Part> = Vec.with_capacity(d.parts.len())
+    let at: u64 = 0
+    // Something was taken out since the last part that stays
+    let hole = false
+    for p in move std.mem.take(mut d.parts) {
+        let gone = drop[at]
+        at += 1
+        if gone { hole = true; continue }
+        let gap: Gap = if kept.is_empty() { .Glued } else if hole { gap_over_hole(kept[kept.len() - 1], kept.len() == 1, p) } else { p.gap }
+        p.gap = gap
+        hole = false
+        kept.push(p)
+    }
+    d.parts = move kept
+}
+
+priv fn gap_over_hole(before: Part, before_is_first: bool, p: Part) -> Gap {
+    // The next word stands right behind an opening bracket or quotation mark
+    let open_quote = before.mark is .Some('"' | '\'' | '“' | '‘') && (before_is_first || before.gap != .Glued)
+    if is_opening(before) || open_quote { return .Glued }
+    if p.gap != .Glued || !is_word(p) || !is_word(before) { return p.gap }
+    let letters = last_char(before.text) is .Some(a) && first_char(p.text) is .Some(b) && !is_spaceless(a) && !is_spaceless(b)
+    if letters { .Blank } else { .Glued }
+}

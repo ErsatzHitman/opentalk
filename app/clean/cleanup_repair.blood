@@ -1,0 +1,191 @@
+/// Marks that lost their place, blanks around marks, capitals at the start of a sentence, "i", and spoken line breaks.
+namespace clean
+
+priv struct RepairRules {
+    /// Turkish and Azeri: the capital of "i" is "İ".
+    priv turkish: bool
+    /// A lone "i" becomes "I".
+    priv english: bool
+    /// A blank stays before "? ! : ; »".
+    priv french: bool
+    /// The language is not known: the text shows whether it is English or French.
+    priv guess: bool
+}
+
+priv fn repair(mut d: Doc, rules: RepairRules) {
+    let drop = lost_marks(d.parts)
+    drop_parts(mut d, drop)
+    space_marks(mut d, rules.french || (rules.guess && has_marker(d, { w => is_french_marker(w) })))
+    let english = rules.english || (rules.guess && has_marker(d, { w => is_english_marker(w) }) && !has_marker(d, { w => is_other_marker(w) }))
+    capitalize(mut d, rules.turkish, english)
+}
+
+/// Whether the text has a word that `is` holds for.
+priv fn has_marker(d: Doc, is: |str| -> bool) -> bool {
+    for p in d.parts { if is_word(p) && is(p.key) { return true } }
+    false
+}
+
+priv fn is_clause_mark(p: Part) -> bool { is_comma(p) || is_colon(p) }
+priv fn is_end_mark(p: Part) -> bool { is_sentence_end(p) || is_ellipsis(p) }
+
+/// Marks beside stronger ones, dots that stand alone between words, marks before the first word and commas after the last.
+priv fn lost_marks(parts: Vec<Part>) -> Vec<bool> {
+    let n = parts.len()
+    let drop = Vec.filled(n, false)
+    for i in 0..n { drop[i] = is_doubled(parts, i) || is_pause_dots(parts, i) }
+    let first: u64 = 0
+    while first < n && (drop[first] || is_end_mark(parts[first]) || is_clause_mark(parts[first])) {
+        drop[first] = true
+        first += 1
+    }
+    let end = n
+    while end > 0 && (drop[end - 1] || is_comma(parts[end - 1])) {
+        end -= 1
+        drop[end] = true
+    }
+    drop
+}
+
+/// Of marks in a row the weaker one goes: ",." and ",," and "?,".
+priv fn is_doubled(parts: Vec<Part>, i: u64) -> bool {
+    let p = parts[i]
+    let ended = i > 0 && is_end_mark(parts[i - 1])
+    if is_clause_mark(p) { return ended || (i + 1 < parts.len() && (is_end_mark(parts[i + 1]) || is_clause_mark(parts[i + 1]))) }
+    p.text == "." && i > 0 && parts[i - 1].mark is .Some('.' | '…')
+}
+
+/// "we go ... then": the recognizer heard a pause.
+priv fn is_pause_dots(parts: Vec<Part>, i: u64) -> bool {
+    is_ellipsis(parts[i]) && parts[i].gap == .Blank && word_at(parts, before(i)) && word_at(parts, i + 1) && parts[i + 1].gap == .Blank
+}
+
+priv fn space_marks(mut d: Doc, french: bool) {
+    for i in 0..d.parts.len() {
+        let .Some(mark) = d.parts[i].mark else { continue }
+        let keeps_blank = french && mark is '?' | '!' | ':' | ';' | '»'
+        if i > 0 && is_closing(d.parts[i]) && !keeps_blank && !(d.parts[i].gap is .Hard(_)) { d.parts[i].gap = .Glued }
+        if i + 1 >= d.parts.len() { continue }
+        if is_opening(d.parts[i]) && mark != '«' && d.parts[i + 1].gap == .Blank { d.parts[i + 1].gap = .Glued }
+        // "word,next"
+        let separates = mark is ',' | ';' | '!' | '?' && word_at(d.parts, i + 1) && d.parts[i + 1].gap == .Glued
+        if separates && first_char(d.parts[i + 1].text) is .Some(c) && kit.is_alphabetic(c) && !is_spaceless(c) && !is_inside_address(d.parts, i) {
+            d.parts[i + 1].gap = .Blank
+        }
+    }
+}
+
+/// A mark in the middle of a web or mail address or a path ("example.com/a?x=1,2") ends nothing.
+priv fn is_inside_address(parts: Vec<Part>, i: u64) -> bool {
+    if parts[i].gap != .Glued || !word_at(parts, i + 1) || parts[i + 1].gap != .Glued { return false }
+    let at = i
+    // An address has few marks; the limit keeps a long run of marks from costing the square of its length
+    while at > 0 && i - at < 16 && parts[at].gap == .Glued {
+        at -= 1
+        if is_word(parts[at]) && starts_address(parts[at].text) { return true }
+    }
+    false
+}
+
+/// "@name" is none.
+priv fn starts_address(word: str) -> bool { word.contains("/") || (!word.is_empty() && word[word.decode_char(0).len..].contains("@")) }
+
+priv fn capitalize(mut d: Doc, turkish: bool, english: bool) {
+    let at_start = true
+    for i in 0..d.parts.len() {
+        if !is_word(d.parts[i]) {
+            if ends_sentence(d.parts, i) { at_start = true } else if is_clause_mark(d.parts[i]) { at_start = false }
+            continue
+        }
+        if at_start && raised(d.parts[i].text, turkish) is .Some(text) { set_text(mut d.parts[i], text) }
+        at_start = false
+        if english && is_lone_i(d.parts[i]) {
+            let text = "I${d.parts[i].text[1..]}"
+            set_text(mut d.parts[i], text)
+        }
+    }
+}
+
+priv fn is_lone_i(p: Part) -> bool { p.text.starts_with("i") && p.key is "i" | "i'm" | "i'll" | "i've" | "i'd" | "i'd've" | "i'ma" }
+
+/// A sentence end, unless its full stop belongs to an abbreviation, an initial or an address.
+priv fn ends_sentence(parts: Vec<Part>, i: u64) -> bool {
+    if !is_sentence_end(parts[i]) || is_inside_address(parts, i) { return false }
+    if parts[i].mark is .Some('.') && parts[i].gap == .Glued && word_at(parts, before(i)) { !is_shortened(parts[i - 1]) } else { true }
+}
+
+priv fn is_shortened(p: Part) -> bool {
+    let initial = is_single_char(p.text) && first_char(p.text) is .Some(c) && kit.is_uppercase(c) && !(c is 'I' | 'A')
+    initial || is_abbreviation(p.key) || (p.text.contains(".") && !is_address(p.text))
+}
+
+/// "example.com", "me@example.com", "a/b".
+priv fn is_address(word: str) -> bool {
+    if word.contains("@") || word.contains("/") { return true }
+    let pieces = word.split(".")
+    if pieces.len() < 2 { return false }
+    let last = pieces[pieces.len() - 1]
+    for c in last.chars() { if !kit.is_alphabetic(c) { return false } }
+    has_two_chars(last) && has_two_chars(pieces[pieces.len() - 2])
+}
+
+priv fn has_two_chars(s: str) -> bool { !s.is_empty() && !is_single_char(s) }
+
+/// The word with a capital, if it is all in lower case; "iPhone", numbers and addresses stay as they are.
+priv fn raised(word: str, turkish: bool) -> Option<str> {
+    if word.is_empty() || !kit.is_lowercase(word.decode_char(0).c) || is_address(word) { return .None }
+    for c in word.chars() { if kit.is_uppercase(c) { return .None } }
+    .Some(if turkish && word.starts_with("i") { "İ${word[1..]}" } else { kit.upper_first(word) })
+}
+
+/// A quick look whether `break_lines` can find anything.
+priv fn may_have_breaks(s: str) -> bool {
+    let bytes: [u8] = s
+    for i in 4..bytes.len() {
+        if bytes[i - 1] == ' ' && (bytes[i] | 0x20) is 'l' | 'p' && (bytes[i - 4] | 0x20) == 'n' && (bytes[i - 3] | 0x20) == 'e' && (bytes[i - 2] | 0x20) == 'w' { return true }
+    }
+    false
+}
+
+/// "new line" and "new paragraph" become line breaks, and so does the full stop or comma that the recognizer puts
+/// behind them ("Hello. New line. World.").
+priv fn break_lines(mut d: Doc, turkish: bool) {
+    let n = d.parts.len()
+    let drop = Vec.filled(n, false)
+    // Line breaks that wait for the next part that stays
+    let waiting: u8 = 0
+    let i: u64 = 0
+    while i < n {
+        let lines = spoken_lines(d.parts, i)
+        if lines == 0 {
+            if waiting > 0 { d.parts[i].gap = .Lines(waiting) }
+            waiting = 0
+            i += 1
+            continue
+        }
+        waiting = std.num.min(waiting + lines, 4)
+        drop[i] = true
+        drop[i + 1] = true
+        i += 2
+        if i < n && (is_comma(d.parts[i]) || d.parts[i].text == ".") && d.parts[i].gap == .Glued {
+            drop[i] = true
+            i += 1
+        }
+    }
+    if !drop.contains(true) { return }
+    d.end_lines = waiting
+    // A break before the first word leaves no line, but that word still begins one
+    let first_begins_line = drop[0]
+    drop_parts(mut d, drop)
+    for i in 0..d.parts.len() {
+        let begins_line = d.parts[i].gap is .Lines(_) || (i == 0 && first_begins_line)
+        if begins_line && is_word(d.parts[i]) && raised(d.parts[i].text, turkish) is .Some(text) { set_text(mut d.parts[i], text) }
+    }
+}
+
+/// How many lines the command at `i` breaks; 0 if there is none ("a new line of products").
+priv fn spoken_lines(parts: Vec<Part>, i: u64) -> u8 {
+    if key_at(parts, i) != "new" { return 0 }
+    let lines: u8 = match said_after(parts, i) { "line" => 1, "paragraph" => 2, _ => 0 }
+    if is_determiner(key_at(parts, before(i))) || key_at(parts, i + 2) == "of" { 0 } else { lines }
+}
