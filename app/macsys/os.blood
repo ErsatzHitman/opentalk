@@ -9,12 +9,12 @@ pub shareable extern service Libc {
     pub fn close(fd: i32) -> i32 = "close"
     pub fn fcntl(fd: i32, op: i32, ...arg: i32) -> i32 = "fcntl"
     pub fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "open"
-    pub fn flock(fd: i32, op: i32) -> i32 = "flock"
+    priv fn flock(fd: i32, op: i32) -> i32 fails { std.os.Errno } = "flock"
     pub fn write(fd: i32, @ptr b: [u8], n: std.ffi.CSize) -> i64 = "write"
     pub fn read(fd: i32, @ptr mut b: [u8], n: std.ffi.CSize) -> i64 = "read"
     pub fn signal(sig: i32, handler: u64) -> u64 = "signal"
     priv fn make_pipe(@ptr mut ends: [i32]) -> i32 = "pipe"
-    priv fn poll(@ptr mut fds: [u8], n: u32, ms: i32) -> i32 = "poll"
+    priv fn poll(@ptr mut fds: [u8], n: u32, ms: i32) -> i32 fails { std.os.Errno } = "poll"
 }
 
 /// An environment variable; empty when unset or not UTF-8. A layer cannot use `std.sys.Env`.
@@ -38,11 +38,22 @@ pub fn pipe() -> Option<(i32, i32)> needs { Libc } {
 pub fn shut(fd: i32) needs { Libc } { if fd >= 0 { let _ = Libc.close(fd) } }
 
 /// Wait at most `ms` (-1: for ever) until one of `fds` has something to read or was closed at its other end; says
-/// which. Negative descriptors never do.
+/// which. Negative descriptors never do. A signal, which can meet any thread, does not end the wait.
 pub fn wait(fds: Vec<i32>, ms: i32) -> Vec<bool> needs { Libc } {
     let raw: Vec<u8> = []
     for fd in fds { raw.push_u32_le(fd.to_u32()); raw.push_u32_le(1) } // POLLIN; revents behind it
-    let n = Libc.poll(mut raw, fds.len().to_u32(), ms)
+    let until = now_ms() + std.num.max(ms, 0).to_u64()
+    let left = ms
+    let n: i32 = -1
+    while n < 0 {
+        match try Libc.poll(mut raw, fds.len().to_u32(), left) {
+            .Ok(k) => { n = k }
+            .Err(e) => {
+                if e.code != std.os.EINTR { n = 0 }
+                else if ms >= 0 { let now = now_ms(); left = if now >= until { 0 } else { (until - now).to_i32() } }
+            }
+        }
+    }
     let out: Vec<bool> = []
     for i in 0..fds.len() { out.push(n > 0 && (raw[i * 8 + 6] != 0 || raw[i * 8 + 7] != 0)) }
     out
@@ -58,6 +69,21 @@ pub fn open_lock(path: str) -> i32 needs { Libc } {
         let c = std.ffi.CStr.from_str(path) ?? return -1
         Libc.open(c, flags, 384)
     }
+}
+
+/// Locks an open file against everybody else who does; closing it unlocks. False when somebody held it for `ms`, and at
+/// once when the volume knows no locks.
+pub fn lock(fd: i32, ms: u64) -> bool needs { Libc } {
+    let until = now_ms() + ms
+    while true {
+        match try Libc.flock(fd, 6) { // LOCK_EX | LOCK_NB
+            .Ok(_) => return true
+            .Err(e) => if e.code != std.os.EAGAIN && e.code != std.os.EINTR { return false }
+        }
+        if now_ms() >= until { return false }
+        nap(5)
+    }
+    false
 }
 
 /// Waits for every thread of a layer that is still there.

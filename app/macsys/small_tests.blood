@@ -51,6 +51,18 @@ test "folders" {
     }
 }
 
+/// 14: SIGALRM. A handler that does nothing.
+priv extern service Alarm { @c_symbol("ot_test_alarm") priv fn on_alarm() -> std.ffi.CFn<fn(i32)> }
+@c_fn("ot_test_alarm", signal_safe: true) pub fn on_alarm(_sig: i32) {}
+test "a signal ends no wait" {
+    provide { os.Libc, child.Spawn, Alarm } {
+        if false { on_alarm(0) }
+        let _ = os.Libc.signal(14, Alarm.on_alarm().raw())
+        // The program goes on after it: a resume that is under way when the session ends is not killed.
+        assert child.output("/bin/sh", ["-c", "sleep 0.1; kill -ALRM $$PPID; sleep 0.3; echo done"], "", 5000) == "done\n"
+    }
+}
+
 test "what a trap prints goes to the file" {
     provide { bench.C, os.Libc, std.sys.Host } {
         let f = "${bench.home(true)?}/crash.txt"
@@ -70,9 +82,9 @@ test "one at a time in the history, and nobody waits for ever" {
         let other = os.open_lock("$dir/data/history.lock")
         provide { MacGuard } {
             assert store.Guard.enter()
-            assert os.Libc.flock(other, 6) != 0
+            assert !os.lock(other, 0)
             store.Guard.leave()
-            assert os.Libc.flock(other, 6) == 0
+            assert os.lock(other, 0)
             let t = os.now_ms()
             assert !store.Guard.enter()
             let took = os.now_ms() - t
@@ -83,5 +95,8 @@ test "one at a time in the history, and nobody waits for ever" {
             store.Guard.leave()
         }
         assert std.sys.Fs.stat("$dir/data/history.lock")?.mode & 511 == 384
+        // What cannot be locked at all is not waited for.
+        let t = os.now_ms()
+        assert !os.lock(-1, 2000) && os.now_ms() - t < 1000
     }
 }

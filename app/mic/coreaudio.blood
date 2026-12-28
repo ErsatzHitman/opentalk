@@ -274,6 +274,8 @@ pub layer Capture.CoreAudio: Capture needs { MacSys } {
     }
 
     fn resolve(requested: Option<str>) -> str fails { MicError } {
+        // Before the question which microphone: a Mac without one still has to be allowed first.
+        mic_allowed()?
         if requested is .Some(id) {
             let d = hal_by_uid(id)
             if d != 0 && hal_alive(d) && !hal_streams(d, "inpt").is_empty() { return id.clone() }
@@ -299,7 +301,7 @@ pub layer Capture.CoreAudio: Capture needs { MacSys } {
         hal_no_output(dev, proc)
         Stream {
             h: [dev.to_u64(), proc, ring, 0, 0, 0], id: id.clone(), desc: "$rate Hz $channels ch f32 (CoreAudio)", rate
-            conv: Converter.new(.F32, 1, rate), live_at_start: false, slow: hal_slow(dev), lost_frames: 0
+            conv: Converter.new(.F32, 1, rate), live_at_start: false, slow: hal_slow(dev)
         }
     }
 
@@ -327,12 +329,14 @@ pub layer Capture.CoreAudio: Capture needs { MacSys } {
         if wait_ms > 0 { nap(wait_ms.to_u64()) }
         let (calls, dropped) = (Ring.calls(s.h[2]), Ring.dropped(s.h[2]))
         let mono: Vec<f32> = Vec.filled(TAKE_FRAMES, 0.0)
+        let faint = false
         while true {
             let n = Ring.take(s.h[2], mut mono, TAKE_FRAMES)
+            if !faint { for x in mono[0..n] { if x != 0.0 { faint = true; break } } }
             s.conv.push_mono(mono[0..n], mut out)
             if n < TAKE_FRAMES { break }
         }
-        let got = Got { packets: calls - s.h[4], gaps: if dropped > s.h[5] { 1 } else { 0 } }
+        let got = Got { packets: calls - s.h[4], gaps: if dropped > s.h[5] { 1 } else { 0 }, faint }
         s.h[4] = calls
         s.h[5] = dropped
         let dev = s.h[0].to_u32()
@@ -345,6 +349,7 @@ pub layer Capture.CoreAudio: Capture needs { MacSys } {
             s.conv.finish(mut out)
             s.conv = Converter.new(.F32, 1, rate)
             s.rate = rate
+            got.gaps += 1
         }
         got
     }

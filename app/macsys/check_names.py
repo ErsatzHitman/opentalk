@@ -141,7 +141,7 @@ def our_functions():
                     check(not line or line.startswith("//"), f"not understood: {line}")
                     continue
                 end = closing(line, m.end(), "(", ")")
-                rest = re.match(r'(?: -> (.+?))?(?: = "([^"]+)")?$', line[end:])
+                rest = re.match(r'(?: -> (.+?))?(?: fails \{[^}]*\})?(?: = "([^"]+)")?$', line[end:])
                 pairs = [(a.split(":", 1)) for a in split(line[m.end():end - 1])]
                 yield m[1], m[2] or rest[2], s[1], m[3], [ours(t, left) for left, t in pairs], ours(rest[1]) if rest[1] else ""
 

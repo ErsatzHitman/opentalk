@@ -1,0 +1,75 @@
+/// Failures of AI cleanup and rewriting. The user sees them on a card of the pill.
+namespace api
+
+/// The provider answered with an error status; `detail` from [[ai_detail]] or [[ai_login_detail]].
+pub fn ai_refused(status: u32, detail: str) -> Fault { ai_fault(code_for_status(status, detail, false), detail, .Some(status)) }
+/// No answer came.
+pub fn ai_broken(why: net.NetError, secrets: Vec<str>) -> Fault {
+    let code: Code = match why { .Timeout => .Timeout, .Cancelled => .Cancelled, _ => .Unreachable }
+    ai_fault(code, redact(why.text(), secrets), .None)
+}
+/// The answer cannot be used: `why` it was turned down.
+pub fn ai_invalid(why: str) -> Fault { ai_fault(.Other, why, .None) }
+pub fn ai_not_configured() -> Fault { ai_fault(.NotConfigured, "", .None) }
+
+priv fn ai_fault(code: Code, detail: str, status: Option<u32>) -> Fault {
+    let f = Fault { code, message: "", detail: detail.clone(), status }
+    f.message = ai_card(f).0
+    f
+}
+
+/// Title and text of the card for a rewrite that fell back to the text as dictated.
+pub fn ai_card(f: Fault) -> (str, str) {
+    let pasted = "Pasted your text as dictated."
+    if f.status is .Some(s) {
+        let title = if s == 401 || s == 403 { "Check your AI key" } else if s == 429 { "AI provider rate limited" } else { "AI provider unreachable" }
+        return (title, pasted)
+    }
+    match f.code {
+        .NotConfigured => ("Add an AI key to rewrite", "Pasted your text as dictated. Add a key in Settings.")
+        .Timeout => ("Rewrite timed out", pasted)
+        .Other => ("Rewrite didn't look right", pasted)
+        _ => ("AI provider unreachable", pasted)
+    }
+}
+
+/// What the provider said, on one line: `error.message`, `error`, or the body as it is.
+pub fn ai_detail(body: str, secrets: Vec<str>) -> str {
+    let said = text_at(body, "error", "message") ?? text_at(body, "error", "") ?? body.clone()
+    cut_chars(redact(kit.one_line(said), secrets), 300, "\u{2026}")
+}
+
+/// The same for providers with a login of their own (Azure, Bedrock, Vertex and its token).
+pub fn ai_login_detail(body: str, secrets: Vec<str>) -> str {
+    let said = text_at(body, "error", "message") ?? text_at(body, "message", "") ?? text_at(body, "error_description", "") ?? text_at(body, "error", "") ?? body.clone()
+    cut_chars(redact(said, secrets), 300, "")
+}
+
+/// Some providers answer 200 and put the error into the body.
+pub fn ai_embedded(body: str, secrets: Vec<str>) -> Option<Fault> {
+    let raw = std.bytes.of_str(body)
+    try {
+        let e = whole(raw)?.field("error")?
+        if e.kind()? is .Null { return .None }
+        let status = try { e.field("code")?.as_u64()? } catch { std.json.Bad { .. } => 502u64 }
+        if status < 100 || status >= 600 { status = 502 }
+        Option<Fault>.Some(ai_refused(status.to_u32(), ai_detail(body, secrets)))
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// The string at `key`, or at `inner` within it; `None` if the body is not JSON or holds none there.
+priv fn text_at(body: str, key: str, inner: str) -> Option<str> {
+    let raw = std.bytes.of_str(body)
+    try {
+        let c = whole(raw)?.field(key)?
+        Option<str>.Some(if inner == "" { c.as_str()? } else { c.field(inner)?.as_str()? })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// Fails for anything but one complete JSON value.
+priv fn whole(raw: [u8]) -> std.json.Cursor fails { std.json.Bad } {
+    let all = std.json.Cursor.new(raw)
+    all.skip_value()?
+    if !all.at_end() { return std.json.Cursor.new([]) }
+    std.json.Cursor.new(raw)
+}

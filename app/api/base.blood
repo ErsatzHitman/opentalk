@@ -1,0 +1,40 @@
+/// Addresses the user types in: a key goes there, so it must be safe on the way.
+namespace api
+
+/// A base URL a key may be sent to, without blanks around it and slashes at its end: `https://`, or
+/// `http://` to this computer or a private address. Without a scheme it becomes `https://`.
+pub fn check_base(url: str) -> str fails { Fault } {
+    let u = kit.trim(url).clone()
+    while u.ends_with("/") && !u.ends_with("://") { u = u[..u.len() - 1].clone() }
+    if u == "" { fail Fault { code: .NotConfigured, message: "No server URL is set for the custom endpoint. Add it in Settings." } }
+    if !u.contains("://") { u = "https://$u" }
+    if !readable_alike(u) || !secure(u) { fail Fault { code: .NotConfigured, message: "The custom transcription endpoint is invalid or unsupported." } }
+    u
+}
+
+/// Nothing in it that another reader of URLs could take for a different host, and no login: a key
+/// for `https://api.example.com@evil.test` would go to `evil.test`.
+priv fn readable_alike(url: str) -> bool {
+    for i in 0..url.len() { let b = url.byte(i); if b <= ' ' || b == 127 || b == '\\' { return false } }
+    let a = net.authority(url)
+    !a.contains("@") && !a.contains("%")
+}
+
+priv fn secure(url: str) -> bool {
+    let host = net.host_of(url)
+    host != "" && (url.starts_with("https://") || (url.starts_with("http://") && private_host(host)))
+}
+
+/// This computer, the local network, or a Tailscale network.
+priv fn private_host(h: str) -> bool {
+    if h == "localhost" || h == "0.0.0.0" || h == "::1" || h.ends_with(".local") || h.ends_with(".ts.net") { return true }
+    if net.ipv4(h, 4) is .Some(ip) {
+        let a = ip >> 24
+        let b = ip >> 16 & 255
+        return a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && b >= 16 && b <= 31) || (a == 100 && b >= 64 && b <= 127) || (a == 169 && b == 254)
+    }
+    // fc00::/7 and fe80::/10
+    if !h.contains(":") { return false }
+    for start in ["fc", "fd", "fe8", "fe9", "fea", "feb"] { if h.starts_with(start) { return true } }
+    false
+}

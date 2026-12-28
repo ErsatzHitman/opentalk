@@ -1,0 +1,93 @@
+/// The process among others, launch at login, the desktop shell.
+namespace fake
+
+pub shareable service HostCtl {
+    /// An event of the system or an order of another process: `SessionEnds`, `Order { order: .Quit }`.
+    fn say(e: plat.HostEvent)
+    fn claim_is(c: plat.Claim)
+    /// What the running app answers to `send`; `.None`: nobody is there.
+    fn answers(code: Option<u64>)
+    fn phase() -> u64
+    /// Orders this process sent to the running app.
+    fn sent() -> Vec<nav.Order>
+    fn released() -> bool
+}
+
+priv struct HostState { claim: plat.Claim = .First, answer: Option<u64> = .None, phase: u64 = 0, sent: Vec<nav.Order> = [], released: bool = false }
+
+priv fn release_host(move c: std.sync.Channel<plat.HostEvent>) { std.sync.Channel.release(move c) }
+
+pub layer Host(): plat.Host, HostCtl {
+    let state: std.sync.Mutex<HostState> = std.sync.Mutex.new(HostState {})
+    let events: std.sync.Channel<plat.HostEvent> = std.sync.Channel.new(0)
+    defer release_host(move events)
+    fn claim() -> plat.Claim { state.with { mut s => s.claim } }
+    fn next(wait_ms: u64) -> Option<plat.HostEvent> { match events.recv_timeout(wait_ms * 1000000) { .Ok(e) => .Some(e), .Err(_) => .None } }
+    fn set_phase(code: u64) { state.with { mut s => s.phase = code } }
+    fn send(order: nav.Order, wait_ms: u64) -> Option<u64> { state.with { mut s => { s.sent.push(order); s.answer } } }
+    fn release() { state.with { mut s => s.released = true } }
+
+    fn say(e: plat.HostEvent) { let _ = events.send(e.clone()) }
+    fn claim_is(c: plat.Claim) { state.with { mut s => s.claim = c } }
+    fn answers(code: Option<u64>) { state.with { mut s => s.answer = code } }
+    fn phase() -> u64 { state.with { mut s => s.phase } }
+    fn sent() -> Vec<nav.Order> { state.with { mut s => s.sent.clone() } }
+    fn released() -> bool { state.with { mut s => s.released } }
+}
+
+pub shareable service LoginCtl {
+    fn state_is(s: plat.LoginState)
+    /// Every `set` fails with these words.
+    fn fails_with(what: Option<str>)
+    /// "sync", "on", "off", "settings", in order.
+    fn calls() -> Vec<str>
+}
+
+priv struct LoginMemory { state: plat.LoginState = .Off, why: Option<str> = .None, calls: Vec<str> = [] }
+
+pub layer Login(): plat.Login, LoginCtl {
+    let memory: std.sync.Mutex<LoginMemory> = std.sync.Mutex.new(LoginMemory {})
+    fn state() -> plat.LoginState { memory.with { mut s => s.state } }
+    fn set(on: bool) fails { plat.Failed } {
+        if memory.with({ mut s => s.why.clone() }) is .Some(what) { fail plat.Failed { what } }
+        memory.with { mut s => { s.state = if on { .On } else { .Off }; s.calls.push(if on { "on" } else { "off" }) } }
+    }
+    fn sync() { memory.with { mut s => s.calls.push("sync") } }
+    fn open_settings() { memory.with { mut s => s.calls.push("settings") } }
+
+    fn state_is(s: plat.LoginState) { memory.with { mut m => m.state = s } }
+    fn fails_with(what: Option<str>) { memory.with { mut s => s.why = what.clone() } }
+    fn calls() -> Vec<str> { memory.with { mut s => s.calls.clone() } }
+}
+
+pub shareable service ShellCtl {
+    /// What was opened, in order; refused targets are not there.
+    fn opened() -> Vec<str>
+    fn offset_is(seconds: i64)
+    /// `.None`: the folder cannot be made.
+    fn data_dir_is(path: Option<str>)
+    fn stderr_path() -> str
+}
+
+priv struct ShellState { opened: Vec<str> = [], offset: i64 = 0, dir: Option<str> = .Some("/data"), stderr: str = "" }
+
+pub layer Shell(): plat.Shell, ShellCtl {
+    let state: std.sync.Mutex<ShellState> = std.sync.Mutex.new(ShellState {})
+    fn open(target: str) -> bool {
+        let windows_path = target.len() > 2 && target.byte(1) == ':' && target.byte(2) == '\\'
+        if !(target.starts_with("https://") || target.starts_with("http://") || target.starts_with("/") || windows_path) { return false }
+        state.with { mut s => s.opened.push(target.clone()) }
+        true
+    }
+    fn utc_offset(ts_ms: i64) -> i64 { state.with { mut s => s.offset } }
+    fn stderr_to(path: str) -> bool { state.with { mut s => s.stderr = path.clone() }; true }
+    fn data_dir() -> str fails { plat.Failed } {
+        let .Some(d) = state.with({ mut s => s.dir.clone() }) else { fail plat.Failed { what: "the data folder cannot be made" } }
+        d
+    }
+
+    fn opened() -> Vec<str> { state.with { mut s => s.opened.clone() } }
+    fn offset_is(seconds: i64) { state.with { mut s => s.offset = seconds } }
+    fn data_dir_is(path: Option<str>) { state.with { mut s => s.dir = path.clone() } }
+    fn stderr_path() -> str { state.with { mut s => s.stderr.clone() } }
+}

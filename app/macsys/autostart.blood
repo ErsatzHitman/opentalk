@@ -63,8 +63,7 @@ pub fn disable(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 /// At start: point an agent that is there at `exe`, after the user moved the app. Never makes one, and a copy that is
 /// only passing through does not claim it. True when it was rewritten.
 pub fn sync(path: str, exe: str, passing: bool) -> bool needs { macsys.os.Libc, std.sys.Fs, X } fails { std.sys.IoError } {
-    if passing || !std.sys.Fs.exists(path)? { return false }
-    if (std.sys.Fs.read_text(path) ?? "") == plist(exe) { return false }
+    if passing || !std.sys.Fs.exists(path)? || std.sys.Fs.read(path)? == std.bytes.of_str(plist(exe)) { return false }
     write(path, plist(exe))?
     true
 }

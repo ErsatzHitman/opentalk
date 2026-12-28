@@ -40,6 +40,7 @@ priv fn switched_off(file: str) -> bool needs { cf.C, oc.O } {
 }
 priv fn show_login_items() needs { oc.O } { oc.pooled() { => oc.O.open_login_items(oc.O.sm_service()) } }
 
+/// Remembers nothing: the runner keeps the icons it shows.
 pub layer MacApps: plat.Apps needs { apps.G, os.Libc, cf.C, oc.O, std.sys.Fs } {
     fn icon(target: plat.Target, size: u32) -> Option<plat.Icon> {
         let path = if target.path.len() > 0 { target.path.clone() } else { apps.find(target.exe) ?? return .None }
@@ -80,11 +81,7 @@ pub layer MacGuard: store.Guard needs { os.Libc, std.sys.Fs } {
         let dir = place.data_dir() ?? return false
         let fd = os.open_lock("$dir/history.lock")
         if fd < 0 { return false }
-        let until = os.now_ms() + 2000
-        while os.Libc.flock(fd, 6) != 0 { // LOCK_EX | LOCK_NB
-            if os.now_ms() >= until { os.shut(fd); return false }
-            os.nap(5)
-        }
+        if !os.lock(fd, 2000) { os.shut(fd); return false }
         held.store(fd, .Release)
         true
     }

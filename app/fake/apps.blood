@@ -1,0 +1,65 @@
+/// Names and pictures of apps, and the permissions of macOS.
+namespace fake
+
+pub shareable service AppsCtl {
+    /// Programs with this file name are called `name` and have a picture of one colour.
+    fn knows(exe: str, name: str, red: u8)
+    /// How long a look-up takes.
+    fn takes_ms(ms: u64)
+    /// File names that were looked up, in order.
+    fn asked() -> Vec<str>
+}
+
+priv struct AppsState { known: Map<str, (str, u8)> = Map.new(), ms: u64 = 0, asked: Vec<str> = [] }
+
+priv fn picture(name: str, red: u8, size: u32) -> plat.Icon {
+    let rgba: Vec<u8> = []
+    for _ in 0..size * size { for b in [red, 0u8, 0, 255] { rgba.push(b) } }
+    plat.Icon { name: name.clone(), size, rgba }
+}
+
+pub layer Apps(): plat.Apps, AppsCtl {
+    let state: std.sync.Mutex<AppsState> = std.sync.Mutex.new(AppsState {})
+    fn icon(target: plat.Target, size: u32) -> Option<plat.Icon> {
+        nap(state.with({ mut s => s.ms }))
+        state.with { mut s =>
+            s.asked.push(target.exe.clone())
+            if s.known.lookup(target.exe) is .Some(k) { .Some(picture(k.0, k.1, size)) } else { .None }
+        }
+    }
+
+    fn knows(exe: str, name: str, red: u8) { state.with { mut s => { let _ = s.known.insert(exe.clone(), (name.clone(), red)) } } }
+    fn takes_ms(ms: u64) { state.with { mut s => s.ms = ms } }
+    fn asked() -> Vec<str> { state.with { mut s => s.asked.clone() } }
+}
+
+pub shareable service ConsentCtl {
+    fn is(p: plat.Permissions)
+    /// What the user answers to the system's question; before that `ask_*` changes nothing.
+    fn user_grants(yes: bool)
+    /// "ask microphone", "ask control", "open microphone", "open control", in order.
+    fn calls() -> Vec<str>
+}
+
+priv struct ConsentState {
+    now: plat.Permissions = plat.Permissions { microphone: .NotAsked, control: .NotAsked, pane: "" }
+    answer: Option<bool> = .None
+    calls: Vec<str> = []
+}
+
+priv fn ConsentState.reply(s: ConsentState, old: plat.Access) -> plat.Access {
+    // The system asks once. Who said no is not asked again.
+    if s.answer is .Some(yes) && old is .NotAsked { if yes { .Granted } else { .Denied } } else { old }
+}
+
+pub layer Consent(): plat.Consent, ConsentCtl {
+    let state: std.sync.Mutex<ConsentState> = std.sync.Mutex.new(ConsentState {})
+    fn now() -> plat.Permissions { state.with { mut s => s.now.clone() } }
+    fn ask_microphone() { state.with { mut s => { s.calls.push("ask microphone"); s.now.microphone = s.reply(s.now.microphone) } } }
+    fn ask_control() { state.with { mut s => { s.calls.push("ask control"); s.now.control = s.reply(s.now.control) } } }
+    fn open_pane(microphone: bool) { state.with { mut s => s.calls.push(if microphone { "open microphone" } else { "open control" }) } }
+
+    fn is(p: plat.Permissions) { state.with { mut s => s.now = p.clone() } }
+    fn user_grants(yes: bool) { state.with { mut s => s.answer = .Some(yes) } }
+    fn calls() -> Vec<str> { state.with { mut s => s.calls.clone() } }
+}

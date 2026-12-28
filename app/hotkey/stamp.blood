@@ -1,0 +1,20 @@
+/// When a key was pressed. A key event waits in queues before the app sees it, so it carries the
+/// time the hook saw it; the latency figures start there.
+namespace hotkey
+
+/// Milliseconds in a message parameter of 64 bits; 0 = none (not a positive finite time).
+pub fn encode_stamp(ms: f64) -> u64 { if ms.is_finite() && ms > 0.0 { ms.to_bits() } else { 0 } }
+
+/// `.None` for 0 and for bits that are not a positive finite time.
+pub fn decode_stamp(word: u64) -> Option<f64> {
+    let ms = std.f64.from_bits(word)
+    if ms.is_finite() && ms > 0.0 { .Some(ms) } else { .None }
+}
+
+/// An event older than this has a wrong clock, not a slow queue.
+priv const STAMP_MAX_AGE_NS: u64 = 10000000000
+
+/// The time of a key event: its stamp when plausible, else now.
+pub fn event_time(at_ns: u64, now_ns: u64) -> u64 {
+    if at_ns > 0 && at_ns <= now_ns && now_ns - at_ns <= STAMP_MAX_AGE_NS { at_ns } else { now_ns }
+}

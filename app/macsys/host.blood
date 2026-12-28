@@ -22,6 +22,7 @@ pub layer MacHost(): plat.Host needs { os.Libc, cf.C, oc.O, ipc.M, ipc.Entry, ev
     let door: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0)
     defer end_door(move door)
     defer shutdown(live, crew, door)
+    let known: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
 
     fn claim() -> plat.Claim {
         live.with { mut l =>
@@ -33,8 +34,8 @@ pub layer MacHost(): plat.Host needs { os.Libc, cf.C, oc.O, ipc.M, ipc.Entry, ev
             l = Live { held, news_read: read, old: events.catch_signals(), up: true }
             door.with { a => a.store(0, .Release) }
             open_door(l, crew, tell, door)
-            events.watch()
-            stay_awake()
+            // Both last as long as the process.
+            if !known.swap(true, .AcqRel) { events.watch(); stay_awake() }
             .First
         }
     }
@@ -107,6 +108,8 @@ priv fn read_news(move job: Reader) needs { os.Libc, cf.C, oc.O, events.N, event
     events.watch_sound()
     let changes = events.permission_changes()
     let seen = Seen { control: perms.control(true), mic: perms.microphone(), at: os.now_ms() }
+    // Once by ourselves: what changed between the start of the app and this look must not be missed.
+    let _ = job.out.send(.PermissionsChanged)
     let (rest, second): (Vec<u8>, u64) = ([], 0)
     let open = true
     while open {
