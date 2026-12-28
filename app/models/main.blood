@@ -5,9 +5,11 @@ namespace models
 priv fn cover(label: str, min_percent: u64) -> tearkit.host.Cover { tearkit.host.Cover { label: label.clone(), min_percent } }
 
 /// Name and planted bugs of each model.
-priv const MODELS: [str; 2] = [
+priv const MODELS: [str; 4] = [
     "dictation stale-result old-timer late-microphone forgotten-room",
     "paste blind-to-copies deaf-to-cancel own-text-saved",
+    "matcher lost-release swallow-forgotten mask-forgotten",
+    "popup lost-save stale-news back-twice",
 ]
 
 pub fn main() -> u8 {
@@ -28,6 +30,8 @@ priv fn serve(name: str) needs { std.sys.Fs, std.sys.Net, std.sys.Env } fails { 
         match name {
             "dictation" => while tearkit.host.Stage.begin(dictation_info()) is .Some(o) { dictation(o) }
             "paste" => while tearkit.host.Stage.begin(paste_info()) is .Some(o) { paste(o) }
+            "matcher" => while tearkit.host.Stage.begin(matcher_info()) is .Some(o) { matcher(o) }
+            "popup" => while tearkit.host.Stage.begin(popup_info()) is .Some(o) { popup_model(o) }
             _ => ()
         }
         tearkit.host.Stage.problem()

@@ -1,0 +1,129 @@
+/// Reads what `tree` writes, after the tables of `bridge/PROTOCOL.md` and written without a look at `tree`: numbers,
+/// payloads and order of the bytes must agree with both.
+namespace models
+
+/// A node as it arrived: `props` in their order, each as its number and its payload in words.
+@derive(Eq, Show)
+struct Node { kind: u32, payload: str = "", key: str = "", props: Vec<str> = [], kids: Vec<Node> = [] }
+@derive(Eq, Show)
+struct Command { op: u32, payload: str, root: Option<Node> = .None }
+struct Broken { why: str }
+
+// Payloads: w u32, f f32, b u8, t u64, s text, x bytes, c colour, and P place, V curve, S stops, M smooth, G picture,
+// I items, N node.
+priv const NODES: [(u32, str); 9] = [(1, ""), (2, ""), (3, ""), (4, "s"), (5, "wf"), (6, "w"), (7, "s"), (8, "wf"), (9, "w")]
+priv const PROPS: [(u32, str); 90] = [
+    (16, "f"), (17, "f"), (18, ""), (19, ""), (20, "f"), (21, ""), (22, "f"), (23, "f"), (24, "f"), (25, "f"), (26, "ffff"), (27, "ffff"), (28, "f"),
+    (29, "b"), (30, "b"), (31, "b"), (32, "bffff"), (33, ""), (34, "f"),
+    (40, "c"), (41, "fc"), (42, "f"), (43, ""), (44, "ffffc"), (45, "cc"), (46, "f"), (47, ""), (48, "b"), (49, "f"), (50, "f"), (51, "fS"), (52, "f"),
+    (53, "fff"), (54, "ff"), (55, "f"), (56, "ffffS"), (57, "ffffc"), (58, "f"), (59, "ff"), (60, "ffffb"), (61, "c"), (62, ""), (63, ""), (64, "w"),
+    (65, "b"), (66, ""), (70, "c"), (71, "c"), (72, "c"), (73, "f"), (74, "ffc"), (75, "b"),
+    (80, "s"), (81, "s"), (82, "s"), (83, "s"), (84, "b"), (85, "b"), (86, "fff"), (87, ""), (88, ""),
+    (90, "t"), (91, "t"), (92, "t"), (93, "t"), (94, "t"), (95, "t"), (96, "t"), (97, "t"), (98, "tb"), (99, "t"), (100, "t"), (101, "t"),
+    (110, "b"), (111, ""), (112, ""), (113, ""), (114, ""), (115, "t"), (116, "sbbf"), (117, ""), (118, ""), (119, ""), (120, ""), (121, ""), (122, ""),
+    (130, "ff"), (131, "bfffffff"), (132, ""), (133, "V"),
+]
+priv const MORE_PROPS: [(u32, str); 8] = [(134, "bfffVV"), (135, "ffffffffffffff"), (140, "bwM"), (150, "sc"), (151, ""), (152, ""), (153, ""), (155, "w")]
+priv const COMMANDS: [(u32, str); 32] = [
+    (1, "wbsffffwPb"), (2, "wwbN"), (3, "wb"), (4, "w"), (5, "w"), (6, "wPb"), (7, "wff"), (8, "wb"), (9, "ws"), (10, "ws"), (11, "ws"), (20, "ww"), (21, "wwsN"),
+    (30, "ws"), (31, "wG"), (32, "ws"), (33, "wx"), (34, "bww"), (40, "GbsIb"), (41, "b"), (42, "wsss"), (50, "sb"), (51, "w"), (52, "w"), (53, "s"), (54, "sssb"),
+    (55, "wffI"), (56, "b"), (57, ""), (58, "ws"), (90, "wf"), (97, "ww"),
+]
+
+struct Reader { b: Vec<u8>, at: u64 = 0 }
+
+priv fn payload_of(table: [(u32, str)], op: u32) -> Option<str> {
+    for (n, p) in table { if n == op { return .Some(p.clone()) } }
+    .None
+}
+
+fn Reader.new(b: Vec<u8>) -> Reader { Reader { b: b.clone() } }
+priv fn Reader.fail(r: Reader, why: str) -> Broken { Broken { why: "$why at byte ${r.at}" } }
+
+priv fn Reader.number(mut r: Reader, bytes: u64) -> u64 fails { Broken } {
+    if r.b.len() - r.at < bytes { fail r.fail("ends in the middle") }
+    let v: u64 = 0
+    for i in 0..bytes { v = v | (r.b[r.at + i].to_u64() << (8 * i)) }
+    r.at += bytes
+    v
+}
+priv fn Reader.float(mut r: Reader) -> str fails { Broken } {
+    let v = std.f32.from_bits(r.number(4)?.to_u32())
+    if v != v || v - v != 0.0 { fail r.fail("a number that is none") }
+    "$v"
+}
+priv fn Reader.some(mut r: Reader) -> Vec<u8> fails { Broken } {
+    let n = r.number(4)?
+    if r.b.len() - r.at < n { fail r.fail("$n bytes that are not there") }
+    let v = r.b[r.at..r.at + n].to_vec()
+    r.at += n
+    v
+}
+priv fn Reader.str(mut r: Reader) -> str fails { Broken } {
+    let v = r.some()?
+    try { std.text.from_utf8(v)? } catch { _ => { fail r.fail("a text that is not UTF-8") } }
+}
+
+/// A payload in words, one space between the parts; the nodes in it go to `roots`.
+priv fn Reader.payload(mut r: Reader, form: str, mut roots: Vec<Node>) -> str fails { Broken } {
+    let out: Vec<str> = []
+    for p in std.bytes.of_str(form) {
+        match p {
+            'w' | 'c' => out.push("${r.number(4)?}")
+            'b' => out.push("${r.number(1)?}")
+            't' => out.push("${r.number(8)?}")
+            'f' => out.push(r.float()?)
+            's' => out.push(std.json.encode(r.str()?))
+            'x' => out.push("${r.some()?.len()} bytes")
+            'P' => out.push(r.payload("bffff", mut roots)?)
+            'V' => out.push(r.payload("ffffffb", mut roots)?)
+            'G' => out.push(r.payload("wwx", mut roots)?)
+            'S' => { let n = r.number(1)?; out.push("$n"); for _ in 0..n { out.push(r.payload("fc", mut roots)?) } }
+            'M' => { let kind = r.number(1)?; out.push("$kind"); if kind == 1 { out.push(r.payload("ff", mut roots)?) } else if kind == 2 { out.push(r.payload("V", mut roots)?) } else if kind != 0 { fail r.fail("no such binding") } }
+            'I' => { let n = r.number(4)?; out.push("$n"); for _ in 0..n { out.push(r.payload("wsb", mut roots)?) } }
+            _ => { let kind = r.number(1)?; roots.push(r.node(kind.to_u32(), 0)?) }
+        }
+    }
+    std.text.join(out, " ")
+}
+
+priv fn Reader.node(mut r: Reader, kind: u32, deep: u32) -> Node fails { Broken } {
+    if deep > 127 { fail r.fail("more than 128 deep") }
+    let .Some(form) = payload_of(NODES, kind) else { fail r.fail("no node $kind") }
+    let none: Vec<Node> = []
+    let n = Node { kind, payload: r.payload(form, mut none)? }
+    loop {
+        let op = r.number(1)?.to_u32()
+        if op == 0 { break }
+        if op < 16 { let kid = r.node(op, deep + 1)?; n.kids.push(kid); continue }
+        // A field's text has a revision
+        let form = if op == 154 { "w" } else { payload_of(PROPS, op) ?? payload_of(MORE_PROPS, op) ?? "?" }
+        if form == "?" { fail r.fail("no property $op") }
+        if op == 80 { n.key = r.str()?; continue }
+        n.props.push("$op ${r.payload(form, mut none)?}")
+    }
+    if kind == 7 && n.key.is_empty() { fail r.fail("a field without a key") }
+    if kind == 8 && !n.kids.is_empty() { fail r.fail("a list with children") }
+    for i in 0..n.kids.len() { for j in 0..i { if !n.kids[i].key.is_empty() && n.kids[i].key == n.kids[j].key { fail r.fail("two neighbours with the key ${n.kids[i].key}") } } }
+    n
+}
+
+/// A whole batch.
+fn Reader.batch(mut r: Reader) -> Vec<Command> fails { Broken } {
+    let v: Vec<Command> = []
+    while r.at < r.b.len() {
+        let op = r.number(1)?.to_u32()
+        let .Some(form) = payload_of(COMMANDS, op) else { fail r.fail("no command $op") }
+        let roots: Vec<Node> = []
+        let payload = r.payload(form, mut roots)?
+        v.push(Command { op, payload, root: if roots.is_empty() { .None } else { .Some(roots[0].clone()) } })
+    }
+    v
+}
+
+/// How many nodes have this key.
+fn Node.named(n: Node, key: str) -> u32 {
+    let v = if n.key == key { 1u32 } else { 0 }
+    for k in n.kids { v += k.named(key) }
+    v
+}
