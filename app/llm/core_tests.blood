@@ -227,6 +227,25 @@ test "an address without protection is refused before the key is read" {
     }
 }
 
+test "another server takes the requests of every provider" {
+    let there = " http://127.0.0.1:9/ "
+    for p in [conf.LlmProvider.Openai, .Anthropic, .Gemini, .Groq, .Openrouter, .Custom] {
+        provide { std.sys.Host, fake.Secrets(), net.Http.Scripted([net.answer(500, ""), net.answer(500, "")]), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live } {
+            let c = settings(p, "m")
+            fake.SecretsCtl.has(catalog.llm(p).secret, SECRET)
+            ready(c, .Cleanup, there)?
+            let _ = try cleanup(1, SPOKEN, c, "en", there)
+            let _ = try rewrite(2, WORDY, .None, c, there)
+            warm(c, there)
+            assert requests().len() == 2 && !net.Script.sent().any() { s => s.what == .Prewarm }
+            for r in requests() { assert r.url.starts_with("http://127.0.0.1:9/") && !r.url.starts_with("http://127.0.0.1:9//") }
+            // It gets the key: no more is allowed to it than to the user's own server
+            assert told(try cleanup(3, SPOKEN, c, "en", "http://evil.test")).starts_with("Code.NotConfigured|")
+            assert requests().len() == 2
+        }
+    }
+}
+
 test "a connection ahead only where it helps" {
     provide { net.Http.Scripted([]) } {
         let c = settings(.Groq, "m")
@@ -264,6 +283,55 @@ priv fn some_of(pieces: Vec<str>, max: u64, mut seed: u64) -> str {
     seed = (seed * 48_271) % 2_147_483_647
     for _ in 0..seed % max { seed = (seed * 48_271) % 2_147_483_647; out.push(pieces[seed % pieces.len()]) }
     out
+}
+
+test "thoughts end where they end in the Rust app" {
+    let cases = [
+        ("<think</Think>><think>/think></think></thi<thi</a><THINK></Think>", "<think></thi<thi</a>")
+        ("</think>a<think>b</think>c</THINK>d", "acd")
+        ("<thi</think>nk>kept", "<think>kept")
+        ("</thi<think>x</think>nk>kept", "kept")
+        ("a<think>b<think>c</think>d", "a")
+    ]
+    for (answer, want) in cases { assert without_thoughts(answer) == want }
+}
+
+/// `body` with a few bytes changed, doubled or gone.
+priv fn damaged(body: str, mut seed: u64) -> Vec<u8> {
+    let odd: Vec<u8> = ['"', '\\', '{', '}', '[', ']', ',', ':', 'u', '-', '9', 'e', 0, 0x80, 0xff, 0xf0]
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(body) {
+        seed = (seed * 48_271) % 2_147_483_647
+        match seed % 60 { 0 => out.push(odd[seed / 60 % odd.len()]), 1 => {}, 2 => { out.push(b); out.push(b) }, _ => out.push(b) }
+    }
+    out
+}
+
+test "no answer of a provider stops the program" {
+    let bodies = [
+        (conf.LlmProvider.Openai, "{\"output\":[{\"type\":\"message\",\"content\":[{\"text\":\"\\ud83d\\ude00 Hi\"}]}],\"error\":null}")
+        (.Anthropic, "{\"type\":\"error\",\"error\":{\"message\":\"busy\",\"code\":529},\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}")
+        (.Gemini, "{\"promptFeedback\":{},\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"thought\":true,\"text\":\"a\"},{\"text\":\"Hi\"}]}}]}")
+        (.Groq, "{\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"content\":[{\"text\":\"Hi\"}]}}],\"error\":{\"code\":-1.5e3}}")
+    ]
+    let deep = "[".repeat(200_000)
+    let seed: u64 = 7
+    provide { std.sys.Host } {
+        for (p, body) in bodies {
+            let all: Vec<Vec<u8>> = [[], std.bytes.of_str(deep), std.bytes.of_str("{\"error\":$deep${"]".repeat(200_000)}}")]
+            for _ in 0..300 { all.push(damaged(body, mut seed)) }
+            for raw in all {
+                for status in [200u32, 400] {
+                    provide { net.Http.Scripted([net.answer_with(status, [], raw.clone())]), api.Cancels.Live() } {
+                        let a = Ask { system: "s", user: "u", model: "m", max_tokens: 256, timeout_ms: 1_000 }
+                        let r = try complete(1, Login { provider: p, base: "http://127.0.0.1:1", key: SECRET }, a)
+                        // An error status is one, whatever comes with it
+                        assert status == 200 || (r is .Err(f) && f.status == .Some(400u32))
+                    }
+                }
+            }
+        }
+    }
 }
 
 test "a megabyte of thoughts takes no time" {

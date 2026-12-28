@@ -22,10 +22,10 @@ priv fn new_ask(move system: str, move user: str, chars: u64, c: conf.Config, ta
 }
 
 /// What the provider of `c` wrote, not checked yet.
-priv fn answer(seq: u64, a: Ask, c: conf.Config, task: conf.LlmTask) -> str
+priv fn answer(seq: u64, a: Ask, c: conf.Config, task: conf.LlmTask, server: str) -> str
     needs { net.Http, api.Cancels, api.Tokens, crypt.Crypt, plat.Secrets, std.sys.Clock } fails { api.Fault } {
-    if catalog.llm(c.ai_cleanup.provider).enterprise { return ask_enterprise(seq, a, c, task)? }
-    match move try login(c, task) {
+    if catalog.llm(c.ai_cleanup.provider).enterprise { return ask_enterprise_at(server, seq, a, c, task)? }
+    match move try login(c, task, server) {
         .Ok(l) => complete(seq, l, a)?
         .Err(why) => { let f = api.ai_not_configured(); f.detail = why.message.clone(); fail f }
     }
@@ -54,9 +54,9 @@ priv fn unanswered(why: api.Fault, keys: Vec<str>) -> api.Fault {
 // --- what a call needs
 
 /// Fails with `NotConfigured`. The address is looked at first: a key is not even read for one it must not go to.
-priv fn login(c: conf.Config, task: conf.LlmTask) -> Login needs { plat.Secrets } fails { api.Fault } {
+priv fn login(c: conf.Config, task: conf.LlmTask, server: str) -> Login needs { plat.Secrets } fails { api.Fault } {
     let info = catalog.llm(c.ai_cleanup.provider)
-    let base = address(c)?
+    let base = address(c, server)?
     if catalog.llm_model(c, task) == "" { fail missing("No model is set for ${info.name}. Choose one in Settings.") }
     let key = stored(info.secret)
     // A server at home may want none
@@ -64,11 +64,15 @@ priv fn login(c: conf.Config, task: conf.LlmTask) -> Login needs { plat.Secrets 
     Login { provider: info.provider, base, key }
 }
 
-/// Where the requests go, without a slash at the end.
-priv fn address(c: conf.Config) -> str fails { api.Fault } {
-    if !(c.ai_cleanup.provider is .Custom) { return catalog.llm(c.ai_cleanup.provider).base_url }
-    if kit.trim(c.ai_cleanup.custom_base_url).is_empty() { fail missing("No address is set for your AI server. Add it in Settings.") }
-    match move try api.check_base(c.ai_cleanup.custom_base_url) {
+/// Where the requests go, without a slash at the end: `server` if there is one.
+priv fn address(c: conf.Config, server: str) -> str fails { api.Fault } {
+    let to = kit.trim(server).clone()
+    if to.is_empty() {
+        if !(c.ai_cleanup.provider is .Custom) { return catalog.llm(c.ai_cleanup.provider).base_url }
+        to = kit.trim(c.ai_cleanup.custom_base_url).clone()
+    }
+    if to.is_empty() { fail missing("No address is set for your AI server. Add it in Settings.") }
+    match move try api.check_base(to) {
         .Ok(base) => base
         .Err(_) => fail missing("The address of your AI server cannot be used. It must begin with https://, or be in your own network.")
     }
@@ -91,10 +95,10 @@ priv fn no_key(provider: str) -> api.Fault needs { plat.Secrets } {
 priv fn not_set(what: str, provider: str) -> api.Fault { missing("No $what is set for $provider. Add it in Settings.") }
 
 /// As far as it can be seen without signing in.
-priv fn enterprise_ready(c: conf.Config, task: conf.LlmTask) needs { plat.Secrets } fails { api.Fault } {
+priv fn enterprise_ready(c: conf.Config, task: conf.LlmTask, server: str) needs { plat.Secrets } fails { api.Fault } {
     let (a, name) = (c.ai_cleanup.clone(), catalog.llm(c.ai_cleanup.provider).name)
     if a.provider is .AzureOpenai {
-        if kit.trim(a.azure_endpoint).is_empty() { fail not_set("endpoint", name) }
+        if kit.trim(a.azure_endpoint).is_empty() && kit.trim(server).is_empty() { fail not_set("endpoint", name) }
         if catalog.azure_deployment(c, task) == "" && catalog.llm_model(c, task) == "" { fail not_set("deployment", name) }
     } else if catalog.llm_model(c, task) == "" { fail not_set("model", name) }
     if a.provider is .Bedrock && kit.trim(a.bedrock_region).is_empty() { fail not_set("region", name) }

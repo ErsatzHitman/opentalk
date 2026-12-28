@@ -19,7 +19,8 @@ priv fn bare_text(answer: str, raw: str) -> str {
 priv const OPENS: str = "<think>"
 priv const CLOSES: str = "</think>"
 
-/// Everything between the innermost pair of tags goes, then what an open one is followed by, then lone closing ones.
+/// Everything between a pair of tags goes, the innermost pair first, then what an open one is followed by, then lone
+/// closing ones. What a removal brings together can be a tag again, except after the last step.
 priv fn without_thoughts(s: str) -> str {
     let out = Vec.with_capacity<u8>(s.len())
     // Where in `out` the thoughts begin that are not over yet
@@ -28,11 +29,21 @@ priv fn without_thoughts(s: str) -> str {
         out.push(b)
         if b != '>' { continue }
         let from = if open.is_empty() { 0 } else { open[open.len() - 1] }
-        if ends_with_tag(out, from, CLOSES) { out.truncate(if open.is_empty() { out.len() - CLOSES.len() } else { open.pop() ?? 0 }) }
-        else if ends_with_tag(out, from, OPENS) { out.truncate(out.len() - OPENS.len()); open.push(out.len()) }
+        if ends_with_tag(out, from, OPENS) { out.truncate(out.len() - OPENS.len()); open.push(out.len()) }
+        else if !open.is_empty() && ends_with_tag(out, from, CLOSES) { out.truncate(open.pop() ?? 0) }
     }
     if !open.is_empty() { out.truncate(open[0]) }
-    kit.trim(std.text.from_utf8(out) ?? "").clone()
+    kit.trim(std.text.from_utf8(without_closing(out)) ?? "").clone()
+}
+
+priv fn without_closing(text: Vec<u8>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(text.len())
+    let from = 0u64
+    for b in text {
+        out.push(b)
+        if b == '>' && ends_with_tag(out, from, CLOSES) { out.truncate(out.len() - CLOSES.len()); from = out.len() }
+    }
+    out
 }
 
 priv fn ends_with_tag(b: Vec<u8>, from: u64, tag: str) -> bool {

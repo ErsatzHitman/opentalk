@@ -3,4 +3,8 @@ namespace llm
 
 /// Azure, Bedrock (SigV4) and Vertex (service account); the plain providers are in `llm-core`.
 pub fn ask_enterprise(seq: u64, a: Ask, c: conf.Config, task: conf.LlmTask) -> str
+    needs { net.Http, api.Cancels, api.Tokens, crypt.Crypt, plat.Secrets, std.sys.Clock } fails { api.Fault } { ask_enterprise_at("", seq, a, c, task)? }
+
+/// The same with `base` in place of scheme and host of every address; "" is the real cloud.
+pub fn ask_enterprise_at(base: str, seq: u64, a: Ask, c: conf.Config, task: conf.LlmTask) -> str
     needs { net.Http, api.Cancels, api.Tokens, crypt.Crypt, plat.Secrets, std.sys.Clock } fails { api.Fault } { fail api.Fault { code: .Other, message: "" } } // STUB llm-enterprise
