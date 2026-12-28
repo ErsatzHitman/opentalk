@@ -2,4 +2,8 @@
 Package {
     name: "hotkey"
     caps: []
+    test_caps: [.Fs, .Env]
+    test_deps: [
+        Dep { name: "golden", caps: [.Env, .Fs] }
+    ]
 }

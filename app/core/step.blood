@@ -4,12 +4,16 @@ namespace core
 @derive(Eq, Show)
 priv struct Rec {
     seq: u64
+    /// Where the text goes: the app in front at the start, later what [[Follow]] says.
+    target: Option<plat.Target>
+    /// As the settings were at the start. Only "mute off" reaches a recording that runs.
+    mute: bool
+    pause: bool
     live: bool = false
     /// Stop was asked before the microphone was live.
     stopping: bool = false
     /// `RoomBegin` was sent.
     room: bool = false
-    muted: bool = false
 }
 
 @derive(Eq, Show)
@@ -23,6 +27,10 @@ pub struct State {
     pub front: Option<plat.Target> = .None
     /// The failed job whose recording can be sent again.
     pub kept: Option<u64> = .None
+    /// When the next message happened. The runner writes it before each [[step]] (keys:
+    /// `hotkey.event_time`); this package has no clock.
+    pub at_ns: u64 = 0
+    pub times: Times = Times {}
     priv seq: u64 = 0
     priv turn: u64 = 0
     priv arm: u64 = 0
@@ -30,17 +38,27 @@ pub struct State {
     priv prune: u64 = 0
     priv rec: Option<Rec> = .None
     priv job: Option<u64> = .None
+    priv follow: Follow = Follow {}
     priv capped: bool = false
     priv history_epoch: u64 = 0
     priv audio_epoch: u64 = 0
     priv probe: u64 = 0
 }
 
-pub fn State.new(cfg: conf.Config, os: hotkey.Os) -> State { State { cfg: cfg.clone(), os } }
+/// Settings with a hotkey that cannot be read get one that works, until the next change is saved.
+pub fn State.new(cfg: conf.Config, os: hotkey.Os) -> State {
+    let s = State { cfg: cfg.clone(), os }
+    if (try hotkey.parse(cfg.hotkey, os)).is_err() { s.cfg.hotkey = fallback_hotkey(os) }
+    s
+}
+
+/// F8 is a media key on Mac keyboards, and other programs use it on Linux.
+pub fn fallback_hotkey(os: hotkey.Os) -> str { if os is .Windows { "F8" } else { conf.Config {}.hotkey.clone() } }
 
 /// What to do when the app has started.
 pub fn State.begin(mut s: State) -> Vec<Cmd> {
-    let out: Vec<Cmd> = [.Phase { phase: .Idle }, .Pill { mode: s.resting() }, .Prune { days: s.cfg.history_retention_days }]
+    let out: Vec<Cmd> = [.Phase { phase: .Idle }, .Pill { mode: s.resting() }]
+    s.prune_old(mut out)
     s.prune = s.timer(.Prune, PRUNE_MS, mut out)
     out
 }
@@ -61,6 +79,11 @@ priv fn State.timer(mut s: State, timer: Timer, ms: u32, mut out: Vec<Cmd>) -> u
     s.turn
 }
 
+/// 0 days: entries are kept for ever.
+priv fn State.prune_old(s: State, mut out: Vec<Cmd>) {
+    if s.cfg.history_retention_days > 0 { out.push(.Prune { days: s.cfg.history_retention_days }) }
+}
+
 /// Takes one message. The commands must be carried out in order.
 pub fn step(mut s: State, move m: Msg) -> Vec<Cmd> {
     let out: Vec<Cmd> = []
@@ -70,7 +93,7 @@ pub fn step(mut s: State, move m: Msg) -> Vec<Cmd> {
         .KeyDown => match s.phase {
             .Idle => match s.cfg.activation_mode {
                 .Tap => s.record(false, mut out)
-                .Hold => { s.phase = .Arming; s.arm = s.timer(.Arm, ARM_MS, mut out) }
+                .Hold => { s.phase = .Arming; s.times = Times { pressed_ns: s.at_ns }; s.arm = s.timer(.Arm, ARM_MS, mut out) }
             }
             .Recording { hold } => if !hold { s.stop(mut out) }
             _ => ()
@@ -81,7 +104,10 @@ pub fn step(mut s: State, move m: Msg) -> Vec<Cmd> {
             _ => ()
         }
         .Interrupted => if s.phase is .Arming { s.phase = .Idle } else if s.phase is .Recording { .. } { s.drop_all(mut out) }
-        .Escape | .CancelClick | .Cancel => if s.phase is .Arming { s.phase = .Idle } else if s.phase.busy() { s.drop_all(mut out) }
+        .Escape | .Cancel => if s.phase is .Arming { s.phase = .Idle } else if s.phase.busy() { s.drop_all(mut out) }
+        // The button exists only while the pill is busy: a click in Arming was meant for the last one.
+        .CancelClick => if s.phase.busy() { s.drop_all(mut out) }
+        .Sleeping => if s.phase is .Arming { s.phase = .Idle } else if s.phase is .Recording { .. } { s.stop(mut out) }
         .PillClick | .Toggle => if s.phase is .Idle { s.record(false, mut out) } else if s.phase is .Recording { .. } { s.stop(mut out) }
         .Start => if s.phase is .Idle { s.record(false, mut out) }
         .Stop => if s.phase is .Recording { .. } { s.stop(mut out) }
@@ -99,7 +125,7 @@ pub fn step(mut s: State, move m: Msg) -> Vec<Cmd> {
             .Arm => if s.phase is .Arming && turn == s.arm { s.record(true, mut out) }
             .Cap => if s.phase is .Recording { .. } && turn == s.cap { s.capped = true; s.stop(mut out) }
             .Prune => if turn == s.prune {
-                out.push(.Prune { days: s.cfg.history_retention_days })
+                s.prune_old(mut out)
                 s.prune = s.timer(.Prune, PRUNE_MS, mut out)
             }
         }
@@ -118,9 +144,11 @@ pub fn step(mut s: State, move m: Msg) -> Vec<Cmd> {
             else if outcome is .Failed { kept, .. } && kept { out.push(.DropKept { seq }) }
         }
         .Front { target } => {
-            let same_window = s.front is .Some(f) && f.id == target.id
             s.front = .Some(target.clone())
-            if s.cfg.show_app_bubble && !same_window && s.current() is .Some(seq) { out.push(.PillApp { seq, target }) }
+            if s.cfg.show_app_bubble && s.current() is .Some(seq) { s.follow_to(seq, target, mut out) }
+        }
+        .HotkeyLost { why } => if !s.phase.busy() {
+            out.push(.Toast { card: Card { title: "Hotkey unavailable", body: "$why. Choose another hotkey in Settings." }, retry: false })
         }
         .Settings { cfg, save } => s.settings(move cfg, save, mut out)
         .SecretsChanged => s.probe += 1
@@ -129,7 +157,8 @@ pub fn step(mut s: State, move m: Msg) -> Vec<Cmd> {
         .WasReset => {
             s.probe += 1
             s.history_epoch += 1
-            s.settings(conf.Config {}, true, mut out)
+            // Not saved: the folder stays empty until the user changes something.
+            s.settings(conf.Config {}, false, mut out)
         }
         .RunTest { kind } => { s.probe += 1; out.push(.StartTest { token: s.probe, kind }) }
         .TestDone { token, result } => if token == s.probe { out.push(.ShowTest { result }) }
@@ -149,13 +178,28 @@ priv fn State.record(mut s: State, hold: bool, mut out: Vec<Cmd>) {
     s.seq += 1
     s.capped = false
     s.phase = .Recording { hold }
-    s.rec = .Some(Rec { seq: s.seq })
+    s.rec = .Some(Rec { seq: s.seq, target: s.front.clone(), mute: s.cfg.mute_system_audio, pause: s.cfg.pause_media })
+    s.times = Times { pressed_ns: if hold { s.times.pressed_ns } else { s.at_ns }, started_ns: s.at_ns }
     out.push(.PillHere)
     out.push(.Pill { mode: .Preparing })
     out.push(.OpenMic { seq: s.seq })
     if s.cfg.restores_clipboard() { out.push(.SaveClipboard) }
-    if s.cfg.show_app_bubble && s.front is .Some(t) { out.push(.PillApp { seq: s.seq, target: t.clone() }) }
+    s.follow_begin(mut out)
     s.cap = s.timer(.Cap, MAX_RECORDING_MS, mut out)
+}
+
+/// The bubble shows the app the text goes to.
+priv fn State.follow_begin(mut s: State, mut out: Vec<Cmd>) {
+    if !s.cfg.show_app_bubble { return }
+    s.follow.begin(s.front)
+    if s.front is .Some(t) { out.push(.PillApp { seq: s.seq, target: t.clone() }) }
+}
+
+priv fn State.follow_to(mut s: State, seq: u64, target: plat.Target, mut out: Vec<Cmd>) {
+    let change = s.follow.observe(target)
+    if change is .Same { return }
+    if s.rec.clone() is .Some(r) { s.rec = .Some(Rec { target: .Some(target.clone()), ..r }) }
+    if change is .App { out.push(.PillApp { seq, target: target.clone() }) }
 }
 
 priv fn State.live(mut s: State, mut out: Vec<Cmd>) {
@@ -167,11 +211,10 @@ priv fn State.live(mut s: State, mut out: Vec<Cmd>) {
         s.send(mut out)
         return
     }
-    r.room = s.cfg.audio_cues || s.cfg.pause_media || s.cfg.mute_system_audio
-    r.muted = s.cfg.mute_system_audio
+    r.room = s.cfg.audio_cues || r.pause || r.mute
     s.rec = .Some(r.clone())
     out.push(.Pill { mode: .Recording })
-    if r.room { out.push(.RoomBegin { seq: r.seq, cue: s.cfg.audio_cues, pause: s.cfg.pause_media, mute: s.cfg.mute_system_audio }) }
+    if r.room { out.push(.RoomBegin { seq: r.seq, cue: s.cfg.audio_cues, pause: r.pause, mute: r.mute }) }
 }
 
 priv fn State.stop(mut s: State, mut out: Vec<Cmd>) {
@@ -188,7 +231,8 @@ priv fn State.send(mut s: State, mut out: Vec<Cmd>) {
     s.end_room(s.cfg.audio_cues, mut out)
     s.rec = .None
     s.job = .Some(r.seq)
-    out.push(.RunJob { seq: r.seq, source: .Live, ticket: s.ticket(), target: s.front.clone() })
+    s.times.stopped_ns = s.at_ns
+    out.push(.RunJob { seq: r.seq, source: .Live, ticket: s.ticket(), target: r.target.clone() })
 }
 
 /// Speakers and players come back once for each time they were taken.
@@ -207,10 +251,11 @@ priv fn State.retry(mut s: State, mut out: Vec<Cmd>) {
     s.capped = false
     s.phase = .Thinking
     s.job = .Some(s.seq)
+    s.times = Times { stopped_ns: s.at_ns }
     out.push(.PillHere)
     out.push(.Pill { mode: .Thinking })
     if s.cfg.restores_clipboard() { out.push(.SaveClipboard) }
-    if s.cfg.show_app_bubble && s.front is .Some(t) { out.push(.PillApp { seq: s.seq, target: t.clone() }) }
+    s.follow_begin(mut out)
     out.push(.RunJob { seq: s.seq, source: .Kept { seq: old }, ticket: s.ticket(), target: s.front.clone() })
 }
 
@@ -234,6 +279,7 @@ priv fn State.drop_all(mut s: State, mut out: Vec<Cmd>) {
 
 priv fn State.rest(mut s: State, mut out: Vec<Cmd>) {
     s.phase = .Idle
+    s.follow = Follow {}
     out.push(.Pill { mode: s.resting() })
 }
 
@@ -270,6 +316,14 @@ priv fn State.drop_kept(mut s: State, mut out: Vec<Cmd>) {
     if s.kept is .Some(seq) { out.push(.DropKept { seq }); s.kept = .None }
 }
 
+/// Before the microphone is live nothing was muted yet, and now nothing will be.
+priv fn State.release_mute(mut s: State, mut out: Vec<Cmd>) {
+    let .Some(r) = s.rec.clone() else { return }
+    if r.mute && r.room { out.push(.RoomUnmute { seq: r.seq }) }
+    r.mute = false
+    s.rec = .Some(r)
+}
+
 /// Never interrupts a running dictation.
 priv fn State.settings(mut s: State, move new: conf.Config, save: bool, mut out: Vec<Cmd>) {
     let old = std.mem.replace(mut s.cfg, move new)
@@ -286,9 +340,9 @@ priv fn State.settings(mut s: State, move new: conf.Config, save: bool, mut out:
     if old.history_enabled && !s.cfg.history_enabled { s.history_epoch += 1 }
     if old.keep_failed_audio && !s.cfg.keep_failed_audio { s.audio_epoch += 1 }
     if diff.providers { s.probe += 1 }
-    if diff.release_mute && s.rec is .Some(r) && r.room && r.muted { out.push(.RoomUnmute { seq: r.seq }) }
+    if diff.release_mute { s.release_mute(mut out) }
     if diff.drop_kept { s.drop_kept(mut out) }
-    if diff.prune { out.push(.Prune { days: s.cfg.history_retention_days }) }
+    if diff.prune { s.prune_old(mut out) }
     out.push(.Apply { diff })
     if save { out.push(.SaveConfig) }
 }

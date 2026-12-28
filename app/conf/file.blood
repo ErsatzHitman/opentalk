@@ -1,0 +1,162 @@
+/// Reading and writing `config.json` as the Rust app does, with two things it does not do: a value that cannot be
+/// used costs that value and not the whole file, and keys this version does not know stay in the file.
+namespace conf
+
+/// The document is not a settings file at all: the caller moves it to `config.json.bad`. `why` names the place,
+/// never the content.
+@derive(Eq, Show)
+pub struct Broken { pub why: str }
+
+/// Reads and migrates. Missing fields get their default. `notes` has a line for every value that was not used.
+pub fn read(text: str) -> (Config, Vec<str>) fails { Broken } {
+    let doc = parse(text)?
+    let notes: Vec<str> = []
+    let c = decoded(usable("", doc, mut notes))?
+    c.migrate()
+    (move c, move notes)
+}
+
+priv fn parse(text: str) -> std.json.Value fails { Broken } {
+    let doc = try { std.json.decode<std.json.Value>(text)? } catch { b => fail Broken { why: b.format_in(std.bytes.of_str(text)) } }
+    // Rust reads an empty list as a file without fields
+    if doc.is_array() && doc.len() == 0 { return std.json.object().finish() }
+    if !doc.is_object() { fail Broken { why: "not a JSON object" } }
+    doc
+}
+
+priv fn decoded(doc: std.json.Value) -> Config fails { Broken } {
+    try { std.json.decode<Config>(doc.encode())? } catch { b => fail Broken { why: "$b" } }
+}
+
+/// `value` without the parts that cannot be read; `path` says where it stands in the document.
+priv fn usable(path: str, value: std.json.Value, mut notes: Vec<str>) -> std.json.Value {
+    if path == "" { members<Config>(path, value, mut notes) }
+    else if path == "stt" { members<SttConfig>(path, value, mut notes) }
+    else if path == "ai_cleanup" { members<AiConfig>(path, value, mut notes) }
+    else if holds_models(path) { members<Map<str, str>>(path, value, mut notes) }
+    else if path == "dictionary" { items<str>(path, value, mut notes) }
+    else if path == "snippets" { items<Snippet>(path, value, mut notes) }
+    else { value.clone() }
+}
+
+priv fn holds_models(path: str) -> bool { path == "stt.models" || path == "ai_cleanup.models" || path == "ai_cleanup.rewrite_models" }
+
+/// The members of an object that a `T` can take. Of a key that stands there twice the last one counts, as in
+/// other readers; `T` itself would refuse both.
+priv fn members<T: std.Json>(path: str, value: std.json.Value, mut notes: Vec<str>) -> std.json.Value {
+    let .Object { keys, values } = value else { return value.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        if comes_again(keys, i) { continue }
+        let place = under(path, keys[i])
+        let member = usable(place, values[i], mut notes)
+        let alone = std.json.object()
+        alone.push(keys[i], member)
+        if fits<T>(alone.finish()) { out.push(keys[i], member) } else { notes.push(unused(place)) }
+    }
+    out.finish()
+}
+
+/// The items of a list that are a `T`.
+priv fn items<T: std.Json>(path: str, value: std.json.Value, mut notes: Vec<str>) -> std.json.Value {
+    let .List { items } = value else { return value.clone() }
+    let good = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        if fits<T>(items[i]) { good.push(items[i].clone()) } else { notes.push(unused("$path[$i]")) }
+    }
+    .List { items: move good }
+}
+
+priv fn fits<T: std.Json>(value: std.json.Value) -> bool { (try std.json.decode<T>(value.encode())).is_ok() }
+priv fn comes_again(keys: buf<str>, at: u64) -> bool {
+    for i in at + 1..keys.len() { if keys[i] == keys[at] { return true } }
+    false
+}
+priv fn under(path: str, key: str) -> str { if path == "" { key.clone() } else { "$path.$key" } }
+priv fn unused(place: str) -> str { "$place: not a value this version can use, left out" }
+
+/// What older versions meant, said in the words of this one.
+priv fn Config.migrate(mut c: Config) {
+    // Until version 2 the rewrite used the model of the cleanup
+    if c.version < 2 {
+        if c.ai_cleanup.rewrite_models.is_empty() { c.ai_cleanup.rewrite_models = c.ai_cleanup.models.clone() }
+        if c.ai_cleanup.rewrite_azure_deployment.is_empty() { c.ai_cleanup.rewrite_azure_deployment = c.ai_cleanup.azure_deployment.clone() }
+    }
+    // Until version 3 the default was 10 s and stood in every file; it was too short
+    if c.version < 3 && c.ai_cleanup.rewrite_timeout_ms == 10_000 { c.ai_cleanup.rewrite_timeout_ms = 0 }
+    if c.version < VERSION { c.version = VERSION }
+}
+
+/// The new file content. `old` is what is on disk now: keys this version does not know stay in it, behind the
+/// known ones. An `old` that is empty or no settings file has nothing to keep.
+pub fn write(c: Config, old: str) -> str {
+    let ordered = c.clone()
+    ordered.stt.models = in_order(c.stt.models, [p.id() for p in STT_PROVIDERS])
+    ordered.ai_cleanup.models = in_order(c.ai_cleanup.models, [p.id() for p in LLM_PROVIDERS])
+    ordered.ai_cleanup.rewrite_models = in_order(c.ai_cleanup.rewrite_models, [p.id() for p in LLM_PROVIDERS])
+    let plain = std.json.encode(ordered)
+    let ours = std.json.decode<std.json.Value>(plain) ?? { return plain }
+    std.json.encode_pretty(merged("", ours, parse(old) ?? std.json.object().finish()))
+}
+
+/// The same entries, those of `ids` first and in that order.
+priv fn in_order(models: Map<str, str>, ids: Vec<str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for id in ids { if models.get_cloned(id) is .Some(m) { out.insert(id.clone(), move m) } }
+    for (k, m) in models.entries() { if !ids.contains(k) { out.insert(k.clone(), m.clone()) } }
+    out
+}
+
+/// `ours` with what only `old` has.
+priv fn merged(path: str, ours: std.json.Value, old: std.json.Value) -> std.json.Value {
+    if path == "snippets" { return merged_snippets(ours, old) }
+    let .Object { keys, values } = ours else { return ours.clone() }
+    let .Object { keys: old_keys, values: old_values } = old else { return ours.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        match old.get_view(keys[i]) {
+            .Some(there) => out.push(keys[i], merged(under(path, keys[i]), values[i], there))
+            .None => out.push(keys[i], values[i])
+        }
+    }
+    for i in 0..old_keys.len() {
+        let gone = holds_models(path) && is_provider(path, old_keys[i])
+        if !gone && !comes_again(old_keys, i) && ours.get_view(old_keys[i]) is .None { out.push(old_keys[i], old_values[i]) }
+    }
+    out.finish()
+}
+
+/// Whether a missing entry of a map of models means that the user went back to the default.
+priv fn is_provider(path: str, id: str) -> bool {
+    if path == "stt.models" { STT_PROVIDERS.any() { p => p.id() == id } } else { LLM_PROVIDERS.any() { p => p.id() == id } }
+}
+
+/// A snippet has no name of its own: it is the one that has not changed, else the one with the same
+/// trigger, else the one with the same text.
+priv fn merged_snippets(ours: std.json.Value, old: std.json.Value) -> std.json.Value {
+    let .List { items } = ours else { return ours.clone() }
+    let .List { items: old_items } = old else { return ours.clone() }
+    let taken: Vec<bool> = Vec.filled(old_items.len(), false)
+    let from: Vec<Option<u64>> = Vec.filled(items.len(), .None)
+    let same: Vec<Vec<str>> = [["trigger", "replacement"], ["trigger"], ["replacement"]]
+    for shared in same {
+        for i in 0..items.len() {
+            if from[i] is .Some(_) { continue }
+            for j in 0..old_items.len() {
+                if taken[j] || !(shared.all() { key => same_member(items[i], old_items[j], key) }) { continue }
+                taken[j] = true
+                from[i] = .Some(j)
+                break
+            }
+        }
+    }
+    let out = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        out.push(if from[i] is .Some(j) { merged("snippets[]", items[i], old_items[j]) } else { items[i].clone() })
+    }
+    .List { items: move out }
+}
+
+priv fn same_member(a: std.json.Value, b: std.json.Value, key: str) -> bool {
+    a.get_view(key) is .Some(x) && b.get_view(key) is .Some(y) && x.as_str_view() == y.as_str_view()
+}

@@ -5,7 +5,9 @@ import pathlib, re, sys
 
 root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".")
 text = {f.parent.name: f.read_text() for f in root.glob("*/package.blood")}
-deps = {n: set(re.findall(r'Dep \{ name: "(\w+)"', t)) for n, t in text.items()}
+# What only the tests of a package use is no business of the packages above it.
+used = {n: re.sub(r"^    test_deps: \[.*?^    \]", "", t, flags=re.M | re.S) for n, t in text.items()}
+deps = {n: set(re.findall(r'Dep \{ name: "(\w+)"', t)) for n, t in used.items()}
 ffi = {n for n, t in text.items() if "ffi: Ffi" in t}
 caps = {}
 for n, t in text.items():

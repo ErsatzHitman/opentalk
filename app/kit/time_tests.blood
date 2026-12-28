@@ -1,0 +1,29 @@
+namespace kit
+
+priv const HOUR: i64 = 3_600_000
+
+priv fn at(year: i32, month: u32, day: u32, hour: i64) -> i64 { days_from_civil(year, month, day) * 24 * HOUR + hour * HOUR }
+
+test "a time after midnight in the local zone belongs to the local day" {
+    let now = at(2026, 10, 9, 12)
+    assert when_label(at(2026, 10, 8, 23), 7200, now, 7200) == "01:00"
+    // Summer time ended in between: each time is read with its own offset
+    assert when_label(at(2026, 10, 24, 22), 7200, at(2026, 10, 25, 23), 3600) == "Yesterday 00:00"
+    assert when_label(at(2025, 12, 31, 23), 0, now, 0) == "Dec 31, 2025, 23:00"
+    assert when_label(at(2026, 10, 10, 1), 0, now, 0) == "Oct 10, 01:00"
+}
+
+test "seconds, and days counted both ways" {
+    assert civil(at(2026, 10, 9, 14) + 5 * 60_000 + 59_999, 0) == Civil { year: 2026, month: 10, day: 9, hour: 14, minute: 5, second: 59 }
+    assert civil(-1, 0) == Civil { year: 1969, month: 12, day: 31, hour: 23, minute: 59, second: 59 }
+    for days in -200_000i64..200_000 {
+        let (y, m, d) = civil_from_days(days)
+        assert days_from_civil(y, m, d) == days
+    }
+}
+
+test "a damaged time gives a label and no trap" {
+    for ts in [0x7fff_ffff_ffff_ffffi64, -0x7fff_ffff_ffff_ffffi64 - 1] {
+        assert full_label(ts, 50_400).len() > 10 && when_label(ts, -43_200, 0, 0).len() > 4 && when_label(0, 0, ts, 0).len() > 4
+    }
+}
