@@ -1,0 +1,98 @@
+/// Takes keys out of log lines. Callers do not log keys, but texts of other programs and servers end up here.
+namespace store
+
+priv const GONE: str = "[redacted]"
+/// Beginnings of the keys that providers give out.
+priv const PREFIXES: [str; 8] = ["sk-", "sk_", "gsk_", "xai-", "AIza", "AKIA", "ASIA", "ya29."]
+/// Names a key stands behind, after `=` or `:`.
+priv const NAMES: [str; 6] = ["key", "apikey", "token", "secret", "password", "authorization"]
+/// The same at the end of a name such as `clientSecret`; `hotkey` is no such name.
+priv const ENDS: [str; 4] = ["Key", "Token", "Secret", "Password"]
+/// What comes before one in a header.
+priv const WORDS: [str; 2] = ["bearer", "basic"]
+
+/// `text` without anything that looks like a key: a known beginning, the value of a name such as `api_key=`,
+/// what follows `Bearer`, and letters and digits mixed in a run of 32 or more. A hash is taken out too.
+pub fn hide_keys(text: str) -> str {
+    let out = ""
+    let at = 0u64
+    let copied = 0u64
+    while at < text.len() {
+        // Only where a word begins; that is never inside a character of several bytes
+        if !alnum(text.byte(at)) || (at > 0 && alnum(text.byte(at - 1))) { at += 1; continue }
+        let (from, to) = key_at(text, at)
+        if to <= from { at += 1; continue }
+        out.push(text[copied..from])
+        out.push(GONE)
+        at = to
+        copied = to
+    }
+    out.push(text[copied..])
+    out
+}
+
+/// The key in the word that starts at `at`; (0, 0): none.
+priv fn key_at(text: str, at: u64) -> (u64, u64) {
+    for p in PREFIXES {
+        if !starts(text, at, p) { continue }
+        let end = run(text, at, in_key)
+        if end >= at + p.len() + 8 { return (at, end) }
+    }
+    let word = run(text, at, alnum)
+    if word >= at + 32 && mixed(text[at..word]) { return (at, word) }
+    if one_of(WORDS, text[at..word]) {
+        let from = run(text, word, blank_byte)
+        let end = run(text, from, in_key)
+        if from > word && end >= from + 8 { return (from, end) }
+    }
+    if one_of(NAMES, text[at..word]) || ends_as_name(text[at..word]) { return value_after(text, word) }
+    (0, 0)
+}
+
+/// The value behind `name=`, `name: `, `"name":"`, and `\"name\":\"` in a text that is itself quoted.
+priv fn value_after(text: str, name_end: u64) -> (u64, u64) {
+    let sign = run(text, name_end, { b => quote(b) || b == '\\' })
+    if sign >= text.len() || !(text.byte(sign) is '=' | ':') { return (0, 0) }
+    let start = run(text, sign + 1, blank_byte)
+    let open = run(text, start, { b => b == '\\' })
+    let quoted = open < text.len() && quote(text.byte(open))
+    let from = if quoted { open + 1 } else { start }
+    let end = if quoted { quote_end(text, from, open > start) } else { run(text, from, in_value) }
+    if end >= from + 8 { (from, end) } else { (0, 0) }
+}
+
+/// Where the value ends whose quote is just before `from`: a private key has blanks and line ends in it. In an
+/// `escaped` value the quote at the end has a backslash, else one with a backslash belongs to the value.
+priv fn quote_end(text: str, from: u64, escaped: bool) -> u64 {
+    let sign = text.byte(from - 1)
+    let end = from
+    while end < text.len() && text.byte(end) != sign { end += if !escaped && text.byte(end) == '\\' { 2 } else { 1 } }
+    end = std.num.min(end, text.len())
+    if escaped && end > from && end < text.len() && text.byte(end - 1) == '\\' { end - 1 } else { end }
+}
+
+priv fn ends_as_name(word: str) -> bool {
+    for e in ENDS { if word.len() > e.len() && word.ends_with(e) && !upper(word.byte(word.len() - e.len() - 1)) { return true } }
+    false
+}
+
+/// Where the bytes from `at` on stop being `ok`.
+priv fn run(text: str, at: u64, ok: fn(u8) -> bool) -> u64 {
+    let end = at
+    while end < text.len() && ok(text.byte(end)) { end += 1 }
+    end
+}
+priv fn starts(text: str, at: u64, head: str) -> bool { text.get_view(at, at + head.len()) is .Some(there) && there == head }
+priv fn one_of(names: [str], word: str) -> bool { for n in names { if word.eq_ignore_ascii_case(n) { return true } }; false }
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+priv fn alnum(b: u8) -> bool { digit(b) || (b >= 'a' && b <= 'z') || upper(b) }
+priv fn blank_byte(b: u8) -> bool { b == ' ' }
+priv fn quote(b: u8) -> bool { b == '"' || b == '\'' }
+priv fn in_key(b: u8) -> bool { alnum(b) || b is '-' | '_' | '.' | '~' | '+' | '/' | '=' | '*' }
+priv fn in_value(b: u8) -> bool { b > ' ' && !(b is '"' | '\'' | '&' | ',' | ';' | ')' | '}' | ']' | '<' | '>') }
+priv fn mixed(word: str) -> bool {
+    let digits = 0u64
+    for i in 0..word.len() { if digit(word.byte(i)) { digits += 1 } }
+    digits > 0 && digits < word.len()
+}

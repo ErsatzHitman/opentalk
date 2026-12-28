@@ -2,10 +2,13 @@
 Package {
     name: "store"
     caps: [.Fs, .Clock]
-    test_caps: [.Env]
+    test_caps: [.Env, .Process, .Scheduler]
     deps: [
         Dep { name: "conf" }
         Dep { name: "hist" }
         Dep { name: "kit" }
+    ]
+    test_deps: [
+        Dep { name: "golden", caps: [.Fs, .Env] }
     ]
 }

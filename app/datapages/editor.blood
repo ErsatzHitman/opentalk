@@ -1,0 +1,75 @@
+/// The editor of one snippet.
+namespace datapages.editor
+
+pub const TRIGGER: u32 = 1
+pub const REPLACEMENT: u32 = 2
+pub const SAVE: u32 = 3
+pub const DELETE: u32 = 4
+const MAX_TRIGGER_CHARS: u32 = 120
+
+pub struct State {
+    /// The snippet that is being changed; `.None` makes a new one.
+    pub index: Option<u64> = .None
+    /// Its trigger in the settings: with it the snippet is found again when another program changes the list.
+    was: str = ""
+    pub trigger: str = ""
+    pub replacement: str = ""
+}
+
+pub fn open(index: Option<u64>, c: conf.Config) -> State {
+    if index is .Some(i) && c.snippets.get_view(i) is .Some(s) {
+        State { index, was: s.trigger.clone(), trigger: s.trigger.clone(), replacement: s.replacement.clone() }
+    } else { State {} }
+}
+
+/// A snippet that somebody else deleted becomes a new one, so that nothing typed is lost.
+pub fn State.fresh(mut s: State, c: conf.Config) {
+    if s.index is .Some(i) { s.index = datapages.build.find_snippet(c.snippets, i, s.was) }
+}
+
+priv fn State.clash(s: State, c: conf.Config) -> bool { clean.trigger_taken(c.snippets, s.index, s.trigger) }
+priv fn State.valid(s: State, c: conf.Config) -> bool { !kit.trim(s.trigger).is_empty() && !kit.trim(s.replacement).is_empty() && !s.clash(c) }
+
+pub fn State.items(s: State, c: conf.Config) -> Vec<page.Item> {
+    let tools: Vec<page.Tool> = []
+    if s.index is .Some(_) { tools.push(page.Tool { id: DELETE, icon: .Trash, tip: "Delete snippet", tone: .Danger }) }
+    tools.push(page.Tool { id: SAVE, icon: .Check, tip: "Save", tone: .Primary, enabled: s.valid(c) })
+    [
+        .Field {
+            id: TRIGGER, label: "Trigger", hint: "What you say, like “my email”", value: s.trigger.clone(), rev: 0, kind: .Text
+            error: if s.clash(c) { .Some("Another snippet already uses this trigger.") } else { .None }, max: MAX_TRIGGER_CHARS
+        }
+        .Field {
+            id: REPLACEMENT, label: "Replacement", hint: "The text to paste instead", value: s.replacement.clone(), rev: 0, kind: .Multiline { rows: 5 }
+            error: .None, max: datapages.build.MAX_FIELD_CHARS
+        }
+        datapages.build.note("Matched as whole words, ignoring capitals.")
+        .Tools { label: "", sub: "", tools }
+    ]
+}
+
+pub fn State.on(mut s: State, mut c: conf.Config, id: u32, e: page.Event) -> Vec<page.Effect> {
+    match e {
+        .Edited { text } | .Committed { text } => {
+            if id == TRIGGER { s.trigger = text.clone() } else if id == REPLACEMENT { s.replacement = text.clone() }
+            []
+        }
+        .Pressed => if id == SAVE { s.save(mut c) } else if id == DELETE && s.index is .Some(i) { [datapages.build.ask_delete_snippet(i, s.trigger)] } else { [] }
+        _ => []
+    }
+}
+
+priv fn State.save(mut s: State, mut c: conf.Config) -> Vec<page.Effect> {
+    s.fresh(c)
+    if !s.valid(c) { return [] }
+    let snippet = conf.Snippet { trigger: kit.trim(s.trigger).clone(), replacement: s.replacement.clone() }
+    match s.index { .Some(i) => c.snippets[i] = snippet, .None => c.snippets.push(snippet) }
+    [.Saved, datapages.build.toast("Snippet saved"), .Back]
+}
+
+pub fn State.confirmed(s: State, mut c: conf.Config, what: page.Confirm) -> Vec<page.Effect> {
+    let .Some(mine) = s.index else { return [] }
+    if what != (.DeleteSnippet { index: mine }) { return [] }
+    if datapages.build.find_snippet(c.snippets, mine, s.was) is .Some(i) { let _ = try c.snippets.remove(i) }
+    [.Saved, datapages.build.toast("Snippet deleted"), .Back]
+}

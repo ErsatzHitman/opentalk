@@ -21,13 +21,17 @@ pub fn home() -> str needs { C, winsys.sys.W, std.sys.Fs, std.sys.Process } fail
     dir
 }
 /// Waits until no other test uses the names that the whole session shares; they are ours until this process ends.
-pub fn alone() needs { winsys.sys.W } {
-    for _ in 0..2500u64 {
+/// Such a test has 60 s, because it waits here for all the others.
+pub fn alone() needs { winsys.sys.W, std.sys.Stdio } {
+    let until = now() + 50_000
+    while now() < until {
         let h = winsys.sys.W.CreateMutexW(0, 0, winsys.sys.wide("Local\\OpenTalk.Tests"))
         if winsys.sys.W.GetLastError() != 183 { return }
         let _ = winsys.sys.W.CloseHandle(h)
         winsys.sys.W.Sleep(20)
     }
+    std.sys.Stdio.eprintln("another test, or one that hangs, has kept Local\\OpenTalk.Tests for 50 s")
+    assert false
 }
 /// The part this process plays, when [[again]] made it; empty in the first one.
 pub fn part() -> str needs { winsys.sys.W } { winsys.sys.env("OPENTALK_TEST_PART") }

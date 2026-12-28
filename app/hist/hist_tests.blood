@@ -1,0 +1,56 @@
+namespace hist
+
+priv fn full() -> Entry {
+    Entry {
+        id: 1002, ts: 2000, text: "Hello \"world\"\nline two ✓ \u{1}\u{7f}\u{2028}", raw: "hello\tworld", status: .Failed, error: .Some("boom"), app_name: .Some("Notepad")
+        app_exe: .Some("notepad.exe"), app_path: .Some("C:\\Windows\\notepad.exe"), provider: "openai", model: "whisper-1", duration_ms: 1234, latency_ms: 567
+        ai_cleaned: true, cleanup_failed: true, rewritten: true, original: .Some("before")
+    }
+}
+
+test "a line holds every field in the order of the Rust app" {
+    let want = r#"{"id":1002,"ts":2000,"text":"Hello \"world\"\nline two ✓ \u0001 ","raw":"hello\tworld","status":"failed","error":"boom","app_name":"Notepad","app_exe":"notepad.exe","app_path":"C:\\Windows\\notepad.exe","provider":"openai","model":"whisper-1","duration_ms":1234,"latency_ms":567,"ai_cleaned":true,"cleanup_failed":true,"rewritten":true,"original":"before"}"#
+    assert line(full()) == want
+    assert parse_line(want) == .Some(full())
+}
+
+test "an entry without extras leaves them out" {
+    assert line(Entry { status: .Discarded }) == r#"{"id":0,"ts":0,"text":"","raw":"","status":"discarded","error":null,"app_name":null,"app_exe":null,"provider":"","model":"","duration_ms":0,"latency_ms":0,"ai_cleaned":false,"rewritten":false}"#
+}
+
+test "an empty original is not a missing one" {
+    let e = Entry { original: .Some(""), app_path: .Some(""), error: .Some("") }
+    assert parse_line(line(e)) == .Some(e)
+}
+
+test "a torn or strange line is no entry" {
+    let whole = line(full())
+    // Every cut that falls between two characters
+    for at in 0..whole.len() { if whole.is_char_boundary(at) { assert parse_line(whole[..at]) is .None } }
+    for odd in ["", " ", "\r", "null", "7", "\"x\"", "{}x", r#"{"id":"5"}"#, r#"{"id":5.5}"#, r#"{"latency_ms":-1}"#, r#"{"text":null}"#, r#"{"status":"new"}"#, r#"{"id":5,"id":6}"#, r#"{"id":9223372036854775808}"#] {
+        assert parse_line(odd) is .None
+    }
+}
+
+test "fields of a newer version do no harm" {
+    assert parse_line(r#" { "future" : [1, {"a": null}], "id": -5, "text": "x" } "#) == .Some(Entry { id: -5, text: "x" })
+}
+
+test "the newest come first" {
+    let v: Vec<Entry> = [Entry { id: 1, ts: 5, text: "a" }, Entry { id: 3, ts: 5 }, Entry { id: 2, ts: 9 }, Entry { id: 1, ts: 5, text: "b" }]
+    newest_first(mut v)
+    assert [e.id for e in v] == [2, 3, 1, 1]
+    assert v[2].text == "b"
+}
+
+test "a search needs every word somewhere" {
+    let e = Entry { text: "Send the Report", raw: "send the report", app_name: .Some("Outlook"), provider: "groq", model: "whisper-large-v3", error: .Some("Quota exceeded") }
+    for q in ["", "  ", "report send", "OUTLOOK report", "quota", "groq whisper"] { assert matches(e, q) }
+    for q in ["zzz", "report zzz", "sendthe"] { assert !matches(e, q) }
+    assert !matches(Entry { app_exe: .Some("secret.exe"), original: .Some("old words") }, "secret") && !matches(Entry { original: .Some("old words") }, "old")
+}
+
+test "totals tell discarded ones apart" {
+    let v: Vec<Entry> = [Entry { text: "one two" }, Entry { status: .Discarded, text: "x" }, Entry { status: .Failed }, Entry { text: "three", latency_ms: 9 }]
+    assert totals(v) == Totals { count: 2, words: 3, avg_latency_ms: 9, failed: 1, discarded: 1 }
+}
