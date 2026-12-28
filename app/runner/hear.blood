@@ -1,0 +1,160 @@
+/// A note becomes messages for the core, the pill and the popup.
+namespace runner
+
+pub fn App.hear(mut a: App, move n: Note) needs { System, Inside } {
+    match move n {
+        .Core { msg } => { let reset = msg is .WasReset; a.tell(move msg); if reset { a.was_reset() } }
+        .Key { event } => a.hear_key(move event)
+        .Host { event } => a.hear_host(move event)
+        .Mic { event } => a.hear_mic(move event)
+        .Ui { event } => a.hear_ui(move event)
+        .Checked { seq, refused, setup } => a.checked(seq, move refused, setup)
+        .Job { seq, ticket, done } => a.job_done(seq, ticket, move done)
+        .Facts { facts } => a.learn(move facts)
+        .SecretSaved { name, why } => a.secret_saved(name, move why)
+        .Reloaded { cfg, notes, saves } => {
+            for x in notes { store.Log.warn("config", x) }
+            // The user has changed something since the file was read: it has to be read again.
+            if saves == a.saves { a.tell(.Settings { cfg: move cfg, save: false }) } else { Queues.give(.Reload { saves: a.saves }) }
+        }
+        .Say { text } => a.tell_popup(.Say { text })
+        .Finished { .. } => ()
+        .UiEnded { code } => if !a.leave {
+            a.blind = true
+            store.Log.warn("ui", "the window system ended: ${code}")
+            a.quit()
+        }
+    }
+}
+
+priv fn App.hear_key(mut a: App, move e: plat.KeyEvent) needs { System, Inside } {
+    match move e {
+        .Key { event, at_ns } => {
+            let msg: core.Msg = match event {
+                .Down => .KeyDown, .Up => .KeyUp, .Interrupted => .Interrupted, .Escape => .Escape
+                .CaptureUpdate | .CaptureDone | .CaptureCancel => return
+            }
+            a.tell_at(move msg, hotkey.event_time(at_ns, std.sys.Clock.now()))
+        }
+        .Front { target } => a.tell(.Front { target })
+        .Captured { accel, done } => a.tell_popup(.Captured { accel, done })
+        // Esc alone: the page keeps the hotkey it had.
+        .CaptureCancelled => a.tell_popup(.Captured { accel: "", done: true })
+        .NotSwallowed => a.key_news(.Some("Another program uses this hotkey too, so its keys also reach the app in front."))
+        .Assigned { label } => { a.data.key_route = .Desktop { label }; a.news = true }
+        .Live => a.key_news(.None)
+        .Lost { why } => {
+            store.Log.warn("hotkey", "no hotkey: $why")
+            a.key_news(.Some("$why."))
+            // Without its permission macOS gives no keys. The page for permissions says so; no toast is needed.
+            if a.core.os is .Mac && a.data.permissions is .None { a.lost = .Some(why) } else if a.may_listen() { a.tell(.HotkeyLost { why }) }
+        }
+    }
+}
+pub fn App.may_listen(a: App) -> bool { !(a.core.os is .Mac) || (a.data.permissions is .Some(p) && p.control is .Granted | .SomeApps) }
+priv fn App.key_news(mut a: App, trouble: Option<str>) needs { plat.Keys } {
+    a.data.key_trouble = trouble.clone()
+    a.data.key_route = plat.Keys.route()
+    a.news = true
+}
+
+priv fn App.hear_host(mut a: App, move e: plat.HostEvent) needs { System, Inside } {
+    match move e {
+        .Order { order } => a.obey(order)
+        .SessionEnds => a.quit()
+        .Sleeping => a.tell(.Sleeping)
+        .Woke => { plat.Keys.tell(.Reset); a.devices_changed() }
+        .Unlocked => { plat.Keys.tell(.Reset); mic.Mic.revalidate() }
+        // Keys that went down before the screen was locked come up unseen.
+        .Locked | .LayoutChanged => plat.Keys.tell(.Reset)
+        .DevicesChanged => a.devices_changed()
+        .PermissionsChanged => Queues.give(.Permissions)
+        .ThemeChanged => { a.tray = .None; a.show_tray() }
+        // The bridge has no order that takes it; the page comes with an order of its own.
+        .Token { .. } => ()
+    }
+}
+priv fn App.devices_changed(a: App) needs { System, Inside } {
+    room.Room.tell(.DevicesChanged)
+    mic.Mic.revalidate()
+    if a.data.devices is .Some(_) { Queues.give(.Fetch { need: .Devices }) }
+}
+
+/// Another process: a second start, a script, a shortcut of the desktop.
+priv fn App.obey(mut a: App, o: nav.Order) needs { System, Inside } {
+    match o {
+        .Toggle => a.tell(.Toggle)
+        .Start => a.tell(.Start)
+        .Stop => a.tell(.Stop)
+        .Cancel => a.tell(.Cancel)
+        .Retry => a.tell(.Retry)
+        .Press => a.tell(.KeyDown)
+        .Release => a.tell(.KeyUp)
+        .Reload => Queues.give(.Reload { saves: a.saves })
+        .OpenHome => a.open(.Home)
+        .OpenPage { route } => a.open(route)
+        .Quit => a.quit()
+        .QueryPhase => ()
+    }
+}
+
+/// Opens the popup at a page, wherever it is now.
+pub fn App.open(mut a: App, route: nav.Route) needs { System, Inside } {
+    // Whoever asks for a page now does not want the one of the start afterwards.
+    a.opening = .None
+    a.news = true
+    a.tell_popup(.Order { order: .Open { route } })
+}
+
+/// The items of the tray's menu, for desktops that open only menus.
+priv const MENU_DICTATE: u32 = 1
+priv const MENU_OPEN: u32 = 2
+priv const MENU_QUIT: u32 = 3
+
+priv fn App.hear_ui(mut a: App, move e: tree.Event) needs { System, Inside } {
+    match e {
+        .QuitRequested { .. } => { a.quit(); return }
+        .Reopened { .. } => { a.open(.Home); return }
+        .Theme { dark, reduced } => { a.dark = dark; a.still = reduced; a.look_changed(); return }
+        .Able { win: 0, tray, .. } => { if !(tray is .Unknown) { a.has_tray(tray is .Yes) }; return }
+        .TrayHost { shown } => { a.has_tray(shown); return }
+        .TrayFailed { why } => {
+            // It is tried again with every phase, and said once.
+            if a.data.tray || !a.tray_known { store.Log.warn("tray", "no tray icon: $why") }
+            a.has_tray(false)
+            return
+        }
+        .MenuItem { win: 0, id } => { a.picked(id); return }
+        .Refused { why, at } => store.Log.warn("ui", "window $at: $why")
+        .OverlayFailed { win, why } => store.Log.warn("ui", "window $win cannot float: $why")
+        _ => ()
+    }
+    match window_of(e) {
+        .Some(POPUP) => a.tell_popup(.Ui { event: move e })
+        .Some(_) => a.tell_pill(.Ui { event: move e })
+        .None => match e {
+            .TrayActivate { .. } => { a.news = true; a.opening = .None; a.tell_popup(.Ui { event: move e }) }
+            // An answer goes to who asked; 0 says that the displays changed.
+            .Displays { req, .. } => {
+                if req == 0 || req == popup.DISPLAYS { a.tell_popup(.Ui { event: e.clone() }) }
+                if req != popup.DISPLAYS { a.tell_pill(.Ui { event: move e }) }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn App.picked(mut a: App, id: u32) needs { System, Inside } {
+    match id { MENU_DICTATE => a.tell(.Toggle), MENU_OPEN => a.open(.Home), MENU_QUIT => a.quit(), _ => () }
+}
+
+/// The window an event is about.
+priv fn window_of(e: tree.Event) -> Option<u32> {
+    match e {
+        .Press { win, .. } | .Secondary { win, .. } | .Hover { win, .. } | .Drag { win, .. } | .Submit { win, .. } | .Edit { win, .. } => .Some(win)
+        .Focus { win, .. } | .Escape { win, .. } | .Key { win, .. } | .Step { win, .. } | .Visible { win, .. } | .Dismiss { win, .. } => .Some(win)
+        .Window { win, .. } | .Geometry { win, .. } | .Able { win, .. } | .OverlayFailed { win, .. } | .Placed { win, .. } | .MenuItem { win, .. } => .Some(win)
+        .Refused { at, .. } => if at == 0 { .None } else { .Some(at) }
+        _ => .None
+    }
+}

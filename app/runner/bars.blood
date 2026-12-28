@@ -1,0 +1,20 @@
+/// The bars of the pill: 30 times a second while there is something to see, else asleep.
+namespace runner
+
+priv const FRAME_MS: u64 = 33
+priv const ASLEEP_MS: u64 = 500
+
+/// One fork of `main`. [[Queues.wave]] says when a recording begins and ends, and wakes the bars when
+/// the level leaves the band they fell asleep in.
+pub fn bars() needs { Queues, mic.Mic, Screen, std.sys.Clock } {
+    let b = pill.Bars.new()
+    let recording = false
+    let busy = false
+    while !Queues.stopped() {
+        if Queues.next_wave(if busy { FRAME_MS } else { ASLEEP_MS }) is .Some(on) { recording = on } else if !busy { continue }
+        let (values, more, lo, hi) = b.step(mic.Mic.take_peak(), recording, std.sys.Clock.now() / 1000000)
+        busy = more
+        if !values.is_empty() { Screen.live(values.view_of()) }
+        if !recording { mic.Mic.disarm_wake() } else if !busy { mic.Mic.arm_wake(lo, hi) }
+    }
+}

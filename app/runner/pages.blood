@@ -1,0 +1,153 @@
+/// The popup: what it is told, and what it asks for.
+namespace runner
+
+/// How long the page of the start waits for the answers that decide which one it is.
+priv const OPEN_MS: u64 = 1500
+@derive(Copy)
+priv struct Opening { until_ns: u64 }
+
+/// One input after the other: what the popup asks for may lead to the next one, and its answers to
+/// this one come first.
+pub fn App.tell_popup(mut a: App, move i: popup.In) needs { System, Inside } {
+    a.later.push(move i)
+    if a.speaking { return }
+    a.speaking = true
+    while !a.later.is_empty() {
+        if a.news { let d = a.snapshot(); a.feed(move d) }
+        let next = a.later.remove(0) ?? { break }
+        a.feed(move next)
+    }
+    a.speaking = false
+    a.popup_done()
+}
+
+/// Whoever looks at a page sees news at once; else they wait for the next time it opens.
+pub fn App.tell_news(mut a: App) needs { System, Inside } {
+    if !a.news || !a.popup.is_open() { return }
+    a.speaking = true
+    let d = a.snapshot()
+    a.feed(move d)
+    a.speaking = false
+    if a.later.is_empty() { a.popup_done(); return }
+    let next = a.later.remove(0) ?? { return }
+    a.tell_popup(move next)
+}
+
+priv fn App.feed(mut a: App, move i: popup.In) needs { System, Inside } {
+    let was_open = a.popup.is_open()
+    let outs = a.popup.on(move i, a.now_ms())
+    for o in a.popup.send(mut a.out, POPUP, outs) { a.asked(o) }
+    let open = a.popup.is_open()
+    if open == was_open { return }
+    // Pressed in the menu bar while its window is open.
+    if a.core.os is .Mac { a.out.tray_highlight(open) }
+    if !open { a.page_closed() }
+}
+priv fn App.now_ms(a: App) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+priv fn App.popup_done(mut a: App) needs { System, Inside } { if a.wants_quit { a.wants_quit = false; a.quit() } }
+
+/// Home shows the newest dictations, not what was searched for last.
+priv fn App.page_closed(mut a: App) needs { Queues } {
+    a.newest = NEWEST
+    if a.data.query != "" { a.fetch_newest() }
+}
+
+/// Everything the pages may show, as it is now.
+priv fn App.snapshot(mut a: App) -> popup.In needs { plat.Shell, std.sys.Clock } {
+    a.news = false
+    a.data.now_ms = std.sys.Clock.wall().ns / 1_000_000
+    let quarter = a.data.now_ms / 900_000
+    if quarter != a.quarter { a.quarter = quarter; a.data.utc_offset = plat.Shell.utc_offset(a.data.now_ms) }
+    .Data { cfg: a.core.cfg.clone(), data: a.data.clone(), phase: a.core.phase, dark: a.is_dark() }
+}
+
+/// What the popup cannot do itself.
+pub fn App.asked(mut a: App, o: popup.Out) needs { System, Inside } {
+    match o {
+        .Effect { effect, cfg } => a.effect(effect, cfg)
+        .Dictate => a.tell(.Start)
+        .StopDictation => a.tell(.Stop)
+        .Quit => a.wants_quit = true
+        .ShowPill { on } => a.tell(.ShowPill { on })
+        .Wake { ms } => a.popup_at = .Some(std.sys.Clock.now() + ms.to_u64() * 1000000)
+        .Icon { target } => a.show_row(target)
+        // `Popup.send` has carried these out.
+        .Show { .. } | .Hide | .Resize { .. } | .Draw | .Focus { .. } | .Scroll { .. } | .Rows { .. } | .Place => ()
+    }
+}
+
+/// What a page asked for.
+priv fn App.effect(mut a: App, e: page.Effect, cfg: Option<conf.Config>) needs { System, Inside } {
+    match e {
+        .Saved => if cfg is .Some(c) { a.tell(.Settings { cfg: c.clone(), save: true }) }
+        .SetSecret { name, value } => {
+            // First, so that the answer of a test with the old key is dropped and a new test counts.
+            a.tell(.SecretsChanged)
+            a.forget_test()
+            a.data.secrets_failed.retain() { n => n != name }
+            a.gate.saving()
+            Queues.give(.SetSecret { name: name.clone(), value: value.clone() })
+        }
+        .Test { kind } => a.tell(.RunTest { kind })
+        .Reset => Queues.give(.Reset)
+        .Login { on } => Queues.give(.Login { on })
+        .ClearHistory => a.tell(.ClearHistory)
+        .DeleteEntry { id } => a.tell(.DeleteEntry { id })
+        .Retry => a.tell(.Retry)
+        .Fetch { need } => {
+            if need is .History { limit, query } && query == "" { a.newest = limit }
+            Queues.give(.Fetch { need: need.clone() })
+        }
+        .BeginCapture { .. } => {
+            // The combination before this one was refused; the keys have been ours all the time.
+            plat.Keys.tell(if a.capturing { .RearmCapture } else { .BeginCapture })
+            a.capturing = true
+        }
+        .EndCapture => { a.capturing = false; plat.Keys.tell(.EndCapture) }
+        .CopyText { text } => Queues.give(.Copy { text: text.clone() })
+        .Open { target } => Queues.give(.Open { target: target.clone() })
+        .OpenLoginSettings => Queues.give(.LoginSettings)
+        .AskForKeys => Queues.give(.AskForKeys)
+        .AskPermission { microphone } => Queues.give(.AskPermission { microphone })
+        .OpenPermission { microphone } => Queues.give(.OpenPermission { microphone })
+        .Install { model } => Queues.give(.Install { model: model.clone() })
+        .CancelInstall { model } => Queues.give(.CancelInstall { model: model.clone() })
+        .RemoveModel { model } => Queues.give(.RemoveModel { model: model.clone() })
+        // The popup keeps these to itself.
+        .Go { .. } | .Back | .Toast { .. } | .Ask { .. } | .Focus { .. } => ()
+    }
+}
+
+// --- the page of the start
+
+pub fn App.open_at_start(mut a: App, now: u64) needs { System, Inside } {
+    let .Some(o) = a.opening else { return }
+    let keys = a.keys_known || a.launch.page is .Some(_)
+    let place = a.tray_known || !(a.core.os is .Linux)
+    let allowed = a.data.permissions is .Some(_) || !(a.core.os is .Mac)
+    if now < o.until_ns && !(keys && place && allowed) { return }
+    a.opening = .None
+    if a.first_page() is .Some(route) { a.open(route) }
+}
+
+/// A page that was asked for wins. At login nothing opens, except where dictating is impossible.
+priv fn App.first_page(a: App) -> Option<nav.Route> {
+    if a.launch.page is .None && a.data.permissions is .Some(p) && a.core.os is .Mac {
+        // Whoever allowed only some apps has decided so, and is not asked again at every login.
+        let control = p.control is .Granted || (a.launch.hidden && p.control is .SomeApps)
+        if !(control && p.microphone is .Granted) { return .Some(.Setup) }
+    }
+    if a.launch.hidden { return .None }
+    if a.launch.page is .Some(r) { return .Some(r) }
+    if a.has_no_key() { .Some(.Settings { section: .SpeechToText }) } else { .Some(.Home) }
+}
+
+/// The first start: nobody has given a key for speech yet. Keys out of reach are there all the same.
+priv fn App.has_no_key(a: App) -> bool {
+    if !a.keys_known || !(a.data.key_state is .Ready | .FileOnly) || kit.trim(a.core.cfg.stt.custom_base_url) != "" { return false }
+    for p in catalog.stt_providers() {
+        if !(p.provider is .Custom) && (a.data.secrets.contains(p.secret) || a.data.secrets_from_env.contains(p.secret)) { return false }
+    }
+    true
+}

@@ -1,0 +1,373 @@
+/// For the tests: the whole loop between stand-ins. The lanes for files, questions and clicks are the
+/// real ones; jobs, microphone, speech and room do what a test says.
+///
+/// Mostly the test drives the loop itself ([[Rig.until]]) and moves the clock, so nothing depends on
+/// how fast the machine is.
+namespace runner
+
+/// Everything around the loop. A test provides it at its root.
+priv bundle Stand = {
+    fake.Keys, fake.Board, fake.Secrets, fake.Host, fake.Login, fake.Apps, fake.Consent, fake.Shell, fake.Guard,
+    Diary.Live, Stage, Recorder, Hall, Hearing, Models, Lines, Rules, OneDevice, Queues.Live, mic.Cues.Live, api.Cancels.Live,
+    NoServers, std.sys.MemFs, Disk, std.tasks.PoolTasks
+}
+
+/// What the app did, in order, across all stand-ins of this file.
+priv shareable service Diary {
+    fn note(what: str)
+    fn read() -> Vec<str>
+}
+priv layer Diary.Live(): Diary {
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn note(what: str) { seen.with { mut v => v.push(what.clone()) } }
+    fn read() -> Vec<str> { seen.with { mut v => v.clone() } }
+}
+priv fn did(what: str) -> bool needs { Diary } { Diary.read().contains(what) }
+priv fn times(what: str) -> u64 needs { Diary } { Diary.read().count({ w => w == what }) }
+priv fn recordings() -> u64 needs { Diary } { Diary.read().count({ w => w.starts_with("room begin") }) }
+/// Where `what` stands in the diary for the first time.
+priv fn place_of(what: str) -> u64 needs { Diary } { let all = Diary.read(); for i in 0..all.len() { if all[i] == what { return i } }; std.u64.MAX }
+
+/// Rune: every batch goes through the bridge's own reader, which refuses what the protocol does not have.
+priv shareable service StageCtl {
+    /// A text that was sent to the bridge since the last `forget`.
+    fn showed(text: str) -> bool
+    fn forget()
+    fn lives() -> u64
+}
+priv layer Stage(): Screen, StageCtl needs { Diary } {
+    let sent: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let moved: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn send(mut u: tree.Ui) {
+        if u.is_empty() { return }
+        let text = std.text.from_utf8_lossy(u.bytes())
+        // The tray's tip says that it records before the pill does.
+        let works = text.contains("Processing...")
+        if works { Diary.note("pill works") } else if text.contains("Recording...") { Diary.note("pill records") }
+        sent.with { mut v => v.push(text.clone()) }
+        u.clear()
+    }
+    fn live(values: [(u32, f32, f32)]) { moved.with { mut n => n += 1 } }
+    fn showed(text: str) -> bool { sent.with { mut v => v.any({ s => s.contains(text) }) } }
+    fn forget() { sent.with { mut v => { let _ = std.mem.take(mut v) } } }
+    fn lives() -> u64 { moved.with { mut n => n } }
+}
+
+/// The microphone. Without orders it is live at once and hears [[speech]].
+priv shareable service RecorderCtl {
+    /// `quiet`: nothing is answered any more; the test says it with `say`.
+    fn quiet(on: bool)
+    fn say(move e: mic.Event)
+    fn fails(e: Option<mic.MicError>)
+    fn loud(level: f32)
+    /// What it hears from now on, instead of [[speech]].
+    fn hears(a: mic.Audio)
+}
+@derive(Eq)
+priv struct RecorderState { quiet: bool = false, error: Option<mic.MicError> = .None, running: u64 = 0, level: f32 = 0.0, wake: bool = false, sound: mic.Audio = speech() }
+priv fn drop_events(move c: std.sync.Channel<mic.Event>) { std.sync.Channel.release(move c) }
+priv fn speech() -> mic.Audio { mic.Audio { samples: [1i16, 2, 3], sample_rate: 16000 } }
+priv layer Recorder(): mic.Mic, RecorderCtl needs { Diary } {
+    let state: std.sync.Mutex<RecorderState> = std.sync.Mutex.new(RecorderState {})
+    let events: std.sync.Channel<mic.Event> = std.sync.Channel.new(0)
+    defer drop_events(move events)
+    fn prepare(device: Option<str>, hold_secs: u32) { Diary.note("mic prepare ${device ?? "default"} $hold_secs") }
+    fn revalidate() { Diary.note("mic revalidate") }
+    fn hold(secs: u32) { Diary.note("mic hold $secs") }
+    fn start(move req: mic.Start) {
+        Diary.note("mic start ${req.seq}")
+        let seq = req.seq
+        let (quiet, error) = state.with { mut s => { s.running = seq; (s.quiet, s.error.clone()) } }
+        if quiet { return }
+        if error is .Some(e) { state.with { mut s => s.running = 0 }; let _ = events.send(.Failed { seq, error: e.clone() }) } else { let _ = events.send(.Live { seq, activation_ms: 5.0 }) }
+    }
+    fn stop(seq: u64) {
+        Diary.note("mic stop $seq")
+        let ends = state.with { mut s => { let yes = s.running == seq && !s.quiet; if s.running == seq { s.running = 0 }; yes } }
+        if ends { let _ = events.send(.Done { seq, audio: state.with { mut s => s.sound.clone() }, stats: mic.Stats {} }) }
+    }
+    fn quit() { Diary.note("mic quit") }
+    fn event(wait_ms: u64) -> Option<mic.Event> { events.recv_timeout(wait_ms * 1000000).ok() }
+    fn packet(wait_ms: u64) -> Option<(u64, Vec<i16>)> { nap(wait_ms); .None }
+    fn salvage() -> mic.Audio { Diary.note("mic salvage"); speech() }
+    fn level() -> f32 { state.with { mut s => s.level } }
+    fn take_peak() -> f32 { state.with { mut s => s.level } }
+    fn arm_wake(lo: f32, hi: f32) { state.with { mut s => s.wake = true } }
+    fn disarm_wake() { state.with { mut s => s.wake = false } }
+    fn command(wait_ns: u64) -> Option<mic.Cmd> { .None }
+    fn stopped(seq: u64) -> bool { false }
+    fn emit(move e: mic.Event) {}
+    fn send_packet(seq: u64, move pcm: Vec<i16>) {}
+    fn keep(pcm: [i16]) -> u64 { 0 }
+    fn kept() -> mic.Audio { mic.Audio.empty() }
+    fn publish(value: f32) {}
+    fn hush() {}
+    fn forget() {}
+    fn quiet(on: bool) { state.with { mut s => s.quiet = on } }
+    fn say(move e: mic.Event) { let _ = events.send(move e) }
+    fn hears(a: mic.Audio) { state.with { mut s => s.sound = a.clone() } }
+    fn fails(e: Option<mic.MicError>) { state.with { mut s => s.error = e.clone() } }
+    fn loud(level: f32) {
+        let woken = state.with { mut s => { s.level = level; let w = s.wake; s.wake = false; w } }
+        if woken { let _ = events.send(.LevelMoved) }
+    }
+}
+
+/// Speakers and players. `hangs`: `Close` is never done.
+priv shareable service HallCtl { fn hangs(on: bool) }
+priv layer Hall(): room.Room, HallCtl needs { Diary } {
+    let stuck: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    fn tell(t: room.Task) {
+        Diary.note(match t {
+            .Open { cues, media } => "room open $cues $media", .Begin { seq, .. } => "room begin $seq", .End { seq, cue } => "room end $seq $cue"
+            .Unmute { .. } => "room unmute", .DevicesChanged => "room devices", .Close => "room close"
+        })
+    }
+    fn next() -> room.Task { .Close }
+    fn finished() {}
+    fn closed(ms: u64) -> bool { if stuck.with({ mut s => s }) { nap(ms); false } else { true } }
+    fn next_within(ns: u64) -> Option<room.Task> { .None }
+    fn ask_players(m: room.Media) {}
+    fn next_media() -> room.Media { .Stop }
+    fn media_done() {}
+    fn media_busy() -> bool { false }
+    fn hangs(on: bool) { stuck.with { mut s => s = on } }
+}
+
+priv layer Hearing: stt.Speech needs { Diary } {
+    fn begin(seq: u64, c: conf.Config) -> bool { Diary.note("speech begin $seq"); c.stt.prefer_streaming }
+    fn feed(seq: u64, move pcm: Vec<i16>) {}
+    fn finish(seq: u64, c: conf.Config, audio: mic.Audio) -> (stt.Transcript, bool) fails { api.Fault } { (stt.Transcript { text: "so this was said" }, false) }
+    fn drop(seq: u64) { Diary.note("speech drop $seq") }
+    fn warm(c: conf.Config) { Diary.note("speech warm ${c.stt.provider.id()}") }
+    fn run() {}
+    fn stop() { Diary.note("speech stop") }
+}
+
+/// The local engine: what is installed is there at once, and `changed` tells it.
+priv shareable service ModelsCtl { fn hangs(on: bool) }
+@derive(Eq)
+priv struct ModelsState { installed: Vec<str> = [], news: bool = false, stuck: bool = false }
+priv layer Models(): local.Engine, ModelsCtl needs { Diary } {
+    let state: std.sync.Mutex<ModelsState> = std.sync.Mutex.new(ModelsState {})
+    fn installed() -> Vec<str> { state.with { mut s => s.installed.clone() } }
+    fn progress() -> Vec<catalog.Progress> { [catalog.Progress { model: m.clone(), stage: .Done } for m in state.with { mut s => s.installed.clone() }] }
+    fn install(model: str) { Diary.note("install $model"); state.with { mut s => { s.installed.push(model.clone()); s.news = true } } }
+    fn cancel_install(model: str) { Diary.note("cancel $model") }
+    fn remove(model: str) { Diary.note("remove $model"); state.with { mut s => { s.installed.retain({ m => m != model }); s.news = true } } }
+    fn changed(wait_ms: u64) -> bool {
+        for _ in 0..wait_ms { if state.with({ mut s => { let n = s.news; s.news = false; n } }) { return true }; nap(1) }
+        false
+    }
+    fn warm(model: str) { Diary.note("warm $model") }
+    fn transcribe(seq: u64, audio: mic.Audio, o: stt.Options) -> stt.Transcript fails { api.Fault } { fail api.Fault { code: .Other, message: "" } }
+    fn stream(seq: u64, o: stt.Options, next: || -> Vec<i16>) -> stt.Transcript fails { api.Fault } { fail api.Fault { code: .Other, message: "" } }
+    fn run() {}
+    fn shutdown() { Diary.note("engine shutdown"); while state.with({ mut s => s.stuck }) { nap(5) } }
+    fn hangs(on: bool) { state.with { mut s => s.stuck = on } }
+}
+
+priv layer OneDevice: mic.Capture {
+    fn enter_thread() {}
+    fn devices() -> Vec<mic.Device> { [mic.Device { id: "usb", name: "USB microphone", is_default: true }] }
+    fn resolve(_requested: Option<str>) -> str { "usb" }
+    fn open(_id: str) -> mic.Stream fails { mic.MicError } { fail .NoDevice }
+    fn is_stale(_s: mic.Stream) -> bool { false }
+    fn start(mut _s: mic.Stream) -> () {}
+    fn read(mut _s: mic.Stream, _wait_ms: u32, mut _out: Vec<i16>) -> mic.Got { mic.Got { health: .Dead } }
+    fn park(mut _s: mic.Stream) -> bool { false }
+    fn close(move _s: mic.Stream) {}
+    fn silence_reason(_id: str) -> str { "" }
+}
+
+priv shareable service LinesCtl { fn lines() -> Vec<str> }
+priv layer Lines(): store.Log, LinesCtl {
+    let all: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn say(area: str, text: str) { all.with { mut v => v.push("$area: $text") } }
+    fn warn(area: str, text: str) { all.with { mut v => v.push("WARN $area: $text") } }
+    fn flush() {}
+    fn lines() -> Vec<str> { all.with { mut v => v.clone() } }
+}
+priv fn logged(part: str) -> bool needs { LinesCtl } { LinesCtl.lines().any() { l => l.contains(part) } }
+
+priv fn nap(ms: u64) {
+    if ms == 0 { return }
+    let c: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    let _ = c.recv_timeout(ms * 1000000)
+    std.sync.Channel.release(move c)
+}
+
+/// The files, in memory.
+priv layer Disk: std.sys.Fs needs { std.sys.Fs, RulesCtl } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { if RulesCtl.is_full() { fail no_space(path) }; std.sys.Fs.write(path, bytes)? }
+    fn remove(path: str) fails { std.sys.IoError } { if RulesCtl.is_full() { fail no_space(path) }; std.sys.Fs.remove(path)? }
+    ..
+}
+priv fn no_space(path: str) -> std.sys.IoError { std.sys.IoError { kind: .Denied, path: path.clone() } }
+
+priv layer NoServers: work.Servers {
+    fn speech() -> str { "" }
+    fn live() -> str { "" }
+    fn ai() -> str { "" }
+}
+
+/// What the lane for jobs answers. Without orders every recording may begin, and becomes "hello".
+priv shareable service RulesCtl {
+    /// The next recordings may not begin. `setup`: for want of a permission.
+    fn refuses(card: Option<core.Card>, setup: bool)
+    /// How the next jobs end; `.None`: "hello" is pasted.
+    fn ends(o: Option<core.Outcome>)
+    /// Nothing is answered; a cancelled job is.
+    fn holds(on: bool)
+    /// The clipboard belongs to a program that does not answer: it cannot be put back.
+    fn board_hangs(on: bool)
+    fn board_stuck() -> bool
+    /// No file can be written or removed.
+    fn full(on: bool)
+    fn is_full() -> bool
+    fn refusal() -> (Option<core.Card>, bool)
+    fn end() -> Option<core.Outcome>
+    fn held() -> bool
+}
+@derive(Eq)
+priv struct RulesState { refusal: Option<core.Card> = .None, setup: bool = false, end: Option<core.Outcome> = .None, held: bool = false, stuck: bool = false, full: bool = false }
+priv layer Rules(): RulesCtl {
+    let state: std.sync.Mutex<RulesState> = std.sync.Mutex.new(RulesState {})
+    fn refuses(card: Option<core.Card>, setup: bool) { state.with { mut s => { s.refusal = card.clone(); s.setup = setup } } }
+    fn ends(o: Option<core.Outcome>) { state.with { mut s => s.end = o.clone() } }
+    fn holds(on: bool) { state.with { mut s => s.held = on } }
+    fn board_hangs(on: bool) { state.with { mut s => s.stuck = on } }
+    fn board_stuck() -> bool { state.with { mut s => s.stuck } }
+    fn full(on: bool) { state.with { mut s => s.full = on } }
+    fn is_full() -> bool { state.with { mut s => s.full } }
+    fn refusal() -> (Option<core.Card>, bool) { state.with { mut s => (s.refusal.clone(), s.setup) } }
+    fn end() -> Option<core.Outcome> { state.with { mut s => s.end.clone() } }
+    fn held() -> bool { state.with { mut s => s.held } }
+}
+
+/// A worker for jobs that does as [[RulesCtl]] says. The diary has the key each order found.
+priv fn crew() needs { Queues, RulesCtl, Diary, plat.Board, plat.Secrets, local.Engine, api.Cancels } {
+    defer Queues.left(.Jobs)
+    loop {
+        match move Queues.take(.Jobs) {
+            .Check { seq, .. } => {
+                Diary.note("check $seq key=${plat.Secrets.get("openai") ?? ""}")
+                while RulesCtl.held() { nap(1) }
+                let (refused, setup) = RulesCtl.refusal()
+                Queues.post(.Checked { seq, refused: move refused, setup })
+            }
+            .Job { job } => {
+                Diary.note("job ${job.seq} key=${plat.Secrets.get("openai") ?? ""} again=${job.again} samples=${job.audio.samples.len()}")
+                while RulesCtl.held() && !api.Cancels.is_cancelled(job.seq) { nap(1) }
+                Queues.post(.Job { seq: job.seq, ticket: job.ticket, done: work_of(job) })
+            }
+            .Probe { token, kind, .. } => {
+                Diary.note("probe key=${plat.Secrets.get("openai") ?? ""}")
+                while RulesCtl.held() { nap(1) }
+                Queues.post(.Core { msg: .TestDone { token, result: core.TestResult { kind, ok: true, badge: "Transcribed", text: "sample" } } })
+            }
+            .Finish { part } => {
+                match part { .Board => { plat.Board.finish(); while RulesCtl.board_stuck() { nap(5) } }, .Engine => local.Engine.shutdown() }
+                Queues.post(.Finished { part })
+            }
+            .Stop => return
+            _ => ()
+        }
+    }
+}
+priv fn work_of(job: work.Job) -> work.Done needs { RulesCtl, plat.Board, api.Cancels } {
+    if api.Cancels.is_cancelled(job.seq) { return work.Done { outcome: .Cancelled } }
+    let line = hist.Entry { ts: 1000 + job.seq.to_i64(), text: "hello ${job.seq}" }
+    if RulesCtl.end() is .Some(o) {
+        let kept = o is .Failed { kept: true, .. }
+        return work.Done { outcome: o.clone(), entry: .Some(hist.Entry { status: .Failed, ..line }), keep: if kept { .Some(job.audio.clone()) } else { .None } }
+    }
+    let _ = plat.Board.paste(plat.PasteJob { seq: job.seq, text: "hello", spacing: false, restore: job.cfg.restores_clipboard(), target: job.target.clone() })
+    work.Done { outcome: .Done { card: .None, copied: false }, entry: .Some(line), latency: "latency seq=${job.seq}" }
+}
+
+/// All pumps and lanes, until the app has left.
+priv fn around(dir: str) needs { System, Inside, mic.Capture, store.Guard, std.sys.Fs, std.tasks.Tasks, RulesCtl, Diary } {
+    let seats = seats()
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        all.push_linear(fork { pump_keys() }); all.push_linear(fork { pump_host() }); all.push_linear(fork { pump_mic() }); all.push_linear(fork { pump_secrets() }); all.push_linear(fork { pump_engine() })
+        all.push_linear(fork { bars() })
+        for i in 0..seats.len() { all.push_linear(fork { staffed(seats[i], dir) }) }
+        all.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// The jobs go to [[crew]], everything else to the lanes of the app.
+priv fn staffed(l: Lane, dir: str) needs { System, Inside, mic.Capture, store.Guard, std.sys.Fs, RulesCtl, Diary } {
+    match l { .Jobs => crew(), .Files => lane_files(dir), .System => lane_system(), .Clicks => lane_clicks() }
+}
+
+// --- the test at the wheel
+
+pub struct Rig { a: App }
+
+priv fn blank(os: hotkey.Os = .Linux) -> page.Data {
+    page.Data { os, version: "2", now_ms: 0, utc_offset: 0, paths: page.Paths { data: "/d", config: "", history: "", logs: "", models: "" } }
+}
+
+/// An app that has started and opened nothing.
+pub fn Rig.new(cfg: conf.Config, os: hotkey.Os = .Linux) -> Rig needs { System, Inside, LinesCtl, Diary } {
+    let r = Rig { a: App.new(cfg, os, blank(os)) }
+    r.a.launch.hidden = true
+    r.a.begin()
+    r.until({ a => a.keys_known && a.data.history_limit > 0 && a.data.permissions is .Some(_) })
+    r
+}
+/// Runs the loop until `ready`; a trap after some seconds.
+pub fn Rig.until(mut r: Rig, ready: |App| -> bool) needs { System, Inside, LinesCtl, Diary } {
+    for _ in 0..4000 {
+        if ready(r.a) { return }
+        r.a.turn(2)
+    }
+    // What went before says more than the place.
+    let _ = dbg(Diary.read())
+    let _ = dbg(LinesCtl.lines())
+    assert false
+}
+/// Until the diary has `what`.
+pub fn Rig.sees(mut r: Rig, what: str) needs { System, Inside, LinesCtl, Diary } { r.until({ _ => did(what) }) }
+/// Whatever is on its way arrives. Only for what must not happen.
+pub fn Rig.rest(mut r: Rig) needs { System, Inside } { for _ in 0..30 { r.a.turn(1) } }
+/// Time passes; everything that is due happens.
+pub fn Rig.wait(mut r: Rig, ms: i64) needs { System, Inside, std.sys.Clock.TestControl } {
+    std.sys.Clock.TestControl.advance(std.time.millis(ms))
+    r.a.turn(1)
+}
+pub fn Rig.phase(mut r: Rig, p: core.Phase) needs { System, Inside, LinesCtl, Diary } { r.until({ a => a.core.phase == p }) }
+pub fn Rig.press(mut r: Rig) needs { System, Inside, LinesCtl, Diary, fake.KeysCtl } { fake.KeysCtl.type_keys("+LC +LW -LW -LC"); r.rest() }
+/// A recording that runs.
+pub fn Rig.records(mut r: Rig) needs { System, Inside, LinesCtl, fake.KeysCtl, Diary } {
+    let begun = recordings()
+    r.press()
+    r.until({ _ => recordings() > begun })
+}
+pub fn Rig.ui(mut r: Rig, move e: tree.Event) needs { System, Inside } { r.a.hear(.Ui { event: move e }); r.a.turn(0) }
+/// The user is on a page of the popup.
+pub fn Rig.page(mut r: Rig, route: nav.Route) needs { System, Inside, LinesCtl, Diary, fake.HostCtl } {
+    fake.HostCtl.say(.Order { order: .OpenPage { route } })
+    r.until({ a => a.popup.is_open() && a.popup.route() == route })
+}
+pub fn Rig.click(mut r: Rig, id: u32) needs { System, Inside, LinesCtl, Diary } { r.ui(.Press { win: POPUP, token: look.token(id, .Main), clicks: 1 }) }
+/// Text typed into a field that has the focus, and nothing after it.
+pub fn Rig.types(mut r: Rig, id: u32, text: str) needs { System, Inside, LinesCtl, Diary } {
+    r.ui(.Focus { win: POPUP, token: look.token(id, .Main), on: true })
+    r.ui(.Edit { win: POPUP, token: look.token(id, .Main), text: text.clone() })
+}
+/// What the open page asks for.
+pub fn Rig.wants(mut r: Rig, e: page.Effect) needs { System, Inside } { r.a.asked(.Effect { effect: e.clone(), cfg: .None }) }
+pub fn Rig.saves(mut r: Rig, c: conf.Config) needs { System, Inside } { r.a.asked(.Effect { effect: .Saved, cfg: .Some(c.clone()) }) }
+pub fn Rig.leaves(mut r: Rig) -> Option<i32> needs { System, Inside, LinesCtl, Diary } {
+    r.a.quit()
+    r.gone()
+}
+pub fn Rig.gone(mut r: Rig) -> Option<i32> needs { System, Inside, LinesCtl, Diary } {
+    r.until({ a => a.leave })
+    r.a.go()
+    Queues.wait_finish(0)
+}

@@ -1,5 +1,28 @@
-/// The pumps and lanes; each is one fork of `main` (ARCHITECTURE.md section 5.1).
+/// The pumps and lanes. All wait on their own, so that the app loop waits for nobody.
 namespace runner
+
+/// Every pump and lane but `pump_ui`, until the app has left: one task that holds 14 more. `dir` is the
+/// data folder. One that hangs keeps this from returning; `main` ends the process all the same.
+pub fn attend(dir: str) needs { System, Inside, plat.Consent, mic.Capture, work.Net, store.Guard, std.sys.Fs, std.tasks.Tasks } {
+    let seats = seats()
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        all.push_linear(fork { pump_keys() }); all.push_linear(fork { pump_host() }); all.push_linear(fork { pump_mic() }); all.push_linear(fork { pump_packets() })
+        all.push_linear(fork { pump_secrets() }); all.push_linear(fork { pump_engine() }); all.push_linear(fork { bars() })
+        for i in 0..seats.len() { all.push_linear(fork { serve(seats[i], dir) }) }
+        all.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Every lane as often as it has workers.
+pub fn seats() -> Vec<Lane> {
+    let v: Vec<Lane> = []
+    for l in LANES { for _ in 0..l.workers() { v.push(l) } }
+    v
+}
+priv fn serve(l: Lane, dir: str) needs { System, Inside, mic.Capture, work.Net, store.Guard, std.sys.Fs } {
+    match l { .Jobs => lane_jobs(), .Files => lane_files(dir), .System => lane_system(), .Clicks => lane_clicks() }
+}
 
 pub fn pump_keys() needs { Queues, plat.Keys } { while !Queues.stopped() { if plat.Keys.next(500) is .Some(event) { Queues.post(.Key { event }) } } }
 pub fn pump_host() needs { Queues, plat.Host } { while !Queues.stopped() { if plat.Host.next(500) is .Some(event) { Queues.post(.Host { event }) } } }
@@ -8,31 +31,51 @@ pub fn pump_mic() needs { Queues, mic.Mic } { while !Queues.stopped() { if mic.M
 pub fn pump_packets() needs { Queues, mic.Mic, stt.Speech } {
     while !Queues.stopped() { if mic.Mic.packet(500) is .Some((seq, pcm)) { stt.Speech.feed(seq, pcm) } }
 }
-pub fn pump_ui() needs { Queues, ui.Raw } {
-    let buf = std.bytes.Bytes.new()
+/// The user answered the question of a keyring.
+pub fn pump_secrets() needs { Queues, plat.Secrets } { while !Queues.stopped() { if plat.Secrets.changed(500) { Queues.post(.Facts { facts: keys_now() }) } } }
+
+/// Downloads of the local engine. The first look is at what was there before.
+pub fn pump_engine() needs { Queues, local.Engine, store.Log } {
+    let known: Vec<catalog.Progress> = []
     loop {
-        match move ui.next(mut buf, -1) {
-            .Closed => { Queues.post(.UiEnded { code: .None }); return }
-            event => Queues.post(.Ui { event })
-        }
+        let progress = local.Engine.progress()
+        for p in progress { if (p.stage is .Done || p.stage is .Failed) && !known.contains(p) { note_install(p) } }
+        known = progress.clone()
+        Queues.post(.Facts { facts: .Engine { installed: local.Engine.installed(), installed_mb: local.Engine.installed_mb(), engine_mb: local.Engine.engine_mb(), progress } })
+        while !Queues.stopped() { if local.Engine.changed(500) { break } }
+        if Queues.stopped() { return }
     }
 }
-/// Runs Rune on the main thread, and tells the loop when it is over. The loop may still have to
-/// restore speakers and clipboard, so `main` waits for `Queues.wait_finish` afterwards.
-pub fn run_ui(headless: bool, app_id: str, name: str) -> i32 needs { Queues, ui.Raw } {
-    let code = ui.run(headless, app_id, name)
-    Queues.post(.UiEnded { code: .Some(code) })
-    code
+priv fn note_install(p: catalog.Progress) needs { store.Log } {
+    if p.stage is .Done { store.Log.say("local", "${p.model} is installed") } else { store.Log.warn("local", "${p.model}: ${p.why}") }
 }
 
-pub fn lane_jobs() needs { Queues, work.Net, stt.Speech, plat.Board, plat.Apps, plat.Keys } {
+priv fn keys_now() -> Facts needs { plat.Secrets } {
+    .Keys { stored: plat.Secrets.stored(), from_env: [n.clone() for n in catalog.SECRETS if plat.Secrets.from_env(n)], state: plat.Secrets.state() }
+}
+
+pub fn lane_jobs() needs { Queues, work.Net, stt.Speech, plat.Board, plat.Apps, plat.Keys, plat.Consent, local.Engine } {
     defer Queues.left(.Jobs)
     loop {
         match move Queues.take(.Jobs) {
-            .Job { job } => { let (seq, ticket) = (job.seq, job.ticket); let done = work.run(move job); Queues.post(.Job { seq, ticket, done }) }
+            .Check { seq, cfg } => {
+                let refused = work.ready(cfg)
+                let setup = refused is .Some(_) && plat.Consent.now().microphone is .Denied
+                Queues.post(.Checked { seq, refused: move refused, setup })
+            }
+            .Job { job } => {
+                let (seq, ticket) = (job.seq, job.ticket)
+                let done = work.run(move job)
+                api.Cancels.forget(seq)
+                Queues.post(.Job { seq, ticket, done })
+            }
             .Probe { token, kind, cfg } => {
                 let sample = mic.Audio.from_wav(assets.sample_wav()) ?? mic.Audio.empty()
                 Queues.post(.Core { msg: .TestDone { token, result: work.probe(kind, cfg, sample) } })
+            }
+            .Finish { part } => {
+                match part { .Board => plat.Board.finish(), .Engine => local.Engine.shutdown() }
+                Queues.post(.Finished { part })
             }
             .Stop => return
             _ => ()
@@ -41,41 +84,100 @@ pub fn lane_jobs() needs { Queues, work.Net, stt.Speech, plat.Board, plat.Apps, 
 }
 
 /// `dir` is the data folder.
-pub fn lane_files(dir: str) needs { Queues, plat.Secrets, plat.Login, store.Guard, store.Log, std.sys.Fs } {
+pub fn lane_files(dir: str) needs { Queues, plat.Secrets, plat.Login, plat.Shell, store.Guard, store.Log, std.sys.Fs, std.sys.Clock } {
     defer Queues.left(.Files)
     loop {
         match move Queues.take(.Files) {
-            .SaveConfig { cfg } => note_failure("config", try store.save_config(dir, cfg))
-            .AddEntry { entry } => try { let _ = store.append(dir, move entry)? } catch { e => store.Log.warn("history", "$e") }
-            .DeleteEntry { id } => note_failure("history", try store.delete(dir, id))
-            .ClearHistory => note_failure("history", try store.clear(dir))
+            .SaveConfig { cfg } => if (try store.save_config(dir, cfg)) is .Err(e) { trouble("config", "cannot save config.json: $e", "Could not save settings: $e") }
+            .Reload { saves } => { let (cfg, notes) = store.load_config(dir); Queues.post(.Reloaded { cfg, notes, saves }) }
+            .AddEntry { entry } => if (try store.append(dir, move entry)) is .Err(e) { store.Log.warn("history", "$e") }
+            .DeleteEntry { id } => if (try store.delete(dir, id)) is .Err(e) { store.Log.warn("history", "cannot delete $id: $e") }
+            .ClearHistory => if (try store.clear(dir)) is .Err(e) { store.Log.warn("history", "cannot clear: $e") }
+            .Prune { days } => prune(dir, days)
+            .Fetch { need } => match need {
+                .History { limit, query } => Queues.post(.Facts { facts: read_history(dir, limit, query) })
+                .Totals => Queues.post(.Facts { facts: .Totals { totals: store.totals(dir) } })
+                _ => ()
+            }
             .SetSecret { name, value } => {
                 let why: Option<str> = try { plat.Secrets.set(name, value)?; .None } catch { e => .Some(e.what.clone()) }
                 Queues.post(.SecretSaved { name, why })
             }
             .Login { on } => {
-                try { plat.Login.set(on)? } catch { e => store.Log.warn("login", e.what) }
+                if (try plat.Login.set(on)) is .Err(e) { trouble("login", "cannot set $on: ${e.what}", "Could not change startup: ${e.what}") }
                 Queues.post(.Facts { facts: .Login { state: plat.Login.state() } })
             }
-            .Reset => {
-                note_failure("reset", try store.wipe(dir))
-                try { plat.Login.set(false)? } catch { e => store.Log.warn("login", e.what) }
-                Queues.post(.Core { msg: .WasReset })
-            }
+            .SyncLogin => { plat.Login.sync(); Queues.post(.Facts { facts: .Login { state: plat.Login.state() } }) }
+            .Reset => reset(dir)
             .Stop => return
             _ => ()
         }
     }
-} // STUB runner
+}
 
-priv fn note_failure(area: str, r: Result<(), std.sys.IoError>) needs { store.Log } { if r is .Err(e) { store.Log.warn(area, "$e") } }
+priv fn trouble(area: str, line: str, text: str) needs { Queues, store.Log } {
+    store.Log.warn(area, line)
+    Queues.post(.Say { text: text.clone() })
+}
 
-pub fn lane_system() needs { Queues, mic.Capture, plat.Apps, plat.Login, plat.Board, plat.Secrets } {
+priv fn prune(dir: str, days: u32) needs { store.Guard, store.Log, std.sys.Fs, std.sys.Clock } {
+    match try store.prune(dir, days, std.sys.Clock.wall().ns / 1_000_000) {
+        .Ok(n) => if n > 0 { store.Log.say("history", "pruned $n entries older than $days days") }
+        .Err(e) => store.Log.warn("history", "cannot prune: $e")
+    }
+}
+
+priv fn read_history(dir: str, limit: u32, query: str) -> Facts needs { plat.Shell, std.sys.Fs } {
+    let recent = if query == "" { store.recent(dir, limit.to_u64()) } else { store.search(dir, query, limit.to_u64()) }
+    .History { offsets: [plat.Shell.utc_offset(e.ts) for e in recent.entries], recent, query: query.clone(), limit }
+}
+
+/// When something could not be deleted, the settings stay as they are: the user can try again.
+priv fn reset(dir: str) needs { Queues, plat.Login, store.Guard, store.Log, std.sys.Fs } {
+    if (try store.wipe(dir)) is .Err(e) { trouble("reset", "failed: $e", "Reset failed: $e"); return }
+    // The entry for the login belongs to the data that was deleted.
+    if !(plat.Login.state() is .Off | .Unsupported) { if (try plat.Login.set(false)) is .Err(e) { store.Log.warn("login", e.what) } }
+    Queues.post(.Core { msg: .WasReset })
+    Queues.post(.Facts { facts: .Login { state: plat.Login.state() } })
+}
+
+pub fn lane_system() needs { Queues, mic.Capture, plat.Apps, plat.Board, plat.Secrets, plat.Consent } {
     defer Queues.left(.System)
     loop {
         match move Queues.take(.System) {
+            .Fetch { need } => match need {
+                .Devices => Queues.post(.Facts { facts: .Devices { list: mic.Capture.devices() } })
+                .ClipboardText => Queues.post(.Facts { facts: .Clipboard { text: plat.Board.read() } })
+                .KeyState => Queues.post(.Facts { facts: keys_now() })
+                _ => ()
+            }
+            .AppIcon { target, size } => { let icon = plat.Apps.icon(target, size); Queues.post(.Facts { facts: .AppIcon { target, size, icon } }) }
+            .Permissions => Queues.post(.Facts { facts: .Permissions { now: plat.Consent.now() } })
             .Stop => return
             _ => ()
         }
     }
-} // STUB runner
+}
+
+pub fn lane_clicks() needs { Queues, plat.Board, plat.Shell, plat.Login, plat.Secrets, plat.Consent, local.Engine, stt.Speech, store.Log } {
+    defer Queues.left(.Clicks)
+    loop {
+        match move Queues.take(.Clicks) {
+            .Copy { text } => if !plat.Board.copy(text) { trouble("clipboard", "cannot copy", flow.BUSY) }
+            .Open { target } => if !plat.Shell.open(target) { trouble("shell", "cannot open $target", "Could not open it") }
+            .LoginSettings => plat.Login.open_settings()
+            .AskForKeys => plat.Secrets.ask()
+            .AskPermission { microphone } => {
+                if microphone { plat.Consent.ask_microphone() } else { plat.Consent.ask_control() }
+                Queues.give(.Permissions)
+            }
+            .OpenPermission { microphone } => plat.Consent.open_pane(microphone)
+            .Install { model } => local.Engine.install(model)
+            .CancelInstall { model } => local.Engine.cancel_install(model)
+            .RemoveModel { model } => local.Engine.remove(model)
+            .Warm { cfg } => stt.Speech.warm(cfg)
+            .Stop => return
+            _ => ()
+        }
+    }
+}

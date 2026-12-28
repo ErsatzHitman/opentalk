@@ -1,0 +1,85 @@
+/// Pictures of apps that the bridge knows: large ones for the bubble of the pill, small ones for the
+/// rows of the history.
+namespace runner
+
+pub const BUBBLE_PX: u32 = 64
+pub fn row_px(os: hotkey.Os) -> u32 { if os is .Mac { 40 } else { 32 } }
+
+/// How many of each size stay. The popup remembers the numbers of up to 200 rows.
+priv const BUBBLES: u64 = 16
+priv const ROWS: u64 = 256
+
+@derive(Eq, Show)
+pub struct Picture {
+    priv key: str
+    priv size: u32
+    /// The number at the bridge; 0: the app has no picture that can be shown.
+    pub id: u32
+    /// The name the app gives itself; empty when nobody knows.
+    pub name: str
+}
+
+pub struct Icons {
+    /// The one used last at the end.
+    priv known: Vec<Picture> = []
+    priv last: u32 = 0
+    /// Asked for and not answered.
+    priv asked: Vec<(str, u32)> = []
+}
+
+/// Two windows of one program have the same picture. Empty: the system does not say what program it is.
+priv fn key_of(t: plat.Target) -> str { kit.lower(if t.path == "" { t.exe } else { t.path }) }
+
+pub fn same_app(a: plat.Target, b: plat.Target) -> bool { key_of(a) == key_of(b) }
+
+pub fn Icons.find(mut i: Icons, t: plat.Target, size: u32) -> Option<Picture> {
+    let key = key_of(t)
+    if key == "" { return .Some(Picture { key, size, id: 0, name: "" }) }
+    for at in 0..i.known.len() {
+        if i.known[at].size == size && i.known[at].key == key {
+            let p = i.known.remove(at) ?? { return .None }
+            i.known.push(p.clone())
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+/// True: nobody has asked yet, so do it now.
+pub fn Icons.ask(mut i: Icons, t: plat.Target, size: u32) -> bool {
+    let want = (key_of(t), size)
+    if i.asked.contains(want) { return false }
+    i.asked.push(want)
+    true
+}
+
+/// Gives the bridge the picture, and takes one from it that was not used for long.
+pub fn Icons.put(mut i: Icons, mut u: tree.Ui, t: plat.Target, size: u32, icon: Option<plat.Icon>) {
+    let key = key_of(t)
+    i.asked.retain() { a => a.0 != key || a.1 != size }
+    let id: u32 = 0
+    if icon is .Some(p) && is_whole(p) {
+        i.last += 1
+        id = i.last
+        u.picture(id, p.size, p.size, p.rgba.view_of())
+    }
+    i.known.push(Picture { key, size, id, name: if icon is .Some(p) { p.name.clone() } else { "" } })
+    let most = if size == BUBBLE_PX { BUBBLES } else { ROWS }
+    let mine = [at for at in 0..i.known.len() if i.known[at].size == size]
+    if mine.len() <= most { return }
+    let old = i.known.remove(mine[0]) ?? { return }
+    if old.id > 0 { u.forget(.Pictures, old.id, old.id) }
+}
+/// One that is only a drawing (Linux) cannot be shown: the bridge knows drawings of one colour.
+priv fn is_whole(p: plat.Icon) -> bool { p.size > 0 && p.rgba.len() == p.size.to_u64() * p.size.to_u64() * 4 }
+
+/// "Notepad" for `notepad.exe`, until its icon brings the real name. A bundle of macOS is named as its
+/// maker writes it.
+pub fn plain_name(t: plat.Target) -> str {
+    let path = t.path.clone()
+    while path.ends_with("/") { path = without(path, "/") }
+    if path.ends_with(".app") { let parts = path.split("/"); return without(parts[parts.len() - 1], ".app") }
+    if t.exe.ends_with(".app") { return without(t.exe, ".app") }
+    kit.upper_first(without(without(t.exe, ".exe"), ".EXE"))
+}
+priv fn without(s: str, end: str) -> str { (s.strip_suffix(end) ?? s).clone() }

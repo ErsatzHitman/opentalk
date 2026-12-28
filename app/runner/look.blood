@@ -1,0 +1,95 @@
+/// The pill, the tray icon and the colours.
+namespace runner
+
+/// `Theme` as the settings have it, or the system's.
+pub fn App.is_dark(a: App) -> bool { match a.core.cfg.theme { .Auto => a.dark, .Dark => true, .Light => false } }
+
+/// The colours of the windows' frames and menus. With "auto" they are the system's own.
+pub fn App.colours(mut a: App) { a.out.scheme(match a.core.cfg.theme { .Auto => .System, .Dark => .Dark, .Light => .Light }) }
+
+pub fn App.look_changed(mut a: App) needs { System, Inside } {
+    a.news = true
+    a.colours()
+    a.tell_pill(.Settings { cfg: a.core.cfg.clone(), dark: a.is_dark(), still: a.still })
+    a.tray = .None
+    a.show_tray()
+}
+
+pub fn App.tell_pill(mut a: App, i: pill.In) needs { System, Inside } {
+    let outs = a.pill.on(i, std.sys.Clock.now() / 1000000)
+    // The picture belongs to this input: the next one may come from what is done below.
+    for o in outs { if o is .Draw { a.pill.draw(mut a.out) } }
+    for o in outs {
+        match o {
+            .Draw => ()
+            .Wake { ms } => a.pill_at = .Some(std.sys.Clock.now() + ms.to_u64() * 1000000)
+            .Clicked => a.tell(.PillClick)
+            .Cancel => a.tell(.CancelClick)
+            .Retry => a.tell(.RetryClick)
+            .OpenHome => a.open(.Home)
+            .Hide => a.tell(.ShowPill { on: false })
+            .Quit => a.quit()
+        }
+    }
+}
+
+/// The shape tells the phase. The menu is for desktops that open nothing else; Windows and macOS have
+/// their popup for both buttons.
+pub fn App.show_tray(mut a: App) {
+    let p = a.core.phase
+    // The key alone changes nothing that can be seen.
+    let shown: core.Phase = match p { .Arming => .Idle, .Recording { .. } => .Recording { hold: false }, _ => p }
+    if a.tray == .Some(shown) { return }
+    a.tray = .Some(shown)
+    let (rgba, tooltip) = pill.tray(shown, a.core.cfg, a.core.os)
+    let linux = a.core.os is .Linux
+    let menu: Vec<tree.Item> = if linux {
+        [tree.Item { id: MENU_DICTATE, label: if shown is .Recording { .. } { "Stop dictation" } else { "Start dictation" }, disabled: shown is .Thinking }
+            tree.Item { id: MENU_OPEN, label: "Open OpenTalk" }, tree.line(), tree.Item { id: MENU_QUIT, label: "Quit" }]
+    } else { [] }
+    a.out.tray_with(32, 32, rgba.view_of(), !linux, tooltip, menu.view_of(), false)
+}
+
+pub fn App.has_tray(mut a: App, on: bool) {
+    a.tray_known = true
+    if a.data.tray != on { a.data.tray = on; a.news = true }
+}
+
+// --- the bubble
+
+/// The app the text will go to: its plain name at once, its own name and picture when they are there.
+pub fn App.show_app(mut a: App, t: plat.Target) needs { System, Inside } {
+    a.bubble = .Some(t.clone())
+    match a.icons.find(t, BUBBLE_PX) {
+        .Some(p) => a.tell_pill(.App { name: if p.name == "" { plain_name(t) } else { p.name.clone() }, icon: p.id })
+        .None => {
+            if a.icons.ask(t, BUBBLE_PX) { Queues.give(.AppIcon { target: t.clone(), size: BUBBLE_PX }) }
+            a.tell_pill(.App { name: plain_name(t), icon: 0 })
+        }
+    }
+}
+
+/// A lane has looked for a picture.
+pub fn App.pictured(mut a: App, t: plat.Target, size: u32, icon: Option<plat.Icon>) needs { System, Inside } {
+    a.icons.put(mut a.out, t, size, icon)
+    if size == BUBBLE_PX {
+        // The dictation may have moved on to another app.
+        if a.bubble.clone() is .Some(now) && same_app(now, t) { a.show_app(now) }
+        return
+    }
+    let mine = [r.clone() for r in a.rows if same_app(r, t)]
+    a.rows.retain() { r => !same_app(r, t) }
+    for r in mine { a.show_row(r) }
+}
+
+/// A row of the popup shows this app.
+pub fn App.show_row(mut a: App, t: plat.Target) needs { System, Inside } {
+    let size = row_px(a.core.os)
+    match a.icons.find(t, size) {
+        .Some(p) => a.tell_popup(.Icon { target: t.clone(), picture: p.id })
+        .None => {
+            a.rows.push(t.clone())
+            if a.icons.ask(t, size) { Queues.give(.AppIcon { target: t.clone(), size }) }
+        }
+    }
+}

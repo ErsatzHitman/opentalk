@@ -1,0 +1,38 @@
+/// The loop with all its real lanes: only the system, the microphone and the speech engine are stand-ins.
+namespace runner
+
+/// One second that counts as speech.
+priv fn tone() -> mic.Audio { mic.Audio { samples: [if i / 40 % 2 == 0 { 6000i16 } else { -6000i16 } for i in 0..16000], sample_rate: 16_000 } }
+
+test "a dictation through the real lanes: refused without a key, silent, spoken, tested, and everything stops" {
+    provide { Stand, std.sys.Clock.Live, net.Http.Scripted([]), api.Tokens.Live, std.sys.Random.Live, crypt.Crypt.Live } { scope {
+        let world = fork { attend("/d") }
+        let r = Rig.new(conf.Config {})
+        r.press()
+        r.phase(.Idle)
+        assert StageCtl.showed("Add your OpenAI key") && !did("mic start 1") && !r.a.popup.is_open()
+        // The permission is what is missing: its page opens.
+        fake.SecretsCtl.has("openai", "k")
+        fake.ConsentCtl.is(plat.Permissions { microphone: .Denied, control: .Granted, pane: "" })
+        r.press()
+        r.until({ a => a.core.phase is .Idle && a.popup.is_open() })
+        assert StageCtl.showed("Microphone access is off")
+        fake.ConsentCtl.is(plat.Permissions { microphone: .Granted, control: .Granted, pane: "" })
+        r.records()
+        r.press()
+        r.phase(.Idle)
+        assert fake.BoardCtl.pasted().is_empty()
+        RecorderCtl.hears(tone())
+        r.records()
+        r.press()
+        r.phase(.Idle)
+        let pasted = fake.BoardCtl.pasted()
+        assert pasted.len() == 1 && pasted[0].text == "So this was said "
+        r.until({ a => a.data.history.entries.any({ e => e.text == "So this was said" }) })
+        r.a.tell(.RunTest { kind: .Speech })
+        r.until({ a => a.data.result is .Some(_) })
+        assert r.a.data.result is .Some(t) && t.ok && t.text == "so this was said"
+        assert r.leaves() == .Some(0) && did("engine shutdown") && fake.BoardCtl.calls().contains("finish")
+        std.tasks.Task.join_ok(move world)
+    } }
+}

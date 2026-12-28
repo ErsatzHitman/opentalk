@@ -1,0 +1,319 @@
+/// One dictation from the key to the paste, and everything that can come between.
+namespace runner
+
+test "from the key to the paste: the pill first, then the microphone, then the sound to the job" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        fake.SecretsCtl.has("openai", "k")
+        fake.KeysCtl.show(plat.Target { id: 7, exe: "gedit" })
+        let r = Rig.new(conf.Config {})
+        r.records()
+        assert fake.HostCtl.phase() == 3
+        assert place_of("pill works") < place_of("check 1 key=k") && place_of("check 1 key=k") < place_of("mic start 1") && place_of("mic start 1") < place_of("pill records")
+        assert fake.BoardCtl.calls() == ["prepare"]
+        r.press()
+        r.phase(.Idle)
+        assert did("job 1 key=k again=false samples=3") && did("mic hold 300") && did("room end 1 true")
+        let pasted = fake.BoardCtl.pasted()
+        assert pasted.len() == 1 && pasted[0].text == "hello" && pasted[0].into is .Some(t) && t.id == 7
+        assert fake.HostCtl.phase() == 1 && fake.BoardCtl.calls() == ["prepare", "discard"] && logged(": latency seq=1")
+        // It is in the history, and the pages know it.
+        r.until({ a => a.data.history.entries.len() == 1 })
+        assert store.recent("/d", 9).entries[0].text == "hello 1" && r.a.data.query == "" && r.a.data.history_limit == NEWEST
+        // The next one has another number.
+        r.records()
+        assert did("mic start 2")
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "the pill is shown while every lane hangs, and Esc still works" {
+    provide { Stand, std.sys.Clock.Test } {
+        // No lane and no pump runs at all: what is done here is all the loop's own.
+        let a = App.new(conf.Config {}, .Linux, blank())
+        a.begin()
+        StageCtl.forget()
+        let before = std.perf.now_ns()
+        a.hear(.Key { event: .Key { event: .Down, at_ns: 0 } })
+        assert StageCtl.showed("Processing...") && std.perf.now_ns() - before < 50000000
+        a.send()
+        assert a.core.phase is .Recording { .. }
+        a.hear(.Key { event: .Key { event: .Escape, at_ns: 0 } })
+        assert a.core.phase is .Idle && a.live == 0
+        // The lane answers at last: nobody wants that microphone any more.
+        a.hear(.Checked { seq: 1, refused: .None, setup: false })
+        assert !did("mic start 1") && !did("speech begin 1")
+    }
+}
+
+test "from the key to the pill it takes what the queue takes, whatever the clock says" {
+    provide { Stand, std.sys.Clock.Test } {
+        let a = App.new(conf.Config {}, .Linux, blank())
+        a.begin()
+        std.sys.Clock.TestControl.advance(std.time.millis(1000))
+        // The hook saw the key 30 ms ago.
+        a.hear(.Key { event: .Key { event: .Down, at_ns: 970000000 } })
+        assert a.pace.seq == 1 && a.pace.pill_ms == 30.0 && a.pace.sound_ms == -1.0
+        std.sys.Clock.TestControl.advance(std.time.millis(70))
+        a.hear(.Checked { seq: 1, refused: .None, setup: false })
+        a.hear(.Mic { event: .Live { seq: 1, activation_ms: 60.0 } })
+        assert a.pace.sound_ms == 100.0
+        std.sys.Clock.TestControl.advance(std.time.millis(1000))
+        a.hear(.Key { event: .Key { event: .Down, at_ns: 0 } })
+        assert a.waiting.len() == 1 && a.waiting[0].job.pill_ms == 30.0 && a.waiting[0].job.sound_ms == 100.0 && a.waiting[0].job.stopped_at_ns == 2070000000
+    }
+}
+
+test "hold mode records while the key is down" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config { activation_mode: .Hold })
+        fake.KeysCtl.type_keys("+LC +LW")
+        r.phase(.Arming)
+        assert !did("check 1 key=")
+        fake.KeysCtl.type_keys("-LW")
+        r.phase(.Idle)
+        r.wait(200)
+        assert r.a.core.phase is .Idle && !did("check 1 key=")
+        fake.KeysCtl.type_keys("+LW")
+        r.phase(.Arming)
+        r.wait(151)
+        assert r.a.core.phase is .Recording { .. }
+        r.sees("room begin 1")
+        fake.KeysCtl.type_keys("-LW -LC")
+        r.phase(.Idle)
+        assert fake.BoardCtl.pasted().len() == 1
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "a start that is refused says why, and a missing permission leads to its page" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        RulesCtl.refuses(.Some(core.Card { title: "Add your OpenAI key", body: "Open Settings" }), false)
+        r.press()
+        r.phase(.Idle)
+        assert StageCtl.showed("Add your OpenAI key") && logged("Add your OpenAI key: Open Settings") && !did("mic start 1") && !r.a.popup.is_open()
+        assert fake.BoardCtl.calls() == ["prepare", "discard"]
+        RulesCtl.refuses(.Some(core.Card { title: "Microphone access is off" }), true)
+        r.press()
+        r.until({ a => a.popup.is_open() })
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "a microphone that does not start says why, and lets go of the session" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        RecorderCtl.fails(.Some(.NoDevice))
+        r.press()
+        r.phase(.Idle)
+        assert StageCtl.showed("Microphone unavailable") && did("speech drop 1") && !did("room begin 1")
+        // macOS has to ask the user first.
+        RecorderCtl.fails(.Some(.NotAsked))
+        r.press()
+        r.until({ _ => fake.ConsentCtl.calls() == ["ask microphone"] })
+        assert StageCtl.showed("Allow the microphone")
+        RecorderCtl.fails(.None)
+        r.records()
+        assert did("mic start 3")
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "a failed dictation is sent again with the same sound, also a second time" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        RulesCtl.ends(.Some(.Failed { card: core.Card { title: "Connection problem" }, kept: true }))
+        r.records()
+        r.press()
+        r.phase(.Idle)
+        assert StageCtl.showed("Connection problem") && r.a.data.can_retry && r.a.sounds.len() == 1
+        // The recorder has forgotten it long ago; its number is not that of the job.
+        fake.HostCtl.say(.Order { order: .Retry })
+        r.sees("job 2 key= again=true samples=3")
+        r.phase(.Idle)
+        assert r.a.data.can_retry && r.a.sounds.len() == 1 && r.a.sounds[0].seq == 2
+        RulesCtl.ends(.None)
+        fake.HostCtl.say(.Order { order: .Retry })
+        r.sees("job 3 key= again=true samples=3")
+        r.phase(.Idle)
+        assert fake.BoardCtl.pasted().len() == 1 && r.a.sounds.is_empty() && !r.a.data.can_retry && r.a.waiting.is_empty()
+        // Without the setting nothing is kept.
+        RulesCtl.ends(.Some(.Failed { card: core.Card { title: "Rate limited" }, kept: true }))
+        r.a.tell(.Settings { cfg: conf.Config { keep_failed_audio: false }, save: false })
+        r.records()
+        r.press()
+        r.phase(.Idle)
+        assert r.a.sounds.is_empty() && !r.a.data.can_retry
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "a cancel ends a dictation in every phase, and the next one works" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        // While the lane still looks for the key.
+        RulesCtl.holds(true)
+        r.press()
+        r.sees("check 1 key=")
+        fake.KeysCtl.type_keys("+Esc -Esc")
+        r.phase(.Idle)
+        RulesCtl.holds(false)
+        r.rest()
+        assert !did("mic start 1")
+        // While it records.
+        r.records()
+        fake.KeysCtl.type_keys("+Esc -Esc")
+        r.phase(.Idle)
+        r.sees("mic stop 2")
+        r.rest()
+        assert did("speech drop 2") && did("room end 2 false") && r.a.sounds.is_empty()
+        // While its sound is on the way: the recorder is slow.
+        r.records()
+        RecorderCtl.quiet(true)
+        r.press()
+        r.phase(.Thinking)
+        assert r.a.waiting.len() == 1
+        fake.HostCtl.say(.Order { order: .Cancel })
+        r.phase(.Idle)
+        RecorderCtl.say(.Done { seq: 3, audio: speech(), stats: mic.Stats {} })
+        r.rest()
+        assert r.a.waiting.is_empty() && r.a.sounds.is_empty()
+        RecorderCtl.quiet(false)
+        // While the job runs.
+        RulesCtl.holds(true)
+        // The check of the fourth may pass.
+        RulesCtl.holds(false)
+        r.records()
+        RulesCtl.holds(true)
+        r.press()
+        r.sees("job 4 key= again=false samples=3")
+        fake.KeysCtl.type_keys("+Esc -Esc")
+        r.phase(.Idle)
+        assert fake.BoardCtl.calls().contains("cancel 4")
+        RulesCtl.holds(false)
+        r.rest()
+        assert fake.BoardCtl.pasted().is_empty() && !did("job 1 key= again=false samples=3") && !did("job 3 key= again=false samples=3")
+        r.records()
+        r.press()
+        r.phase(.Idle)
+        assert fake.BoardCtl.pasted().len() == 1
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "a recorder that hangs costs 2 s, and the whole sound goes to the job" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        r.records()
+        RecorderCtl.quiet(true)
+        r.press()
+        r.phase(.Thinking)
+        r.wait(1999)
+        r.rest()
+        assert !did("mic salvage") && r.a.wait_ms(1000) <= 1
+        r.wait(2)
+        r.phase(.Idle)
+        // The live session had not heard all of it.
+        assert place_of("speech drop 1") < place_of("mic salvage") && fake.BoardCtl.pasted().len() == 1
+        RecorderCtl.say(.Done { seq: 1, audio: speech(), stats: mic.Stats {} })
+        r.rest()
+        assert r.a.sounds.is_empty() && fake.BoardCtl.pasted().len() == 1
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "a microphone that goes away ends the recording, and what was said counts" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        r.records()
+        RecorderCtl.say(.Done { seq: 1, audio: speech(), stats: mic.Stats { device_lost: true } })
+        r.until({ _ => fake.BoardCtl.pasted().len() == 1 })
+        r.phase(.Idle)
+        assert r.a.sounds.is_empty() && times("job 1 key= again=false samples=3") == 1
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "a recording ends after 5 minutes, and when the computer goes to sleep" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        r.records()
+        r.wait(299999)
+        assert r.a.core.phase is .Recording { .. }
+        r.wait(2)
+        r.phase(.Idle)
+        assert fake.BoardCtl.pasted().len() == 1 && StageCtl.showed("Recording limit reached")
+        r.records()
+        fake.HostCtl.say(.Sleeping)
+        r.until({ _ => fake.BoardCtl.pasted().len() == 2 })
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+priv fn has_picture(a: App, t: plat.Target) -> bool { a.icons.known.any() { p => p.size == BUBBLE_PX && same_app(t, plat.Target { id: 0, exe: p.key.clone() }) } }
+
+test "the bubble follows the app in front, and a late picture of another app is not shown" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        fake.AppsCtl.knows("code.exe", "Visual Studio Code", 9)
+        fake.AppsCtl.knows("slack.exe", "Slack for me", 8)
+        fake.KeysCtl.show(plat.Target { id: 1, exe: "code.exe", path: "C:\\VS\\Code.exe" })
+        let r = Rig.new(conf.Config {})
+        r.records()
+        r.until({ a => has_picture(a, plat.Target { id: 1, exe: "code.exe", path: "c:\\vs\\code.exe" }) })
+        fake.AppsCtl.takes_ms(40)
+        fake.KeysCtl.show(plat.Target { id: 2, exe: "slack.exe" })
+        r.until({ a => a.bubble is .Some(t) && t.id == 2 })
+        fake.KeysCtl.show(plat.Target { id: 1, exe: "code.exe", path: "C:\\VS\\Code.exe" })
+        r.until({ a => a.bubble is .Some(t) && t.id == 1 })
+        r.until({ a => has_picture(a, plat.Target { id: 2, exe: "slack.exe" }) })
+        assert !StageCtl.showed("Slack for me") && StageCtl.showed("Visual Studio Code")
+        // Asked for once.
+        assert fake.AppsCtl.asked() == ["code.exe", "slack.exe"]
+        r.press()
+        r.phase(.Idle)
+        assert r.a.bubble is .None && fake.BoardCtl.pasted()[0].into is .Some(t) && t.id == 1
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "the bars move while it records, sleep in an even sound and wake up again" {
+    provide { Stand, std.sys.Clock.Live } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        r.rest()
+        assert StageCtl.lives() == 0
+        r.records()
+        RecorderCtl.loud(0.7)
+        r.until({ _ => StageCtl.lives() > 3 })
+        // 11 bars of 80 ms at the same height.
+        let still = StageCtl.lives()
+        for _ in 0..40 { nap(150); if StageCtl.lives() == still { break }; still = StageCtl.lives() }
+        assert StageCtl.lives() == still
+        RecorderCtl.loud(0.1)
+        r.until({ _ => StageCtl.lives() > still })
+        r.press()
+        r.phase(.Idle)
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
