@@ -63,6 +63,7 @@ fi
 Xvfb "$DISPLAY" -screen 0 1000x700x24 -nolisten tcp >"$tmp/xvfb" 2>&1 & kids+=($!)
 until_ok 10 xdotool getmouselocation || { echo "no X server"; exit 1; }
 openbox >"$tmp/openbox" 2>&1 & kids+=($!)
+until_ok 20 xdotool get_num_desktops || { echo "openbox does not answer"; exit 1; }
 [ -e "$WINEPREFIX/system.reg" ] || "$wine" wineboot -i >"$tmp/wineboot" 2>&1
 "$wine" notepad >/dev/null 2>&1 & kids+=($!)
 until_ok 20 xdotool search --name 'Notepad$' || { echo "no Notepad"; exit 1; }
@@ -103,7 +104,7 @@ typed_is "and goes to the app" ak
 echo "== injected keys, when they are allowed"
 clear_it; tell start K any; sleep .2; now; echo "key 75 0" >&4; expect "held" 'key .*Down'; echo "key 75 2" >&4; expect "and released" 'key .*Up'
 typed_is "and kept from the app" ''
-tell start F9 real
+tell start F9 real; expect "a second start says how it went too" '^live$'
 
 echo "== Esc"
 tell esc off; sleep .1; now; xdotool key Escape; silent "not ours before a dictation" 'key'
@@ -143,6 +144,10 @@ tell paste 1 restore 'Hello Ünïcode 日本|second '; expect "Notepad" '^pasted
 typed_is "has the text" 'Hello Ünïcode 日本\|second '; clip_is "the clipboard is back" 'USER Ωmega'
 clear_it; now; echo "paste 2 restore one " >&3; echo "paste 3 restore two " >&3; expect "two in a row" '^pasted 3 .*Pasted' 6
 typed_is "both arrive in order" 'one two '; sleep .5; clip_is "the first clipboard is back" 'USER Ωmega'
+clear_it; now; echo "paste 15 restore one " >&3; echo "paste 16 restore two " >&3; expect "again two in a row" '^pasted 15 .*Pasted'
+echo "copy between" >&4; expect "the second waits for the app" '^pasted 16 .*Pasted' 6
+typed_is "both arrive" 'one two '; sleep .7; clip_is "what the user copied meanwhile comes back" between
+user copy 'USER Ωmega'; expect_u "the user copies" '^copied true'; clear_it
 tell hotkey Control; sleep .2; tell paste 4 restore 'own '; expect "with Ctrl as the hotkey" '^pasted 4 .*Pasted'; silent "Ctrl of our Ctrl+V is not the hotkey" '^key'
 tell hotkey F9
 user watch log 2500; until_ok 3 said u '^watching true'; echo "terminal 5 restore t " >&3; until_ok 5 said u '^watched'
@@ -182,7 +187,8 @@ from=$(date +%s%N); tell finish; expect "gives the clipboard back" '^finished$';
 if [ $ms -lt 1100 ]; then ok "within a second ($ms ms)"; else bad "within a second" "$ms ms"; fi
 tell quit; exec 3>&-; if until_ok 6 gone "$pid_d"; then ok "the driver ends"; else bad "the driver ends"; fi
 clip_is "the user's clipboard survives us" 'read me ü'
-drive d 3; tell start F9 real; expect "starts again" '^live$' 8
+drive d 3; now; echo "esc on" >&3; echo "start F9 real" >&3; expect "starts again" '^live$' 8
+now; xdotool key Escape; expect "with what it was told before the start" 'key .*Escape'; tell esc off
 tell paste 12 restore 'last '; expect "pastes" '^pasted 12 .*Pasted'; echo quit >&3; exec 3>&-
 if until_ok 6 gone "$pid_d"; then ok "the driver ends without a word"; else bad "the driver ends"; fi
 clip_is "and still gives the clipboard back" 'read me ü'

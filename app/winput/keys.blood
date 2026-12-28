@@ -32,7 +32,7 @@ pub layer WinKeys(): plat.Keys needs { std.sys.Threads, Win } {
     fn start(spec: hotkey.Spec, allow_injected: bool) { let _ = orders.send(.Start { spec, allow_injected }); bell.ring() }
     fn tell(c: plat.KeyCommand) { let _ = orders.send(.Tell { c: c.clone() }); bell.ring() }
     fn next(wait_ms: u64) -> Option<plat.KeyEvent> {
-        match move events.recv_timeout(wait_ms * 1000000) {
+        match move events.recv_timeout(std.num.min(wait_ms, LONGEST_MS) * 1000000) {
             .Ok(e) => .Some(e)
             .Err(e) => {
                 // After the end the answer comes at once; the caller's loop must not spin meanwhile.
@@ -45,6 +45,9 @@ pub layer WinKeys(): plat.Keys needs { std.sys.Threads, Win } {
     fn route() -> plat.KeyRoute { .Direct }
     fn stop() { let _ = orders.send(.Stop); bell.ring() }
 }
+
+/// A day; more nanoseconds than fit would be a trap.
+priv const LONGEST_MS: u64 = 86400000
 
 priv fn no_target() -> Shared<Mutex<Option<plat.Target>>> { let none: Option<plat.Target> = .None; Shared.new_mutex(move none) }
 priv fn drop_target(move s: Shared<Mutex<Option<plat.Target>>>) { Shared.release_mutex(move s) }
@@ -76,15 +79,18 @@ priv fn KeysJob.close(move j: KeysJob) {
 priv fn KeysJob.send(j: KeysJob, e: plat.KeyEvent) { let _ = j.events.send(e.clone()) }
 
 priv fn run_keys(move j: KeysJob) needs { Win } {
-    let first: Option<(hotkey.Spec, bool)> = .None
-    while first is .None {
+    let m = hotkey.Matcher.new(.Windows, hotkey.Spec {})
+    loop {
         match move try j.orders.recv() {
-            .Ok(o) => match move o { .Start { spec, allow_injected } => first = .Some((spec, allow_injected)), .Tell { .. } => (), .Stop => { j.close(); return } }
-            .Err(_) => { j.close(); return }
+            .Ok(o) => match move o {
+                .Start { spec, allow_injected } => { m.spec = spec; m.allow_injected = allow_injected; j.listen(m); break }
+                // The settings can come before the start.
+                .Tell { c } => if c is .EscCapture { on } { m.esc_capture = on } else if c is .MaskStartMenu { on } { m.mask_enabled = on }
+                .Stop => break
+            }
+            .Err(_) => break
         }
     }
-    let (spec, allow_injected) = first ?? (hotkey.Spec {}, false)
-    j.listen(spec, allow_injected)
     j.close()
 }
 
@@ -234,19 +240,18 @@ priv fn KeysJob.look_after(j: KeysJob, mut w: Watch, cell: u64) needs { Win } {
 // --- the loop
 
 /// Changes the matcher, which gets what is held now and the time. A press that this cuts short still
-/// gets its `Up`.
+/// gets its `Up`, behind what the hook has posted and the loop has not read yet: the `Down` may be there.
 priv fn KeysJob.edit(j: KeysJob, cell: u64, f: |mut hotkey.Matcher, hotkey.Held, f64| -> Option<hotkey.Event>) needs { Win } {
     let main = std.hot.with_box<Ear, u32>(cell, { e => e.m.main_key() })
     let h = held(main)
     let t = now_ms()
     if std.hot.with_box_mut<Ear, Option<hotkey.Event>>(cell, { mut e => f(mut e.m, h, t) }) is .Some(event) {
-        j.send(.Key { event, at_ns: std.perf.now_ns() })
+        let at = std.perf.now_ns()
+        if Win.post_thread(Win.thread_id(), WM_KEY, event.code().to_u64(), at.to_i64()) == 0 { j.send(.Key { event, at_ns: at }) }
     }
 }
 
-priv fn KeysJob.listen(j: KeysJob, spec: hotkey.Spec, allow_injected: bool) needs { Win } {
-    let m = hotkey.Matcher.new(.Windows, spec)
-    m.allow_injected = allow_injected
+priv fn KeysJob.listen(j: KeysJob, m: hotkey.Matcher) needs { Win } {
     let cell = std.hot.box_new_shared<Ear>(Ear { m })
     Win.cell_set(cell)
     // Makes this thread's message queue, so that nothing is posted into nowhere.
@@ -259,7 +264,6 @@ priv fn KeysJob.listen(j: KeysJob, spec: hotkey.Spec, allow_injected: bool) need
     j.see_front(front_now())
     if w.hook != 0 { w.ask(cell) }
     loop {
-        // Keys first: an order can end a press, and its `Up` must not pass the `Down` that still waits here.
         j.take_messages(mut w, cell)
         if !j.obey(mut w, cell) { break }
         j.look_after(mut w, cell)
@@ -277,7 +281,11 @@ priv fn KeysJob.obey(j: KeysJob, mut w: Watch, cell: u64) -> bool needs { Win } 
     while j.orders.try_recv() is .Ok(o) {
         match o {
             .Stop => return false
-            .Start { spec, allow_injected } => j.edit(cell) { mut m, h, _ => m.allow_injected = allow_injected; m.set_spec(spec, h) }
+            .Start { spec, allow_injected } => {
+                j.edit(cell) { mut m, h, _ => m.allow_injected = allow_injected; m.set_spec(spec, h) }
+                // Whoever starts us waits for one of the two.
+                if w.hook != 0 { j.send(.Live) } else { w.next_ns = 0; j.hook(mut w, cell) }
+            }
             .Tell { c } => match c {
                 .SetHotkey { spec } => j.edit(cell) { mut m, h, _ => m.set_spec(spec, h) }
                 .EscCapture { on } => j.edit(cell) { mut m, _, _ => m.esc_capture = on; .None }
@@ -329,4 +337,32 @@ priv fn KeysJob.see_front(j: KeysJob, seen: Option<plat.Target>) needs { Win } {
         other
     }
     if news { j.send(.Front { target: t.clone() }) }
+}
+
+@target(os: "windows")
+test "an order that ends a press is heard after the press" {
+    provide { std.Unsafe } { provide { Win } {
+        let bell = Bell.new()
+        let last = no_target()
+        let events: std.sync.Channel<plat.KeyEvent> = std.sync.Channel.unbounded()
+        let orders: std.sync.Channel<KeysOrder> = std.sync.Channel.unbounded()
+        let j = KeysJob { orders: move orders, events: events.sink(), last: last.share(), bell }
+        answer_messages()
+        let cell = std.hot.box_new_shared<Ear>(Ear { m: hotkey.Matcher.new(.Windows, hotkey.parse("F9", .Windows) ?? hotkey.Spec {}) })
+        Win.cell_set(cell)
+        // The hook heard the key; the loop has not told anybody yet when the screen is locked.
+        assert feed(KbdHook { vk: 0x78, scan: 0, flags: 0, time: 0, extra: 0 }, true)
+        j.edit(cell) { mut m, h, _ => m.reset(h) }
+        let w = Watch {}
+        j.take_messages(mut w, cell)
+        let heard: Vec<hotkey.Event> = []
+        while events.try_recv() is .Ok(e) { if e is .Key { event, .. } { heard.push(event) } }
+        assert heard == [hotkey.Event.Down, hotkey.Event.Up]
+        Win.cell_set(0)
+        std.hot.box_drop<Ear>(cell)
+        KeysJob.close(move j)
+        std.sync.Channel.release(move events)
+        drop_target(move last)
+        bell.close()
+    } }
 }

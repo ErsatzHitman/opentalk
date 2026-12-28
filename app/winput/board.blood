@@ -131,6 +131,7 @@ priv fn obey(mut p: flow.Paster, h: u64, move what: BoardOrder) -> Answer needs 
         .Paste { job } => {
             let a = std.hot.box_take<Hands>(h)
             a.aim(job)
+            a.let_app_read()
             std.hot.box_put(h, move a)
             let o = p.paste(job.text, job.spacing, job.restore)
             // The window in front has more rights than the target had.
@@ -138,22 +139,23 @@ priv fn obey(mut p: flow.Paster, h: u64, move what: BoardOrder) -> Answer needs 
             if denied && o == (flow.Outcome.CopiedOnly { reason: flow.BLOCKED }) { o = .CopiedOnly { reason: ELEVATED } }
             .Outcome { o }
         }
-        .Copy { text } => { let a = std.hot.box_take<Hands>(h); let ok = a.put_text(text); std.hot.box_put(h, move a); .Copied { ok } }
+        .Copy { text } => {
+            let a = std.hot.box_take<Hands>(h)
+            a.let_app_read()
+            // The user wants this one there and nothing else, and what a paste owes is void with it.
+            a.good_for = .None
+            let ok = a.put_text(text)
+            std.hot.box_put(h, move a)
+            .Copied { ok }
+        }
         .Read => { let a = std.hot.box_take<Hands>(h); let t = a.clip.read_text(); std.hot.box_put(h, move a); .Text { t } }
         .Finish | .Quit => { finish(mut p, h); .Done }
     }
 }
 
-/// Within [[FINISH_NS]]: the app in front keeps the half second it has to read the text, then the user's
-/// clipboard goes back. What is on the clipboard outlives us.
+/// Within [[FINISH_NS]]. What is on the clipboard outlives us.
 priv fn finish(mut p: flow.Paster, h: u64) needs { flow.Desk, Win } {
-    let end = std.perf.now_ns() + FINISH_NS - 50000000
-    std.hot.with_box_mut<Hands, ()>(h, { mut a => a.until_ns = end })
-    p.discard()
-    let due = p.due()
-    if due != 0 {
-        while std.perf.now_ns() < due && std.perf.now_ns() < end { flow.Desk.wait(5) }
-        p.tick()
-    }
+    std.hot.with_box_mut<Hands, ()>(h, { mut a => a.until_ns = std.perf.now_ns() + FINISH_NS - 50000000 })
+    p.finish()
     std.hot.with_box_mut<Hands, ()>(h, { mut a => a.until_ns = std.u64.MAX })
 }

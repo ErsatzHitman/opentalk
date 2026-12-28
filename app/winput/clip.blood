@@ -13,7 +13,8 @@ pub fn Body.size(b: Body) -> u64 {
 }
 
 pub enum ClipRead {
-    Data { reps: Vec<Rep> }
+    /// `seq`: the number of the clipboard with all these made. Making a format changes the number.
+    Data { reps: Vec<Rep>, seq: u32 }
     /// More than the caller's cap. Programs that make their formats only when asked have made them now.
     TooBig
     /// More than [[flow.CAP]].
@@ -135,7 +136,7 @@ priv fn read_open(cap: u64, go_on: || -> bool) -> ClipRead needs { Win } {
         let .Some(body) = read_one(f, h, size) else { return .Failed }
         reps.push(Rep { format: f, body, spare: how is .Spare })
     }
-    if kept { .Data { reps: move reps } } else { .TooBig }
+    if kept { .Data { reps: move reps, seq: Win.sequence() } } else { .TooBig }
 }
 
 priv fn take_spare(mut reps: Vec<Rep>) -> Vec<Rep> {
@@ -184,10 +185,11 @@ pub fn clip_text(text: str) -> Vec<u8> {
     out
 }
 
-/// Replaces the clipboard by `text`, and keeps it out of its history.
-pub fn Clip.put_text(c: Clip, text: str, until_ns: u64) -> bool needs { Win } {
+/// Replaces the clipboard by `text`, and keeps it out of its history. `ready` is asked once the clipboard
+/// is ours and nobody else can change it; at "no" it stays as it is.
+pub fn Clip.put_text(c: Clip, text: str, until_ns: u64, ready: || -> bool) -> bool needs { Win } {
     if !c.enter(.Long, until_ns) { return false }
-    let ok = Win.empty_clipboard() != 0
+    let ok = ready() && Win.empty_clipboard() != 0
     if ok {
         ok = put_block(CF_UNICODE, clip_text(text))
         put_private([])

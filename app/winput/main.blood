@@ -127,7 +127,7 @@ priv fn binary(n: u64, put: bool) needs { std.sys.Stdio, winput.Win } {
         say("binary copied $ok")
     } else {
         let same = false
-        if move c.read(flow.CAP, { => true }) is .Data { reps } { for r in reps { if r.format == format { same = r.body == winput.Body.Block { bytes: noise(n) } } } }
+        if move c.read(flow.CAP, { => true }) is .Data { reps, .. } { for r in reps { if r.format == format { same = r.body == winput.Body.Block { bytes: noise(n) } } } }
         say("binary there $same")
     }
     c.close()
