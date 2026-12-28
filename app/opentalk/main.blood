@@ -90,7 +90,8 @@ priv struct Settings {
     report: str
     /// The data folder of a self-test that was given none. It is removed afterwards.
     scratch: str
-    /// `OPENTALK_WINE`: said by the scripts that run the Windows program under Wine. Only the words of the self-test change.
+    /// `OPENTALK_WINE`: said by the scripts that run the Windows program under Wine. The self-test then says what Wine lacks, and
+    /// does not count it.
     wine: bool
 }
 priv fn settings(run: cmd.Run) -> Settings needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, Posix, Crt } {
