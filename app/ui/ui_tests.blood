@@ -131,10 +131,10 @@ priv fn command(mut u: tree.Ui, number: u8) {
     let n = number.to_u32()
     match number {
         1 => u.open(tree.Open { win: 1, title: "x", w: 200.0, h: 100.0, min_w: 50.0, flags: tree.RESIZABLE | tree.NO_TASKBAR, place: .Tray { gap: 8.0 }, display: .Nth { n: 0 } }),
-        2 => u.tree_at_once(1, 7) { mut u => u.box { mut u => } },
+        2 => u.tree_at_once(1, 7) { mut u => u.box { _u => } },
         3 => u.show(1, true), 4 => u.hide(1), 5 => u.close(1), 6 => u.move_on(1, .Edge { bottom: true, margin: 8.0, align: .End, inset: 4.0 }, .Pointer),
         7 => u.resize(1, 210.0, 110.0), 8 => u.input_mode(1, 2), 9 => u.focus(1, "field"), 10 => u.scroll_to(1, "field"), 11 => u.title(1, "x"),
-        20 => u.rows_reset(SPOT, 2), 21 => u.row_put(SPOT, 1, "r1") { mut u => u.box { mut u => } },
+        20 => u.rows_reset(SPOT, 2), 21 => u.row_put(SPOT, 1, "r1") { mut u => u.box { _u => } },
         30 => u.icon_def(SPOT, SVG), 31 => u.picture(SPOT, 1, 1, [255, 0, 0, 255]), 32 => u.live_text(SPOT, "x"), 33 => u.live_shape(SPOT, drawing()),
         34 => u.forget(.Texts, 50, 60),
         40 => u.tray_with(1, 1, [255, 0, 0, 255], true, "x", [tree.Item { id: 1, label: "x", check: true, checked: true }, tree.line()], false),
@@ -212,7 +212,7 @@ test "tree writes and reads every number of the protocol as the tables say" {
         assert nodes.len() == 9
         for l in nodes {
             let u = tree.Ui.new()
-            node(mut u, l.number) { mut u => }
+            node(mut u, l.number) { _u => }
             // `input` writes its key and its revision itself.
             assert same(u.bytes(), l, if l.number == 7 { 16 } else { 1 })
         }
