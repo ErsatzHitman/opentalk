@@ -12,7 +12,9 @@ fail() { echo "error: $*" >&2; exit 1; }
 
 if [ "$1" = --build ]; then
   out=$2; mkdir -p "$out"; out=$(cd "$out" && pwd); cc=$PWD/tools/macos/cc/clang
-  for t in macos-arm64 macos-x64; do (cd app && BLOOD_CPU=generic BLOOD_CC="$cc" blood build local.main --target "$t" -o "$out/drive-$t"); done
+  (cd app && BLOOD_CC="$cc" blood build local.main --target macos-arm64 -o "$out/drive-macos-arm64")
+  # As in bundle.sh: the CPU of this Mac says nothing about an Intel one
+  (cd app && BLOOD_CC="$cc" BLOOD_CPU=generic blood build local.main --target macos-x64 -o "$out/drive-macos-x64")
   lipo -create -output "$out/drive" "$out/drive-macos-arm64" "$out/drive-macos-x64"; rm "$out"/drive-macos-*
   cp build/native/loopback/ot-net.dylib "$out/"
   exit
