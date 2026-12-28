@@ -39,8 +39,11 @@ Without the file `assembleRelease` produces an unsigned APK, as before.
 | Path | Contents |
 | --- | --- |
 | `app/` | The Android application module (`com.opentalk.android`). |
-| `rust/` | Crate `opentalk_android` (cdylib + rlib). Reuses the desktop `src/core` files through `#[path]` includes and exposes 25 JNI functions (`jni_glue.rs`). |
+| `rust/` | Crate `opentalk_android` (cdylib + rlib). Includes the text core in `rust/shared/` with `#[path]` and exposes 25 JNI functions (`jni_glue.rs`). |
+| `rust/shared/` | The text core: config, cleanup, dictionary, rewrite, prompts and the provider registries, with their unit tests. These files come from the desktop app when it was written in Rust and are now this app's own: change them here. The desktop app in Blood has its own version, so a change of behaviour that both should have is made twice. |
 | `testdata/core_config_full.json` | Golden core config. Checked byte-for-byte on the Kotlin side (`CoreConfigContractTest`) and strictly parsed on the Rust side (`rust/tests/config_contract.rs`). Change both sides together. |
+| `testdata/languages.tsv` | The dictation languages (code, tab, label) in the order of the desktop app. `LanguagesTest` compares `ui/prefs/Languages.kt` with it. |
+| `testdata/tts_fillers.wav` | A spoken test sentence with fillers and pauses, for the on-device recognizer probe below. |
 | `scripts/` | `test-rust.sh`, `build-rust.sh`, `build-rust.ps1` (developer conveniences; Gradle never calls them). |
 
 ## Toolchain arrangement (what actually works here)
@@ -99,7 +102,7 @@ without opening the app (open nothing but the target of the test).
 `OnDeviceSttProbe` (debug only) runs the real on-device engine on a WAV, with no microphone, and logs word counts:
 
 ```sh
-adb push tests/fixtures/tts_fillers.wav /data/local/tmp/
+adb push testdata/tts_fillers.wav /data/local/tmp/
 adb shell run-as com.opentalk.android mkdir -p files
 adb shell run-as com.opentalk.android cp /data/local/tmp/tts_fillers.wav files/
 adb shell am broadcast -n com.opentalk.android/.spike.OnDeviceSttProbe --es wav tts_fillers.wav --ei runs 8 --es expect waiting
@@ -176,10 +179,10 @@ S3 (overlay touch and back-gesture behaviour) is in PLAN section 17.1 and uses t
 A debug build can read a WAV file instead of the microphone, so capture, VAD, STT, cleanup and insertion can be
 exercised without speaking. The audio source is used only when the app is debuggable AND `files/inject.wav` exists
 (PCM16 mono, any rate; it is resampled to 16 kHz and played in real time). The standard file is
-`tests/fixtures/tts_clean.wav` from the repository root (also bundled as `assets/sample_tts.wav`):
+the bundled sample, `app/src/main/assets/sample_tts.wav`; run this from the `android` directory:
 
 ```
-adb push tests/fixtures/tts_clean.wav /data/local/tmp/inject.wav
+adb push app/src/main/assets/sample_tts.wav /data/local/tmp/inject.wav
 adb shell run-as com.opentalk.android cp /data/local/tmp/inject.wav files/inject.wav
 ```
 
@@ -195,9 +198,6 @@ Verified on the Windows build host (no device or emulator), after the final revi
   and `checkNoRawLog`, in one `./gradlew --no-daemon -Dorg.gradle.jvmargs=-Xmx3g assembleDebug assembleRelease
   testDebugUnitTest lint checkNoRawLog` run; `cargo ndk` builds for arm64-v8a and x86_64, 25 JNI symbols and 0x4000
   LOAD alignment in both `.so` files, and the 25 `OpenTalkCore` methods kept by R8 under their original names.
-* Desktop `cargo test` at the repository root is unchanged by the Android work (1355 tests: 1346 passed, with the known
-  9 environment-dependent failures in settings `page_text_snapshot(s)`, `stt_home two_rows`, `popup_draw
-  every_icon_draws`, `paste clipboard_graphics_and_restore_race_regression` and the `pill::render` timing tests).
 
 NOT verified, needs a device (see PLAN section 17): spikes S1 (microphone FGS promotion on Android 14/15/16, and the
 API 30-33 behaviour below) and S2 (Chrome web tree), S3 (overlay touch and gesture exclusion), the whole 17.3
