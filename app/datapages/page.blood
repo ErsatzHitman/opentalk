@@ -12,5 +12,6 @@ pub fn Page.row(p: Page, i: u32, c: conf.Config, d: page.Data) -> page.Row { pag
 pub fn Page.on(mut p: Page, mut c: conf.Config, d: page.Data, id: u32, e: page.Event) -> Vec<page.Effect> { [] } // STUB datapages
 /// The user accepted.
 pub fn Page.confirmed(mut p: Page, mut c: conf.Config, d: page.Data, what: page.Confirm) -> Vec<page.Effect> { [] } // STUB datapages
-/// `Data` changed.
-pub fn Page.fresh(mut p: Page, c: conf.Config, d: page.Data) -> Vec<page.Effect> { [] } // STUB datapages
+/// `Data` or the settings changed, or the page is on top again. It may change `c` and say `Saved`: a text from
+/// the clipboard is imported when it comes.
+pub fn Page.fresh(mut p: Page, mut c: conf.Config, d: page.Data) -> Vec<page.Effect> { [] } // STUB datapages
