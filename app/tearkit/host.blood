@@ -56,8 +56,9 @@ pub struct Turn {
 /// One action as tear chose it: a JSON object with `op`.
 pub struct Action { priv raw: Vec<u8> }
 pub fn Action.op(a: Action) -> str { a.text("op") }
-/// Of a missing member "" and 0.
+/// Of a missing member "", false and 0.
 pub fn Action.text(a: Action, name: str) -> str { std.json.Cursor.new(a.raw).str_or(name, "") ?? "" }
+pub fn Action.flag(a: Action, name: str) -> bool { std.json.Cursor.new(a.raw).bool_or(name, false) ?? false }
 pub fn Action.num(a: Action, name: str) -> u64 { std.json.Cursor.new(a.raw).u64_or(name, 0) ?? 0 }
 
 /// Collects the actions offered for the next step, in a stable order.
