@@ -243,6 +243,8 @@ priv fn one_event(h: u64, end: u64) -> Option<runner.Note> needs { tearkit.host.
         if a.op() == "Time" { w.now = std.num.max(w.now, end); return .None }
         w.now += MILLI
         w.quiet = w.now
+        // A job that the user has cancelled since leaves the sound that was kept before
+        if a.op() == "Loop" && !w.inbox.is_empty() && w.inbox[0] is .Job { seq, done, .. } && done.keep is .Some(audio) && !w.cancelled.contains(seq) { w.again = audio.samples[0] }
         if a.op() == "Loop" { return if w.inbox.is_empty() { .None } else { .Some(w.inbox.remove(0) ?? { return .None }) } }
         w.happens(a)
         .None
@@ -325,7 +327,6 @@ priv fn Outside.answers(mut w: Outside, move r: Running, how: str) {
                 else if how == "Answer" { w.kept = false; w.labels.push("dictated"); work.Done { outcome: .Done { card: .None, copied: false }, entry: .Some(entry) } }
                 else {
                     let keep = how == "Failure"
-                    if keep { w.again = job.audio.samples[0] }
                     work.Done { outcome: .Failed { card: core.Card { title: "no", body: "" }, kept: keep }, entry: .Some(hist.Entry { status: .Failed, ..entry }), keep: if keep { .Some(job.audio.clone()) } else { .None } }
                 }
             w.inbox.push(.Job { seq, ticket: job.ticket, done })
