@@ -9,12 +9,15 @@ pub layer WinLogin: plat.Login needs { winsys.sys.W, std.sys.Threads } {
     }
     fn set(on: bool) fails { plat.Failed } {
         if winsys.shell.home().len() > 0 { fail plat.Failed { what: "this copy of OpenTalk cannot start at login" } }
-        winsys.autostart.set_enabled(winsys.autostart.keys(), on, winsys.sys.exe_path()) catch { e => fail plat.Failed { what: e.text() } }
+        winsys.autostart.set_enabled(winsys.autostart.keys(), on, winsys.sys.exe_path()) catch { e => fail plat.Failed { what: change_failed(e) } }
     }
     /// When the entry cannot be written it stays as it is; `state` still tells the truth.
     fn sync() { if winsys.shell.home().len() == 0 { let _ = try winsys.autostart.sync(winsys.autostart.keys(), winsys.sys.exe_path()) } }
     fn open_settings() { let _ = winsys.shell.launch("ms-settings:startupapps") }
 }
+
+/// The words of the Rust app behind "Could not change startup: ".
+priv fn change_failed(e: winsys.sys.Failed) -> str { "${e.what}: error ${e.code}" }
 
 pub layer WinShell: plat.Shell needs { winsys.sys.W, std.sys.Fs, std.sys.Threads } {
     fn open(target: str) -> bool { winsys.shell.may_open(target) && winsys.shell.launch(target) }

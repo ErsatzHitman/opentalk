@@ -174,3 +174,71 @@ test "sleep waits a moment for a recording to end" {
         }
     } }
 }
+
+@target(os: "windows") @timeout(ms: 60000)
+test "a program that asks every window to close ends OpenTalk, as at a log-off" {
+    provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, HostEntry, bench.C, std.sys.Host, std.sys.Threads.Live } {
+        bench.alone()
+        provide { WinHost() } {
+            assert plat.Host.claim() is .First
+            while heard(400) is .Some(_) {}
+            // `taskkill` without /F, and installers.
+            assert winsys.sys.W.PostMessageW(window(), 0x10, 0, 0) != 0
+            assert heard(1000) == Option.Some(plat.HostEvent.SessionEnds)
+            // Until the app has left, others still reach it.
+            assert plat.Host.send(.Reload, 1000) == Option.Some(0) && heard(1000) == Option.Some(.Order { order: .Reload })
+        }
+        assert window() == 0
+    } }
+}
+
+@target(os: "windows") @timeout(ms: 60000)
+test "a phase of 0 is no answer" {
+    provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, HostEntry, std.sys.Host, std.sys.Threads.Live } {
+        bench.alone()
+        provide { WinHost() } {
+            assert plat.Host.claim() is .First
+            for (code, want) in [(0u64, Option.None<u64>), (2u64, Option.Some(2u64)), (4u64, Option.Some(4u64))] {
+                plat.Host.set_phase(code)
+                assert plat.Host.send(.QueryPhase, 1000) == want
+            }
+        }
+    } }
+}
+
+@target(os: "windows") @timeout(ms: 60000)
+test "Windows may call from threads of its own" {
+    provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, HostEntry, bench.C, std.sys.Host, std.sys.Threads.Live } {
+        bench.alone()
+        provide { WinHost() } {
+            assert plat.Host.claim() is .First
+            while heard(400) is .Some(_) {}
+            let p = winsys.sys.W.LocalAlloc(0x40, 16)
+            winsys.sys.put_word(p + 8, window())
+            for _ in 0..100u64 { assert bench.foreign(HostEntry.mm_news().raw(), p) == 0 && bench.foreign(HostEntry.mm_ref().raw(), p) == 1 }
+            let _ = winsys.sys.W.LocalFree(p)
+            assert heard(2000) == Option.Some(plat.HostEvent.DevicesChanged)
+        }
+    } }
+}
+
+@target(os: "windows") @timeout(ms: 60000)
+test "nothing is left behind by an instance, the lock or an icon" {
+    provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, HostEntry, bench.C, std.sys.Host, std.sys.Threads.Live } {
+        bench.alone()
+        let explorer = "${winsys.sys.env("SystemRoot")}\\explorer.exe"
+        let before: (u64, u64, u64) = (0, 0, 0)
+        provide { WinHost(), WinGuard } {
+            for round in 0..40u64 {
+                assert plat.Host.claim() is .First
+                plat.Host.release()
+                assert store.Guard.enter()
+                store.Guard.leave()
+                assert look_up(explorer, 0, 32) is .Some(_)
+                if round == 9 { before = bench.held() } // libraries are loaded by now
+            }
+        }
+        let after = bench.held()
+        if after.0 > before.0 + 8 || after.1 > before.1 + 3 || after.2 > before.2 + 3 { std.sys.Stdio.eprintln("before $before, after $after"); assert false }
+    } }
+}

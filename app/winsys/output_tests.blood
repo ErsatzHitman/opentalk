@@ -2,7 +2,8 @@
 namespace winsys
 
 /// Sessions by name: what each of them reports and how long it takes to obey a pause.
-priv struct Act { name: str, status: u64, can: bool = true, slow_ms: u32 = 0 }
+/// `answer`: what a pause returns; 0 leaves the player as it is.
+priv struct Act { name: str, status: u64, can: bool = true, slow_ms: u32 = 0, answer: u64 = 1 }
 /// `held`: how many managers and sessions were not given back. `broken`: the manager is of no use any more.
 priv struct Stage { acts: Vec<Act>, log: Vec<str> = [], held: i64 = 0, managers: u64 = 0, broken: bool = false }
 /// The thread starts with nothing of the test, so the stage stands in a box whose address is in the environment.
@@ -19,7 +20,7 @@ priv fn act(a: winsys.media.Ask) -> Option<Vec<u64>> needs { winsys.sys.W } {
             .Status { s } => .Some([p.acts[s - 1].status])
             .CanPause { s } => .Some([if p.acts[s - 1].can { 1 } else { 0 }])
             .Play { s } => { p.log.push("play ${p.acts[s - 1].name}"); p.acts[s - 1].status = winsys.media.PLAYING; .Some([1]) }
-            .Pause { s } => { p.log.push("pause ${p.acts[s - 1].name}"); p.acts[s - 1].status = winsys.media.PAUSED; .Some([1]) }
+            .Pause { s } => { p.log.push("pause ${p.acts[s - 1].name}"); if p.acts[s - 1].answer != 0 { p.acts[s - 1].status = winsys.media.PAUSED }; .Some([p.acts[s - 1].answer]) }
             .Drop { .. } => { p.held -= 1; .None }
         }
     }
@@ -102,6 +103,20 @@ test "a slow player costs a dictation its budget once, and its late pause is und
             assert told() == "pause slow, play slow"
             plat.Players.resume()
             assert told() == "pause slow, play slow"
+        }
+        assert left() == 0
+    }
+}
+
+/// It may still obey, long after nobody waits for it any more.
+@target(os: "windows") @timeout(ms: 60000)
+test "a player that did not answer a pause is told to play, one that refused is not" {
+    provide { winsys.sys.W, bench.C, std.sys.Threads.Live } {
+        set_stage([Act { name: "mute", status: 4, answer: winsys.media.NO_ANSWER }, Act { name: "stubborn", status: 4, answer: 0 }])
+        provide { StagePlayers() } {
+            assert !plat.Players.pause()
+            plat.Players.resume()
+            assert told() == "pause mute, play mute, pause stubborn"
         }
         assert left() == 0
     }

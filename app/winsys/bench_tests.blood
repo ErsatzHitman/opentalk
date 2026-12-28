@@ -6,6 +6,11 @@ pub shareable extern service C {
     pub fn SendMessageW(h: u64, id: u32, w: u64, l: u64) -> i64 = "SendMessageW"
     pub fn RegDeleteTreeW(root: u64, @ptr sub: [u16]) -> i32 = "RegDeleteTreeW"
     priv fn GetCommandLineW() -> u64 = "GetCommandLineW"
+    priv fn CreateThread(sec: u64, stack: u64, entry: u64, arg: u64, flags: u32, id: u64) -> u64 = "CreateThread"
+    priv fn GetExitCodeThread(h: u64, mut code: u32) -> i32 = "GetExitCodeThread"
+    priv fn GetCurrentProcess() -> u64 = "GetCurrentProcess"
+    priv fn GetProcessHandleCount(p: u64, mut n: u32) -> i32 = "GetProcessHandleCount"
+    priv fn GetGuiResources(p: u64, kind: u32) -> u32 = "GetGuiResources"
 }
 pub fn set(name: str, value: str) needs { C } { let _ = C.SetEnvironmentVariableW(winsys.sys.wide(name), winsys.sys.wide(value)) }
 /// A folder of this test, as data folder.
@@ -40,6 +45,23 @@ pub fn again(part: str) -> (str, bool) needs { C, winsys.sys.W, std.sys.Process 
     (out.stderr.clone(), out.status == std.sys.Exit.Code(0))
 }
 pub fn now() -> u64 { std.perf.now_ns() / 1_000_000 }
+
+/// Runs a function on a thread that Blood knows nothing of, as Windows does with a callback; what it returned.
+pub fn foreign(entry: u64, arg: u64) -> u32 needs { C, winsys.sys.W } {
+    let h = C.CreateThread(0, 0, entry, arg, 0, 0)
+    let _ = winsys.sys.W.WaitForSingleObject(h, 10_000)
+    let code: u32 = 0xFFFFFFFF
+    let _ = C.GetExitCodeThread(h, mut code)
+    let _ = winsys.sys.W.CloseHandle(h)
+    code
+}
+/// Handles of the kernel, of GDI and of windows that this process holds.
+pub fn held() -> (u64, u64, u64) needs { C } {
+    let n: u32 = 0
+    let me = C.GetCurrentProcess()
+    let _ = C.GetProcessHandleCount(me, mut n)
+    (n.to_u64(), C.GetGuiResources(me, 0).to_u64(), C.GetGuiResources(me, 1).to_u64())
+}
 
 /// A PNG without compression. `kind`: 0 gray, 2 RGB, 3 palette, 4 gray and alpha, 6 RGBA.
 pub fn png(w: u64, h: u64, kind: u8, row: Vec<u8>, extra: Vec<u8>) -> Vec<u8> {

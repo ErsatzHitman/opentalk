@@ -27,6 +27,10 @@ test "launch at login: on, switched off in Task Manager, moved, off" {
         }
         winsys.autostart.write(k.run, 1, [0, 0])? // an empty entry starts nothing
         assert !winsys.autostart.is_enabled(k)
+        // The path of this program could not be read: the entry must not lose its own.
+        winsys.autostart.write(k.run, 1, winsys.sys.wide_bytes("\"C:\\old.exe\" --hidden"))?
+        assert (try winsys.autostart.set_enabled(k, true, "")) is .Err(_) && (try winsys.autostart.sync(k, "")) is .Err(_)
+        assert winsys.autostart.entry(k) == "\"C:\\old.exe\" --hidden"
         winsys.autostart.set_enabled(k, false, exe)?
         assert !winsys.autostart.is_enabled(k) && !winsys.autostart.sync(k, exe)?
     }
@@ -51,6 +55,19 @@ test "a test copy leaves the entry of the user alone, the real one makes it" {
         assert plat.Login.state() is .On
         assert winsys.autostart.entry(winsys.autostart.keys()) == "\"${std.sys.Process.self_path()?}\" --hidden"
     } }
+}
+
+@target(os: "windows")
+test "errors read as in the Rust app" {
+    provide { winsys.sys.W, std.sys.Host } {
+        for (code, end) in [(5u32, "(0x80070005)"), (0x80070005u32, "(0x80070005)"), (87u32, "(0x80070057)")] {
+            let s = winsys.sys.Failed { what: "CryptProtectData", code }.text()
+            if !s.starts_with("CryptProtectData: ") || !s.ends_with(end) { std.sys.Stdio.eprintln(s); assert false }
+        }
+        assert winsys.sys.Failed { what: "X", code: 0x8009000B }.text().contains("0x8009000B") // Wine has no words for this one
+        assert winsys.sys.Failed { what: "X", code: 0x2FFFFFFF }.text() == "X: 0x8007FFFF" // no text for it
+        assert change_failed(winsys.sys.Failed { what: "RegSetValueExW", code: 5 }) == "RegSetValueExW: error 5"
+    }
 }
 
 @target(os: "windows") @timeout(ms: 60000)

@@ -30,7 +30,8 @@ Package {
             "VerQueryValueW", "WTSRegisterSessionNotification", "WTSUnRegisterSessionNotification",
             "WaitForSingleObject", "WindowsCreateString", "WindowsDeleteString", "lstrcmpW",
             // The tests: an environment of their own, messages of Windows, a scratch key of the registry.
-            "SetEnvironmentVariableW", "SendMessageW", "RegDeleteTreeW", "GetCommandLineW",
+            "SetEnvironmentVariableW", "SendMessageW", "RegDeleteTreeW", "GetCommandLineW", "CreateThread",
+            "GetExitCodeThread", "GetCurrentProcess", "GetProcessHandleCount", "GetGuiResources",
         ]
         windows: Link { libs: ["user32", "gdi32", "crypt32", "ole32", "advapi32", "shell32", "version", "wtsapi32", "runtimeobject"] }
     }

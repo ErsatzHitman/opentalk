@@ -115,8 +115,8 @@ priv fn find_exe(exe: str) -> Option<str> needs { winsys.sys.W, std.sys.Fs } {
     for root in [0xFFFFFFFF80000001u64, 0xFFFFFFFF80000002u64] { // current user, this computer
         let buf = Vec.filled<u16>(520, 0)
         let size: u32 = 1040
-        // The default value, text with or without variables.
-        if winsys.sys.W.RegGetValueW(root, winsys.sys.wide("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\$name"), 0, 6, 0, mut buf, mut size) != 0 { continue }
+        // The default value as text, its variables filled in (RRF_RT_REG_SZ). Windows refuses to be asked for REG_EXPAND_SZ too.
+        if winsys.sys.W.RegGetValueW(root, winsys.sys.wide("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\$name"), 0, 2, 0, mut buf, mut size) != 0 { continue }
         let path = kit.trim(winsys.sys.text_of(buf)).clone().replace("\"", "")
         if path.len() > 0 && (std.sys.Fs.exists(path) ?? false) { return .Some(path) }
     }

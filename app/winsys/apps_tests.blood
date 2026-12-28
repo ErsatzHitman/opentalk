@@ -125,6 +125,26 @@ test "an app known only by its name is found while it runs" {
     }
 }
 
+@target(os: "windows")
+test "an app known only by its name is found where it is registered" {
+    provide { winsys.sys.W, bench.C, std.sys.Host } {
+        let name = "opentalk-test-${std.sys.Process.pid()}.exe"
+        let sub = winsys.sys.wide("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\$name")
+        defer { let _ = bench.C.RegDeleteTreeW(0xFFFFFFFF80000001, sub) }
+        let explorer = system_exe("explorer.exe")
+        // Plain text, in quotation marks, with a variable, and a program that is gone.
+        for (kind, value, want) in [(1u32, explorer.clone(), Option.Some(explorer.clone())), (1u32, "\"$explorer\"", Option.Some(explorer.clone())),
+            (2u32, "%SystemRoot%\\explorer.exe", Option.Some(explorer.clone())), (1u32, "C:\\gone\\$name", Option.None)] {
+            let key: u64 = 0
+            assert winsys.sys.W.RegCreateKeyExW(0xFFFFFFFF80000001, sub, 0, 0, 0, 2, 0, mut key, 0) == 0
+            let v = winsys.sys.wide_bytes(value)
+            assert winsys.sys.W.RegSetValueExW(key, winsys.sys.wide(""), 0, kind, v, v.len().to_u32()) == 0
+            let _ = winsys.sys.W.RegCloseKey(key)
+            assert find_exe(name) == want
+        }
+    }
+}
+
 @target(os: "windows") @timeout(ms: 60000)
 test "the shell's image factory gives the same kind of picture" {
     provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, std.sys.Host } {

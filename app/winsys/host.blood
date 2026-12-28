@@ -153,6 +153,8 @@ priv fn run_window(h: u64) needs { winsys.sys.W, winsys.com.V, HostEntry } {
     provide { winsys.sys.W } {
         if id >= 0x8001 && id <= 0x800D { return on_order(h, id, w) }
         match id {
+            // WM_CLOSE: `taskkill` or an installer asks us to end. The window stays until the app has left.
+            0x10 => { news(h, .SessionEnds); return 0 }
             0x11 => return 1 // WM_QUERYENDSESSION: yes
             0x16 => { // WM_ENDSESSION: once this returns, the process may be gone at any moment
                 if w != 0 { news(h, .SessionEnds); let _ = winsys.sys.W.WaitForSingleObject(prop(h, P_LEFT), LEAVE_MS) }
@@ -267,7 +269,8 @@ priv fn send_to(class: str, order: nav.Order, wait_ms: u64) -> Option<u64> needs
         let reply: u64 = 0
         let now = winsys.sys.W.GetTickCount64()
         let ms = std.num.max(if until > now { until - now } else { 0 }, 1).to_u32()
-        return if winsys.sys.W.SendMessageTimeoutW(h, id, word, 0, 2, ms, mut reply) == 0 { .None } else { .Some(reply) } // SMTO_ABORTIFHUNG
+        // SMTO_ABORTIFHUNG. A Rust version that is busy just now answers 0.
+        return if winsys.sys.W.SendMessageTimeoutW(h, id, word, 0, 2, ms, mut reply) == 0 || reply == 0 { .None } else { .Some(reply) }
     }
     // Windows gives the front only to the process the user works with, or to one that process names.
     if order is .OpenHome || order is .OpenPage { .. } {

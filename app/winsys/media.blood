@@ -10,7 +10,7 @@ pub enum Ask {
     Manager
     All { boss: u64 }
     Status { s: u64 }
-    /// The next three answer 1 for yes. `Play` and `Pause` wait until the player obeyed.
+    /// The next three answer 1 for yes. `Play` and `Pause` wait until the player obeyed, `Pause` with [[NO_ANSWER]] in the end.
     CanPause { s: u64 }
     Play { s: u64 }
     Pause { s: u64 }
@@ -18,6 +18,8 @@ pub enum Ask {
 }
 pub const PLAYING: u64 = 4
 pub const PAUSED: u64 = 5
+/// What `Pause` answers when the player has not said anything in time.
+pub const NO_ANSWER: u64 = 2
 /// How long a dictation waits for the players.
 pub const BUDGET_MS: u64 = 120
 
@@ -37,9 +39,11 @@ pub fn pause_playing(mut boss: u64, mut paused: Vec<u64>, deadline: u64, ask: |A
     let n: u64 = 0
     for s in all {
         // Nothing is touched any more after the deadline, but every session is given back.
-        let ours = now_ms() < deadline && one(ask(.Status { s })) == PLAYING && one(ask(.CanPause { s })) == 1 && one(ask(.Pause { s })) == 1
-        if ours && now_ms() < deadline { paused.push(s); n += 1; continue }
-        if ours { let _ = ask(.Play { s }) }
+        let asked = now_ms() < deadline && one(ask(.Status { s })) == PLAYING && one(ask(.CanPause { s })) == 1
+        let said = if asked { one(ask(.Pause { s })) } else { 0 }
+        if said == 1 && now_ms() < deadline { paused.push(s); n += 1; continue }
+        // Too late, or the player may still obey: its next order is to play.
+        if said == 1 || said == NO_ANSWER { let _ = ask(.Play { s }) }
         let _ = ask(.Drop { s })
     }
     n
@@ -62,8 +66,8 @@ pub fn windows(a: Ask) -> Option<Vec<u64>> needs { winsys.sys.W, winsys.com.V } 
         .All { boss } => match try list(boss) { .Ok(v) => .Some(v), .Err(_) => .None }
         .Status { s } => match try playback(s) { .Ok(n) => .Some([n.to_u64()]), .Err(_) => .None }
         .CanPause { s } => .Some([if pausable(s) ?? true { 1 } else { 0 }])
-        .Play { s } => .Some([if order(s, 10, "TryPlayAsync") ?? false { 1 } else { 0 }])
-        .Pause { s } => .Some([if order(s, 11, "TryPauseAsync") ?? false { 1 } else { 0 }])
+        .Play { s } => .Some([order(s, 10, "TryPlayAsync") ?? 0])
+        .Pause { s } => .Some([order(s, 11, "TryPauseAsync") ?? 0])
         .Drop { s } => { winsys.com.release(s); .None }
     }
 }
@@ -72,7 +76,7 @@ priv const STATICS: winsys.sys.Guid = winsys.sys.Guid { a: 0x2050c4ee, b: 0x11a0
 priv const INFO: winsys.sys.Guid = winsys.sys.Guid { a: 0x36, b: 0, c: 0, d: 0x46000000000000c0 } // IAsyncInfo
 
 /// Waits for an `IAsyncOperation` by asking its `IAsyncInfo` for the status (0 started, 1 completed), which needs no
-/// completion handler. A player that hangs costs this thread `ms`.
+/// completion handler. False when there is no end within `ms`; an operation that Windows gave up fails.
 priv fn finish(op: u64, ms: u64) -> bool needs { winsys.sys.W, winsys.com.V } fails { winsys.sys.Failed } {
     let i = winsys.com.query(op, INFO, "IAsyncInfo")?
     defer winsys.com.release(i)
@@ -80,7 +84,8 @@ priv fn finish(op: u64, ms: u64) -> bool needs { winsys.sys.W, winsys.com.V } fa
     while true {
         let s = winsys.com.get_i32(i, 7, "IAsyncInfo.Status")?
         if s == 1 { return true }
-        if s != 0 || std.perf.now_ns() > until { return false }
+        if s != 0 { fail winsys.sys.Failed { what: "IAsyncInfo.Status", code: s.to_u32() } }
+        if std.perf.now_ns() > until { return false }
         winsys.sys.W.Sleep(1)
     }
     false
@@ -120,8 +125,9 @@ priv fn pausable(s: u64) -> bool needs { winsys.sys.W, winsys.com.V } fails { wi
     defer winsys.com.release(c)
     winsys.com.get_bool(c, 7, "IsPauseEnabled")?
 }
-priv fn order(s: u64, slot: u64, what: str) -> bool needs { winsys.sys.W, winsys.com.V } fails { winsys.sys.Failed } {
+priv fn order(s: u64, slot: u64, what: str) -> u64 needs { winsys.sys.W, winsys.com.V } fails { winsys.sys.Failed } {
     let op = winsys.com.get(s, slot, what)?
     defer winsys.com.release(op)
-    finish(op, 2000)? && winsys.com.get_bool(op, 8, "GetResults")?
+    if !finish(op, 2000)? { return NO_ANSWER }
+    if winsys.com.get_bool(op, 8, "GetResults")? { 1 } else { 0 }
 }

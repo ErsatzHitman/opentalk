@@ -160,7 +160,10 @@ pub fn description(path: str) -> Option<str> needs { winsys.sys.W } {
     for l in ["040904b0", "040904e4", "000004b0"] { langs.push(l.clone()) }
     for l in langs {
         if winsys.sys.W.VerQueryValueW(data, winsys.sys.wide("\\StringFileInfo\\$l\\FileDescription"), mut at, mut len) != 0 && len > 0 {
-            let s = clean(winsys.sys.text_of(winsys.sys.units(winsys.sys.bytes_at(at, len.to_u64() * 2))))
+            // A damaged file may name a length beyond its end.
+            let end = data + n.to_u64()
+            let room = if at >= data && at < end { end - at } else { 0 }
+            let s = clean(winsys.sys.text_of(winsys.sys.units(winsys.sys.bytes_at(at, std.num.min(len.to_u64() * 2, room)))))
             if s.len() > 0 { return .Some(s) }
         }
     }

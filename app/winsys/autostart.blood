@@ -49,8 +49,11 @@ priv fn switched_off(k: Keys) -> bool needs { winsys.sys.W } {
     match read(k.approved) { .Some(b) => b.len() > 0 && (b[0] & 1) == 1, .None => false }
 }
 pub fn is_enabled(k: Keys) -> bool needs { winsys.sys.W } { entry(k).len() > 0 && !switched_off(k) }
+/// The path of this program may be unknown; an entry with an empty one would start nothing.
+priv fn known(exe: str) needs { winsys.sys.W } fails { winsys.sys.Failed } { if exe.len() == 0 { fail winsys.sys.last("GetModuleFileNameW") } }
 pub fn set_enabled(k: Keys, on: bool, exe: str) needs { winsys.sys.W } fails { winsys.sys.Failed } {
     if on {
+        known(exe)?
         write(k.run, 1, winsys.sys.wide_bytes(command(exe)))?
         if switched_off(k) { remove(k.approved)? }
     } else {
@@ -60,6 +63,7 @@ pub fn set_enabled(k: Keys, on: bool, exe: str) needs { winsys.sys.W } fails { w
 }
 /// At start: re-point an existing entry only. Leaves the user's switch alone. True when it was changed.
 pub fn sync(k: Keys, exe: str) -> bool needs { winsys.sys.W } fails { winsys.sys.Failed } {
+    known(exe)?
     if read(k.run) is .None || entry(k) == command(exe) { return false }
     write(k.run, 1, winsys.sys.wide_bytes(command(exe)))?
     true

@@ -39,7 +39,9 @@ pub fn stderr_to(path: str) -> bool needs { winsys.sys.W, std.sys.Fs } {
     // FILE_APPEND_DATA; share read, write and delete; OPEN_ALWAYS.
     let h = winsys.sys.W.CreateFileW(winsys.sys.wide(path), 4, 7, 0, 4, 0x80, 0)
     if h == 0xFFFFFFFFFFFFFFFF { return false }
-    winsys.sys.W.SetStdHandle(0xFFFFFFF4, h) != 0 // STD_ERROR_HANDLE
+    if winsys.sys.W.SetStdHandle(0xFFFFFFF4, h) != 0 { return true } // STD_ERROR_HANDLE
+    let _ = winsys.sys.W.CloseHandle(h)
+    false
 }
 
 /// The program has no console of its own (it is a GUI program). In a command-line mode its output goes to the terminal
