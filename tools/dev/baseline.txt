@@ -1,4 +1,6 @@
 crypto	app/net/ws.blood	let digest = std.crypto.sha1("$key$WS_GUID")
+crypto	app/opentalk/impostor.blood	std.crypto.aes_gcm_open(k.client, nonce, first_message(sealed.len() - 29), sealed[13..], mut plain) ?? return .None
+crypto	app/opentalk/impostor.blood	std.crypto.aes_gcm_seal(k.server, nonce, first_message(plain.len()), plain, mut sealed) ?? return .None
 lint empty_catch_swallow	linsys.keyring.file_key
 lint empty_catch_swallow	net.drop_at
 lint empty_catch_swallow	net.put

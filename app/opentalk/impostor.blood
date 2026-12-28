@@ -1,6 +1,6 @@
-/// A server on 127.0.0.1 with a certificate that nobody has signed, for [[check_requests]]. It speaks TLS 1.2 just as
-/// far as a client has to come to judge a certificate: its first flight, properly signed, and then it waits for what
-/// the client makes of it.
+/// A server on 127.0.0.1 with a certificate that nobody has signed, for [[check_requests]]. It speaks TLS 1.2, one kind
+/// of it, up to the end of the handshake: libcurl 8.18 with OpenSSL looks at the certificate only then, older ones as
+/// soon as it arrives.
 namespace opentalk
 
 /// Made for this and worth nothing: everybody can read it here.
@@ -51,34 +51,114 @@ VuTT835D+pyQxAAEAXqmtz1uT/OEHLZvlP4fRuzzdsk8zrUer/PVtAgM+oRn6FRSznrfANhL/kzBJ1Wp
 /// Longest wait for a client to come, to say hello, and to answer.
 priv const PATIENCE_MS: u64 = 10000
 
-/// One client, then the end.
-priv fn impostor(listener: std.os.Fd) needs { std.sys.Net, crypt.Crypt, std.sys.Random } {
-    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(_) { return }
+/// How far a client came, for whoever wonders why it did not refuse the certificate.
+priv const NOBODY: str = "nobody came"
+priv const NO_HELLO: str = "it sent no hello"
+priv const NO_FLIGHT: str = "the test's server failed itself"
+priv const LEFT: str = "it left at the certificate"
+priv const NO_HANDSHAKE: str = "what it said after the certificate was no TLS 1.2"
+priv const COMPLETE: str = "it completed the handshake and left"
+priv const TRUSTED: str = "it sent something over the connection"
+
+/// One client, then the end. How far it came.
+priv fn impostor(listener: std.os.Fd) -> str needs { std.sys.Net, crypt.Crypt, std.sys.Random } {
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(_) { return NOBODY }
     for _ in 0..PATIENCE_MS / 10 {
         match move try std.sys.Net.accept_nonblocking(listener) {
             .Ok(client) => {
                 std.sys.Net.set_nonblocking(client, true) ?? ()
-                receive(client)
+                let how = receive(client)
                 std.sys.Net.close_quiet(move client)
-                return
+                return how
             }
             .Err(_) => nap(10)
         }
     }
+    NOBODY
 }
 
-priv fn receive(client: std.os.Fd) needs { std.sys.Net, crypt.Crypt, std.sys.Random } {
-    let hello = std.bytes.Bytes.new()
-    // A record has a head of five bytes, with its length at the end.
-    let whole = listen_for(client, mut hello, 5) && listen_for(client, mut hello, 5 + two(hello, 3))
+priv fn receive(client: std.os.Fd) -> str needs { std.sys.Net, crypt.Crypt, std.sys.Random } {
+    let hello = record(client) ?? return NO_HELLO
     // Type 22, message 1: ClientHello. Its 32 random bytes follow its head and the version.
-    if !whole || hello.len() < 43 || hello.byte(0) != 22 || hello.byte(5) != 1 { return }
-    let random = std.sys.Random.bytes(32) ?? return
-    let flight = first_flight(hello.view_of()[11..43], random) ?? return
-    std.sys.Net.send(client, flight) ?? return
-    // An alert, more of the handshake, or the end.
-    let answer = std.bytes.Bytes.new()
-    let _ = listen_for(client, mut answer, 1)
+    if hello.len() < 43 || hello[0] != 22 || hello[5] != 1 { return NO_HELLO }
+    let random = std.sys.Random.bytes(32) ?? return NO_FLIGHT
+    let flight = first_flight(hello[11..43], random) ?? return NO_FLIGHT
+    std.sys.Net.send(client, flight) ?? return LEFT
+
+    let share = record(client) ?? return LEFT
+    // An alert: this client judges the certificate as soon as it has it.
+    if share[0] == 21 { return LEFT }
+    // ClientKeyExchange: a point of P-256, 04 X Y. Our half of the key is 1, so the shared secret is that very X.
+    if share.len() != 75 || share[0] != 22 || share[5] != 16 { return NO_HANDSHAKE }
+    let keys = Keys.new(share[11..43], hello[11..43], random)
+    // "From here on it is encrypted", and its first encrypted message, Finished.
+    let switch = record(client) ?? return NO_HANDSHAKE
+    let finished = record(client) ?? return NO_HANDSHAKE
+    if switch[0] != 20 || finished[0] != 22 { return NO_HANDSHAKE }
+    let said = hello[5..].to_vec()
+    said.append_cloned(flight[5..].to_vec())
+    said.append_cloned(share[5..].to_vec())
+    let proof = keys.open(finished) ?? return NO_HANDSHAKE
+    if proof != keys.finished("client finished", said) { return NO_HANDSHAKE }
+    said.append_cloned(proof)
+    let answer: Vec<u8> = [20, 3, 3, 0, 1, 1]
+    answer.append_cloned(keys.seal(keys.finished("server finished", said)) ?? return NO_FLIGHT)
+    std.sys.Net.send(client, answer) ?? return COMPLETE
+    // Type 23 would be a request. An alert or the end is what a careful client has for us.
+    match record(client) { .Some(r) if r[0] == 23 => TRUSTED, _ => COMPLETE }
+}
+
+/// The next record with its head of five bytes: its type, the version, and the length of the rest. A long one comes in
+/// several pieces: with a key against quantum computers in it, a hello no longer fits into one packet.
+priv fn record(client: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let r = std.bytes.Bytes.new()
+    if listen_for(client, mut r, 5) && listen_for(client, mut r, 5 + two(r, 3)) { .Some(r.view_of().to_vec()) } else { .None }
+}
+
+/// AES-128-GCM for one message each way, which is all that a handshake takes (RFC 5246, RFC 5288). The
+/// ciphers of Blood are not audited, but here nothing is secret: the key above is public and our half of the other is 1.
+priv struct Keys { master: Vec<u8>, client: Vec<u8>, server: Vec<u8>, client_salt: Vec<u8>, server_salt: Vec<u8> }
+priv fn Keys.new(secret: [u8], client_random: [u8], server_random: [u8]) -> Keys needs { crypt.Crypt } {
+    let master = stretch(secret, "master secret", both(client_random, server_random), 48)
+    let all = stretch(master, "key expansion", both(server_random, client_random), 40)
+    Keys { master, client: all[0..16].to_vec(), server: all[16..32].to_vec(), client_salt: all[32..36].to_vec(), server_salt: all[36..40].to_vec() }
+}
+/// The message Finished: a digest of all messages before it, under the secret that only the two of them know.
+priv fn Keys.finished(k: Keys, who: str, said: Vec<u8>) -> Vec<u8> needs { crypt.Crypt } { message(20, stretch(k.master, who, crypt.Crypt.sha256(said).to_vec(), 12)) }
+priv fn Keys.open(k: Keys, sealed: Vec<u8>) -> Option<Vec<u8>> {
+    if sealed.len() < 5 + 8 + 16 { return .None }
+    let nonce = both(k.client_salt, sealed[5..13])
+    let plain = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_open(k.client, nonce, first_message(sealed.len() - 29), sealed[13..], mut plain) ?? return .None
+    .Some(plain.view_of().to_vec())
+}
+/// As a whole record.
+priv fn Keys.seal(k: Keys, plain: Vec<u8>) -> Option<Vec<u8>> {
+    let count: Vec<u8> = Vec.filled<u8>(8, 0)
+    let nonce = both(k.server_salt, count)
+    let sealed = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(k.server, nonce, first_message(plain.len()), plain, mut sealed) ?? return .None
+    count.append_cloned(sealed.view_of().to_vec())
+    let out: Vec<u8> = [22, 3, 3]
+    out.append_cloned(sized(count, 2))
+    .Some(move out)
+}
+/// What is authenticated beside the text: message 0, of the handshake, TLS 1.2, so long.
+priv fn first_message(length: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(8, 0)
+    out.append_cloned([22, 3, 3, (length >> 8).to_u8(), (length & 255).to_u8()])
+    out
+}
+priv fn both(a: [u8], b: [u8]) -> Vec<u8> { let all = a.to_vec(); all.append_cloned(b.to_vec()); all }
+/// `PRF` of RFC 5246 with SHA-256.
+priv fn stretch(secret: [u8], label: str, about: Vec<u8>, length: u64) -> Vec<u8> needs { crypt.Crypt } {
+    let seed = both(std.bytes.of_str(label), about)
+    let (out, a): (Vec<u8>, Vec<u8>) = ([], seed.clone())
+    while out.len() < length {
+        a = crypt.Crypt.hmac_sha256(secret, a).to_vec()
+        out.append_cloned(crypt.Crypt.hmac_sha256(secret, both(a, seed)).to_vec())
+    }
+    out[0..length].to_vec()
 }
 /// False when the client goes, or lets us wait.
 priv fn listen_for(client: std.os.Fd, mut into: std.bytes.Bytes, most: u64) -> bool needs { std.sys.Net } {

@@ -115,14 +115,20 @@ priv fn explain(h: u64, code: i32, detail: str) -> NetError needs { Curl } {
         1 | 3 => .BadRequest { msg }
         // A request with a body met a dead connection.
         65 => .Network { msg: "the connection broke off" }
-        51 | 60 => .Certificate { msg: certificate_words(detail) }
+        51 | 60 => {
+            let verdict: i64 = 0
+            let _ = Curl.info_i64(h, INFO_SSL_VERIFYRESULT, mut verdict)
+            .Certificate { msg: certificate_words(detail, verdict) }
+        }
         35 | 53 | 54 | 58 | 59 | 64 | 66 | 77 | 80 | 82 | 83 | 90 | 91 | 98 => .Tls { msg }
         _ => .Network { msg }
     }
 }
 
-/// OpenSSL, LibreSSL, GnuTLS and Schannel each have their own words for the same few causes.
-priv fn certificate_words(detail: str) -> str {
+/// OpenSSL, LibreSSL, GnuTLS and Schannel each have their own words for the same few causes. curl keeps only its first
+/// complaint, which can be about something else: that there is no IPv6 for "localhost". Then `verdict` helps, the number
+/// that OpenSSL gave the certificate.
+priv fn certificate_words(detail: str, verdict: i64) -> str {
     let d = lower_ascii(detail)
     if says(d, ["has expired", "cert_expired", "not_time_valid", "certificate expired", "expired certificate"]) { return "the certificate has expired" }
     if says(d, ["not yet valid", "not yet activated"]) { return "the certificate is not valid yet" }
@@ -131,7 +137,13 @@ priv fn certificate_words(detail: str) -> str {
     if says(d, ["revoked"]) { return "the certificate was revoked" }
     if says(d, ["subject name", "wrong_principal", "does not match", "failed to match", "name mismatch"]) { return "the certificate belongs to another server" }
     if says(d, ["self-signed", "self signed", "untrusted", "local issuer", "unknown ca", "unknown issuer", "partial_chain", "chain is incomplete", "not trusted", "signer not found"]) { return "the certificate is not from an authority that this computer trusts" }
-    "the certificate could not be verified"
+    match verdict {
+        9 => "the certificate is not valid yet"
+        10 => "the certificate has expired"
+        18 | 19 | 20 | 21 => "the certificate is not from an authority that this computer trusts"
+        23 => "the certificate was revoked"
+        _ => "the certificate could not be verified"
+    }
 }
 
 priv fn says(text: str, words: [str]) -> bool {
