@@ -7,8 +7,8 @@ Package {
     ]
     ffi: Ffi {
         symbols: [
-            "xcb_*", "poll", "memcpy", "free", "usleep",
+            "xcb_*", "poll", "memcpy", "malloc", "free", "usleep",
         ]
-        linux: Link { libs: ["xcb", "xcb-xinput", "xcb-xtest", "xcb-xfixes"] }
+        linux: Link { libs: ["xcb"] }
     }
 }

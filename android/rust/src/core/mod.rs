@@ -1,15 +1,15 @@
-//! Desktop `src/core` files reused verbatim. The `#[path]` is relative to this file:
-//! `../../../../` from `android/rust/src/core/` is the repository root.
-#[path = "../../../../src/core/config.rs"]
+//! The `core` files in `rust/shared/core`. The `#[path]` is relative to this file:
+//! `../../` from `rust/src/core/` is `rust/`.
+#[path = "../../shared/core/config.rs"]
 pub mod config;
-#[path = "../../../../src/core/cleanup/mod.rs"]
+#[path = "../../shared/core/cleanup/mod.rs"]
 pub mod cleanup;
-#[path = "../../../../src/core/dictionary/mod.rs"]
+#[path = "../../shared/core/dictionary/mod.rs"]
 pub mod dictionary;
-// Only deps: core::config and stt::registry. No desktop edit needed.
-#[path = "../../../../src/core/dictview.rs"]
+// Only deps: core::config and stt::registry.
+#[path = "../../shared/core/dictview.rs"]
 pub mod dictview;
-#[path = "../../../../src/core/rewrite.rs"]
+#[path = "../../shared/core/rewrite.rs"]
 pub mod rewrite;
-/// Shim for `src/core/paths.rs`: only what `config.rs` calls.
+/// Shim for the desktop `core/paths.rs`: only what `config.rs` calls.
 pub mod paths;

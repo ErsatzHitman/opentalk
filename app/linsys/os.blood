@@ -1,0 +1,77 @@
+/// The few system calls this package makes itself. Descriptors are plain numbers here because they cross
+/// threads and live in a layer's state; whoever makes one says who closes it.
+namespace linsys.os
+
+pub shareable extern service Libc {
+    priv fn getenv(name: std.ffi.CStr) -> Option<std.ffi.CStr> = "getenv"
+    pub fn uid() -> u32 = "getuid"
+    pub fn pid() -> i32 = "getpid"
+    pub fn dup2(from: i32, to: i32) -> i32 = "dup2"
+    pub fn dup3(from: i32, to: i32, flags: i32) -> i32 = "dup3"
+    pub fn close(fd: i32) -> i32 = "close"
+    pub fn fcntl(fd: i32, op: i32, arg: i64) -> i32 = "fcntl"
+    pub fn open(path: std.ffi.CStr, flags: i32, mode: u32) -> i32 = "open"
+    pub fn flock(fd: i32, op: i32) -> i32 = "flock"
+    pub fn chmod(path: std.ffi.CStr, mode: u32) -> i32 = "chmod"
+    pub fn waitpid(pid: i32, status: u64, flags: i32) -> i32 = "waitpid"
+    pub fn write(fd: i32, @ptr b: [u8], n: std.ffi.CSize) -> i64 = "write"
+    pub fn read(fd: i32, @ptr mut b: [u8], n: std.ffi.CSize) -> i64 = "read"
+    pub fn signal(sig: i32, handler: u64) -> u64 = "signal"
+    priv fn pipe2(@ptr mut ends: [i32], flags: i32) -> i32 = "pipe2"
+    priv fn poll(@ptr mut fds: [u8], n: u64, ms: i32) -> i32 = "poll"
+    pub fn socket(domain: i32, kind: i32, proto: i32) -> i32 = "socket"
+    pub fn bind(fd: i32, @ptr addr: [u8], n: u32) -> i32 = "bind"
+    pub fn listen(fd: i32, backlog: i32) -> i32 = "listen"
+    pub fn accept4(fd: i32, addr: u64, n: u64, flags: i32) -> i32 = "accept4"
+    pub fn connect(fd: i32, @ptr addr: [u8], n: u32) -> i32 = "connect"
+    pub fn getsockopt(fd: i32, level: i32, name: i32, @ptr mut value: [u32], mut n: u32) -> i32 = "getsockopt"
+    pub fn send(fd: i32, @ptr b: [u8], n: std.ffi.CSize, flags: i32) -> i64 = "send"
+}
+
+/// An environment variable; empty when unset or not UTF-8. A shareable layer cannot use `std.sys.Env`.
+pub fn env(name: str) -> str needs { Libc } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(name) ?? return ""
+        if Libc.getenv(c) is .Some(v) { v.to_str() ?? "" } else { "" }
+    }
+}
+
+/// Both ends closed when another program starts. `None`: out of descriptors.
+pub fn pipe() -> Option<(i32, i32)> needs { Libc } {
+    let ends: Vec<i32> = [-1, -1]
+    if Libc.pipe2(mut ends, CLOEXEC) != 0 { .None } else { .Some((ends[0], ends[1])) }
+}
+pub fn shut(fd: i32) needs { Libc } { if fd >= 0 { let _ = Libc.close(fd) } }
+
+pub const CLOEXEC: i32 = 0x80000
+
+/// Wait at most `ms` (-1: for ever) until one of `fds` has something to read or was closed at its other end;
+/// says which. Negative descriptors never do.
+pub fn wait(fds: Vec<i32>, ms: i32) -> Vec<bool> needs { Libc } {
+    let raw: Vec<u8> = []
+    for fd in fds { raw.push_u32_le(fd.to_u32()); raw.push_u32_le(1) } // POLLIN; revents behind it
+    let n = Libc.poll(mut raw, fds.len(), ms)
+    let out: Vec<bool> = []
+    for i in 0..fds.len() { out.push(n > 0 && (raw[i * 8 + 6] != 0 || raw[i * 8 + 7] != 0)) }
+    out
+}
+
+pub fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+
+/// Waits for every thread of a layer that is still there.
+pub fn disband(move crew: std.sync.Channel<std.sys.Thread<()>>) { crew.close_drain() { move t => std.sys.Thread.join(move t) } }
+
+/// A joinable thread for work that waits on something a pool worker must not wait for. `false`: the system
+/// gave none, and `job` did not run.
+pub fn start<A: ?Discard + std.Portable>(name: str, crew: std.sync.Channel<std.sys.Thread<()>>, move job: A, entry: (move A) -> ()) -> Option<A> needs { std.sys.Threads } {
+    match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some(name.clone()), stack_bytes: .Some(1048576) }, entry) {
+        .Ok(t) => {
+            // `crew` is open as long as its layer lives; otherwise there is nothing to do but wait here.
+            if (move crew.send(move t)) is .Err(e) {
+                match move e { .Full { item } | .Closed { item } => std.sys.Thread.join(move item) }
+            }
+            .None
+        }
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, error: _ } = move e; .Some(move arg) }
+    }
+}

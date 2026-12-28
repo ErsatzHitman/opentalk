@@ -1,0 +1,213 @@
+/// The process among others: one instance, orders from a second start, and what the system announces.
+/// `LinuxHost` runs three threads between `claim` and `release`: one for the socket and the signals, one for the
+/// two buses, one for the sound server. They sleep in `poll` and end when the stop pipe is closed.
+namespace linsys
+
+/// Where the signal handler writes. A handler can only reach a number known in advance; far above what the
+/// system hands out by itself, and nothing is installed when it is taken.
+priv const SIGNAL_FD: i32 = 200
+priv const SIGNALS: Vec<i32> = [15, 1, 2] // TERM, HUP, INT
+
+pub shareable extern service HostEntry {
+    @c_symbol("ot_on_signal") priv fn on_signal() -> std.ffi.CFn<fn(i32)>
+}
+/// SIGTERM comes from the session's end, but also from GLib when the bus of a dying session goes away.
+@target(os: "linux") @c_fn("ot_on_signal", signal_safe: true) pub fn on_signal(_sig: i32) needs { linsys.os.Libc } {
+    let _ = linsys.os.Libc.write(SIGNAL_FD, b"T", std.ffi.CSize.from_u64(1))
+}
+
+/// What the threads share. The numbers are descriptors, -1 for none; `Live.close` closes them.
+priv struct Live { dir: str = "", held: linsys.instance.Held, stop_read: i32 = -1, stop_write: i32 = -1, sig_read: i32 = -1, old: Vec<u64> = [], up: bool = false }
+priv fn dead() -> Live { Live { held: linsys.instance.Held { lock: -1, listener: -1 } } }
+
+/// For every thread: `stop` turns readable (hung up) when it is time to go.
+priv struct Doorman { stop: i32, listener: i32, signals: i32, uid: u32, phase: std.sync.Shared<std.sync.Atomic<u64>>, out: std.sync.Sink<plat.HostEvent> }
+priv struct Watcher { stop: i32, phase: std.sync.Shared<std.sync.Atomic<u64>>, out: std.sync.Sink<plat.HostEvent> }
+
+pub layer LinuxHost(): plat.Host needs { linsys.os.Libc, HostEntry, dbus.Sys, linsys.mute.Sys, linsys.mute.Entry, std.sys.Fs, std.sys.Threads } {
+    let live: std.sync.Mutex<Live> = std.sync.Mutex.new(dead())
+    let crew: std.sync.Channel<std.sys.Thread<()>> = std.sync.Channel.new(0)
+    defer linsys.os.disband(move crew)
+    let events: std.sync.Channel<plat.HostEvent> = std.sync.Channel.new(0)
+    defer forget(move events)
+    // A channel closes with its last sink, and the threads may be started again.
+    let tell: std.sync.Sink<plat.HostEvent> = std.sync.Channel.sink(events)
+    defer end_tell_host(move tell)
+    let phase: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0)
+    defer end_phase(move phase)
+    let ears: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
+    defer end_ears(move ears)
+    defer shutdown(live, crew, ears)
+
+    fn claim() -> plat.Claim {
+        let data = linsys.place.data_dir() ?? return .Failed
+        let dir = linsys.place.runtime_dir(data)
+        live.with { mut l =>
+            if l.up { return .First }
+            let held = match linsys.instance.acquire(dir) { .Mine(h) => h, .Taken => return .Taken, .Failed => return .Failed }
+            let .Some((stop_read, stop_write)) = linsys.os.pipe() else { linsys.instance.release(held, dir); return .Failed }
+            l = Live { dir, held, stop_read, stop_write, up: true }
+            catch_signals(mut l)
+            open_threads(l, crew, tell, phase, ears)
+            .First
+        }
+    }
+    fn next(wait_ms: u64) -> Option<plat.HostEvent> {
+        match move events.recv_timeout(wait_ms * 1_000_000) { .Ok(e) => .Some(e), .Err(_) => .None }
+    }
+    fn set_phase(code: u64) { phase.with { a => a.store(code, .Relaxed) } }
+    fn send(order: nav.Order, wait_ms: u64) -> Option<u64> {
+        let data = linsys.place.data_dir() ?? return .None
+        let token = linsys.os.env("XDG_ACTIVATION_TOKEN")
+        if token.len() == 0 { token = linsys.os.env("DESKTOP_STARTUP_ID") }
+        let (id, word) = order.encode()
+        linsys.instance.send(linsys.place.runtime_dir(data), linsys.instance.Command { id, word, token }, wait_ms)
+    }
+    fn release() { shutdown(live, crew, ears) }
+}
+
+priv fn open_threads(l: Live, crew: std.sync.Channel<std.sys.Thread<()>>, tell: std.sync.Sink<plat.HostEvent>, phase: std.sync.Shared<std.sync.Atomic<u64>>, ears: std.sync.Shared<std.sync.Mutex<u64>>)
+    needs { linsys.os.Libc, dbus.Sys, linsys.mute.Sys, linsys.mute.Entry, std.sys.Threads } {
+    let out = tell.share()
+    let a = Doorman { stop: l.stop_read, listener: l.held.listener, signals: l.sig_read, uid: linsys.os.Libc.uid(), phase: phase.share(), out: out.share() }
+    let b = Watcher { stop: l.stop_read, phase: phase.share(), out: out.share() }
+    let c = linsys.changes.Job { stop: l.stop_read, lp: ears.share(), out: move out }
+    if linsys.os.start("ot-door", crew, move a, { move j => keep_door(move j) }) is .Some(j) { j.drop() }
+    if linsys.os.start("ot-bus", crew, move b, { move j => watch(move j) }) is .Some(j) { j.drop() }
+    if linsys.os.start("ot-sound", crew, move c, { move j => linsys.changes.run(move j) }) is .Some(j) { j.drop() }
+}
+priv fn end_tell_host(move t: std.sync.Sink<plat.HostEvent>) { t.release() }
+priv fn end_phase(move p: std.sync.Shared<std.sync.Atomic<u64>>) { p.release_atomic() }
+priv fn end_ears(move e: std.sync.Shared<std.sync.Mutex<u64>>) { e.release_mutex() }
+priv fn forget(move events: std.sync.Channel<plat.HostEvent>) { let _ = events.into_vec() }
+priv fn Doorman.drop(move d: Doorman) { let Doorman { phase, out, .. } = move d; phase.release_atomic(); out.release() }
+priv fn Watcher.drop(move d: Watcher) { let Watcher { phase, out, .. } = move d; phase.release_atomic(); out.release() }
+
+/// Ends the threads (each looks at the stop pipe at least every 2 s, normally at once), then lets go of the lock.
+priv fn shutdown(live: std.sync.Mutex<Live>, crew: std.sync.Channel<std.sys.Thread<()>>, ears: std.sync.Shared<std.sync.Mutex<u64>>) needs { linsys.os.Libc, linsys.mute.Sys, std.sys.Fs } {
+    live.with { mut l =>
+        if !l.up { return }
+        linsys.os.shut(l.stop_write)
+        linsys.changes.wake(ears)
+        while (move crew.try_recv()) is .Ok(t) { std.sys.Thread.join(move t) }
+        for i in 0..l.old.len() { let _ = linsys.os.Libc.signal(SIGNALS[i], l.old[i]) }
+        if l.old.len() > 0 { linsys.os.shut(SIGNAL_FD) }
+        linsys.os.shut(l.sig_read)
+        linsys.os.shut(l.stop_read)
+        linsys.instance.release(l.held, l.dir)
+        l = dead()
+    }
+}
+
+/// Without a free number, or when the parent ignores a signal for us (`nohup`), it keeps its meaning.
+priv fn catch_signals(mut l: Live) needs { linsys.os.Libc, HostEntry } {
+    if linsys.os.Libc.fcntl(SIGNAL_FD, 1, 0) >= 0 { return } // F_GETFD
+    let .Some((r, w)) = linsys.os.pipe() else { return }
+    if linsys.os.Libc.dup3(w, SIGNAL_FD, linsys.os.CLOEXEC) < 0 { linsys.os.shut(r); linsys.os.shut(w); return }
+    linsys.os.shut(w)
+    l.sig_read = r
+    for s in SIGNALS {
+        let old = linsys.os.Libc.signal(s, HostEntry.on_signal().raw())
+        if old == 1 { let _ = linsys.os.Libc.signal(s, 1) } // SIG_IGN
+        l.old.push(old)
+    }
+}
+
+priv fn keep_door(move job: Doorman) needs { linsys.os.Libc } {
+    let signals = job.signals
+    while true {
+        let up = linsys.os.wait([job.stop, signals, job.listener], -1)
+        if up[0] { break }
+        if up[1] {
+            let b: Vec<u8> = [0]
+            let _ = linsys.os.Libc.read(signals, mut b, std.ffi.CSize.from_u64(1))
+            signals = -1 // once is enough
+            let _ = job.out.send(.SessionEnds)
+        }
+        if up[2] { linsys.instance.serve_one(job.listener, job.uid) { c => obey(c, job.phase, job.out) } }
+    }
+    job.drop()
+}
+/// The reply word, or nothing for what is no order. `QueryPhase` is answered here; everything else goes to the app.
+priv fn obey(c: linsys.instance.Command, phase: std.sync.Shared<std.sync.Atomic<u64>>, out: std.sync.Sink<plat.HostEvent>) -> Option<u64> {
+    let order = nav.Order.decode(c.id, c.word) ?? return .None
+    if order is .QueryPhase { return .Some(phase.with { a => a.load(.Relaxed) }) }
+    if c.token.len() > 0 { let _ = out.send(.Token { token: c.token.clone() }) }
+    let _ = out.send(.Order { order })
+    .Some(0)
+}
+
+// --- the buses
+
+/// How long the app may take to end a recording before the machine sleeps; logind itself waits 5 s.
+priv const SLEEP_MS: u64 = 2000
+priv const SLEEP_MIN_MS: u64 = 200
+/// A bus that is absent or went away is looked for again this often.
+priv const RETRY_MS: u64 = 30_000
+
+/// The two connections are opened and closed here and nowhere else.
+priv fn watch(move job: Watcher) needs { linsys.os.Libc, dbus.Sys } {
+    let ears = Ears { sleep_lock: -1, power_lock: -1 }
+    let (sys, ses): (Vec<dbus.Bus>, Vec<dbus.Bus>) = ([], [])
+    let retry: u64 = 0
+    while true {
+        if (sys.is_empty() || ses.is_empty()) && linsys.os.now_ms() >= retry {
+            retry = linsys.os.now_ms() + RETRY_MS
+            if sys.is_empty() { if (move try dbus.Bus.system()) is .Ok(b) {
+                linsys.power.watch_system(b, linsys.os.Libc.pid().to_u32())
+                ears.sleep_lock = linsys.power.inhibit(b, "sleep")
+                ears.power_lock = linsys.power.inhibit(b, "shutdown")
+                sys.push(move b)
+            } }
+            if ses.is_empty() { if (move try dbus.Bus.session()) is .Ok(b) { linsys.power.watch_session(b); ses.push(move b) } }
+        }
+        hear(mut sys, mut ears, job)
+        hear(mut ses, mut ears, job)
+        let wait: i32 = if ears.asleep_since > 0 {
+            let t = linsys.os.now_ms() - ears.asleep_since
+            if t >= SLEEP_MS || (t >= SLEEP_MIN_MS && !busy(job.phase)) {
+                ears.asleep_since = 0
+                linsys.os.shut(ears.sleep_lock)
+                ears.sleep_lock = -1
+                continue
+            }
+            50
+        } else if sys.is_empty() || ses.is_empty() { RETRY_MS.to_i32() } else { -1 }
+        if linsys.os.wait([job.stop, fd_of(sys), fd_of(ses)], wait)[0] { break }
+    }
+    for b in move sys { b.close() }
+    for b in move ses { b.close() }
+    linsys.os.shut(ears.sleep_lock)
+    linsys.os.shut(ears.power_lock)
+    job.drop()
+}
+priv fn fd_of(b: Vec<dbus.Bus>) -> i32 needs { dbus.Sys } { if b.is_empty() { -1 } else { b[0].fd() } }
+/// Arming or recording.
+priv fn busy(phase: std.sync.Shared<std.sync.Atomic<u64>>) -> bool { let p = phase.with { a => a.load(.Relaxed) }; p == 2 || p == 3 }
+
+priv struct Ears { sleep_lock: i32, power_lock: i32, asleep_since: u64 = 0, locked: bool = false, ended: bool = false }
+
+/// Take in everything that waits on one bus; a bus that is gone is dropped.
+priv fn hear(mut bus: Vec<dbus.Bus>, mut e: Ears, job: Watcher) needs { linsys.os.Libc, dbus.Sys } {
+    if bus.is_empty() { return }
+    while (move bus[0].next(0)) is .Some(m) {
+        let what: Option<linsys.power.Event> = if m.kind is .Signal { linsys.power.event_of(m) } else { .None }
+        if m.kind is .Call { bus[0].reply_error(move m, "org.freedesktop.DBus.Error.UnknownMethod", "nothing here") } else { m.drop() }
+        let .Some(w) = what else { continue }
+        match w {
+            .Sleeping => { e.asleep_since = linsys.os.now_ms(); let _ = job.out.send(.Sleeping) }
+            .Woke => {
+                e.asleep_since = 0
+                if e.sleep_lock < 0 { e.sleep_lock = linsys.power.inhibit(bus[0], "sleep") }
+                let _ = job.out.send(.Woke)
+            }
+            // The "shutdown" lock stays until `release`: the app closes it by being finished.
+            .ShuttingDown => if !e.ended { e.ended = true; let _ = job.out.send(.SessionEnds) }
+            // logind and the screen saver both tell; once is enough.
+            .Locked => if !e.locked { e.locked = true; let _ = job.out.send(.Locked) }
+            .Unlocked => if e.locked { e.locked = false; let _ = job.out.send(.Unlocked) }
+            .Theme => { let _ = job.out.send(.ThemeChanged) }
+        }
+    }
+    if !bus[0].connected() { if (move try bus.pop()) is .Ok(b) { b.close() } }
+}

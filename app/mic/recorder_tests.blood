@@ -1,0 +1,523 @@
+/// The recorder against a scripted microphone.
+namespace mic
+
+/// What the scripted microphone does; times in ms from its start.
+@derive(Copy)
+priv struct Script {
+    first_ms: u64 = 0
+    dies_at: u64 = 1_000_000
+    comes_back: bool = false
+    slow: bool = false
+    level: i16 = 1000
+    faint: bool = false
+    /// The first start delivers nothing more from here on, and reports no error.
+    stalls_at: u64 = 1_000_000
+    start_fails: u64 = 0
+    /// The first start blocks this long, as a stuck driver does.
+    start_hangs_ms: u64 = 0
+    /// The first recording blocks once, `read_hangs_ms` long, when it is this old.
+    hangs_at: u64 = 1_000_000
+    read_hangs_ms: u64 = 0
+    /// How long the system takes to stop the microphone.
+    park_ms: u64 = 0
+}
+
+priv struct Desk { present: Vec<str>, standard: str, log: Vec<str> = [] }
+priv fn desk() -> std.sync.Mutex<Desk> { std.sync.Mutex.new(Desk { present: ["script", "other"], standard: "script" }) }
+
+/// The test's side of the scripted microphone.
+priv shareable service Bench {
+    /// What the recorder did with the system, in order.
+    fn log() -> Vec<str>
+    fn plug(id: str, there: bool)
+    fn choose(id: str)
+}
+
+/// Handles: 0 start time, 1 samples delivered, 2 which start this is. Delivers `level`, alternating in sign.
+priv layer Capture.Scripted(p: Script): Capture, Bench {
+    let starts: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let state: std.sync.Mutex<Desk> = desk()
+    fn log() -> Vec<str> { state.with { mut d => d.log.clone() } }
+    fn plug(id: str, there: bool) {
+        state.with { mut d => {
+            d.present.retain() { x => x != id }
+            if there { d.present.push(id.clone()) }
+        } }
+    }
+    fn choose(id: str) { state.with { mut d => d.standard = id.clone() } }
+
+    fn enter_thread() {}
+    fn devices() -> Vec<Device> { [] }
+    fn resolve(requested: Option<str>) -> str fails { MicError } {
+        if starts.load(.Relaxed) > p.start_fails && !p.comes_back && p.dies_at < 1_000_000 { fail .NoDevice }
+        let id = state.with { mut d => {
+            if requested is .Some(want) && d.present.contains(want) { return want.clone() }
+            if d.present.contains(d.standard) { d.standard.clone() } else { "" }
+        } }
+        if id.is_empty() { fail .NoDevice }
+        id
+    }
+    fn open(id: str) -> Stream {
+        state.with { mut d => d.log.push("open $id") }
+        Stream { h: [0, 0, 0, 0, 0, 0], id: id.clone(), desc: "script", rate: 16_000, conv: Converter.new(.I16, 1, 16_000), live_at_start: false, slow: p.slow }
+    }
+    fn is_stale(_s: Stream) -> bool { false }
+    fn start(mut s: Stream) -> () fails { MicError } {
+        state.with { mut d => d.log.push("start ${s.id}") }
+        s.h[2] = starts.fetch_add(1, .Relaxed)
+        if s.h[2] == 0 { nap(p.start_hangs_ms) }
+        s.h[0] = std.perf.now_ns()
+        s.h[1] = 0
+        if s.h[2] < p.start_fails { fail MicError.System { what: "busy" } }
+    }
+    fn read(mut s: Stream, wait_ms: u32, mut out: Vec<i16>) -> Got {
+        if wait_ms > 0 { nap(wait_ms.to_u64()) }
+        let ms = (std.perf.now_ns() - s.h[0]) / 1_000_000
+        if ms > p.hangs_at && s.h[2] == 0 && s.h[3] == 0 { s.h[3] = 1; nap(p.read_hangs_ms) }
+        if ms > p.dies_at && s.h[2] == p.start_fails { return Got { health: .Dead } }
+        if ms < p.first_ms || (ms > p.stalls_at && s.h[2] == 0) { return Got {} }
+        let to = (ms - p.first_ms) * 16
+        if to <= s.h[1] { return Got {} }
+        for i in s.h[1]..to { out.push(if i % 2 == 0 { p.level } else { -p.level }) }
+        s.h[1] = to
+        Got { packets: 1, faint: p.faint }
+    }
+    fn park(mut s: Stream) -> bool {
+        nap(p.park_ms)
+        state.with { mut d => d.log.push("park ${s.id}") }
+        true
+    }
+    fn close(move s: Stream) { state.with { mut d => d.log.push("close ${s.id}") } }
+    fn silence_reason(_id: str) -> str { "silent" }
+}
+
+/// Record for `ms` after going live.
+priv fn take(ms: u64) -> (Option<Event>, Option<Event>) needs { std.tasks.Tasks, Mic, Capture } {
+    scope {
+        let t = fork { run_recorder() }
+        Mic.start(Start { seq: 1, device: .None })
+        let first = Mic.event(8000)
+        nap(ms)
+        Mic.stop(1)
+        let last: Option<Event> = if first is .Some(.Live { .. }) { Mic.event(3000) } else { .None }
+        Mic.quit()
+        std.tasks.Task.join_ok(move t)
+        (first, last)
+    }
+}
+
+priv fn done(e: Option<Event>) -> (u64, Stats) {
+    match e {
+        .Some(.Done { audio, stats, .. }) => (audio.duration_ms(), stats.clone())
+        _ => (0, Stats { format: "no Done event" })
+    }
+}
+
+/// Seconds since `t0`.
+priv fn since(t0: u64) -> f64 { ms_between(t0, std.perf.now_ns()) / 1000.0 }
+
+/// Every packet until nothing came for `quiet_ms`: how many samples, and how many ends, of `seq`.
+priv fn packets_of(seq: u64, quiet_ms: u64) -> (u64, u64) needs { Mic } {
+    let (samples, ends): (u64, u64) = (0, 0)
+    while Mic.packet(quiet_ms) is .Some((of, p)) {
+        assert of == seq
+        // Nothing comes after the end.
+        assert ends == 0
+        if p.is_empty() { ends += 1 }
+        samples += p.len()
+    }
+    (samples, ends)
+}
+
+test "a recording holds what was said and says how it went" {
+    provide { Capture.Scripted(Script {}), Mic.Live(), std.tasks.PoolTasks } {
+        let (_first, last) = take(300)
+        let (ms, s) = done(last)
+        assert ms >= 290 && ms < 600
+        assert s.format == "script" && !s.device_lost && s.gaps == 0 && s.silence == ""
+    }
+}
+
+test "a first start that fails is tried once more, a second failure is reported" {
+    provide { Capture.Scripted(Script { start_fails: 1 }), Mic.Live(), std.tasks.PoolTasks } {
+        let (_f, last) = take(100)
+        let (ms, _s) = done(last)
+        assert ms >= 90
+    }
+    provide { Capture.Scripted(Script { start_fails: 5 }), Mic.Live(), std.tasks.PoolTasks } {
+        let (first, _l) = take(0)
+        assert first == .Some(Event.Failed { seq: 1, error: MicError.System { what: "busy" } })
+    }
+}
+
+test "an unplugged microphone keeps what was recorded" {
+    provide { Capture.Scripted(Script { dies_at: 200 }), Mic.Live(), std.tasks.PoolTasks } {
+        let (_f, last) = take(400)
+        let (ms, s) = done(last)
+        assert ms >= 150 && ms <= 260
+        assert s.device_lost
+    }
+}
+
+test "a microphone that comes back is used again" {
+    provide { Capture.Scripted(Script { dies_at: 200, comes_back: true }), Mic.Live(), std.tasks.PoolTasks } {
+        let (_f, last) = take(500)
+        let (ms, s) = done(last)
+        assert ms >= 400
+        assert !s.device_lost && s.gaps == 1
+    }
+}
+
+test "a stop while the microphone is gone is answered at once" {
+    provide { Capture.Scripted(Script { dies_at: 100 }), Mic.Live(), std.tasks.PoolTasks } {
+        scope {
+            let t = fork { run_recorder() }
+            Mic.start(Start { seq: 1, device: .None })
+            assert Mic.event(1000) is .Some(.Live { .. })
+            nap(250)
+            let t0 = std.perf.now_ns()
+            Mic.stop(1)
+            assert Mic.event(1000) is .Some(.Done { .. })
+            assert since(t0) < 0.15
+            Mic.quit()
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+test "a second of pure silence has a reason, less has none" {
+    for (ms, why) in [(1100u64, "silent"), (200, "")] {
+        provide { Capture.Scripted(Script { level: 0 }), Mic.Live(), std.tasks.PoolTasks } {
+            let (_f, last) = take(ms)
+            let (_ms, s) = done(last)
+            assert s.silence == why
+        }
+    }
+}
+
+test "sound that is only too quiet for 16 bits is not called silence" {
+    provide { Capture.Scripted(Script { level: 0, faint: true }), Mic.Live(), std.tasks.PoolTasks } {
+        let (_f, last) = take(1100)
+        assert done(last).1.silence == ""
+    }
+}
+
+test "a microphone that stalls without a word is opened again" {
+    provide { Capture.Scripted(Script { stalls_at: 200 }), Mic.Live(), std.tasks.PoolTasks } {
+        let (_f, last) = take(1800)
+        let (ms, s) = done(last)
+        // The stall itself is missing, about a second.
+        assert ms >= 500 && ms < 1300
+        assert !s.device_lost && s.gaps == 1 && s.max_gap_ms > 700.0
+        assert Bench.log() == ["open script", "start script", "close script", "open script", "start script", "park script", "close script"]
+    }
+}
+
+test "a microphone that dies before it is live fails, or ends quietly when nobody waits any more" {
+    for cancel in [false, true] {
+        provide { Capture.Scripted(Script { first_ms: 100_000, dies_at: 100 }), Mic.Live(), std.tasks.PoolTasks } {
+            scope {
+                let t = fork { run_recorder() }
+                Mic.start(Start { seq: 1, device: .None })
+                nap(250)
+                if cancel { Mic.stop(1) }
+                let e = Mic.event(3000)
+                if cancel {
+                    assert e is .Some(.Done { audio, .. }) && audio.samples.is_empty()
+                } else {
+                    assert e == .Some(.Failed { seq: 1, error: .System { what: "the microphone went away while it started" } })
+                }
+                Mic.quit()
+                std.tasks.Task.join_ok(move t)
+            }
+        }
+    }
+}
+
+test "a headset is live once it is audible, or after a while in a quiet room" {
+    for (level, from, to) in [(1000i16, 0.0f64, 0.5f64), (3, 2.4, 3.2)] {
+        provide { Capture.Scripted(Script { slow: true, level }), Mic.Live(), std.tasks.PoolTasks } {
+            let t0 = std.perf.now_ns()
+            let (first, _l) = take(0)
+            assert first is .Some(.Live { .. })
+            assert since(t0) >= from && since(t0) < to
+        }
+    }
+}
+
+test "a microphone that sends nothing fails before the limit" {
+    provide { Capture.Scripted(Script { first_ms: 100_000 }), Mic.Live(), std.tasks.PoolTasks } {
+        scope {
+            let t = fork { run_recorder() }
+            let t0 = std.perf.now_ns()
+            Mic.start(Start { seq: 1, device: .None, stream: true })
+            assert Mic.event(8000) == .Some(.Failed { seq: 1, error: .System { what: "the microphone started but sends nothing" } })
+            assert since(t0) < 5.0
+            assert packets_of(1, 100) == (0, 1)
+            Mic.quit()
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+test "a driver that hangs in a start fails within 5 s, and what it does later reaches nobody" {
+    provide { Capture.Scripted(Script { start_hangs_ms: 5600 }), Mic.Live(), std.tasks.PoolTasks } {
+        scope {
+            let t = fork { run_recorder() }
+            let t0 = std.perf.now_ns()
+            Mic.start(Start { seq: 1, device: .None, stream: true })
+            // The pump asks in short turns.
+            let answer: Option<Event> = .None
+            while answer is .None && since(t0) < 8.0 { answer = Mic.event(500) }
+            assert since(t0) > 4.5 && since(t0) < 5.0
+            assert answer == .Some(.Failed { seq: 1, error: .System { what: "the microphone did not start within 5 s" } })
+            assert packets_of(1, 0) == (0, 1)
+            // Asked for while the driver still hangs: works once it answers.
+            Mic.start(Start { seq: 2, device: .None, stream: true })
+            assert Mic.event(4000) is .Some(.Live { seq: 2, .. })
+            nap(100)
+            Mic.stop(2)
+            assert Mic.event(1000) is .Some(.Done { seq: 2, .. })
+            let (n, ends) = packets_of(2, 100)
+            assert n > 0 && ends == 1
+            assert Mic.event(100) == .None
+            Mic.quit()
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+test "a driver that hangs in a recording: its sound is saved, its Done never comes" {
+    provide { Capture.Scripted(Script { hangs_at: 200, read_hangs_ms: 900 }), Mic.Live(), std.tasks.PoolTasks } {
+        scope {
+            let t = fork { run_recorder() }
+            Mic.start(Start { seq: 1, device: .None, stream: true })
+            assert Mic.event(1000) is .Some(.Live { .. })
+            nap(400)
+            Mic.stop(1)
+            assert Mic.event(200) == .None
+            let audio = Mic.salvage()
+            assert audio.duration_ms() >= 100 && audio.duration_ms() <= 300 && audio.sample_rate == 16_000
+            let (n, ends) = packets_of(1, 100)
+            assert n == audio.samples.len() && ends == 1
+            Mic.start(Start { seq: 2, device: .None })
+            assert Mic.event(2000) is .Some(.Live { seq: 2, .. })
+            Mic.stop(2)
+            assert Mic.event(1000) is .Some(.Done { seq: 2, .. })
+            assert packets_of(1, 100) == (0, 0)
+            Mic.quit()
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+test "a salvage that crosses the Done event still has the sound" {
+    provide { Capture.Scripted(Script {}), Mic.Live(), std.tasks.PoolTasks } {
+        let (_f, last) = take(200)
+        // `take` has ended the recorder, which forgets everything.
+        assert Mic.salvage().samples.is_empty()
+        assert done(last).0 > 100
+    }
+    provide { Capture.Scripted(Script {}), Mic.Live(), std.tasks.PoolTasks } {
+        scope {
+            let t = fork { run_recorder() }
+            Mic.start(Start { seq: 1, device: .None })
+            assert Mic.event(1000) is .Some(.Live { .. })
+            nap(200)
+            Mic.stop(1)
+            nap(200)
+            let saved = Mic.salvage()
+            assert Mic.event(0) is .Some(.Done { audio, .. }) && audio == saved && saved.duration_ms() > 100
+            assert Mic.level() == 0.0 && Mic.take_peak() == 0.0
+            // Nobody asked: it does not stay in memory.
+            nap(3200)
+            assert Mic.salvage().samples.is_empty()
+            Mic.quit()
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+test "the sound does not wait until the system has stopped the microphone" {
+    provide { Capture.Scripted(Script { park_ms: 900 }), Mic.Live(), std.tasks.PoolTasks } {
+        scope {
+            let t = fork { run_recorder() }
+            Mic.start(Start { seq: 1, device: .None, stream: true })
+            assert Mic.event(1000) is .Some(.Live { .. })
+            nap(100)
+            let t0 = std.perf.now_ns()
+            Mic.stop(1)
+            assert Mic.event(2000) is .Some(.Done { .. })
+            assert since(t0) < 0.6
+            assert !Bench.log().contains("park script")
+            Mic.quit()
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+test "a stop that overtakes its start yields an empty recording" {
+    provide { Capture.Scripted(Script {}), Mic.Live(), std.tasks.PoolTasks } {
+        scope {
+            Mic.start(Start { seq: 4, device: .None, stream: true })
+            Mic.stop(4)
+            // An older stop said later takes nothing back.
+            Mic.stop(3)
+            let t = fork { run_recorder() }
+            assert Mic.event(1000) == .Some(Event.Done { seq: 4, audio: Audio.empty(), stats: Stats {} })
+            // A live session waits for this one.
+            assert packets_of(4, 100) == (0, 1)
+            assert Bench.log().is_empty()
+            Mic.quit()
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+test "a cancel while the driver starts lights the microphone no second time" {
+    provide { Capture.Scripted(Script { start_fails: 1, start_hangs_ms: 200 }), Mic.Live(), std.tasks.PoolTasks } {
+        scope {
+            let t = fork { run_recorder() }
+            Mic.start(Start { seq: 1, device: .None, stream: true })
+            nap(100)
+            Mic.stop(1)
+            assert Mic.event(1000) == .Some(Event.Done { seq: 1, audio: Audio.empty(), stats: Stats {} })
+            assert packets_of(1, 0) == (0, 1)
+            assert Bench.log() == ["open script", "start script", "close script"]
+            Mic.quit()
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+/// Waits up to `ms` until the log is `want`.
+priv fn log_becomes(want: Vec<str>, ms: u64) -> bool needs { Bench } {
+    let t0 = std.perf.now_ns()
+    while Bench.log() != want {
+        if ms_since(t0) > ms { return false }
+        nap(5)
+    }
+    true
+}
+
+/// One short recording; the id it was made from is in the log.
+priv fn once(seq: u64, move device: Option<str>) needs { Mic } {
+    Mic.start(Start { seq, device: move device })
+    assert Mic.event(1000) is .Some(.Live { .. })
+    Mic.stop(seq)
+    assert Mic.event(1000) is .Some(.Done { .. })
+}
+
+test "a stream is opened ahead, parked between recordings, and released when idle" {
+    provide { Capture.Scripted(Script {}), Mic.Live(), std.tasks.PoolTasks } {
+        scope {
+            let t = fork { run_recorder() }
+            Mic.prepare(.None, 1)
+            assert log_becomes(["open script"], 500)
+            once(1, .None)
+            once(2, .None)
+            let used: Vec<str> = ["open script", "start script", "park script", "start script", "park script"]
+            assert log_becomes(used, 500)
+            nap(700)
+            assert Bench.log() == used
+            let released = used.clone()
+            released.push("close script")
+            assert log_becomes(released, 700)
+            // No hold: nothing stays open, neither ahead nor afterwards.
+            Mic.prepare(.None, 0)
+            nap(50)
+            assert Bench.log() == released
+            once(3, .None)
+            for x in ["open script", "start script", "park script", "close script"] { released.push("$x") }
+            assert log_becomes(released, 500)
+            Mic.quit()
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+test "a parked stream follows the default microphone, told or not, and a chosen one that returns" {
+    provide { Capture.Scripted(Script {}), Mic.Live(), std.tasks.PoolTasks } {
+        scope {
+            let t = fork { run_recorder() }
+            Mic.prepare(.None, 60)
+            assert log_becomes(["open script"], 500)
+            Mic.revalidate()
+            nap(50)
+            assert Bench.log() == ["open script"]
+            Bench.choose("other")
+            Mic.revalidate()
+            let want: Vec<str> = ["open script", "close script", "open other"]
+            assert log_becomes(want, 500)
+            // Nobody says so: noticed within some seconds.
+            Bench.choose("script")
+            for x in ["close other", "open script"] { want.push("$x") }
+            assert log_becomes(want, 6000)
+            // Chosen, gone, and back: the default stands in for it.
+            Mic.prepare(.Some("other"), 60)
+            Bench.plug("other", true)
+            for x in ["close script", "open other"] { want.push("$x") }
+            assert log_becomes(want, 500)
+            Bench.plug("other", false)
+            once(1, .Some("other"))
+            for x in ["close other", "open script", "start script", "park script"] { want.push("$x") }
+            assert log_becomes(want, 500)
+            Bench.plug("other", true)
+            once(2, .Some("other"))
+            for x in ["close script", "open other", "start other", "park other"] { want.push("$x") }
+            assert log_becomes(want, 500)
+            // No microphone at all: nothing stays open, and a start says so.
+            Bench.plug("other", false)
+            Bench.plug("script", false)
+            Mic.revalidate()
+            want.push("close other")
+            assert log_becomes(want, 500)
+            Mic.start(Start { seq: 3, device: .None })
+            assert Mic.event(1000) == .Some(.Failed { seq: 3, error: .NoDevice })
+            // Plugged in again within the hold: made ready before anybody asks.
+            Bench.plug("script", true)
+            Mic.revalidate()
+            want.push("open script")
+            assert log_becomes(want, 500)
+            Mic.quit()
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+test "whatever a driver does, each start gets one last event and one empty packet" (seed: u64) {
+    let x = seed % 1_000_003 * 7919 + 1
+    provide { Capture.Scripted(Script { start_fails: seed % 3, start_hangs_ms: seed % 4 * 20, dies_at: if seed % 2 == 0 { 60 } else { 1_000_000 }, comes_back: true }), Mic.Live(), std.tasks.PoolTasks } {
+        scope {
+            let t = fork { run_recorder() }
+            for seq in 1..13u64 {
+                Mic.start(Start { seq, device: .None, stream: true })
+                x = x * 48271 % 2147483647
+                nap(x % 5 * 15)
+                Mic.stop(seq)
+                if x % 7 == 0 { let _ = Mic.salvage() }
+            }
+            let (ends, lasts) = (Vec.filled<u64>(13, 0), Vec.filled<u64>(13, 0))
+            while Mic.packet(400) is .Some((seq, p)) {
+                assert ends[seq] == 0
+                if p.is_empty() { ends[seq] += 1 }
+            }
+            let salvaged: u64 = 0
+            while Mic.event(100) is .Some(e) {
+                match e {
+                    .Failed { seq, .. } | .Done { seq, .. } => lasts[seq] += 1
+                    .Live { seq, .. } => assert lasts[seq] == 0
+                    .LevelMoved => {}
+                }
+            }
+            for seq in 1..13 {
+                assert ends[seq] == 1
+                assert lasts[seq] <= 1
+                if lasts[seq] == 0 { salvaged += 1 }
+            }
+            assert salvaged <= 6
+            Mic.quit()
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}

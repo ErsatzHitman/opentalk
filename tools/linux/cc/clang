@@ -1,0 +1,5 @@
+#!/bin/sh
+# The C compiler for release links on Linux (BLOOD_CC; the file must be named clang): makes the program look for its
+# library in lib/ next to itself. Blood refuses $ORIGIN in a manifest: "a path stays inside its package".
+for a in "$@"; do case "$a" in -c|-E|-S|--version|-dumpmachine|-print*) exec "${OPENTALK_CLANG:-clang}" "$@" ;; esac; done
+exec "${OPENTALK_CLANG:-clang}" "$@" '-Wl,-rpath,$ORIGIN/lib'

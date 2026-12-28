@@ -1,11 +1,11 @@
 package com.opentalk.android.ui.prefs
 
+import com.opentalk.android.testing.Fixtures
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 class LanguagesTest {
     @Test
@@ -17,16 +17,11 @@ class LanguagesTest {
     }
 
     @Test
-    fun itMatchesDesktopSettingsLogicRsLineForLine() {
-        val root = System.getProperty("opentalk.repoRoot") ?: return
-        val source = File(root, "src/core/settings_logic.rs")
-        if (!source.isFile) return // a checkout without the desktop tree
-        val desktop = Regex("""^\s+\("([^"]+)", "([^"]+)"\),$""")
-        val rows = source.readLines()
-            .dropWhile { !it.contains("pub const LANGUAGES") }
-            .drop(1)
-            .takeWhile { !it.startsWith("];") }
-            .mapNotNull { desktop.matchEntire(it)?.destructured?.let { (c, l) -> Language(c, l) } }
+    fun itMatchesTheDesktopTableLineForLine() {
+        val rows = Fixtures.testdata("languages.tsv").trimEnd().lines().map { line ->
+            val (code, label) = line.split('\t')
+            Language(code, label)
+        }
         assertEquals(rows, Languages.all)
     }
 

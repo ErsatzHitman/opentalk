@@ -1,0 +1,70 @@
+/// Speakers and players.
+namespace fake
+
+pub shareable service OutputCtl {
+    fn is_muted() -> bool
+    /// The user mutes or unmutes the speakers.
+    fn user_mutes(on: bool)
+    /// The device is unplugged: neither `mute` nor `unmute` reaches it, and it keeps its state.
+    fn unplugged(on: bool)
+    fn margin_is(ms: u64)
+    /// "mark", "mute", "unmute", "no device", in order.
+    fn calls() -> Vec<str>
+}
+
+priv struct OutputState { muted: bool = false, gone: bool = false, margin: u64 = 0, calls: Vec<str> = [] }
+
+/// One device, "speakers"; its token is that name.
+pub layer Output(): plat.Output, OutputCtl {
+    let state: std.sync.Mutex<OutputState> = std.sync.Mutex.new(OutputState {})
+    fn mute(mark: |str| -> ()) -> Option<str> {
+        if state.with({ mut s => s.muted || s.gone }) { return .None }
+        state.with { mut s => s.calls.push("mark") }
+        mark("speakers")
+        state.with { mut s => { s.muted = true; s.calls.push("mute") } }
+        .Some("speakers")
+    }
+    fn unmute(token: str) -> bool {
+        state.with { mut s =>
+            if s.gone || token != "speakers" { s.calls.push("no device"); false } else { s.muted = false; s.calls.push("unmute"); true }
+        }
+    }
+    fn tokens(file: str) -> Vec<str> { file.split("\n").filter() { t => t.len() > 0 } }
+    fn file(tokens: Vec<str>) -> str { std.text.join(tokens, "\n") }
+    fn margin_ms() -> u64 { state.with { mut s => s.margin } }
+
+    fn is_muted() -> bool { state.with { mut s => s.muted } }
+    fn user_mutes(on: bool) { state.with { mut s => s.muted = on } }
+    fn unplugged(on: bool) { state.with { mut s => s.gone = on } }
+    fn margin_is(ms: u64) { state.with { mut s => s.margin = ms } }
+    fn calls() -> Vec<str> { state.with { mut s => s.calls.clone() } }
+}
+
+pub shareable service PlayersCtl {
+    fn is_playing() -> bool
+    /// The user presses play or pause; `resume` then leaves the player alone.
+    fn user_plays(on: bool)
+    /// How long a pause takes.
+    fn takes_ms(ms: u64)
+    /// "warm", "pause", "resume", in order; calls that did nothing are not there.
+    fn calls() -> Vec<str>
+}
+
+priv struct PlayersState { playing: bool = false, ours: bool = false, ms: u64 = 0, calls: Vec<str> = [] }
+
+pub layer Players(): plat.Players, PlayersCtl {
+    let state: std.sync.Mutex<PlayersState> = std.sync.Mutex.new(PlayersState {})
+    fn warm() { state.with { mut s => s.calls.push("warm") } }
+    fn pause() -> bool {
+        nap(state.with({ mut s => s.ms }))
+        state.with { mut s =>
+            if s.playing { s.playing = false; s.ours = true; s.calls.push("pause"); true } else { false }
+        }
+    }
+    fn resume() { state.with { mut s => if s.ours { s.ours = false; s.playing = true; s.calls.push("resume") } } }
+
+    fn is_playing() -> bool { state.with { mut s => s.playing } }
+    fn user_plays(on: bool) { state.with { mut s => { s.playing = on; s.ours = false } } }
+    fn takes_ms(ms: u64) { state.with { mut s => s.ms = ms } }
+    fn calls() -> Vec<str> { state.with { mut s => s.calls.clone() } }
+}

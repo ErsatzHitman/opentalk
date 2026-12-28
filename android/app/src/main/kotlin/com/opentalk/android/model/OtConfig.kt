@@ -8,7 +8,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 
 /**
- * Mirrors desktop `src/core/config.rs` JSON key names for every key the Rust core reads. Kotlin persists it with
+ * Mirrors the `rust/shared/core/config.rs` JSON key names for every key the Rust core reads. Kotlin persists it with
  * `Json { encodeDefaults = true; ignoreUnknownKeys = true; explicitNulls = false }` ([CoreJson.json]).
  *
  * It is NEVER passed to Rust as is: every [com.opentalk.android.api.TextCore] call that takes a config sends

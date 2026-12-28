@@ -9,6 +9,7 @@ pub const INJECT_START_MS: str = "OPENTALK_INJECT_START_MS"
 /// `wav` as 16 kHz samples; `.None` when it is not a WAV file we read.
 pub fn inject_samples(wav: [u8]) -> Option<Vec<i16>> {
     let .Some(a) = Audio.from_wav(wav) else { return .None }
+    if a.sample_rate == 0 { return .None }
     if a.sample_rate == SAMPLE_RATE {
         let Audio { samples, .. } = a
         return .Some(samples)
@@ -33,7 +34,7 @@ pub layer Capture.Inject(move samples: Vec<i16>, start_ms: u64): Capture {
     fn open(id: str) -> Stream {
         Stream {
             h: [0, 0, 0, 0, 0, 0], id: id.clone(), desc: "16000 Hz mono s16 (injected WAV)", rate: SAMPLE_RATE
-            conv: Converter.new(.I16, 1, SAMPLE_RATE), live_at_start: true, slow: false, lost_frames: 0
+            conv: Converter.new(.I16, 1, SAMPLE_RATE), live_at_start: true, slow: false
         }
     }
     fn is_stale(_s: Stream) -> bool { false }
@@ -57,7 +58,7 @@ pub layer Capture.Inject(move samples: Vec<i16>, start_ms: u64): Capture {
     }
     fn park(mut _s: Stream) -> bool { true }
     fn close(move _s: Stream) {}
-    fn silence_reason(_id: str) -> str { "The injected WAV is silent." }
+    fn silence_reason(_id: str) -> str { "" }
 }
 
 priv fn nap_until(t: u64) {

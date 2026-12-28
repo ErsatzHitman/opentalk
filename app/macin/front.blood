@@ -1,0 +1,196 @@
+/// The app in front. On macOS a target is an app, not a window: `id` and `pid` are its process,
+/// `class_name` its bundle id, `path` the `.app` folder and `exe` that folder's name.
+namespace macin
+
+/// Bundle ids. All terminals take text whatever Accessibility says about them.
+priv const TERMINALS: Vec<str> = [
+    "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "net.kovidgoyal.kitty", "org.alacritty", "io.alacritty",
+    "com.github.wez.wezterm", "dev.warp.Warp-Stable", "co.zeit.hyper", "com.termius-dmg.mac", "com.termius.mac", "org.tabby",
+    "com.raphaelamorim.rio", "dev.commandline.waveterm",
+]
+/// These pass the keyboard on to another system and follow every single key: they get the whole chord.
+priv const REMOTE_DESKTOPS: Vec<str> = [
+    "com.microsoft.rdc.macos", "com.apple.ScreenSharing", "com.teamviewer.TeamViewer", "com.philandro.anydesk", "com.carriez.rustdesk",
+    "com.p5sys.jump.mac.viewer", "com.citrix.receiver.icaviewer.mac", "com.omnissa.horizon.client.mac", "com.vmware.horizon",
+    "com.vmware.fusion", "com.parallels.desktop.console", "com.utmapp.UTM", "org.virtualbox.app.VirtualBoxVM",
+]
+/// Parts of the system that come to the front for a moment and never take a paste.
+priv const TRANSIENT_APPS: Vec<str> = [
+    "com.apple.dock", "com.apple.systemuiserver", "com.apple.controlcenter", "com.apple.notificationcenterui",
+    "com.apple.UserNotificationCenter", "com.apple.Spotlight", "com.apple.launchpad.launcher", "com.apple.apps.launcher",
+    "com.apple.WindowManager", "com.apple.TextInputMenuAgent", "com.apple.TextInputSwitcher", "com.apple.CharacterPaletteIM",
+    "com.apple.loginwindow", "com.apple.ScreenSaver.Engine",
+]
+
+/// macOS does not tell bundle ids apart by capitals.
+priv fn listed(list: Vec<str>, id: str) -> bool {
+    let low = id.ascii_lower_str()
+    list.any() { one => one.ascii_lower_str() == low }
+}
+priv fn is_terminal(id: str) -> bool { listed(TERMINALS, id) }
+priv fn is_remote_desktop(id: str) -> bool { listed(REMOTE_DESKTOPS, id) }
+
+/// Can this not be the target? Our own windows, and parts of the system.
+priv fn ignored(t: plat.Target, own_pid: u32) -> bool { t.pid == own_pid || listed(TRANSIENT_APPS, t.class_name) }
+
+/// `fresh` is in front now; when it cannot be the target, the last one that could stays.
+priv fn resolve(fresh: Option<plat.Target>, last: Option<plat.Target>, own_pid: u32) -> Option<plat.Target> {
+    if fresh is .Some(t) { if !ignored(t, own_pid) { return .Some(t.clone()) } }
+    last.clone()
+}
+
+/// The last part keeps its capitals: the user reads it in the history when the app is gone.
+priv fn last_part(path: str) -> str { let parts = path.split("/"); parts[parts.len() - 1].clone() }
+
+/// `.None` while macOS has no process id for it.
+priv fn describe(app: Obj) -> Option<plat.Target> needs { Os } {
+    let pid = Os.pid(app)
+    if pid <= 0 { return .None }
+    // A program without a bundle is known by its executable.
+    let url = match Os.bundle_url(app) { .Some(u) => Option<Obj>.Some(u), .None => Os.executable_url(app) }
+    let path = match url { .Some(u) => text_or_empty(Os.url_path(u)), .None => "" }
+    .Some(plat.Target { id: pid.to_u64(), pid: pid.to_u32(), exe: last_part(path), path, class_name: text_or_empty(Os.bundle_id(app)) })
+}
+
+/// The app in front, whatever it is. Floating panels (the pill, Spotlight, Raycast) do not count.
+priv fn front_app() -> Option<plat.Target> needs { Os } {
+    pooled(|| { match Os.front(Os.workspace(Os.ns_workspace())) { .Some(a) => describe(a), .None => .None } })
+}
+priv fn front_pid() -> i32 needs { Os } { pooled(|| { match Os.front(Os.workspace(Os.ns_workspace())) { .Some(a) => Os.pid(a), .None => 0 } }) }
+priv fn own_pid() -> u32 needs { Os } { Os.own_pid().to_u32() }
+
+// --- news
+
+priv const NO_TARGET: Option<plat.Target> = .None
+
+/// Whom the observer tells. `last`: the last app that could be a target.
+pub linear struct Watch { last: Shared<Mutex<Option<plat.Target>>>, out: std.sync.Sink<News>, own_pid: u32 }
+
+pub fn Watch.see(w: Watch, t: plat.Target) {
+    if ignored(t, w.own_pid) { return }
+    let other = w.last.with_mutex() { mut last =>
+        let other = match last { .Some(old) => old.pid != t.pid || old.path != t.path, .None => true }
+        last = .Some(t.clone())
+        other
+    }
+    if other { let _ = w.out.send(.Event { e: .Front { target: t.clone() } }) }
+}
+pub fn Watch.close(move w: Watch) {
+    let Watch { last, out, .. } = move w
+    Shared.release_mutex(move last)
+    std.sync.Sink.release(move out)
+}
+
+/// `-[OpenTalkFrontWatch appActivated:]`, on the main thread, where NSWorkspace posts.
+@target(os: "macos") @c_fn("otk_front")
+pub fn app_activated(this: Obj, _cmd: Sel, note: Obj) needs { Os } {
+    let fresh = pooled(|| {
+        let .Some(info) = Os.user_info(note) else { return NO_TARGET }
+        let key = constant(c"NSWorkspaceApplicationKey")
+        if key == 0 { return NO_TARGET }
+        match Os.entry(info, Obj { raw: key }) { .Some(app) => describe(app), .None => NO_TARGET }
+    })
+    let .Some(t) = fresh else { return }
+    let cell = handle_of(this)
+    // Busy only while the layer closes it.
+    if move std.hot.try_box_take<Watch>(cell) is .Some(w) { w.see(t); std.hot.box_put(cell, move w) }
+}
+
+priv fn watch_class() -> Option<Cls> needs { Os } {
+    if Os.class_named(c"OpenTalkFrontWatch") is .Some(c) { return .Some(c) }
+    let .Some(c) = Os.new_class(Os.ns_object(), c"OpenTalkFrontWatch", 0) else { return .None }
+    if !Os.add_note(c, Os.sel(c"appActivated:"), Os.front_proc(), c"v@:@") { return .None }
+    Os.register_class(c)
+    .Some(c)
+}
+
+/// The registered observer.
+@derive(Copy) pub struct Observer { object: Option<Obj>, cell: u64 }
+
+/// Reports from now on, and at once the app that is in front.
+pub fn Observer.open(move w: Watch) -> Observer needs { Os } {
+    if front_app() is .Some(t) { w.see(t) }
+    match move std.hot.try_box_new_shared<Watch>(move w) {
+        .Err(w) => { w.close(); Observer { object: .None, cell: 0 } }
+        .Ok(cell) => {
+            let object = match watch_class() { .Some(c) => with_handle(c, cell), .None => Option<Obj>.None }
+            if object is .Some(o) {
+                pooled(|| {
+                    let name = constant(c"NSWorkspaceDidActivateApplicationNotification")
+                    if name != 0 { Os.observe(Os.center(Os.workspace(Os.ns_workspace())), o, Os.sel(c"appActivated:"), Obj { raw: name }, 0) }
+                })
+            }
+            Observer { object, cell }
+        }
+    }
+}
+
+pub fn Observer.close(o: Observer) needs { Os } {
+    if o.object is .Some(object) {
+        pooled(|| { Os.unobserve(Os.center(Os.workspace(Os.ns_workspace())), object) })
+        Os.release(object)
+    }
+    // A last call may still be under way on the main thread; it takes microseconds.
+    for _ in 0..100 {
+        if move std.hot.try_box_into_inner<Watch>(o.cell) is .Some(w) { w.close(); return }
+        if o.cell == 0 { return }
+        let _ = Os.usleep(1000)
+    }
+}
+
+// --- back to the target
+
+priv fn wait_front(pid: i32, ms: u32) -> bool needs { Os } {
+    for _ in 0..ms / 10 { if front_pid() == pid { return true }; let _ = Os.usleep(10000) }
+    front_pid() == pid
+}
+
+/// Bring the app back to the front if another one is there. Returns whether it is. About a second at
+/// most, and never on the main thread: macOS updates "the app in front" from the main loop.
+priv fn to_front(pid: i32) -> bool needs { Os } {
+    // Our popup can have the keyboard without us being the app in front: it must give it back first.
+    if on_main(.HidePanel, MAIN_LIMIT) is .Some(.Done { ok: true }) { let _ = Os.usleep(50000) }
+    if pid == 0 || front_pid() == pid { return true }
+    let there = pooled(|| {
+        let .Some(app) = Os.app_with_pid(Os.ns_app(), pid) else { return false }
+        if Os.is_terminated(app) { return false }
+        if Os.is_hidden(app) { let _ = Os.unhide(app) }
+        true
+    })
+    if !there { return false }
+    // macOS 14+: only the active app can give the front away, should that be us.
+    if at_least(os_version(), 14, 0) { let _ = on_main(.YieldTo { pid }, MAIN_LIMIT) }
+    pooled(|| { if Os.app_with_pid(Os.ns_app(), pid) is .Some(app) { let _ = Os.activate(app, 0) } })
+    if wait_front(pid, 100) { return true }
+    set_frontmost(pid)
+    if wait_front(pid, 200) { return true }
+    // The last resort, as if the app was opened again: that may open a new window in it.
+    pooled(|| {
+        let .Some(app) = Os.app_with_pid(Os.ns_app(), pid) else { return }
+        let .Some(url) = Os.bundle_url(app) else { return }
+        let how = Os.open_how(Os.ns_open_how())
+        Os.how_activates(how, true)
+        Os.how_recent(how, false)
+        Os.open_app(Os.workspace(Os.ns_workspace()), url, how, 0)
+    })
+    wait_front(pid, 500)
+}
+
+// --- apps that lose a paste
+
+/// Chromium 155 and 156 lose a synthetic Cmd+V in a race with their own clipboard check (fixed in
+/// 157). Told by the browser framework in the bundle, so that all Chromium browsers are covered and
+/// Electron apps, which are not affected, are left out.
+priv fn lost_paste_in(framework: str, version: str) -> bool {
+    let parts = version.split(".")
+    framework.ends_with(" Framework.framework") && parts.len() == 4 && (parts[0] == "155" || parts[0] == "156")
+}
+priv fn loses_paste(bundle: str) -> bool needs { std.sys.Fs } {
+    if bundle.is_empty() { return false }
+    let dir = std.path.join(bundle, "Contents/Frameworks")
+    for f in std.sys.Fs.list(dir) ?? [] {
+        if !f.name.ends_with(" Framework.framework") { continue }
+        for v in std.sys.Fs.list(std.path.join(std.path.join(dir, f.name), "Versions")) ?? [] { if lost_paste_in(f.name, v.name) { return true } }
+    }
+    false
+}
