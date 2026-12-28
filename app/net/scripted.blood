@@ -1,0 +1,160 @@
+/// `Http` without a network, for tests: it answers from a list and remembers what was asked.
+///
+///     provide { Http.Scripted([answer(401, "no"), answer(200, "{}").at("/v1/models")]) } {
+///         ... the code under test ...
+///         assert Script.sent()[0].request.url == "https://api.example.com/v1/audio"
+///     }
+namespace net
+
+/// What happens on one call, in order.
+pub struct Reply {
+    /// Only for a call whose URL contains this; "" for any.
+    url: str = "",
+    cues: Vec<Cue> = [],
+}
+
+pub struct Cue {
+    /// Comes when the client has sent this many messages on the socket.
+    after: u64 = 0,
+    event: Event,
+}
+
+pub fn answer(status: u32, body: str) -> Reply { answer_with(status, [], std.bytes.of_str(body)) }
+pub fn answer_with(status: u32, move headers: Vec<Header>, move body: Vec<u8>) -> Reply {
+    Reply { cues: [Cue { event: .Head { status, headers } }, Cue { event: .Data { bytes: body } }, Cue { event: .Done }] }
+}
+/// The body in pieces, as a stream of events comes.
+pub fn answer_in_parts(status: u32, parts: Vec<str>) -> Reply {
+    let cues: Vec<Cue> = [Cue { event: .Head { status, headers: [] } }]
+    for p in parts { cues.push(Cue { event: .Data { bytes: std.bytes.of_str(p) } }) }
+    cues.push(Cue { event: .Done })
+    Reply { cues }
+}
+pub fn no_answer(move why: NetError) -> Reply { Reply { cues: [Cue { event: .Failed { why } }] } }
+/// Nothing ever comes, only the caller's own time limit ends it.
+pub fn silence() -> Reply { Reply {} }
+/// A socket that is accepted; then what `cues` say. After `bye` and the last cue comes `Closed`.
+pub fn socket(cues: Vec<Cue>) -> Reply {
+    let all: Vec<Cue> = [Cue { event: .Open { headers: [] } }]
+    for c in cues { all.push(c.clone()) }
+    Reply { cues: all }
+}
+pub fn cue(after: u64, text: str) -> Cue { Cue { after, event: .Text { text: text.clone() } } }
+pub fn cue_closed(after: u64, code: u16, reason: str) -> Cue { Cue { after, event: .Closed { code, reason: reason.clone() } } }
+pub fn Reply.at(move r: Reply, url: str) -> Reply { r.url = url.clone(); r }
+
+@derive(Eq, Show, Copy)
+pub enum Sent.What { Request, Socket, Prewarm, Text, Binary, Bye, Close }
+
+/// Something the code under test did.
+pub struct Sent {
+    /// Counts requests and sockets from 1.
+    call: u64,
+    what: Sent.What,
+    /// Of `Request`, `Socket` and `Prewarm`.
+    request: Request = Request { url: "" },
+    /// Of `Text`, `Binary` and `Bye` (the reason).
+    body: Vec<u8> = [],
+    code: u16 = 0,
+}
+pub fn Sent.text(s: Sent) -> str { std.text.from_utf8_lossy(s.body) }
+
+/// The test's side of [[Http.Scripted]].
+pub shareable service Script {
+    fn sent() -> Vec<Sent>
+    /// Adds an event to a running call, after the ones it still has.
+    fn push(call: u64, event: Event)
+    /// How many replies nobody asked for.
+    fn unused() -> u64
+}
+
+priv struct Running { id: u64, cues: Vec<Cue>, said: u64 = 0, bye: Option<Event> = .None, over: bool = false }
+priv struct Stage { replies: Vec<Reply>, sent: Vec<Sent> = [], calls: Vec<Running> = [], stopped: bool = false }
+
+/// Each call takes the first reply that fits its URL. A call without one fails with a `Network`
+/// error that says so. `run` waits for `stop`, but nobody has to call them.
+pub layer Http.Scripted(replies: Vec<Reply>): Http, Script {
+    let stage: std.sync.Shared<std.sync.Mutex<Stage>> = stage_new(replies)
+    fn start(move req: Request) -> Call { open_call(stage, .Request, req) }
+    fn connect(move req: Request) -> Call { open_call(stage, .Socket, req) }
+    fn prewarm(url: str) { on_stage(stage) { mut s => s.sent.push(Sent { call: 0, what: .Prewarm, request: Request.get(url) }) } }
+    fn next(c: Call, timeout_ms: u64) -> Option<Event> { next_cue(stage, c, timeout_ms) }
+    fn say(c: Call, move m: Message) { said(stage, c.id, m) }
+    fn bye(c: Call, code: u16, reason: str) {
+        on_stage(stage) { mut s =>
+            s.sent.push(Sent { call: c.id, what: .Bye, body: std.bytes.of_str(reason), code })
+            s.calls[c.id - 1].bye = .Some(.Closed { code, reason: reason.clone() })
+        }
+    }
+    fn close(move c: Call) {
+        on_stage(stage) { mut s => s.sent.push(Sent { call: c.id, what: .Close }); s.calls[c.id - 1].over = true }
+        forget(move c)
+    }
+    fn run() { while !stopped(stage) { if nap() { return } } }
+    fn stop() { on_stage(stage) { mut s => s.stopped = true } }
+    fn sent() -> Vec<Sent> { on_stage_get(stage) { mut s => s.sent.clone() } }
+    fn push(call: u64, event: Event) { on_stage(stage) { mut s => s.calls[call - 1].cues.push(Cue { event: event.clone() }) } }
+    fn unused() -> u64 { on_stage_get(stage) { mut s => s.replies.len() } }
+}
+
+priv fn stage_new(replies: Vec<Reply>) -> std.sync.Shared<std.sync.Mutex<Stage>> { std.sync.Shared.new_mutex<Stage>(Stage { replies: replies.clone() }) }
+priv fn on_stage(s: std.sync.Shared<std.sync.Mutex<Stage>>, f: |mut Stage| -> () from { f }) { std.sync.Shared.with_mutex(s, f) }
+priv fn on_stage_get<T>(s: std.sync.Shared<std.sync.Mutex<Stage>>, f: |mut Stage| -> T from { f }) -> T { std.sync.Shared.with_mutex(s, f) }
+
+priv fn stopped(s: std.sync.Shared<std.sync.Mutex<Stage>>) -> bool { on_stage_get(s) { mut x => x.stopped } }
+
+priv fn open_call(stage: std.sync.Shared<std.sync.Mutex<Stage>>, what: Sent.What, req: Request) -> Call {
+    let id = on_stage_get(stage) { mut s =>
+        let id = s.calls.len() + 1
+        s.sent.push(Sent { call: id, what, request: req.clone() })
+        let at = 0u64
+        while at < s.replies.len() && !req.url.contains(s.replies[at].url) { at += 1 }
+        let r = s.replies.remove(at) ?? no_answer(.Network { msg: "the script has no reply for this" })
+        s.calls.push(Running { id, cues: r.cues })
+        id
+    }
+    Call { id, rx: std.sync.Channel.unbounded<Event>(), queued: std.sync.Shared.new_atomic<u64>(0) }
+}
+
+priv fn said(stage: std.sync.Shared<std.sync.Mutex<Stage>>, id: u64, m: Message) {
+    let (what, body) = match m { .Text { text } => (Sent.What.Text, std.bytes.of_str(text)), .Binary { bytes } => (Sent.What.Binary, bytes.clone()) }
+    on_stage(stage) { mut s =>
+        s.sent.push(Sent { call: id, what, body: body.clone() })
+        s.calls[id - 1].said += 1
+    }
+}
+
+priv fn next_cue(stage: std.sync.Shared<std.sync.Mutex<Stage>>, c: Call, timeout_ms: u64) -> Option<Event> {
+    let t0 = std.perf.now_ns()
+    let limit = std.num.min(timeout_ms, LONGEST_MS) * 1_000_000
+    loop {
+        let got = on_stage_get(stage) { mut s => if s.stopped { Option<Event>.Some(.Failed { why: .Cancelled }) } else { due_event(mut s.calls[c.id - 1]) } }
+        if got is .Some(_) { return got }
+        if timeout_ms != 0 && std.perf.now_ns() - t0 >= limit { return .None }
+        // Nothing is ever sent on this channel: it is a sleep that ends when the task is cancelled.
+        let slept = c.rx.recv_timeout(1_000_000)
+        if slept is .Err(why) && why != .Timeout { return .Some(.Failed { why: .Cancelled }) }
+    }
+}
+
+priv fn due_event(mut r: Running) -> Option<Event> {
+    // As the real one: nothing comes after the last event.
+    if r.over { return .Some(.Failed { why: .Cancelled }) }
+    if r.cues.is_empty() {
+        let bye = std.mem.replace(mut r.bye, .None)
+        if bye is .Some(_) { r.over = true }
+        return bye
+    }
+    if r.cues[0].after > r.said { return .None }
+    let c = r.cues.remove(0) ?? return .None
+    r.over = c.event is .Done | .Closed { .. } | .Refused { .. } | .Failed { .. }
+    .Some(c.event)
+}
+
+/// True: this task was cancelled.
+priv fn nap() -> bool {
+    let ch: std.sync.Channel<u8> = std.sync.Channel.unbounded<u8>()
+    let r = ch.recv_timeout(2_000_000)
+    std.sync.Channel.release(move ch)
+    if r is .Err(why) { why != .Timeout } else { false }
+}

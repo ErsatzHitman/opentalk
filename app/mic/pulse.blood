@@ -61,8 +61,8 @@ priv const PA_DONT_MOVE: u32 = 0x0200
 /// The server's name for whatever source is the default at the moment.
 priv const PA_DEFAULT: str = "@DEFAULT_SOURCE@"
 priv const PA_NO_VALUE: u32 = 0xFFFF_FFFF
-/// How long the server may take to answer.
-priv const PA_PATIENCE_NS: u64 = 3_000_000_000
+/// How long the server may take to answer: both tries of a start fit into the 5 s the app waits.
+priv const PA_PATIENCE_NS: u64 = 2_200_000_000
 
 /// Copied out of a callback: the callback's memory is gone when it returns.
 priv struct PaFound {
@@ -188,7 +188,6 @@ pub layer Capture.Pulse: Capture needs { PulseSys } {
 
     fn open(id: str) -> Stream fails { MicError } {
         let (m, c) = pa_connect()?
-        let found = pa_look(m, c)
         Stream {
             h: [m, c, 0, 0, 0, 0]
             id: id.clone()
@@ -196,8 +195,7 @@ pub layer Capture.Pulse: Capture needs { PulseSys } {
             rate: SAMPLE_RATE
             conv: Converter.new(.I16, 1, SAMPLE_RATE)
             live_at_start: false
-            slow: found.slow.contains(if id == PA_DEFAULT { found.default_id } else { id })
-            lost_frames: 0
+            slow: false
         }
     }
 
@@ -220,6 +218,8 @@ pub layer Capture.Pulse: Capture needs { PulseSys } {
         }
         if !ok { fail pa_fail("pa_stream_connect_record ${s.id}", s.h[1]) }
         s.h[3] = Pulse.stream_device(st).to_u64()
+        // Asked now: the default may be another one than when the stream was opened.
+        s.slow = pa_look(s.h[0], s.h[1]).slow.contains(read_cstr(Pulse.stream_device_name(st)))
     }
 
     fn read(mut s: Stream, wait_ms: u32, mut out: Vec<i16>) -> Got {
