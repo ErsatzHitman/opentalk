@@ -1,0 +1,124 @@
+/// Running a small program from a thread that belongs to a layer: such a thread reaches no service but C, so
+/// `std.sys.spawn_io` is out of reach.
+namespace macsys.child
+
+/// The structs are std's: big enough for the C types of Linux and macOS.
+pub shareable extern service Spawn {
+    priv fn acts_init(mut a: std.sys.SpawnActions) -> i32 = "posix_spawn_file_actions_init"
+    priv fn acts_end(mut a: std.sys.SpawnActions) -> i32 = "posix_spawn_file_actions_destroy"
+    priv fn act_dup(mut a: std.sys.SpawnActions, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2"
+    priv fn act_open(mut a: std.sys.SpawnActions, fd: i32, path: std.ffi.CStr, flags: i32, mode: u16) -> i32 = "posix_spawn_file_actions_addopen"
+    priv fn attrs_init(mut a: std.sys.SpawnAttrs) -> i32 = "posix_spawnattr_init"
+    priv fn attrs_end(mut a: std.sys.SpawnAttrs) -> i32 = "posix_spawnattr_destroy"
+    priv fn attrs_flags(mut a: std.sys.SpawnAttrs, flags: i16) -> i32 = "posix_spawnattr_setflags"
+    priv fn attrs_group(mut a: std.sys.SpawnAttrs, group: i32) -> i32 = "posix_spawnattr_setpgroup"
+    priv fn attrs_default(mut a: std.sys.SpawnAttrs, signals: std.sys.SigSet) -> i32 = "posix_spawnattr_setsigdefault"
+    priv fn spawn(mut pid: std.sys.SpawnPid, path: u64, acts: std.sys.SpawnActions, attrs: std.sys.SpawnAttrs, @ptr argv: [u64], @ptr env: [u64]) -> i32 = "posix_spawn"
+    priv fn calloc(n: u64, size: u64) -> u64 = "calloc"
+    priv fn free(p: u64) = "free"
+    priv fn put(to: u64, @ptr from: [u8], n: u64) -> u64 = "memmove"
+    priv fn kill(pid: i32, signal: i32) -> i32 = "kill"
+    priv fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 = "waitpid"
+}
+
+/// What `program` prints within `limit_ms`; after that, and at the end of its output, it is killed with everything it
+/// started. `input` waits in the pipe before the program starts, so nobody writes to a program that has gone, and must
+/// fit there: 16 KB. Empty when the program does not start.
+pub fn output(program: str, args: Vec<str>, input: str, limit_ms: u64) -> str needs { Spawn, macsys.os.Libc } {
+    let until = macsys.os.now_ms() + limit_ms
+    let (in_read, in_write) = macsys.os.pipe() ?? return ""
+    let _ = macsys.os.Libc.fcntl(in_write, 4, if std.os.target() is .MacOs { 4 } else { 0x800 }) // F_SETFL, O_NONBLOCK
+    let sent = macsys.os.Libc.write(in_write, std.bytes.of_str(input), std.ffi.CSize.from_u64(input.len()))
+    macsys.os.shut(in_write)
+    defer macsys.os.shut(in_read)
+    if sent != input.len().to_i64() { return "" }
+    let (out_read, out_write) = macsys.os.pipe() ?? return ""
+    defer macsys.os.shut(out_read)
+    let pid = spawn(program, args, in_read, out_write)
+    macsys.os.shut(out_write)
+    if pid <= 0 { return "" }
+    let said = read_until(out_read, until)
+    let _ = Spawn.kill(-pid, 9)
+    let status = std.sys.SpawnStatus { value: 0 }
+    let _ = Spawn.waitpid(pid, mut status, 0) // killed: this does not last
+    std.text.from_utf8(said) ?? ""
+}
+priv fn read_until(fd: i32, until: u64) -> Vec<u8> needs { macsys.os.Libc } {
+    let out: Vec<u8> = []
+    let part = Vec.filled<u8>(4096, 0)
+    while true {
+        let now = macsys.os.now_ms()
+        if now >= until || !macsys.os.wait([fd], (until - now).to_i32())[0] { break }
+        let n = macsys.os.Libc.read(fd, mut part, std.ffi.CSize.from_u64(4096))
+        if n <= 0 { break }
+        out.append_cloned(part[0..n.to_u64()].to_vec())
+    }
+    out
+}
+/// In a process group of its own, with SIGPIPE as programs expect it. 0: it did not start.
+priv fn spawn(program: str, args: Vec<str>, stdin: i32, stdout: i32) -> i32 needs { Spawn, macsys.os.Libc } {
+    let acts = std.sys.SpawnActions { words: [0; 12] }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    if Spawn.acts_init(mut acts) != 0 { return 0 }
+    if Spawn.attrs_init(mut attrs) != 0 { let _ = Spawn.acts_end(mut acts); return 0 }
+    let _ = Spawn.act_dup(mut acts, stdin, 0)
+    let _ = Spawn.act_dup(mut acts, stdout, 1)
+    let _ = Spawn.act_open(mut acts, 2, c"/dev/null", 1, 0) // O_WRONLY
+    let pipe_signal = std.sys.SigSet { words: [0; 16] }
+    pipe_signal.words[0] = 1 << 12 // SIGPIPE
+    let _ = Spawn.attrs_default(mut attrs, pipe_signal)
+    let _ = Spawn.attrs_group(mut attrs, 0)
+    // SETPGROUP and SETSIGDEF; on macOS also CLOEXEC_DEFAULT: nothing but the three descriptors above.
+    let _ = Spawn.attrs_flags(mut attrs, if std.os.target() is .MacOs { 0x4006 } else { 6 })
+    let argv: Vec<str> = [program.clone()]
+    for a in args { argv.push(a.clone()) }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let env = environment()
+    let (a, e) = (strings(argv), strings(env))
+    let rc = Spawn.spawn(mut pid, a[0], acts, attrs, a, e)
+    Spawn.free(a[0])
+    if !env.is_empty() { Spawn.free(e[0]) }
+    let _ = Spawn.attrs_end(mut attrs)
+    let _ = Spawn.acts_end(mut acts)
+    if rc == 0 { pid.value } else { 0 }
+}
+/// The addresses of C strings, and 0 behind them. All lie in one piece of memory that starts with the first.
+priv fn strings(v: Vec<str>) -> Vec<u64> needs { Spawn } {
+    if v.is_empty() { return [0] }
+    let bytes: Vec<u8> = []
+    let at: Vec<u64> = []
+    for x in v { at.push(bytes.len()); bytes.append_cloned(std.bytes.of_str(x)); bytes.push(0) }
+    let base = Spawn.calloc(bytes.len(), 1)
+    let _ = Spawn.put(base, bytes, bytes.len())
+    let out: Vec<u64> = []
+    for a in at { out.push(base + a) }
+    out.push(0)
+    out
+}
+/// The variables that say who and where the user is, and no other: nobody else needs a key that a developer has in
+/// the environment.
+priv fn environment() -> Vec<str> needs { macsys.os.Libc } {
+    let out: Vec<str> = []
+    for name in ["HOME", "USER", "LOGNAME", "PATH", "TMPDIR", "LANG", "LC_ALL", "__CF_USER_TEXT_ENCODING"] {
+        let v = macsys.os.env(name)
+        if v.len() > 0 { out.push("$name=$v") }
+    }
+    out
+}
+
+@timeout(ms: 20000)
+test "output, limits and programs that are not there" {
+    provide { Spawn, macsys.os.Libc } {
+        let sh: str = "/bin/sh"
+        assert output(sh, ["-c", "cat; echo \"$$1 $$PATH\" | cut -c1-4; echo no >&2", "sh", "a b"], "in\n", 5000) == "in\na b \n"
+        assert output("/no/such/program", [], "", 5000) == "" && output(sh, ["-c", "exit 3"], "", 5000) == ""
+        assert output(sh, ["-c", "echo x"], std.text.repeat("y", 200_000), 5000) == "" // does not fit the pipe
+        // The child of the child goes too, and what was said before the limit counts.
+        let t = macsys.os.now_ms()
+        assert output(sh, ["-c", "echo first; sleep 30 & sleep 30"], "", 300) == "first\n"
+        assert macsys.os.now_ms() - t < 2000
+        // Nobody left the end of the output open.
+        assert output(sh, ["-c", "sleep 30 < /dev/null > /dev/null & echo done"], "", 5000) == "done\n"
+        assert macsys.os.now_ms() - t < 4000
+    }
+}

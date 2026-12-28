@@ -1,0 +1,93 @@
+/// Speakers and other players: the layers over [[linsys.mute]] and [[linsys.media]].
+namespace linsys
+
+/// The token is the PulseAudio name of the sink, which stays the same over restarts.
+pub layer PulseOutput: plat.Output needs { linsys.mute.Sys, linsys.mute.Entry, linsys.os.Libc } {
+    fn mute(mark: |str| -> ()) -> Option<str> { linsys.mute.mute(mark) }
+    fn unmute(token: str) -> bool { linsys.mute.unmute(token) }
+    fn tokens(file: str) -> Vec<str> { linsys.mute.tokens(file) }
+    fn file(tokens: Vec<str>) -> str { linsys.mute.file(tokens) }
+    fn margin_ms() -> u64 { 60 }
+}
+
+priv enum MediaOrder { Warm, Pause { id: u64 }, Resume { id: u64 } }
+/// Which request still has somebody waiting for it. `id` counts requests; `answer` belongs to it.
+priv struct Desk { id: u64 = 0, waiting: bool = false, answer: Option<bool> = .None }
+priv struct MediaJob { orders: std.sync.Channel<MediaOrder>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, bell: std.sync.Sink<u64> }
+
+/// One thread owns the bus connection and the list of what we paused. It starts with the first order.
+pub layer MprisPlayers(): plat.Players needs { dbus.Sys, linsys.os.Libc, std.sys.Threads } {
+    let crew: std.sync.Channel<std.sys.Thread<()>> = std.sync.Channel.new(0)
+    defer linsys.os.disband(move crew)
+    let line: std.sync.Mutex<Vec<std.sync.Sink<MediaOrder>>> = std.sync.Mutex.new([])
+    // After the last order, so that a resume shortly before the end is still carried out.
+    defer hang_up(move line)
+    let desk: std.sync.Shared<std.sync.Mutex<Desk>> = std.sync.Shared.new_mutex(Desk {})
+    defer end_desk(move desk)
+    let bell: std.sync.Channel<u64> = std.sync.Channel.new(0)
+    defer end_bell(move bell)
+
+    fn warm() { post(line, crew, desk, bell, .Warm) }
+    fn pause() -> bool { ask_players(line, crew, desk, bell, true, linsys.media.BUDGET_MS + 20) }
+    fn resume() { let _ = ask_players(line, crew, desk, bell, false, 300) }
+}
+priv fn end_desk(move d: std.sync.Shared<std.sync.Mutex<Desk>>) { d.release_mutex() }
+priv fn end_bell(move b: std.sync.Channel<u64>) { let _ = b.into_vec() }
+priv fn hang_up(move line: std.sync.Mutex<Vec<std.sync.Sink<MediaOrder>>>) {
+    let sinks = line.into_inner()
+    for s in move sinks { s.close(); s.release() }
+}
+
+priv fn post(line: std.sync.Mutex<Vec<std.sync.Sink<MediaOrder>>>, crew: std.sync.Channel<std.sys.Thread<()>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, bell: std.sync.Channel<u64>, order: MediaOrder)
+    needs { dbus.Sys, linsys.os.Libc, std.sys.Threads } {
+    line.with { mut l =>
+        if l.is_empty() {
+            let orders: std.sync.Channel<MediaOrder> = std.sync.Channel.new(0)
+            l.push(orders.sink())
+            let job = MediaJob { orders: move orders, desk: desk.share(), bell: bell.sink() }
+            if linsys.os.start("ot-players", crew, move job, { move j => media_thread(move j) }) is .Some(j) { j.drop() }
+        }
+        let _ = l[0].send(order.clone())
+    }
+}
+/// `false` also when the thread is busy for longer than `ms`.
+priv fn ask_players(line: std.sync.Mutex<Vec<std.sync.Sink<MediaOrder>>>, crew: std.sync.Channel<std.sys.Thread<()>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, bell: std.sync.Channel<u64>, pause: bool, ms: u64) -> bool
+    needs { dbus.Sys, linsys.os.Libc, std.sys.Threads } {
+    let id = desk.with_mutex { mut d => d.id += 1; d.waiting = true; d.answer = .None; d.id }
+    post(line, crew, desk, bell, if pause { .Pause { id } } else { .Resume { id } })
+    let until = linsys.os.now_ms() + ms
+    while true {
+        let now = linsys.os.now_ms()
+        if now >= until { break }
+        if bell.recv_timeout((until - now) * 1_000_000) == Result.Ok(id) { break }
+    }
+    // Decided under the lock: either the thread's answer counts, or it learns that it came too late.
+    desk.with_mutex { mut d => if d.id != id { return false }; d.waiting = false; d.answer ?? false }
+}
+
+priv fn MediaJob.drop(move j: MediaJob) { let MediaJob { orders, desk, bell } = move j; let _ = orders.into_vec(); desk.release_mutex(); bell.release() }
+/// False: nobody waits for `id` any more.
+priv fn MediaJob.tell(j: MediaJob, id: u64, answer: bool) -> bool {
+    let heard = j.desk.with_mutex { mut d => if d.id != id || !d.waiting { return false }; d.answer = .Some(answer); true }
+    let _ = j.bell.send(id)
+    heard
+}
+priv fn media_thread(move job: MediaJob) needs { dbus.Sys } {
+    let bus: Vec<dbus.Bus> = []
+    let paused: Vec<str> = []
+    while (try job.orders.recv()) is .Ok(o) {
+        if bus.len() > 0 && !bus[0].connected() { if (move try bus.pop()) is .Ok(b) { b.close() }; paused = [] }
+        if bus.is_empty() { if (move try dbus.Bus.session()) is .Ok(b) { bus.push(move b) } }
+        match o {
+            .Warm => {}
+            .Pause { id } => if bus.is_empty() { let _ = job.tell(id, false) } else { linsys.media.pause(bus[0], mut paused) { any => job.tell(id, any) } }
+            .Resume { id } => {
+                if bus.len() > 0 { linsys.media.play(bus[0], paused) }
+                paused = []
+                let _ = job.tell(id, true)
+            }
+        }
+    }
+    for b in move bus { b.close() }
+    job.drop()
+}

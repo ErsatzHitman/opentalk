@@ -1,0 +1,42 @@
+/// Opening links and folders, and the crash log, on macOS.
+namespace macsys.shell
+
+/// Launch Services, which every thread may call.
+pub shareable extern service L { priv fn open_url(url: u64, launched: u64) -> i32 = "LSOpenCFURLRef" }
+
+pub enum Kind { Web, Path, Refused }
+/// Only what the app opens: never a text that names another scheme.
+pub fn kind(target: str) -> Kind {
+    if target.starts_with("https://") || target.starts_with("http://") { .Web } else if target.starts_with("/") { .Path } else { .Refused }
+}
+/// False: nothing could open it. Does not wait for the program it starts.
+pub fn open(target: str) -> bool needs { L, macsys.cf.C } {
+    match kind(target) {
+        .Web => launch(macsys.cf.url(target))
+        .Path => launch(macsys.cf.file_url(target))
+        .Refused => false
+    }
+}
+/// One of our own addresses of System Settings.
+pub fn open_pane(microphone: bool) -> bool needs { L, macsys.cf.C } { launch(macsys.cf.url(macsys.perms.pane_url(microphone))) }
+priv fn launch(url: u64) -> bool needs { L, macsys.cf.C } {
+    if url == 0 { return false }
+    let st = L.open_url(url, 0)
+    macsys.cf.C.CFRelease(url)
+    st == 0
+}
+
+/// Send stderr to `path` from here on. A trap ends the process and writes its reason only there. A file over 1 MB is
+/// started anew.
+pub fn stderr_to(path: str) -> bool needs { macsys.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.stat(path)) is .Ok(s) { if s.len > 1_000_000 { std.sys.Fs.remove(path)? } }
+    let fd = std.sys.Fs.open(path, .Append)?
+    let rc = macsys.os.Libc.dup2(fd.borrow().raw_fd(), 2)
+    std.sys.Fs.close_quiet(move fd)
+    rc == 2
+}
+
+test "only web addresses and paths" {
+    assert kind("https://example.com/a?b") is .Web && kind("http://localhost:1") is .Web && kind("/Users/x/Library") is .Path
+    for t in ["", "file:///etc", "x-apple.systempreferences:", "javascript:1", "Documents", "-a", " https://example.com", "HTTPS"] { assert kind(t) is .Refused }
+}

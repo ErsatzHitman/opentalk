@@ -1,0 +1,106 @@
+/// Pausing other players, with players that play, rest, refuse, answer slowly or not at all.
+namespace linsys
+
+priv fn wait_up(ps: Vec<std.sync.Mutex<bench.Playing>>) needs { std.sys.Clock } {
+    for i in 0..ps.len() { let _ = bench.eventually(5000) { => ps[i].with { mut s => s.up } } }
+}
+priv fn told(p: std.sync.Mutex<bench.Playing>) -> str { p.with { mut s => std.text.join(s.calls, " ") } }
+priv fn end(p: std.sync.Mutex<bench.Playing>) { p.with { mut s => s.quit = true } }
+
+@timeout(ms: 60000)
+test "what plays is paused and continued, everything else is left alone" {
+    provide { bench.C, os.Libc, dbus.Sys, std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let dir = bench.home()?
+        let pid = bench.bus(dir)?
+        defer bench.stop(pid)
+        let ps: Vec<std.sync.Mutex<bench.Playing>> = [
+            std.sync.Mutex.new(bench.Playing { name: "one" })
+            std.sync.Mutex.new(bench.Playing { name: "two", status: "Paused" })
+            std.sync.Mutex.new(bench.Playing { name: "three", can: false })
+            std.sync.Mutex.new(bench.Playing { name: "playerctld" })
+            std.sync.Mutex.new(bench.Playing { name: "five" })
+        ]
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for i in 0..ps.len() { tasks.push(fork { bench.player(ps[i]) }) }
+            defer for t in move tasks { std.tasks.Task.join_ok(move t) }
+            defer for i in 0..ps.len() { end(ps[i]) }
+            wait_up(ps)
+            provide { MprisPlayers() } {
+                plat.Players.warm()
+                bench.nap(200)
+                assert plat.Players.pause()
+                assert told(ps[0]) == "Pause" && told(ps[4]) == "Pause"
+                // The user stops one of them meanwhile: it stays stopped.
+                ps[4].with { mut s => s.status = "Stopped" }
+                plat.Players.resume()
+                assert told(ps[0]) == "Pause Play" && told(ps[4]) == "Pause"
+                plat.Players.resume()
+                assert told(ps[0]) == "Pause Play"
+                assert told(ps[1]) == "" && told(ps[2]) == "" && told(ps[3]) == ""
+                // Nothing plays: nothing was paused.
+                ps[0].with { mut s => s.status = "Paused" }
+                assert !plat.Players.pause()
+                plat.Players.resume()
+                assert told(ps[0]) == "Pause Play"
+            }
+        }
+        for p in move ps { let _ = p.into_inner() }
+    }
+}
+
+@timeout(ms: 60000)
+test "slow players share one limit, and the caller never waits longer" {
+    provide { bench.C, os.Libc, dbus.Sys, std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let dir = bench.home()?
+        let pid = bench.bus(dir)?
+        defer bench.stop(pid)
+        let ps: Vec<std.sync.Mutex<bench.Playing>> = [
+            std.sync.Mutex.new(bench.Playing { name: "quick" })
+            std.sync.Mutex.new(bench.Playing { name: "late", slow_ms: 80 })
+            std.sync.Mutex.new(bench.Playing { name: "stuck", slow_ms: 700 })
+        ]
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for i in 0..ps.len() { tasks.push(fork { bench.player(ps[i]) }) }
+            defer for t in move tasks { std.tasks.Task.join_ok(move t) }
+            defer for i in 0..ps.len() { end(ps[i]) }
+            wait_up(ps)
+            provide { MprisPlayers() } {
+                plat.Players.warm()
+                bench.nap(200)
+                let t0 = os.now_ms()
+                assert plat.Players.pause()
+                assert os.now_ms() - t0 < 250
+                assert told(ps[0]) == "Pause"
+                // The one that answered after 160 ms was still paused, and continues with the others.
+                bench.nap(900)
+                assert told(ps[1]) == "Pause" && told(ps[2]) == ""
+                plat.Players.resume()
+                assert bench.eventually(2000) { => told(ps[1]) == "Pause Play" }
+                assert told(ps[0]) == "Pause Play"
+                // Alone, the late one answers after the budget: the answer was "no", so it plays on.
+                ps[0].with { mut s => s.status = "Stopped" }
+                bench.nap(1000)
+                let t1 = os.now_ms()
+                assert !plat.Players.pause()
+                assert os.now_ms() - t1 < 250
+                bench.nap(600)
+                assert told(ps[1]) == "Pause Play"
+            }
+        }
+        for p in move ps { let _ = p.into_inner() }
+    }
+}
+
+test "without a session bus nothing is paused and nothing waits" {
+    provide { bench.C, os.Libc, dbus.Sys, std.sys.Host, std.sys.Threads.Live } {
+        let _ = bench.home()?
+        provide { MprisPlayers() } {
+            let t0 = os.now_ms()
+            assert !plat.Players.pause()
+            plat.Players.resume()
+            assert os.now_ms() - t0 < 300
+        }
+    }
+}

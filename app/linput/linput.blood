@@ -11,4 +11,30 @@ pub enum Desktop {
     /// None of them: text goes to the clipboard, the hotkey is a command.
     Bare
 }
-pub fn detect() -> Desktop needs { std.sys.Env } { .Bare } // STUB lin-input
+
+/// The compositor's socket, "" outside of Wayland.
+priv fn wayland_path() -> str needs { Os } {
+    let name = env("WAYLAND_DISPLAY")
+    let dir = env("XDG_RUNTIME_DIR")
+    if name.starts_with("/") { return name }
+    // Some launchers forget the variable. An X11 program under Wayland would see X11 windows only.
+    if name.is_empty() && env("XDG_SESSION_TYPE") == "wayland" { name = "wayland-0" }
+    if name.is_empty() || dir.is_empty() { "" } else { std.path.join(dir, name) }
+}
+
+/// Asks the compositor what it can do. Takes a few ms, at most about 8 s when nothing answers.
+pub fn detect() -> Desktop needs { Os, wl.Net, dbus.Sys } {
+    if wl.Session.open(wayland_path(), .Pasting) is .Some(s) {
+        let full = s.has_keyboard() && s.has_clipboard()
+        s.close()
+        return if full { .Wlroots } else if portal_there() { .Portal } else { .Bare }
+    }
+    if env("DISPLAY").is_empty() { .Bare } else { .X11 }
+}
+
+priv fn portal_there() -> bool needs { dbus.Sys } {
+    match move try dbus.Bus.session() {
+        .Ok(bus) => { let there = bus.available("org.freedesktop.portal.Desktop"); bus.close(); there }
+        .Err(_) => false
+    }
+}

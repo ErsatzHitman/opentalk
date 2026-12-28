@@ -1,0 +1,99 @@
+/// A program for trying the layers on a Mac: they are driven by lines on standard input, with a line on standard
+/// output for everything that happens. The main thread runs its loop, as in the app, because the news of the system
+/// arrives there.
+///
+/// macOS gives a permission to whoever is responsible for the process: the terminal, or the agent that runs the
+/// tests. With `OPENTALK_HOME` the keychain and the launch agent stay as they are.
+namespace macsys.main
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } fails { std.sys.IoError } {
+    if !(std.os.target() is .MacOs) { std.sys.Stdio.write_out("this program is for macOS\n")?; return }
+    provide { std.tasks.PoolTasks, seal.Sys, macsys.Mac } {
+        if false { macsys.keep_callbacks() }
+        let dir = macsys.place.data_dir()?
+        if !seal.start() { std.sys.Stdio.write_out("libsodium did not start\n")?; return }
+        provide { macsys.MacOutput, macsys.MacPlayers(), macsys.MacSecrets(dir), macsys.MacHost(), macsys.MacLogin, macsys.MacApps, macsys.MacConsent, macsys.MacShell, macsys.MacGuard } { drive() }
+    }
+}
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+priv fn drive() needs { std.tasks.Tasks, std.sys.Stdio, macsys.cf.C, plat.Output, plat.Players, plat.Secrets, plat.Host, plat.Login, plat.Apps, plat.Consent, plat.Shell, store.Guard } {
+    let over: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(false)
+    let main_loop = macsys.cf.C.CFRunLoopGetCurrent()
+    scope {
+        let events = fork { while !(over.with() { a => a.load(.Acquire) }) { if plat.Host.next(100) is .Some(e) { say("event $e") } } }
+        let keys = fork { while !(over.with() { a => a.load(.Acquire) }) { if plat.Secrets.changed(100) { say("event keys ${plat.Secrets.state()}") } } }
+        let orders = fork {
+            let input = std.io.StdinLineReader.new(.{})
+            let more = true
+            let token: str = ""
+            while more {
+                let line: Option<Option<str>> = try input.next_line()
+                more = if line is .Some(.Some(l)) { obey(l, mut token) } else { false }
+            }
+            over.with() { a => a.store(true, .Release) }
+            macsys.cf.C.CFRunLoopStop(main_loop)
+        }
+        // Returns at once while nothing is registered yet.
+        while !(over.with() { a => a.load(.Acquire) }) { macsys.cf.C.CFRunLoopRun() }
+        std.tasks.Task.join_ok(move orders)
+        std.tasks.Task.join_ok(move events)
+        std.tasks.Task.join_ok(move keys)
+    }
+    over.release_atomic()
+}
+
+/// False: the end. `token`: what `mute` answered.
+priv fn obey(line: str, mut token: str) -> bool needs { std.sys.Stdio, plat.Output, plat.Players, plat.Secrets, plat.Host, plat.Login, plat.Apps, plat.Consent, plat.Shell, store.Guard } {
+    let words = line.split(" ")
+    let rest = if words.len() > 1 { line[words[0].len() + 1..].clone() } else { "" }
+    match words[0] {
+        "claim" => say("claim ${plat.Host.claim()}")
+        "release" => { plat.Host.release(); say("released") }
+        "phase" => plat.Host.set_phase(std.num.parse_u64(rest) ?? 0)
+        "send" => match order(rest) { .Some(o) => say("answer ${plat.Host.send(o, 1000)}"), .None => say("send toggle|start|stop|cancel|retry|quit|phase|home") }
+        "mute" => match plat.Output.mute({ t => say("marker $t") }) { .Some(t) => { token = t.clone(); say("muted $t") }, .None => say("not muted") }
+        "unmute" => say("unmuted ${plat.Output.unmute(if rest.is_empty() { token } else { rest })}")
+        "warm" => plat.Players.warm()
+        "pause" => say("paused ${plat.Players.pause()}")
+        "resume" => { plat.Players.resume(); say("resumed") }
+        "keys" => say("keys ${plat.Secrets.state()} ${plat.Secrets.stored()}")
+        "ask" => plat.Secrets.ask()
+        "get" => say("value ${plat.Secrets.get(rest) ?? "-"}")
+        // set <name> [value]; without a value it is removed
+        "set" => if words.len() > 1 {
+            let value = if words.len() > 2 { words[2].clone() } else { "" }
+            match try plat.Secrets.set(words[1], .Some(value)) { .Ok(_) => say("set"), .Err(e) => say("not set ${e.what}") }
+        } else { say("set <name> [value]") }
+        "login" => {
+            if rest == "sync" { plat.Login.sync() }
+            if rest == "settings" { plat.Login.open_settings() }
+            if rest == "on" || rest == "off" { if (try plat.Login.set(rest == "on")) is .Err(e) { say("login ${e.what}") } }
+            say("login ${plat.Login.state()}")
+        }
+        // icon <path or file name>
+        "icon" => {
+            let t = if rest.starts_with("/") { plat.Target { id: 0, pid: 0, path: rest } } else { plat.Target { id: 0, pid: 0, exe: rest } }
+            match plat.Apps.icon(t, 32) { .Some(i) => say("icon ${i.name} ${i.size} ${i.rgba.len()} ${solid(i.rgba)}"), .None => say("no icon") }
+        }
+        "consent" => say("consent ${plat.Consent.now()}")
+        "microphone" => plat.Consent.ask_microphone()
+        "control" => plat.Consent.ask_control()
+        "pane" => plat.Consent.open_pane(rest == "microphone")
+        "open" => say("opened ${plat.Shell.open(rest)}")
+        "offset" => say("offset ${plat.Shell.utc_offset(std.num.parse_i64(rest) ?? 0)}")
+        "folder" => say("folder ${plat.Shell.data_dir() ?? "-"}")
+        "lock" => { let got = store.Guard.enter(); say("lock $got"); if got { store.Guard.leave() } }
+        "quit" => return false
+        _ => say("unknown ${words[0]}")
+    }
+    true
+}
+priv fn order(name: str) -> Option<nav.Order> {
+    match name {
+        "toggle" => .Some(.Toggle), "start" => .Some(.Start), "stop" => .Some(.Stop), "cancel" => .Some(.Cancel), "retry" => .Some(.Retry)
+        "quit" => .Some(.Quit), "phase" => .Some(.QueryPhase), "home" => .Some(.OpenHome), _ => .None
+    }
+}
+/// How many pixels are not empty.
+priv fn solid(rgba: Vec<u8>) -> u64 { let n: u64 = 0; for i in 0..rgba.len() / 4 { if rgba[i * 4 + 3] != 0 { n += 1 } }; n }
