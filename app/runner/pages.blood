@@ -72,7 +72,7 @@ pub fn App.asked(mut a: App, o: popup.Out) needs { System, Inside } {
         .Wake { ms } => a.popup_at = .Some(std.sys.Clock.now() + ms.to_u64() * 1000000)
         .Icon { target } => a.show_row(target)
         // `Popup.send` has carried these out.
-        .Show { .. } | .Hide | .Resize { .. } | .Draw | .Focus { .. } | .Scroll { .. } | .Rows { .. } | .Place => ()
+        .Show { .. } | .Hide | .Resize { .. } | .Draw | .Focus { .. } | .Scroll { .. } | .Rows { .. } | .Place | .Symbols => ()
     }
 }
 

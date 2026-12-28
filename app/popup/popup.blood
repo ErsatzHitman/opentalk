@@ -41,6 +41,8 @@ pub enum Out {
     Rows { from: u32, to: u32 }
     /// The window has another height: put it beside the tray icon again.
     Place
+    /// macOS: open the picker for emoji and symbols.
+    Symbols
     /// A row shows this app: answer with `In.Icon`.
     Icon { target: plat.Target }
 }

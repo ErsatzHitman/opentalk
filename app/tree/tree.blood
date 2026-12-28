@@ -361,6 +361,8 @@ pub enum Scheme { System, Light, Dark }
 pub fn Ui.scheme(mut u: Ui, s: Scheme) { u.u8(56); u.u8(match s { .System => 0, .Light => 1, .Dark => 2 }) }
 /// A screen reader says it.
 pub fn Ui.announce(mut u: Ui, win: u32, t: str) { u.opc(58, win); u.s(t) }
+/// macOS: opens the picker for emoji and symbols, whose choice comes as typed text. Elsewhere it is refused.
+pub fn Ui.symbols(mut u: Ui) { u.u8(59) }
 /// Ends `ui.run`; also the answer to `QuitRequested`.
 pub fn Ui.quit(mut u: Ui) { u.u8(57) }
 
@@ -371,11 +373,15 @@ pub fn Ui.t_rpress(mut u: Ui, req: u32, win: u32, key: str) { u.opc(91, req); u.
 /// Picks `item` of the menu that is open (or presses the tray icon with 0).
 pub fn Ui.t_pick(mut u: Ui, req: u32, item: u32) { u.opc(100, req); u.u32(item) }
 pub fn Ui.t_text(mut u: Ui, req: u32, win: u32, t: str) { u.opc(92, req); u.u32(win); u.s(t) }
+/// `mods`: the keys that are held, as in `Event.Key`.
 pub fn Ui.t_key(mut u: Ui, req: u32, win: u32, key: str, mods: u8) { u.opc(93, req); u.u32(win); u.s(key); u.u8(mods) }
 pub fn Ui.t_wheel(mut u: Ui, req: u32, win: u32, key: str, dy: f32) { u.opc(94, req); u.u32(win); u.s(key); u.f32(dy) }
 pub fn Ui.t_hover(mut u: Ui, req: u32, win: u32, key: str) { u.opc(95, req); u.u32(win); u.s(key) }
 pub fn Ui.t_drag(mut u: Ui, req: u32, win: u32, key: str, dx: f32, dy: f32) { u.opc(98, req); u.u32(win); u.s(key); u.f32(dx); u.f32(dy) }
 pub fn Ui.t_env(mut u: Ui, req: u32, dark: bool, scale: f32, reduced: bool) { u.opc(99, req); u.flag(dark); u.f32(scale); u.flag(reduced) }
+/// Whose shortcuts `t_key` presses and the fields know, for windows that are open and those to come.
+pub enum Keyboard { Here, Windows, Mac, Linux }
+pub fn Ui.t_keyboard(mut u: Ui, req: u32, k: Keyboard) { u.opc(102, req); u.u8(match k { .Here => 0, .Windows => 1, .Mac => 2, .Linux => 3 }) }
 /// Sends back an event as it stands, for what no test can bring about.
 pub fn Ui.t_event(mut u: Ui, req: u32, record: [u8]) { u.opc(101, req); u.block(record) }
 pub fn Ui.t_png(mut u: Ui, req: u32, win: u32, path: str) { u.opc(96, req); u.u32(win); u.s(path) }

@@ -78,7 +78,10 @@ priv fn state(dir: str, name: str, state: str, dark: bool, cfg: conf.Config, ico
     // And the other way round, or nobody would see that something is missing. A thin line that lies
     // between two pixels differs in a few.
     let less = compare(got, want, wall, reach, words(name))
-    if more.wrong > 0 || less.wrong > 4 { std.sys.Stdio.eprintln("$name has what is not in the picture: $more; and has not: $less") }
+    if more.wrong > 0 || less.wrong > 4 {
+        std.sys.Stdio.eprintln("$name has what is not in the picture: $more; and has not: $less")
+        keep(name, "$REF$name.png", path)
+    }
     assert more.wrong == 0 && less.wrong <= 4
     d.leave()
 }

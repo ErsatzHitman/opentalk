@@ -72,6 +72,24 @@ pub fn able(_: bool) -> Able {
     Able { tray: YES, overlay: YES, position: YES, blur: UNKNOWN }
 }
 
+/// The picker for emoji and symbols, whose choice comes as typed text. Ctrl+Cmd+Space opens it
+/// through an item of the Edit menu, and an app without a Dock icon has no such menu.
+#[cfg(target_os = "macos")]
+pub fn open_symbols() -> bool {
+    use rune_objc::{AnyObject, app_kit::NSApplication, msg_send};
+    // SAFETY: commands are carried out on the main thread; the selector is AppKit's, takes the
+    // sender, which may be nil, and gives nothing.
+    unsafe {
+        let app = NSApplication::shared_application();
+        let (): () = msg_send![&*app, orderFrontCharacterPalette: std::ptr::null_mut::<AnyObject>()];
+    }
+    true
+}
+#[cfg(not(target_os = "macos"))]
+pub fn open_symbols() -> bool {
+    false
+}
+
 /// Which of `all` the pointer is on. Wayland tells a program only about its own windows: `None`,
 /// and Rune takes the display it saw the pointer on last.
 pub fn pointer_area(all: &[Area]) -> Option<usize> {

@@ -30,15 +30,19 @@ priv fn follows(dir: str, state: str, reach: u64) needs { ui.Raw, std.sys.Fs, st
         d.until(begun + t)
         d.save(pill.WINDOW, "$dir/drawn.png")
         let n = "000$t"
-        let (then, now) = (read("../tests/ref/pill-timeline/${state}_t${n[n.len() - 4..n.len()]}.png"), read("$dir/drawn.png"))
+        let moment = "${state}_t${n[n.len() - 4..n.len()]}"
+        let (then, now) = (read("../tests/ref/pill-timeline/$moment.png"), read("$dir/drawn.png"))
         let (want, got) = (light(then), light(now))
         let (across, down) = (apart(want.x0, got.x0, want.x1, got.x1), apart(want.y0, got.y0, want.y1, got.y1))
         // A long toast is narrow at first in the Rust app, as part of the drop it grows from.
         let most = if state == "error" && t < 160 { 44 } else { reach }
-        if across > most || down > 4 { std.sys.Stdio.eprintln("$state at $t ms: $want, but $got") }
-        assert across <= most && down <= 4
         // The glow comes up behind the right side, which does not move. Later it depends on how far it has turned.
-        assert state != "thinking" || std.i32.abs(blue(then) - blue(now)) <= 8
+        let glows = state != "thinking" || std.i32.abs(blue(then) - blue(now)) <= 8
+        if across > most || down > 4 || !glows {
+            std.sys.Stdio.eprintln("$state at $t ms: $want, but $got; the glow is ${blue(then)}, but ${blue(now)}")
+            keep(moment, "../tests/ref/pill-timeline/$moment.png", "$dir/drawn.png")
+        }
+        assert across <= most && down <= 4 && glows
     }
     d.leave()
 }

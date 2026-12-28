@@ -12,11 +12,12 @@ pub fn Desk.new(w: f32, h: f32, dark: bool, dir: str) -> Desk {
 /// Another size and theme for what comes next.
 pub fn Desk.turn(mut d: Desk, w: f32, h: f32, dark: bool) { d.p = look.palette(dark, .Windows); d.u.resize(1, w, h) }
 /// Sends what was written, and waits until the bridge has answered request `d.asked`: its answer.
-/// Other events wait in `seen`.
+/// Other events wait in `seen`. Only the time limit of the test ends this: Windows without a graphics driver needs half a
+/// minute and more for a first picture.
 pub fn Desk.wait(mut d: Desk) -> str needs { ui.Raw } {
     ui.send(mut d.u)
     loop {
-        let e = ui.next(mut d.buf, 30000)
+        let e = ui.next(mut d.buf, -1)
         if e is .Test { req, ok, text } && req == d.asked {
             assert ok
             return text.clone()

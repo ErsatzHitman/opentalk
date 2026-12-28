@@ -1,6 +1,6 @@
 # Protocol of the Rune bridge
 
-Version 2. Six C functions carry batches of commands one way and single events the other.
+Version 3. Six C functions carry batches of commands one way and single events the other.
 `src/wire.rs` reads and writes these bytes; a test there builds every line of the tables below and
 refuses every number that is not in them.
 
@@ -166,7 +166,7 @@ deep. A row of a list may not hold an input.
 | 95 | text of a field changed | `u64 token` |
 | 96 | keys come and go | `u64 token` |
 | 97 | Escape | `u64 token` |
-| 98 | any key; `swallow`: nobody else gets it | `u64 token, u8 swallow` |
+| 98 | any key, but of those pressed in a field only what it has no use for, Up on its first line, Down on its last and, not on a Mac, Alt+Left; `swallow`: nobody else gets it | `u64 token, u8 swallow` |
 | 99 | double press | `u64 token` |
 | 100 | step up or down (arrow keys on a slider) | `u64 token` |
 | 101 | rows of a list that are in sight | `u64 token` |
@@ -234,6 +234,7 @@ and else Rune's own short one.
 | 56 | colours: 0 the system's 1 light 2 dark | `u8 scheme` |
 | 57 | quit | |
 | 58 | read out | `u32 window, str text` |
+| 59 | macOS: open the picker for emoji and symbols; what is picked is typed | |
 
 Flags of `open`: 1 hidden, 2 transparent, 4 borderless, 8 on top, 16 resizable, 32 not in captures,
 64 follows the pointer to another display, 128 may take keys, 256 not in the taskbar, 512 as high as
@@ -253,7 +254,7 @@ Each answers with event 90. A run with windows refuses them.
 | 90 | let time pass | `u32 request, f32 seconds` |
 | 91 | press; button 0 or 1 | `u32 request, u32 window, str key, u8 button` |
 | 92 | type | `u32 request, u32 window, str text` |
-| 93 | one key; 1 shift 2 ctrl 4 alt 8 cmd 16 logo | `u32 request, u32 window, str name, u8 modifiers` |
+| 93 | one key, with the modifiers of event 9 held | `u32 request, u32 window, str name, u8 modifiers` |
 | 94 | wheel; below 0 goes down the content | `u32 request, u32 window, str key, f32 dy` |
 | 95 | pointer over it | `u32 request, u32 window, str key` |
 | 96 | picture of the window as PNG | `u32 request, u32 window, str path` |
@@ -262,6 +263,9 @@ Each answers with event 90. A run with windows refuses them.
 | 99 | dark, scale, reduced motion | `u32 request, u8 dark, f32 scale, u8 reduced` |
 | 100 | an item of the open menu, or 0 for a press on the tray icon | `u32 request, u32 item` |
 | 101 | an event as it stands, for what no test can bring about | `u32 request, bytes event` |
+| 102 | whose shortcuts the keys mean: 0 this system's 1 Windows 2 macOS 3 Linux | `u32 request, u8 system` |
+
+The clipboard is one of its own, which fields copy to and paste from as well.
 
 ## Events
 
@@ -277,7 +281,7 @@ Each answers with event 90. A run with windows refuses them.
 | 6 | the whole new text of a field | `str text` |
 | 7 | has keys | `u8 on` |
 | 8 | Escape | |
-| 9 | key | `u8 modifiers, str name` |
+| 9 | key; 1 Shift 2 Ctrl 4 Alt or Option 8 Command on a Mac 16 the Windows key elsewhere. A character with the key of shortcuts, Command on a Mac and Ctrl elsewhere, is `cmd:` and the small letter | `u8 modifiers, str name` |
 | 10 | step | `i32 by` |
 | 11 | rows in sight, the last one excluded | `u32 from, u32 to` |
 | 12 | a modal should go | |

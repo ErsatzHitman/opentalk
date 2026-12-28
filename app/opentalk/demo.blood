@@ -1,0 +1,264 @@
+/// `--pill-demo` and `--popup-demo`: the real pill or popup over the real desktop, held in one state for a while. The
+/// only way to see glass, which macOS mixes on the screen; pictures of them are taken with `screencapture`.
+namespace opentalk
+
+priv const PILL_DEMO: str = """
+usage: --pill-demo <state> <seconds> [--dark | --light] [--position left|center|right] [--auto-hide] [--level 0..1]
+                   [--app-icon file.png] [--backdrop white|black|gradient|busy-text|file.png] [--shot out.png] [--trace]
+states: idle, tooltip, preparing, recording, thinking, unavailable, cancel, cancel-hot, copied, error, error-noretry
+"""
+priv const POPUP_DEMO: str = "usage: --popup-demo <route> <seconds> [--dark | --light]"
+priv const PILL_STATES: [str; 11] = ["idle", "tooltip", "preparing", "recording", "thinking", "unavailable", "cancel", "cancel-hot", "copied", "error", "error-noretry"]
+/// How long the recording runs before a state that follows one.
+priv const RECORDED_MS: u64 = 1500
+priv const FRAME_MS: i64 = 16
+/// The menu bar needs a moment to place a new icon.
+priv const TRAY_MS: u64 = 1000
+/// The picture behind the pill, with `--backdrop`: its window, its size, and the pictures at the bridge, far from those of [[runner]].
+priv const WALL: u32 = 9
+priv const WALL_SIZE: (f32, f32) = (640.0, 360.0)
+priv const WALL_PICTURE: u32 = 9001
+priv const APP_PICTURE: u32 = 9002
+/// Longest wait for its first window: a computer without a graphics card draws slowly.
+priv const PLACED_MS: u64 = 5000
+/// How much of the desktop around the pill's window is on a picture of it.
+priv const AROUND: f32 = 24.0
+// The parts of the pill's window as `pill` numbers them.
+priv const ON_GAP: u64 = 1
+priv const ON_PILL: u64 = 2
+priv const ON_CANCEL: u64 = 4
+
+priv fn after_word(args: Vec<str>, name: str) -> Option<str> {
+    let .Some(i) = args.find_index({ a => a == name }) else { return .None }
+    args.get_cloned(i + 1)
+}
+/// The second word, as milliseconds; `.None` when it is no number. Ten minutes at most.
+priv fn duration(args: Vec<str>) -> Option<u64> {
+    let secs = std.num.parse_f64(args.get(1) ?? return .None) ?? return .None
+    if secs >= 0.0 { .Some((std.f64.min(secs, 600.0) * 1000.0).to_u64()) } else { .None }
+}
+priv fn theme_of(args: Vec<str>) -> conf.Theme { if args.contains("--dark") { .Dark } else if args.contains("--light") { .Light } else { .Auto } }
+
+/// Runs `script` beside Rune, which has this thread.
+priv fn beside_rune(script: || -> ()) -> i32 needs { ui.Raw, std.tasks.Tasks } {
+    scope {
+        let job = fork { script(); let u = tree.Ui.new(); u.quit(); ui.send(mut u) }
+        let code = ui.run_with(ui.Options { accessory: std.os.target() is .MacOs, x11_overlays: true, app_id: APP_ID, name: NAME })
+        std.tasks.Task.join_ok(move job)
+        code
+    }
+}
+
+priv struct PillShow {
+    p: pill.Pill
+    cfg: conf.Config
+    dark: bool
+    still: bool = false
+    u: tree.Ui = tree.Ui.new()
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    bars: pill.Bars = pill.Bars.new()
+    live: std.bytes.Bytes = std.bytes.Bytes.new()
+    level: Option<f32> = .None
+    recording: bool = false
+    wake: Option<u64> = .None
+    over: bool = false
+    /// `--trace`: every event is printed as it comes.
+    trace: bool = false
+    /// The pill's window on the desktop, in points: left, top, width, height.
+    at: Option<(f32, f32, f32, f32)> = .None
+    /// Before that, `at` is where the system would have put it.
+    placed: bool = false
+}
+
+/// A picture for `--app-icon` or `--backdrop`, read before anything is shown. `.None`: not asked for. `.Err`: why not.
+priv fn picture_of(args: Vec<str>, option: str) -> Result<Option<visual.Picture>, str> needs { std.sys.Fs } {
+    let .Some(name) = after_word(args, option) else { return .Ok(.None) }
+    // A bare word is one of the pictures of the tests.
+    let file = if option == "--app-icon" || name.contains("/") || name.contains(".") { name } else { "tests/fixtures/pill_backdrops/$name.png" }
+    match move try visual.read_picture(file) { .Ok(p) => .Ok(.Some(move p)), .Err(e) => .Err("cannot read $file: ${e.why}") }
+}
+/// "Notes" of "icons/Notes.png".
+priv fn stem(path: str) -> str {
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1].clone()
+    let dot = name.rfind(".") ?? 0
+    if dot > 0 { name[..dot].clone() } else { name }
+}
+
+priv fn pill_demo(args: Vec<str>) -> i32 needs { ui.Raw, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let state = (args.get(0) ?? "").clone()
+    let time = duration(args)
+    if time is .None || !PILL_STATES.to_vec().contains(state) { std.sys.Stdio.eprintln(kit.trim(PILL_DEMO)); return cmd.WRONG_USE }
+    let at: conf.PanelPosition = match after_word(args, "--position") ?? "" { "left" => .BottomLeft, "center" => .BottomCenter, _ => .BottomRight }
+    let cfg = conf.Config { theme: theme_of(args), panel_position: at, floating_icon_auto_hide: args.contains("--auto-hide") }
+    let level: Option<f32> = if after_word(args, "--level") is .Some(l) { .Some(std.f32.clamp((std.num.parse_f64(l) ?? 0.0).to_f32(), 0.0, 1.0)) } else { .None }
+    let icon = match move picture_of(args, "--app-icon") { .Ok(p) => move p, .Err(why) => { std.sys.Stdio.eprintln(why); return 1 } }
+    let wall = match move picture_of(args, "--backdrop") { .Ok(p) => move p, .Err(why) => { std.sys.Stdio.eprintln(why); return 1 } }
+    let app = stem(after_word(args, "--app-icon") ?? "")
+    let shot = after_word(args, "--shot")
+    let taken: std.sync.Atomic<bool> = std.sync.Atomic.new(true)
+    let code = beside_rune() {
+        let s = PillShow { p: pill.Pill.new(cfg, hotkey.Os.current()), cfg: cfg.clone(), dark: cfg.theme is .Dark, level, trace: args.contains("--trace") }
+        for i in assets.icons() { s.u.icon_def(i.number(), i.svg()) }
+        if wall is .Some(w) { s.hang(w) }
+        s.settings()
+        if icon is .Some(i) {
+            s.u.picture(APP_PICTURE, i.w.to_u32(), i.h.to_u32(), i.rgba)
+            s.tell(.App { name: app.clone(), icon: APP_PICTURE })
+        }
+        s.tell(.Mode { mode: .Idle })
+        s.pass(500)
+        s.enter(state)
+        for _ in 0..PLACED_MS / 100 { if !s.placed { s.pass(100) } }
+        if s.at is .Some((x, y, w, h)) { std.sys.Stdio.write_out("window $x $y $w $h\n") ?? () }
+        std.sys.Stdio.write_out("ready\n") ?? ()
+        s.pass(time ?? 0)
+        if shot is .Some(file) { taken.store(s.shoot(file), .Release) }
+    }
+    if taken.load(.Acquire) { return code }
+    std.sys.Stdio.eprintln("cannot take a screenshot (screen recording permission?)")
+    1
+}
+/// Stands in for the user's desktop behind the pill, and tells which clicks the pill let through.
+priv fn PillShow.hang(mut s: PillShow, p: visual.Picture) {
+    let align: tree.At = match s.cfg.panel_position { .BottomLeft => .Start, .BottomCenter => .Center, .BottomRight => .End }
+    s.u.picture(WALL_PICTURE, p.w.to_u32(), p.h.to_u32(), p.rgba)
+    s.u.open_window(WALL, "OpenTalk backdrop", WALL_SIZE.0, WALL_SIZE.1, tree.BORDERLESS | tree.NO_TASKBAR, .Edge { bottom: true, margin: 0.0, align, inset: 0.0 })
+    s.u.tree(WALL, 1) { mut u => u.box() { mut u => u.fill_w(); u.fill_h(); u.on_press(ON_GAP); u.image(WALL_PICTURE) { mut u => u.size(WALL_SIZE.0, WALL_SIZE.1) } } }
+    s.u.show(WALL, false)
+}
+/// The pill's window and a little around it, as it is on the screen: only the system knows its glass. Prints which part of the screen that is.
+priv fn PillShow.shoot(s: PillShow, file: str) -> bool needs { std.sys.Stdio, std.sys.Process } {
+    let .Some((x, y, w, h)) = s.at else { return false }
+    let (l, t) = (std.f32.max(x - AROUND, 0.0).to_i64(), std.f32.max(y - AROUND, 0.0).to_i64())
+    let (wide, high) = ((x + w + AROUND).to_i64() - l, (y + h + AROUND).to_i64() - t)
+    std.sys.Stdio.write_out("shot $l $t $wide $high\n") ?? ()
+    let c = std.sys.command("/usr/sbin/screencapture")
+    c.args = ["-x", "-R", "$l,$t,$wide,$high", file.clone()]
+    let done = std.sys.Process.run(c) catch {
+        _ => { std.sys.Stdio.eprintln("screencapture did not start"); return false }
+    }
+    done.status is .Code(0)
+}
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+priv fn PillShow.settings(mut s: PillShow) needs { ui.Raw, std.sys.Stdio, std.sys.Clock } { s.tell(.Settings { cfg: s.cfg.clone(), dark: s.dark, still: s.still }) }
+
+priv fn PillShow.tell(mut s: PillShow, i: pill.In) needs { ui.Raw, std.sys.Stdio, std.sys.Clock } {
+    if i is .Mode { mode } { s.recording = mode is .Recording }
+    let now = now_ms()
+    for o in s.p.on(i, now) {
+        match o {
+            .Draw => s.p.draw(mut s.u)
+            .Wake { ms } => s.wake = .Some(now + ms.to_u64())
+            other => std.sys.Stdio.write_out("event $other\n") ?? ()
+        }
+    }
+    ui.send(mut s.u)
+}
+/// Shows it for so long, with everything the user does to it.
+priv fn PillShow.pass(mut s: PillShow, ms: u64) needs { ui.Raw, std.sys.Stdio, std.sys.Clock } {
+    let end = now_ms() + ms
+    while !s.over && now_ms() < end {
+        let e = ui.next(mut s.buf, FRAME_MS)
+        if e is .Closed { s.over = true; return }
+        if s.trace && !(e is .Woken) { std.sys.Stdio.write_out("trace $e\n") ?? () }
+        if e is .Geometry { win, w, h, scale, x, y } && win == pill.WINDOW && scale > 0.0 { s.at = .Some((x.to_f32() / scale, y.to_f32() / scale, w, h)) }
+        if e is .Placed { win, .. } && win == pill.WINDOW { s.placed = true }
+        if e is .Press { win, .. } && win == WALL { std.sys.Stdio.write_out("event Backdrop\n") ?? () }
+        if e is .Theme { dark, reduced } { s.dark = if s.cfg.theme is .Auto { dark } else { s.dark }; s.still = reduced; s.settings() }
+        if !(e is .Woken) { s.tell(.Ui { event: e }) }
+        let now = now_ms()
+        if s.wake is .Some(at) && now >= at { s.wake = .None; s.tell(.Tick) }
+        let (values, _, _, _) = s.bars.step(s.level ?? speech(now), s.recording, now)
+        if !values.is_empty() { ui.set_live(mut s.live, values) }
+    }
+}
+priv fn PillShow.point(mut s: PillShow, token: u64) needs { ui.Raw, std.sys.Stdio, std.sys.Clock } { s.tell(.Ui { event: .Hover { win: pill.WINDOW, token, on: true } }) }
+
+priv fn PillShow.enter(mut s: PillShow, state: str) needs { ui.Raw, std.sys.Stdio, std.sys.Clock } {
+    if ["thinking", "unavailable"].to_vec().contains(state) || state.starts_with("cancel") { s.tell(.Mode { mode: .Recording }); s.pass(RECORDED_MS) }
+    match state {
+        "tooltip" => { s.point(ON_GAP); s.point(ON_PILL) }
+        "preparing" => s.tell(.Mode { mode: .Preparing })
+        "recording" => s.tell(.Mode { mode: .Recording })
+        "thinking" => s.tell(.Mode { mode: .Thinking })
+        "unavailable" => s.tell(.Mode { mode: .Unavailable })
+        "cancel" => s.point(ON_GAP)
+        "cancel-hot" => { s.point(ON_GAP); s.point(ON_CANCEL) }
+        "copied" => s.tell(.Copied)
+        "error" => s.tell(.Toast { card: core.Card { title: "Transcription failed", body: "demo" }, retry: true })
+        "error-noretry" => s.tell(.Toast { card: core.Card { title: "Microphone unavailable", body: "demo" }, retry: false })
+        _ => {}
+    }
+}
+/// Something like speech: words of a second, louder in the middle, and pauses.
+priv fn speech(ms: u64) -> f32 {
+    let into = (ms % 1100).to_f32() / 1100.0
+    if into >= 0.82 { return 0.0 }
+    let syllable = 0.55 + 0.45 * std.f32.sin((ms % 100000).to_f32() / 37.0)
+    std.f32.clamp(std.f32.sin(std.f32.PI * into / 0.82) * syllable, 0.0, 1.0)
+}
+
+priv fn popup_demo(args: Vec<str>) -> i32 needs { ui.Raw, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } {
+    let route = args.get(0) ?? ""
+    if route == "" || route.starts_with("--") { std.sys.Stdio.eprintln(POPUP_DEMO); return cmd.WRONG_USE }
+    let time = std.num.max(duration(args) ?? 5000, 500)
+    let page = nav.Route.parse(.Some(route.clone()))
+    let theme = theme_of(args)
+    beside_rune() { show_popup(page, theme, time) }
+}
+/// The menu bar icon, and the popup with made-up content that is kept nowhere.
+priv fn show_popup(route: nav.Route, theme: conf.Theme, time: u64) needs { ui.Raw, std.sys.Stdio, std.sys.Clock } {
+    let cfg = conf.Config {
+        theme, dictionary: ["OpenTalk", "Priya", "Kubernetes", "Figma", "Zürich"]
+        snippets: [conf.Snippet { trigger: "my email", replacement: "priya@example.com" }]
+    }
+    let wall = std.sys.Clock.wall().ns / 1000000
+    let data = page.Data {
+        os: hotkey.Os.current(), version: VERSION, now_ms: wall, utc_offset: 0, paths: paths("~"), entry_offsets: [0, 0]
+        history: hist.Recent { entries: [dictated("Send the revised budget to Priya before the Thursday review.", wall, 11), dictated("Remind me to renew the domain and check the DNS records.", wall, 20)] }
+    }
+    let p = popup.Popup.new(cfg, data.clone())
+    let u = tree.Ui.new()
+    for i in assets.icons() { u.icon_def(i.number(), i.svg()) }
+    let (rgba, tooltip) = pill.tray(.Idle, cfg, data.os)
+    u.tray_with(32, 32, rgba.view_of(), data.os is .Mac, tooltip, [], false)
+    ui.send(mut u)
+    let x = PopupShow { p, cfg, data, u: move u, dark: theme is .Dark }
+    let buf = std.bytes.Bytes.new()
+    let begun = now_ms()
+    let opened = false
+    while now_ms() < begun + TRAY_MS + time {
+        let e = ui.next(mut buf, FRAME_MS)
+        if e is .Closed { return }
+        if e is .Theme { dark, .. } && theme is .Auto { x.dark = dark; x.fresh() }
+        if !(e is .Woken) { x.tell(.Ui { event: e }) }
+        if !opened && now_ms() >= begun + TRAY_MS {
+            opened = true
+            x.fresh()
+            x.tell(.Order { order: .Open { route } })
+            std.sys.Stdio.write_out("ready\n") ?? ()
+        }
+        if x.wake is .Some(at) && now_ms() >= at { x.wake = .None; x.tell(.Tick) }
+    }
+}
+priv struct PopupShow { p: popup.Popup, cfg: conf.Config, data: page.Data, u: tree.Ui, dark: bool, wake: Option<u64> = .None }
+priv fn PopupShow.fresh(mut x: PopupShow) needs { ui.Raw, std.sys.Clock } { x.tell(.Data { cfg: x.cfg.clone(), data: x.data.clone(), phase: .Idle, dark: x.dark }) }
+/// What the popup wants beyond its window and the history stays undone: nothing here may touch the user's data.
+priv fn PopupShow.tell(mut x: PopupShow, move i: popup.In) needs { ui.Raw, std.sys.Clock } {
+    let now = now_ms()
+    let asked = false
+    let outs = x.p.on(move i, now)
+    for o in x.p.send(mut x.u, runner.POPUP, outs) {
+        if o is .Wake { ms } { x.wake = .Some(now + ms.to_u64()) }
+        if o is .Effect { effect: .Fetch { need: .History { limit, query } }, .. } { x.data.history_limit = limit; x.data.query = query.clone(); asked = true }
+    }
+    ui.send(mut x.u)
+    if asked { x.fresh() }
+}
+priv fn dictated(text: str, now: i64, minutes: i64) -> hist.Entry {
+    hist.Entry {
+        id: 100 - minutes, ts: now - minutes * 60000, text: text.clone(), raw: text.clone(), app_name: .Some("Notes")
+        app_path: .Some("/System/Applications/Notes.app"), duration_ms: 4200, latency_ms: 480
+    }
+}

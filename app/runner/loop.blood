@@ -18,6 +18,8 @@ pub struct Launch {
     pub allow_injected: bool = false
     /// False for a test instance, which leaves the login entry of the real app alone.
     pub sync_login: bool = true
+    /// When the program began, for the line "ready in ..." of the log; 0: nobody wants it.
+    pub began_ns: u64 = 0
 }
 
 @derive(Copy)
@@ -94,6 +96,7 @@ pub fn App.new(cfg: conf.Config, os: hotkey.Os, move data: page.Data) -> App {
 /// Runs until the core says `Shutdown`, then leaves in order (`leave.blood`).
 pub fn App.run(mut a: App) needs { System, Inside } {
     a.begin()
+    if a.launch.began_ns > 0 { store.Log.say("", "ready in ${ms_since(a.launch.began_ns).to_u64()} ms") }
     while !a.leave { a.turn(1000) }
     a.go()
 }

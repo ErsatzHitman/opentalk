@@ -16,7 +16,8 @@ pub enum Event {
     Edit { win: u32, token: u64, text: str }
     Focus { win: u32, token: u64, on: bool }
     Escape { win: u32, token: u64 }
-    /// `mods`: 1 shift, 2 ctrl, 4 alt, 8 cmd, 16 logo.
+    /// `mods`: 1 Shift, 2 Ctrl, 4 Alt or Option, 8 Command on a Mac, 16 the Windows key elsewhere. With the key of
+    /// shortcuts, Command or Ctrl, a character is named `cmd:c`.
     Key { win: u32, token: u64, mods: u8, name: str }
     Step { win: u32, token: u64, by: i32 }
     Visible { win: u32, token: u64, from: u32, to: u32 }
@@ -54,7 +55,7 @@ pub enum Event {
     Test { req: u32, ok: bool, text: str }
     /// A command was not possible; `at` is its window, or 0.
     Refused { why: str, at: u32 = 0 }
-    /// macOS asks whether the app may end now (Cmd+Q, "quit" by another app, or `session`: log out,
+    /// macOS asks whether the app may end now ("quit" by another app, or `session`: log out,
     /// restart, shut down), and waits for the command `quit`, at most 4 s.
     QuitRequested { session: bool }
     Other { kind: u8 }

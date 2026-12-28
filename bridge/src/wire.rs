@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 /// Goes up with every number added below; `PROTOCOL.md` has the tables and a test compares them.
-pub const ABI: u32 = 2;
+pub const ABI: u32 = 3;
 
 pub struct Rd<'a> {
     pub b: &'a [u8],
@@ -735,6 +735,7 @@ pub enum Cmd {
         win: u32,
         text: String,
     },
+    Symbols,
     Test(Test),
 }
 
@@ -798,6 +799,11 @@ pub enum Test {
     TrayPress {
         req: u32,
         item: u32,
+    },
+    /// Which system's shortcuts the keys of `KeyDown` are; `None`: this one's.
+    Keyboard {
+        req: u32,
+        of: Option<rune::KeyPlatform>,
     },
     /// Queues one event record as it stands: what no test can bring about, such as a log-out.
     Event {
@@ -919,6 +925,7 @@ pub fn batch(b: &[u8]) -> R<Vec<Cmd>> {
             56 => Cmd::Scheme(r.u8()?),
             57 => Cmd::Quit,
             58 => Cmd::Announce { win: r.u32()?, text: r.str()?.into() },
+            59 => Cmd::Symbols,
             90 => Cmd::Test(Test::Step { req: r.u32()?, seconds: r.f32()? }),
             91 => Cmd::Test(Test::Press { req: r.u32()?, win: r.u32()?, key: r.str()?.into(), button: r.u8()? }),
             92 => Cmd::Test(Test::Text { req: r.u32()?, win: r.u32()?, text: r.str()?.into() }),
@@ -940,6 +947,18 @@ pub fn batch(b: &[u8]) -> R<Vec<Cmd>> {
                     return Err(at);
                 }
                 Cmd::Test(Test::Event { req, record })
+            }
+            102 => {
+                let req = r.u32()?;
+                let at = r.at;
+                let of = match r.u8()? {
+                    0 => None,
+                    1 => Some(rune::KeyPlatform::Windows),
+                    2 => Some(rune::KeyPlatform::Mac),
+                    3 => Some(rune::KeyPlatform::Linux),
+                    _ => return Err(at),
+                };
+                Cmd::Test(Test::Keyboard { req, of })
             }
             _ => return Err(at),
         });

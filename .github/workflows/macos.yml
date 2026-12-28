@@ -142,6 +142,11 @@ jobs:
           BLOOD_CC: ${{ github.workspace }}/tools/dev/cc/clang
           OPENTALK_TEST_LIBS: ${{ github.workspace }}/app/ui/vendor/mac
           OPENTALK_REQUIRE_BLACKHOLE: "1" # a test that plays and records must not pass without the device
+      - &pictures
+        name: Keep the pictures that are not as in the Rust app
+        if: ${{ failure() && inputs.tests }}
+        uses: actions/upload-artifact@v4
+        with: { name: "pictures-${{ github.job }}", path: build/pictures, if-no-files-found: ignore }
       # What needs a running program: permissions, orders from a second start, the keychain, muting, a paste
       - &real
         name: Our programs against macOS itself
@@ -184,6 +189,7 @@ jobs:
       - *loopback
       - *sound
       - *blood
+      - *pictures
       - *real
 
   # The only place where the Intel half is ever run. Blood has no toolchain for Intel Macs, so no Blood tests.

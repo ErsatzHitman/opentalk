@@ -288,8 +288,14 @@ fn swing(period: f32, ease: [f32; 4], from: [f32; 4], to: [f32; 4]) -> &'static 
     kept.push(Box::leak(Box::new(beats)));
     kept[kept.len() - 1]
 }
-pub fn mods(m: &Mods) -> u8 {
-    m.shift as u8 | (m.ctrl as u8) << 1 | (m.alt as u8) << 2 | (m.cmd as u8) << 3 | (m.logo as u8) << 4
+/// The keys that are held, one bit for each. Rune says one of them twice: `cmd` comes with Command
+/// (`logo`) on a Mac and with Ctrl elsewhere.
+pub fn mods(m: &Mods, on: KeyPlatform) -> u8 {
+    let (ctrl, cmd, logo) = match on {
+        KeyPlatform::Mac => (m.ctrl, m.cmd || m.logo, false),
+        _ => (m.ctrl || m.cmd, false, m.logo),
+    };
+    m.shift as u8 | (ctrl as u8) << 1 | (m.alt as u8) << 2 | (cmd as u8) << 3 | (logo as u8) << 4
 }
 pub fn key_name(k: &Key) -> String {
     match k {
@@ -298,6 +304,55 @@ pub fn key_name(k: &Key) -> String {
         Key::Function(n) => format!("F{n}"),
         other => format!("{other:?}"),
     }
+}
+
+/// The window's own handler: what a field has no use for goes to the `OnKey` around it, innermost
+/// first. Rune does that itself for every control but a field.
+pub fn left_over(w: &mut Win, k: &KeyEvent, tx: &mut Tx) -> bool {
+    around(w, k, tx) == Some(true)
+}
+/// Tells the `OnKey` around the field that has the keys. Whether one swallows it; none: nobody is
+/// there, or the key is the input method's, which is writing a word in the field.
+fn around(w: &Win, k: &KeyEvent, tx: &Tx) -> Option<bool> {
+    fn above<'a>(n: &'a Node, field: &str, path: &mut Vec<&'a Node>) -> bool {
+        let here = n.kind == Kind::Input && n.key().is_some_and(|k| **k == *field);
+        let found = here || n.kids.iter().any(|k| above(k, field, path));
+        if found {
+            path.push(n)
+        }
+        found
+    }
+    let mut path = Vec::new();
+    if let Some(field) = tx.focused() {
+        if w.fields.get(field).is_some_and(|f| f.edit.is_composing()) {
+            return None;
+        }
+        above(&w.root, field, &mut path);
+    }
+    let mut said = None;
+    for p in path.iter().flat_map(|n| &n.props) {
+        if let Prop::OnKey(token, swallow) = p {
+            told(w.id, *token, k, tx);
+            said = Some(*swallow);
+            if *swallow {
+                break;
+            }
+        }
+    }
+    said
+}
+/// Keys that lead out of a field, as in a form: Up on its first line, Down on its last, and off a
+/// Mac Alt+Left.
+fn leads_out(k: &KeyEvent, field: &str, secure: bool, tx: &Tx) -> bool {
+    let held = mods(&k.mods, tx.key_platform());
+    match k.key {
+        Key::Up | Key::Down if held == 0 => secure || tx.input_at_visual_edge(field, k.key == Key::Up) == Some(true),
+        Key::Left => held == 4 && tx.key_platform() != KeyPlatform::Mac,
+        _ => false,
+    }
+}
+fn told(win: u32, token: u64, k: &KeyEvent, tx: &Tx) {
+    push(Ev::Key { win, token, name: key_name(&k.key), mods: mods(&k.mods, tx.key_platform()) })
 }
 
 /// `moves`: an ancestor lets the layout below it move.
@@ -362,10 +417,13 @@ fn element(w: &Win, n: &Node) -> El {
 
 fn input(w: &Win, n: &Node) -> El {
     let Some((k, f)) = n.key().and_then(|k| w.fields.get(k).map(|f| (k.clone(), f))) else { return el() };
-    if f.secure {
-        return secret_input(&f.secret, font(n)).on_secret_edit(move |s: &mut Win| &mut s.field(&k).secret);
-    }
-    text_input(&f.edit, font(n)).on_edit(move |s: &mut Win| &mut s.field(&k).edit)
+    let (name, secure) = (k.clone(), f.secure);
+    let e = if secure {
+        secret_input(&f.secret, font(n)).on_secret_edit(move |s: &mut Win| &mut s.field(&k).secret)
+    } else {
+        text_input(&f.edit, font(n)).on_edit(move |s: &mut Win| &mut s.field(&k).edit)
+    };
+    e.on_input_key(move |s: &mut Win, k, tx| leads_out(k, &name, secure, tx) && around(s, k, tx).is_some())
 }
 
 fn list(n: &Node) -> El {
@@ -521,8 +579,8 @@ fn property(e: El, w: &Win, n: &Node, p: Prop, radius: f32) -> El {
         }
         P::OnFocus(t) => e.on_focus_change(move |_: &mut Win, on, _| push(Ev::Focus { win: id, token: t, on })),
         P::OnEscape(t) => e.on_escape(move |_: &mut Win, _| push(Ev::Escape { win: id, token: t })),
-        P::OnKey(t, swallow) => e.on_key(move |_: &mut Win, k, _| {
-            push(Ev::Key { win: id, token: t, name: key_name(&k.key), mods: mods(&k.mods) });
+        P::OnKey(t, swallow) => e.on_key(move |_: &mut Win, k, tx| {
+            told(id, t, k, tx);
             swallow
         }),
         P::OnStep(t) => e.on_step(move |_: &mut Win, by, _| push(Ev::Step { win: id, token: t, by })),

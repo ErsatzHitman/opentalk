@@ -221,7 +221,7 @@ Every way out goes through `App.quit`: tray, pill menu, `--quit`, SIGTERM, log-o
 
 **X server gone.** Xlib then calls `exit(1)` from inside its own code, and `ui.run` never returns [ran]. The bridge installs `XSetIOErrorHandler`, which marks the event queue as closed and holds that thread until the command `quit` arrives, 5 s at most. The other threads go on meanwhile [ran, `P/fix/ioerr.c`; to be built into the bridge].
 
-**macOS.** AppKit asks `applicationShouldTerminate` for Cmd+Q, the Dock and log-out. The bridge takes that question through `rune-window`, answers "later", and sends event 45 `QuitRequested{session}`. The answer "yes" is the command `quit`, the last step above, or comes by itself after 4 s [not run].
+**macOS.** AppKit asks `applicationShouldTerminate` for the Dock and log-out. The bridge takes that question through `rune-window`, answers "later", and sends event 45 `QuitRequested{session}`. The answer "yes" is the command `quit`, the last step above, or comes by itself after 4 s [not run]. Cmd+Q would be an item of the menu bar, which Rune does not make for an app without a Dock icon: the popup hears it as a key and says `Quit`.
 
 **Windows.** The hidden window of `winsys` says yes to `WM_QUERYENDSESSION`, sends `SessionEnds`, and returns from `WM_ENDSESSION` only after `Host.release` or 4 s. Rune's windows end Rune in the meantime, which is the case above.
 
@@ -322,6 +322,8 @@ Choosing a layer: `if std.os.target() is .Windows { provide { winput.WinKeys(), 
 | All targets | `--emit ir` for five targets; `P/check-targets.sh` with Wine | CI, locally | every change |
 
 `blood test` runs the tests of one package at the same time, each in a process of its own. What a machine has only once (the clipboard, a named mutex, a window class, a fixed port or path) therefore belongs to a single test, as in `winput`, or behind a lock, as `bench.alone` in `winsys`. Files go into the test's own temporary folder; `/dev/null` does not exist on Windows.
+
+Tests that compare pictures put those that differ, ours and the wanted one, into `build/pictures`; CI keeps them as `pictures-<system>`. The Windows runners have no graphics driver, so Direct3D draws there with WARP, as it does for transparent windows of a user in a virtual machine. A first picture takes WARP half a minute and more when four tests run at a time: tests that draw have 300 seconds there instead of 30, and wait for an answer of the bridge without a limit of their own.
 
 Cleanup is not idempotent, in Rust either; that property holds only with filler mode Off and line breaks off (09 §6). A Tear model or property counts only if a planted bug makes it fail. Tear is pinned: commit 1e5ab1d, `@anomaly/tear@0.4.0`; its 17 to 27 MB library is fetched, not committed.
 
