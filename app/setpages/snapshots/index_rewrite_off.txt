@@ -1,0 +1,13 @@
+# Settings
+
+## App
+  row #1 Preferences >
+  row #2 Hotkeys F8 >
+
+## AI Models
+  row #3 Speech-to-Text Groq >
+  row #4 Cleanup & AI >
+
+## System
+  row #5 Privacy & Data >
+  row #6 About >

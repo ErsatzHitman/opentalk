@@ -1,0 +1,47 @@
+/// "Import / export" of the dictionary and the snippets.
+namespace datapages.import
+
+/// `has`: the list is not empty.
+pub fn line(import: u32, copy: u32, clear: u32, has: bool) -> page.Item {
+    .Tools { label: "Import / export", sub: "", tools: [
+        page.Tool { id: import, icon: .Download, tip: "Import from clipboard" }
+        page.Tool { id: copy, icon: .Copy, tip: "Copy as JSON", enabled: has }
+        page.Tool { id: clear, icon: .Trash, tip: "Clear all", tone: .Danger, enabled: has }
+    ] }
+}
+
+/// An import that waits for the clipboard.
+@derive(Copy)
+pub struct Import {
+    /// `Data.clipboard_count` when it was asked for.
+    since: Option<u32> = .None
+}
+
+pub fn Import.start(mut i: Import, d: page.Data) -> Vec<page.Effect> {
+    i.since = .Some(d.clipboard_count)
+    [.Fetch { need: .ClipboardText }]
+}
+
+/// Imports the text once it is there.
+pub fn Import.fresh(mut i: Import, mut c: conf.Config, d: page.Data) -> Vec<page.Effect> {
+    let .Some(since) = i.since else { return [] }
+    if d.clipboard_count == since { return [] }
+    i.since = .None
+    take(mut c, d.clipboard ?? "")
+}
+
+/// Adds the words and snippets of the text, JSON or plain, to the settings.
+priv fn take(mut c: conf.Config, text: str) -> Vec<page.Effect> {
+    if kit.trim(text).is_empty() { return say("The clipboard has no text to import.") }
+    if text.len() > clean.MAX_IMPORT_BYTES { return say("The clipboard text is larger than 4 MB.") }
+    let found = clean.parse_import(text)
+    if found.words.is_empty() && found.snippets.is_empty() { return say("No words or snippets found in the clipboard.") }
+    let words = clean.add_words(mut c.dictionary, found.words)
+    let snippets = clean.merge_snippets(mut c.snippets, found.snippets)
+    let parts: Vec<str> = []
+    if words > 0 { parts.push(datapages.build.counted(words, "word")) }
+    if snippets > 0 { parts.push(datapages.build.counted(snippets, "snippet")) }
+    if parts.is_empty() { return say("Nothing new: those are already here.") }
+    [.Saved, .Toast { text: "Imported ${std.text.join(parts, " and ")}" }]
+}
+priv fn say(text: str) -> Vec<page.Effect> { [datapages.build.toast(text)] }

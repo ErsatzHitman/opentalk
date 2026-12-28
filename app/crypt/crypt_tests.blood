@@ -10,6 +10,7 @@ test "sha256 and hmac vectors" {
     provide { Crypt.Os, Crypt.Live } {
         assert hex(Crypt.sha256("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         assert hex(Crypt.sha256("")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        assert hex(Crypt.hmac_sha256("", "")) == "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad"
         // RFC 4231, cases 2 and 6 (a key longer than a block)
         assert hex(Crypt.hmac_sha256("Jefe", "what do ya want for nothing?")) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         assert hex(Crypt.hmac_sha256(Vec.filled<u8>(131, 0xaa), "Test Using Larger Than Block-Size Key - Hash Key First")) == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
@@ -17,6 +18,23 @@ test "sha256 and hmac vectors" {
         Crypt.sha_add(mut s, "a")
         Crypt.sha_add(mut s, "bc")
         assert Crypt.sha_finish(move s) == Crypt.sha256("abc")
+    }
+}
+
+/// The other tests see only that a result is missing or wrong; this one says which call Windows refused, and with what
+/// NTSTATUS (0xc000000d: a parameter it does not take).
+test "what windows answers" {
+    if std.os.target_os() != 2 { return }
+    provide { Crypt.Os } {
+        let d: [u8; 32] = [0; 32]
+        for text in ["abc", ""] { assert nt("BCryptHash of '$text'", cng_sha256(text, mut d)) == "BCryptHash of '$text': 0x00000000" }
+        for key in ["Jefe", ""] { assert nt("BCryptHash with the key '$key'", cng_hmac(key, "abc", mut d)) == "BCryptHash with the key '$key': 0x00000000" }
+        let h = 0u64
+        assert nt("BCryptCreateHash", Cng.create(ALG_SHA256, mut h, 0, 0, 0, 0, 0)) == "BCryptCreateHash: 0x00000000"
+        for text in ["abc", ""] { assert nt("BCryptHashData of '$text'", Cng.update(h, text, text.len().to_u32(), 0)) == "BCryptHashData of '$text': 0x00000000" }
+        assert nt("BCryptFinishHash", Cng.finish(h, mut d, 32, 0)) == "BCryptFinishHash: 0x00000000"
+        assert nt("BCryptDestroyHash", Cng.destroy(h)) == "BCryptDestroyHash: 0x00000000"
+        assert cng_rs256(TEST_KEY, "header.claims").err() == Option.None
     }
 }
 

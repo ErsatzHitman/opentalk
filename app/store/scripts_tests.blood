@@ -1,0 +1,143 @@
+/// Random work on the history file, checked against a plain list of lines.
+namespace store
+
+/// Numbers that look random and are the same on every run.
+priv struct Draw { state: u64 }
+@overflow(wrap)
+priv fn below(mut d: Draw, n: u64) -> u64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    (d.state >> 33) % n
+}
+priv fn Draw.text(mut d: Draw, big: bool) -> str {
+    let parts: [str; 10] = ["alpha", "Beta ", " \u{a0}", "\"\n", "Straße", "İ", "😀", "{\"id\":7,", "\\", "gamma"]
+    let out = ""
+    for _ in 0..below(mut d, 5) { out.push(parts[below(mut d, 10)]) }
+    // Some entries are longer than what is read first
+    if big && below(mut d, 4) == 0 { out.push(std.text.repeat("long ", 1000 + below(mut d, 20_000))) }
+    out
+}
+priv fn Draw.entry(mut d: Draw, now: i64, big: bool) -> hist.Entry {
+    hist.Entry {
+        ts: now + below(mut d, 9).to_i64() - 4, text: d.text(big), raw: d.text(false), status: if below(mut d, 4) > 0 { .Ok } else if below(mut d, 2) == 0 { .Failed } else { .Discarded }
+        error: if below(mut d, 4) == 0 { .Some(d.text(false)) } else { .None }, app_name: if below(mut d, 2) == 0 { .Some("Notes") } else { .None }
+        provider: "openai", latency_ms: below(mut d, 3) * 400, original: if below(mut d, 5) == 0 { .Some(d.text(false)) } else { .None }
+    }
+}
+
+/// A line of the file as it should be; `entry` none: a line that nobody can read.
+priv struct Row { text: str, entry: Option<hist.Entry> }
+priv struct List { rows: Vec<Row> = [], open: bool = false }
+
+priv fn List.add(mut l: List, text: str) { l.rows.push(Row { text: text.clone(), entry: hist.parse_line(text) }); l.open = false }
+priv fn List.entries(l: List) -> Vec<hist.Entry> {
+    let out: Vec<hist.Entry> = []
+    for r in l.rows { if r.entry is .Some(e) { out.push(e.clone()) } }
+    out
+}
+/// The largest id; that of a torn line counts as well, as long as it is whole.
+priv fn List.top(l: List) -> i64 {
+    let top = 0i64
+    for r in l.rows {
+        let id = 0i64
+        let after = r.text.strip_prefix("{\"id\":") ?? ""
+        if r.entry is .Some(e) { id = e.id }
+        else if after.contains(",") { let parts = std.text.split(after, ","); id = parts[0].parse_i64() ?? 0 }
+        top = std.num.max(top, id)
+    }
+    top
+}
+priv fn List.text(l: List) -> str {
+    let out = ""
+    for i in 0..l.rows.len() { out.push(l.rows[i].text); if !(l.open && i + 1 == l.rows.len()) { out.push("\n") } }
+    out
+}
+/// Takes out what is `gone`; a rewrite, and only that, ends the last line.
+priv fn List.drop_if(mut l: List, gone: |hist.Entry| -> bool) -> u64 {
+    let before = l.rows.len()
+    l.rows.retain { r => !(r.entry is .Some(e) && gone(e)) }
+    if l.rows.len() < before { l.open = false }
+    before - l.rows.len()
+}
+/// The last `n` in the order of the file, sorted as the page shows them.
+priv fn last(all: Vec<hist.Entry>, n: u64) -> hist.Recent {
+    let some = all.slice(all.len().saturating_sub(n), all.len())
+    hist.newest_first(mut some)
+    hist.Recent { entries: move some, more: all.len() > n }
+}
+
+/// The last line loses `count` bytes, as in a crash.
+priv fn cut(mut l: List, count: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if l.rows.is_empty() { return }
+    let text = l.text()
+    let line = l.rows[l.rows.len() - 1].text.clone()
+    let keep = line.floor_char_boundary(line.len().saturating_sub(count))
+    if l.open && keep == line.len() { return }
+    l.rows.truncate(l.rows.len() - 1)
+    let end = text.len() - line.len() - if l.open { 0 } else { 1 } + keep
+    write_file(history_file(HOME), std.bytes.of_str(text[..end]).view_of())?
+    l.open = false
+    if keep > 0 { l.add(line[..keep].clone()); l.open = true }
+}
+
+/// The newest successful ones among more than were asked for: which are looked at depends on the size of the
+/// file, so a long one is only asked for what holds for every size.
+priv fn check_ok(l: List, n: u64) needs { std.sys.Fs } {
+    let good = [e.clone() for e in l.entries() if e.status == .Ok && !kit.trim(e.text).is_empty()]
+    let got = recent_ok(HOME, n)
+    hist.newest_first(mut good)
+    if l.text().len() <= WINDOW { good.truncate(n); assert got == good }
+    else { assert got.len() == std.num.min(n, good.len()) && got.all() { e => good.contains(e) } }
+}
+
+priv fn step(mut d: Draw, mut l: List, mut now: i64, big: bool) needs { std.sys.Fs, Guard } fails { std.sys.IoError } {
+    now += [1i64, 3, 0, 2 * DAY_MS / 3, -5][below(mut d, 5)]
+    match below(mut d, 16) {
+        0 | 1 | 2 | 3 | 4 => {
+            let e = d.entry(now, big)
+            let want = std.num.max(e.ts, l.top() + 1)
+            let got = append(HOME, e.clone())?
+            assert got == hist.Entry { id: want, ..e }
+            l.add(hist.line(got))
+        }
+        5 => {
+            // The Rust app counts on its own
+            let e = hist.Entry { id: now + below(mut d, 50).to_i64(), ..d.entry(now, big) }
+            add_line(HOME, hist.line(e))?
+            l.add(hist.line(e))
+        }
+        6 => { let odd: [str; 4] = ["not an entry", "{\"id\":5", "[1]", "{\"id\":1,\"kind\":7,\"text\":2}"]; let o = odd[below(mut d, 4)].clone(); add_line(HOME, o)?; l.add(o) }
+        7 => cut(mut l, below(mut d, 40))?
+        8 => { let n = below(mut d, 12); assert recent(HOME, n) == last(l.entries(), n) }
+        9 => check_ok(l, below(mut d, 5))
+        10 | 11 => {
+            let all = l.entries()
+            let id = if all.is_empty() || below(mut d, 5) == 0 { now + 1 } else { all[below(mut d, all.len())].id }
+            // Two can have one id when the Rust app wrote one of them: the later one is found
+            let newest: Option<hist.Entry> = .None
+            for e in all { if e.id == id { newest = .Some(e.clone()) } }
+            assert find(HOME, id) == newest
+            if below(mut d, 3) == 0 { delete(HOME, id)?; let _ = l.drop_if() { e => e.id == id } }
+        }
+        12 => {
+            let words: [str; 5] = ["alpha", "BETA notes", "strasse", "", "openai gamma"]
+            let (q, cap) = (words[below(mut d, 5)].clone(), below(mut d, 6))
+            assert search(HOME, q, cap) == last([e.clone() for e in l.entries() if hist.matches(e, q)], cap)
+        }
+        13 => assert totals(HOME) == hist.totals(l.entries())
+        14 => { let days = below(mut d, 4).to_u32(); let gone = l.drop_if() { e => days > 0 && e.ts < now - days.to_i64() * DAY_MS }; assert prune(HOME, days, now)? == gone }
+        _ => if below(mut d, 6) == 0 { clear(HOME)?; l.rows.clear(); l.open = false }
+    }
+}
+
+test "a thousand scripts leave what a plain list holds" {
+    for seed in 0..1000 {
+        provide { std.sys.MemFs(), MemoryGuard(true) } {
+            let d = Draw { state: seed * 7919 + 1 }
+            let l = List {}
+            let now = 1_700_000_000_000i64
+            for _ in 0..40 { step(mut d, mut l, mut now, seed % 8 == 0)? }
+            let text: Option<str> = try std.sys.Fs.read_text(history_file(HOME))
+            assert (text ?? "") == l.text() && GuardLog.paired()
+        }
+    }
+}

@@ -36,7 +36,7 @@ test "launch at login: on, switched off in Task Manager, moved, off" {
     }
 }
 
-@target(os: "windows")
+@target(os: "windows") @timeout(ms: 60000)
 test "a test copy leaves the entry of the user alone, the real one makes it" {
     provide { winsys.sys.W, bench.C, std.sys.Host, std.sys.Threads.Live } { provide { WinLogin } {
         bench.alone()

@@ -1,0 +1,72 @@
+/// The list of snippets.
+namespace datapages.snippets
+
+pub const NEW: u32 = 1
+pub const IMPORT: u32 = 2
+pub const COPY: u32 = 3
+pub const CLEAR: u32 = 4
+const ROW_H: f32 = 44.0
+const PREVIEW_CHARS: u64 = 160
+
+pub struct State {
+    pub import: datapages.import.Import = datapages.import.Import {}
+    /// The trigger of the snippet that the open question is about.
+    asked: Option<str> = .None
+}
+
+pub fn body(c: conf.Config) -> page.Body {
+    let has = !c.snippets.is_empty()
+    let head: Vec<page.Item> = []
+    if clean.budget_warning(c) is .Some(text) { head.push(datapages.build.warning(text)) }
+    let label = if has { datapages.build.counted(c.snippets.len(), "snippet") } else { "No snippets yet" }
+    head.push(datapages.build.action(label, "", page.Tool { id: NEW, icon: .Plus, tip: "New snippet", tone: .Primary }))
+    head.push(datapages.build.note("Say a trigger while dictating to paste its text."))
+    page.Body { head, rows: c.snippets.len().to_u32(), row_h: ROW_H, tail: [.Divider, datapages.import.line(IMPORT, COPY, CLEAR, has)] }
+}
+
+pub fn row(i: u32, c: conf.Config) -> page.Row {
+    let r = page.Row { id: datapages.build.row_id(i), primary: "", trailing: .Delete, height: ROW_H }
+    if c.snippets.get_view(i.to_u64()) is .Some(s) {
+        r.primary = kit.one_line(s.trigger)
+        r.secondary = kit.truncate(kit.one_line(s.replacement), PREVIEW_CHARS)
+    }
+    r
+}
+
+pub fn State.on(mut s: State, c: conf.Config, d: page.Data, id: u32, e: page.Event) -> Vec<page.Effect> {
+    if datapages.build.row_at(id) is .Some(i) { return s.on_row(c, i.to_u64(), e) }
+    if !(e is .Pressed) { return [] }
+    let n = c.snippets.len()
+    match id {
+        NEW => [.Go { route: .SnippetEdit { index: .None } }]
+        IMPORT => s.import.start(d)
+        COPY => if n == 0 { [] } else { [.CopyText { text: clean.export_snippets(c.snippets) }, .Toast { text: "Copied ${datapages.build.counted(n, "snippet")} as JSON" }] }
+        CLEAR => if n == 0 { [] } else { [.Ask {
+            title: "Delete all snippets?", body: "All ${datapages.build.counted(n, "snippet")} are removed. The dictionary is kept."
+            action: "Delete all", destructive: true, then: .ClearSnippets
+        }] }
+        _ => []
+    }
+}
+
+priv fn State.on_row(mut s: State, c: conf.Config, index: u64, e: page.Event) -> Vec<page.Effect> {
+    let .Some(snippet) = c.snippets.get_view(index) else { return [] }
+    match e {
+        .Pressed => [.Go { route: .SnippetEdit { index: .Some(index) } }]
+        .Deleted => { s.asked = .Some(snippet.trigger.clone()); [datapages.build.ask_delete_snippet(index, snippet.trigger)] }
+        _ => []
+    }
+}
+
+pub fn State.confirmed(mut s: State, mut c: conf.Config, what: page.Confirm) -> Vec<page.Effect> {
+    match what {
+        .ClearSnippets => { c.snippets.clear(); [.Saved, datapages.build.toast("Snippets deleted")] }
+        .DeleteSnippet { index } => {
+            let .Some(trigger) = s.asked.take() else { return [] }
+            let .Some(at) = datapages.build.find_snippet(c.snippets, index, trigger) else { return [] }
+            let _ = try c.snippets.remove(at)
+            [.Saved, datapages.build.toast("Snippet deleted")]
+        }
+        _ => []
+    }
+}
