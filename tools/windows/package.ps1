@@ -36,6 +36,9 @@ $ordinals = dumpbin /nologo /exports "$dir\ot-net.dll" | Out-String
 foreach ($e in @(@(2, "bind"), @(3, "closesocket"), @(13, "listen"), @(115, "WSAStartup"))) {
     if ($ordinals -notmatch "(?m)^\s+$($e[0])\s+.*\b$($e[1])\b") { throw "ot-net.dll does not export $($e[1]) as $($e[0]), as the servers ask for it" }
 }
+# Without a console window of its own the program has no standard output either, unless that is redirected: a write then
+# fails. Started from a console it sees that console after AttachConsole(ATTACH_PARENT_PROCESS), called before the first
+# output; redirected output stays where it goes. The console does not wait for the program (`start /wait` does).
 $headers = dumpbin /nologo /headers "$dir\opentalk.exe" | Out-String
 if ($headers -notmatch 'subsystem \(Windows GUI\)') { throw "opentalk.exe would open a console window" }
 
