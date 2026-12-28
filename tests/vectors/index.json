@@ -19,6 +19,10 @@
   "file": "core/core.cleanup.lists.collapse.json",
   "cases": 483
  },
+ "core.cleanup.lists.in_sentences": {
+  "file": "core/core.cleanup.lists.in_sentences.json",
+  "cases": 593
+ },
  "core.cleanup.lists.is_hesitation": {
   "file": "core/core.cleanup.lists.is_hesitation.json",
   "cases": 1430

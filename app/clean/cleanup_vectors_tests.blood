@@ -14,6 +14,21 @@ test "words are judged as in Rust" {
     }
 }
 
+/// The recorded words above say nothing about the lists of invented texts, notes about sounds, stutters, digits, French
+/// words and what stands before "new line". Here each of their words is in a sentence that comes out differently
+/// without it, and so are common words that are in none of them.
+test "every word of the other lists does its work in a sentence" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("core/core.cleanup.lists.in_sentences.json", { x =>
+            let cx = Context {
+                filler_mode: .Standard, fuzzy_dictionary: false, spoken_line_breaks: flag(x, "spoken_line_breaks")?, dictionary: []
+                language: golden.text(x, "language")?, speech_ms: golden.uint(x, "speech_ms")?
+            }
+            std.json.encode(before_ai(golden.text(x, "raw")?, cx))
+        })? == ""
+    }
+}
+
 test "texts are taken apart as in Rust" {
     provide { std.sys.Host } {
         assert golden.mismatches("core/core.cleanup.tokens.tokenize.json", { x => doc_json(tokenize(golden.text(x, "s")?)) })? == ""

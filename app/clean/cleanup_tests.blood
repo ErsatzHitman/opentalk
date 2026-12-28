@@ -331,6 +331,21 @@ test "with fillers off only what the recognizer made up goes" {
     assert before_ai("hello\nworld ", cx) == "hello world"
 }
 
+/// The language of a transcript for a setting and what the recognizer heard.
+priv fn language_of(set: str, heard: Option<str>) -> str {
+    Context.of(conf.Config { language: set.clone(), ..conf.Config {} }, heard, 5000).language.clone()
+}
+
+test "the language that was heard counts only if none is set" {
+    assert language_of("auto", .Some("de")) == "de"
+    // Somebody may write the settings by hand
+    assert language_of(" Auto ", .Some("de")) == "de"
+    assert language_of("AUTO", .None) == "AUTO"
+    assert language_of("fr", .Some("de")) == "fr"
+    let c = Context.of(conf.Config { filler_mode: .Aggressive, fuzzy_dictionary: false, spoken_line_breaks: true, dictionary: ["Rune"], ..conf.Config {} }, .None, 7)
+    assert c == Context { filler_mode: .Aggressive, fuzzy_dictionary: false, spoken_line_breaks: true, dictionary: ["Rune"], language: "auto", speech_ms: 7 }
+}
+
 test "every language keeps its words" {
     for row in LANGUAGES {
         let cx = Context { language: row.language.clone(), speech_ms: row.speech_ms, ..english(.Standard) }

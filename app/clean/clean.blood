@@ -15,9 +15,11 @@ pub struct Context {
 }
 
 pub fn Context.of(c: conf.Config, detected: Option<str>, speech_ms: u64) -> Context {
+    // Somebody may have written " Auto " into the settings by hand
+    let auto = std.text.ascii_lower_str(kit.trim(c.language).clone()) == "auto"
     Context {
         filler_mode: c.filler_mode, fuzzy_dictionary: c.fuzzy_dictionary, spoken_line_breaks: c.spoken_line_breaks, dictionary: c.dictionary.clone()
-        language: if c.language == "auto" { detected.clone() ?? "auto" } else { c.language.clone() }, speech_ms
+        language: if auto && detected is .Some(heard) { heard.clone() } else { c.language.clone() }, speech_ms
     }
 }
 
