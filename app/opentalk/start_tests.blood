@@ -98,11 +98,12 @@ test "a server with a certificate of its own is refused before anything is sent 
             let server = fork { impostor(listener) }
             let answer = try net.send(net.Request.get("https://localhost:$port/").timeout(5000))
             net.Http.stop()
-            std.tasks.Task.join_ok(move server)
+            let how = std.tasks.Task.join_ok(move server)
             std.tasks.Task.join_ok(move wires)
-            match move answer { .Err(.Certificate { msg }) => msg.clone(), .Err(e) => "other: $e", .Ok(_) => "accepted" }
+            assert how == LEFT || how == COMPLETE || std.sys.Env.var("OPENTALK_WINE") is .Some(_)
+            match move answer { .Err(.Certificate { msg }) => msg.clone(), .Err(e) => "other: $e ($how)", .Ok(_) => "accepted" }
         }
-        assert refused.contains("not from an authority") || std.sys.Env.var("OPENTALK_WINE") is .Some(_)
+        assert refused == "the certificate is not from an authority that this computer trusts" || std.sys.Env.var("OPENTALK_WINE") is .Some(_)
     } }
 }
 
@@ -115,8 +116,69 @@ test "a server that nobody comes to, or that hears something else, does not hang
         defer std.sys.Net.close_quiet(move client)
         std.sys.Net.send(client, b"GET / HTTP/1.1\r\n\r\n")?
         std.sys.Net.shutdown_write(client)?
-        impostor(listener)
+        assert impostor(listener) == NO_HELLO
         let said = std.bytes.Bytes.new()
         assert (std.sys.Net.recv_upto(client, mut said, 100) ?? 0) == 0
+    } }
+}
+
+/// A client that takes every certificate, and says one thing if it is given one.
+priv const CARELESS: str = """
+import socket, ssl, sys
+with ssl._create_unverified_context().wrap_socket(socket.create_connection(("127.0.0.1", int(sys.argv[1])))) as s:
+    print(s.version(), s.cipher()[0], flush=True)
+    if sys.argv[2]: s.sendall(sys.argv[2].encode())
+"""
+/// Needs python3, as the tests of [[net]] do.
+test "a client can complete the handshake, and what it sends then is noticed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypt.Crypt.Os } { provide { crypt.Crypt.Live } {
+        for (words, end) in [("", COMPLETE), ("GET / HTTP/1.1", TRUSTED)] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let client = std.sys.Command { args: ["-I", "-c", CARELESS, "$port", words.clone()], ..std.sys.command("python3") }
+            scope {
+                let server = fork { impostor(listener) }
+                let said = try std.sys.Process.run_status(client)
+                assert std.tasks.Task.join_ok(move server) == end
+                let heard = match move said { .Ok(o) => "${o.stderr}${o.stdout}", .Err(e) => "$e" }
+                assert kit.trim(heard) == "TLSv1.2 ECDHE-RSA-AES128-GCM-SHA256"
+            }
+        }
+    } }
+}
+
+/// As long as the hello of OpenSSL 3.5, which has a key against quantum computers in it. This one has nothing in it.
+priv fn long_hello(size: u64) -> Vec<u8> {
+    let body: Vec<u8> = [3, 3]
+    body.append_cloned(Vec.filled<u8>(32, 7))
+    body.append_cloned(Vec.filled<u8>(size - 5 - 4 - 34, 0))
+    let r: Vec<u8> = [22, 3, 1]
+    r.append_cloned(sized(message(1, body), 2))
+    r
+}
+test "a hello longer than a packet, in pieces, is heard to its end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypt.Crypt.Os } { provide { crypt.Crypt.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let hello = long_hello(1569)
+        assert hello.len() == 1569
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        scope {
+            let server = fork { impostor(listener) }
+            for (from_, to) in [(0u64, 3u64), (3, 700), (700, 1568)] { std.sys.Net.send(client, hello[from_..to]) ?? (); nap(30) }
+            let said = std.bytes.Bytes.new()
+            // One byte is missing, so there is no answer yet.
+            assert (try std.sys.Net.recv_upto(client, mut said, 1)) is .Err(_)
+            std.sys.Net.send(client, hello[1568..]) ?? ()
+            let flight = record(client) ?? []
+            // Its whole answer, ServerHello first and ServerHelloDone last.
+            assert flight.len() > 1000 && flight[0] == 22 && flight[5] == 2 && flight[flight.len() - 4..] == [14, 0, 0, 0]
+            std.sys.Net.shutdown_write(client) ?? ()
+            assert std.tasks.Task.join_ok(move server) == LEFT
+        }
     } }
 }

@@ -105,19 +105,24 @@ test "why a certificate was refused" {
     let expired = "the certificate has expired"
     let other = "the certificate belongs to another server"
     let unknown = "the certificate is not from an authority that this computer trusts"
-    assert certificate_words("SSL certificate problem: certificate has expired") == expired
-    assert certificate_words("schannel: SNI or certificate check failed: SEC_E_CERT_EXPIRED (0x80090328) - The received certificate has expired.") == expired
-    assert certificate_words("schannel: CertGetCertificateChain trust error CERT_TRUST_IS_NOT_TIME_VALID") == expired
-    assert certificate_words("SSL certificate problem: certificate is not yet valid") == "the certificate is not valid yet"
-    assert certificate_words("SSL: no alternative certificate subject name matches target host name 'h'") == other
-    assert certificate_words("schannel: SNI or certificate check failed: SEC_E_WRONG_PRINCIPAL (0x80090322) - The target principal name is incorrect.") == other
-    assert certificate_words("schannel: CertGetNameString() failed to match connection hostname (h) against server certificate names") == other
-    assert certificate_words("SSL certificate problem: self-signed certificate") == unknown
-    assert certificate_words("SSL certificate problem: unable to get local issuer certificate") == unknown
-    assert certificate_words("schannel: SEC_E_UNTRUSTED_ROOT (0x80090325)") == unknown
-    assert certificate_words("schannel: CertGetCertificateChain trust error CERT_TRUST_IS_UNTRUSTED_ROOT") == unknown
-    assert certificate_words("schannel: next InitializeSecurityContext failed: CRYPT_E_REVOKED (0x80092010) - The certificate is revoked.") == "the certificate was revoked"
-    assert certificate_words("") == "the certificate could not be verified"
+    assert certificate_words("SSL certificate problem: certificate has expired", 0) == expired
+    assert certificate_words("schannel: SNI or certificate check failed: SEC_E_CERT_EXPIRED (0x80090328) - The received certificate has expired.", 0) == expired
+    assert certificate_words("schannel: CertGetCertificateChain trust error CERT_TRUST_IS_NOT_TIME_VALID", 0) == expired
+    assert certificate_words("SSL certificate problem: certificate is not yet valid", 0) == "the certificate is not valid yet"
+    assert certificate_words("SSL: no alternative certificate subject name matches target host name 'h'", 0) == other
+    assert certificate_words("schannel: SNI or certificate check failed: SEC_E_WRONG_PRINCIPAL (0x80090322) - The target principal name is incorrect.", 0) == other
+    assert certificate_words("schannel: CertGetNameString() failed to match connection hostname (h) against server certificate names", 0) == other
+    assert certificate_words("SSL certificate problem: self-signed certificate", 0) == unknown
+    assert certificate_words("SSL certificate problem: unable to get local issuer certificate", 0) == unknown
+    assert certificate_words("schannel: SEC_E_UNTRUSTED_ROOT (0x80090325)", 0) == unknown
+    assert certificate_words("schannel: CertGetCertificateChain trust error CERT_TRUST_IS_UNTRUSTED_ROOT", 0) == unknown
+    assert certificate_words("schannel: next InitializeSecurityContext failed: CRYPT_E_REVOKED (0x80092010) - The certificate is revoked.", 0) == "the certificate was revoked"
+    assert certificate_words("SSL certificate OpenSSL verify result: self-signed certificate (18)", 18) == unknown
+    assert certificate_words("", 0) == "the certificate could not be verified"
+    // Something else went wrong before it.
+    let before = "failed to open socket: Address family not supported by protocol"
+    assert certificate_words(before, 18) == unknown && certificate_words(before, 20) == unknown && certificate_words(before, 10) == expired
+    assert certificate_words(before, 1) == "the certificate could not be verified"
 }
 
 test "a computer that slept" {

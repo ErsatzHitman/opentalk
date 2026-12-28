@@ -111,13 +111,13 @@ priv fn check_refusal(move listener: std.os.Fd, wine: bool) needs { Checks, net.
     scope {
         let server = fork { impostor(listener) }
         let answer = try net.send(net.Request.get("https://localhost:$port/").timeout(REQUEST_MS))
-        std.tasks.Task.join_ok(move server)
+        let how = std.tasks.Task.join_ok(move server)
         match move answer {
             .Err(.Certificate { msg }) => Checks.note(true, "a server with a certificate of its own is refused: $msg")
             // Its check lets every certificate pass, so nothing can be learned there.
             _ if wine => Checks.say("not checked: Wine accepts every certificate")
-            .Err(e) => Checks.note(false, "a server with a certificate of its own is not refused for it, but: $e")
-            .Ok(_) => Checks.note(false, "a server with a certificate of its own is accepted")
+            .Err(e) => Checks.note(false, "a server with a certificate of its own is not refused for it, but: $e. Seen from the server: $how")
+            .Ok(_) => Checks.note(false, "a server with a certificate of its own is accepted. Seen from the server: $how")
         }
     }
     std.sys.Net.close_quiet(move listener)
