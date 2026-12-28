@@ -1,0 +1,159 @@
+/// Names and pictures of apps: classic programs, and packages made up in a folder.
+namespace winsys
+
+priv fn solid(px: u64, r: u8, g: u8, b: u8) -> Vec<u8> { bench.many([r, g, b, 255], px * px) }
+priv fn at(rgba: Vec<u8>, i: u64) -> Vec<u8> { rgba[i * 4..i * 4 + 4].to_vec() }
+/// The most opaque and the least opaque pixel.
+priv fn alphas(rgba: Vec<u8>) -> (u8, u8) {
+    let (most, least): (u8, u8) = (0, 255)
+    for i in 0..rgba.len() / 4 { most = std.num.max(most, rgba[i * 4 + 3]); least = std.num.min(least, rgba[i * 4 + 3]) }
+    (most, least)
+}
+priv fn system_exe(name: str) -> str needs { winsys.sys.W } { "${winsys.sys.env("SystemRoot")}\\$name" }
+
+test "names from file names" {
+    assert from_stem("explorer.exe") == "Explorer" && from_stem("windows-terminal.exe") == "Windows Terminal"
+    assert from_stem("my_app.exe") == "My App" && from_stem("noext") == "Noext" && from_stem("--.exe") == "--.exe"
+    assert tidy("Notepad.exe") == "Notepad" && tidy("SnippingTool.EXE") == "Snipping Tool"
+    assert tidy("Windows Terminal Host") == "Windows Terminal Host" && tidy("My App.exe") == "My App" && tidy("Photos2Go.exe") == "Photos2 Go"
+    assert winsys.icon.clean(" a\u{1}b\t ") == "ab" && winsys.icon.clean("\u{7}") == ""
+}
+
+test "transparency is the difference between black and white" {
+    // Opaque blue, nothing, half red; BGRA in, RGBA out.
+    let k: Vec<u8> = [255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 0]
+    let w: Vec<u8> = [255, 0, 0, 0, 255, 255, 255, 0, 127, 127, 255, 0]
+    assert winsys.icon.solve(k, w) == [0u8, 0, 255, 255, 0, 0, 0, 0, 255, 0, 0, 128]
+}
+
+test "bitmaps with and without alpha" {
+    assert winsys.icon.straight([64u8, 0, 0, 128, 0, 0, 0, 0]) == [0u8, 0, 128, 128, 0, 0, 0, 0] // premultiplied
+    assert winsys.icon.straight([200u8, 10, 20, 100]) == [20u8, 10, 200, 100] // already straight
+    assert winsys.icon.straight([1u8, 2, 3, 0]) == [3u8, 2, 1, 255] // none at all
+}
+
+test "scaling keeps colours, size and proportions" {
+    let up = winsys.icon.fit(winsys.icon.Image { w: 2, h: 2, rgba: solid(2, 0, 255, 0) }, 4) ?? []
+    assert up == solid(4, 0, 255, 0)
+    assert winsys.icon.fit(winsys.icon.Image { w: 256, h: 256, rgba: solid(256, 9, 8, 7) }, 48) == Option.Some(solid(48, 9, 8, 7))
+    // Wide art gets transparent bars.
+    let wide = winsys.icon.fit(winsys.icon.Image { w: 4, h: 2, rgba: bench.many([255, 0, 0, 255], 8) }, 4) ?? []
+    assert at(wide, 0) == [0u8, 0, 0, 0] && at(wide, 5) == [255u8, 0, 0, 255] && at(wide, 14) == [0u8, 0, 0, 0]
+    // A transparent neighbour takes away opacity, not colour.
+    let edge = winsys.icon.fit(winsys.icon.Image { w: 2, h: 2, rgba: [200, 100, 0, 255, 0, 0, 0, 0, 200, 100, 0, 255, 0, 0, 0, 0] }, 1) ?? []
+    assert edge == [200u8, 100, 0, 128]
+    assert winsys.icon.fit(winsys.icon.Image { w: 0, h: 2, rgba: [] }, 4) is .None && winsys.icon.fit(winsys.icon.Image { w: 2, h: 2, rgba: [1] }, 4) is .None
+}
+
+test "which programs belong to a package" {
+    for p in ["C:\\Windows\\System32\\ApplicationFrameHost.exe", "C:\\Program Files\\WindowsApps\\Microsoft.WindowsCalculator_1.0_x64__8wekyb3d8bbwe\\Calculator.exe", "C:\\Windows\\SystemApps\\Microsoft.LockApp_cw5n1h2txyewy\\LockApp.exe"] { assert winsys.pack.is_packaged(p) }
+    for p in ["C:\\Windows\\System32\\explorer.exe", "C:\\Tools\\windowsapps-helper.exe"] { assert !winsys.pack.is_packaged(p) }
+    assert winsys.pack.root_of_path("C:\\Program Files\\WindowsApps\\Pkg_1.0_x64__abc\\Sub\\app.exe") == Option.Some("C:\\Program Files\\WindowsApps\\Pkg_1.0_x64__abc")
+    assert winsys.pack.root_of_path("C:\\windows\\systemapps\\Lock_cw5\\LockApp.exe") == Option.Some("C:\\windows\\systemapps\\Lock_cw5")
+    for p in ["C:\\Windows\\System32\\ApplicationFrameHost.exe", "C:\\Program Files\\WindowsApps\\", "C:\\Program Files\\WindowsApps\\Pkg_only"] { assert winsys.pack.root_of_path(p) is .None }
+}
+
+priv fn source(v: u8) -> Vec<u8> { solid(16, v, 0, 0) }
+/// Counts who was asked, and lets each source answer or not.
+priv fn asked(path: str, has: (bool, bool, bool)) -> (str, u8) {
+    let log: std.sync.Mutex<str> = std.sync.Mutex.new("")
+    let icon = compose(path, 16,
+        { => log.with { mut l => l.push("c") }; if has.0 { .Some(source(1)) } else { .None } },
+        { => log.with { mut l => l.push("s") }; if has.1 { .Some(source(2)) } else { .None } },
+        { => log.with { mut l => l.push("p") }; if has.2 { .Some((source(3), "Terminal")) } else { .None } },
+        { => .Some("SomeThing.exe") })
+    let who = std.sync.Mutex.into_inner(move log)
+    match icon { .Some(i) => { assert i.size == 16 && i.name == (if has.2 && winsys.pack.is_packaged(path) { "Terminal" } else { "Some Thing" }); (who, i.rgba[0]) }, .None => (who, 0) }
+}
+test "the shell's image factory is the last resort, and never one for packages" {
+    let plain = "C:\\Tools\\plain.exe"
+    assert asked(plain, (true, true, true)) == ("c", 1)
+    assert asked(plain, (false, true, true)) == ("cs", 2)
+    assert asked(plain, (false, false, true)) == ("cs", 0)
+    for p in ["C:\\Program Files\\WindowsApps\\Term_1.0_x64__abc\\WindowsTerminal.exe", "C:\\Windows\\System32\\ApplicationFrameHost.exe"] {
+        assert asked(p, (true, true, true)) == ("p", 3)
+        assert asked(p, (true, true, false)) == ("pc", 1)
+        assert asked(p, (false, true, false)) == ("pc", 0)
+    }
+}
+
+priv fn small_icon(n: u64) -> plat.Icon { plat.Icon { name: "App $n", size: 64, rgba: Vec.filled<u8>(16384, 9) } }
+test "the shelf keeps the apps of the last hours" {
+    let s = Shelf {}
+    for n in 0..48u64 { keep_icon(mut s, "$n", small_icon(n)); assert s.items.len() <= MOST_ICONS }
+    assert take_icon(mut s, "47") is .Some(_) && take_icon(mut s, "31") is .None && s.items.len() == 16
+    assert take_icon(mut s, "32") is .Some(_) // the oldest, and now the newest
+    keep_icon(mut s, "48", small_icon(48))
+    assert take_icon(mut s, "32") is .Some(_) && take_icon(mut s, "33") is .None
+    // One large picture pushes others out; one that is too large does not stay.
+    keep_icon(mut s, "big", plat.Icon { name: "", size: 256, rgba: Vec.filled<u8>(1_000_000, 0) })
+    assert s.items.len() == 3 && take_icon(mut s, "big") is .Some(_)
+    keep_icon(mut s, "huge", plat.Icon { name: "", size: 1000, rgba: Vec.filled<u8>(2_000_000, 0) })
+    assert take_icon(mut s, "huge") is .None
+}
+
+@target(os: "windows") @timeout(ms: 60000)
+test "icon and name of classic programs" {
+    provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, std.sys.Host, std.sys.Threads.Live, WinApps } {
+        let explorer = plat.Target { id: 0, path: system_exe("explorer.exe") }
+        let a = plat.Apps.icon(explorer, 48) ?? plat.Icon { name: "", size: 0, rgba: [] }
+        assert a.size == 48 && a.rgba.len() == 48 * 48 * 4 && a.name.len() > 0
+        let (most, least) = alphas(a.rgba)
+        assert most > 200 && least == 0
+        assert plat.Apps.icon(explorer, 48) == Option.Some(a.clone())
+        let small = plat.Apps.icon(explorer, 4) ?? a
+        assert small.size == 16 && small.rgba.len() == 16 * 16 * 4
+        // Both ways, whichever of them the layer took.
+        let notepad = system_exe("notepad.exe")
+        let shown = winsys.com.inside(true) { => winsys.icon.shown(notepad, 32) }
+        for v in [winsys.icon.extract(notepad, 32), shown] {
+            let rgba = v ?? []
+            assert rgba.len() == 32 * 32 * 4 && alphas(rgba).0 > 200
+        }
+        assert plat.Apps.icon(plat.Target { id: 0, path: "C:\\definitely\\not\\here.exe" }, 48) is .None
+        assert plat.Apps.icon(plat.Target { id: 0 }, 48) is .None && plat.Apps.icon(plat.Target { id: 0, exe: "..\\x.exe" }, 48) is .None
+    } }
+}
+
+@target(os: "windows") @timeout(ms: 60000)
+test "an app known only by its name is found while it runs" {
+    provide { winsys.sys.W, std.sys.Host } {
+        let me = winsys.sys.exe_path()
+        assert me == std.sys.Process.self_path()?
+        assert find_exe(" ${kit.upper(winsys.pack.file_name(me))} ") == Option.Some(me)
+        assert find_exe("no-such-program-anywhere.exe") is .None && find_exe("") is .None
+    }
+}
+
+@target(os: "windows")
+test "an app known only by its name is found where it is registered" {
+    provide { winsys.sys.W, bench.C, std.sys.Host } {
+        let name = "opentalk-test-${std.sys.Process.pid()}.exe"
+        let sub = winsys.sys.wide("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\$name")
+        defer { let _ = bench.C.RegDeleteTreeW(0xFFFFFFFF80000001, sub) }
+        let explorer = system_exe("explorer.exe")
+        // Plain text, in quotation marks, with a variable, and a program that is gone.
+        for (kind, value, want) in [(1u32, explorer.clone(), Option.Some(explorer.clone())), (1u32, "\"$explorer\"", Option.Some(explorer.clone())),
+            (2u32, "%SystemRoot%\\explorer.exe", Option.Some(explorer.clone())), (1u32, "C:\\gone\\$name", Option.None)] {
+            let key: u64 = 0
+            assert winsys.sys.W.RegCreateKeyExW(0xFFFFFFFF80000001, sub, 0, 0, 0, 2, 0, mut key, 0) == 0
+            let v = winsys.sys.wide_bytes(value)
+            assert winsys.sys.W.RegSetValueExW(key, winsys.sys.wide(""), 0, kind, v, v.len().to_u32()) == 0
+            let _ = winsys.sys.W.RegCloseKey(key)
+            assert find_exe(name) == want
+        }
+    }
+}
+
+@target(os: "windows") @timeout(ms: 60000)
+test "the shell's image factory gives the same kind of picture" {
+    provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, std.sys.Host } {
+        let factory = winsys.com.inside(true) { => winsys.icon.by_shell(system_exe("explorer.exe"), 48) }
+        match factory {
+            .Some(v) => { assert v.len() == 48 * 48 * 4 && alphas(v).0 > 200 }
+            .None => std.sys.Stdio.eprintln("SKIPPED: this Windows has no image factory")
+        }
+        let none = winsys.com.inside(true) { => winsys.icon.by_shell("C:\\not\\here.exe", 48) }
+        assert none is .None
+    } }
+}

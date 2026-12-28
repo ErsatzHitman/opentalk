@@ -1,0 +1,100 @@
+/// Manifests and logos of packaged apps.
+namespace winsys.pack
+
+priv const MANIFEST: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Package xmlns=\"http://schemas.microsoft.com/appx/manifest/foundation/windows10\" xmlns:uap=\"x\">\n  <Applications>\n    <Application Id=\"App\" Executable=\"Test\\Test.exe\" EntryPoint=\"Windows.FullTrustApplication\">\n      <uap:VisualElements DisplayName=\"ms-resource:AppName\" BackgroundColor=\"#0078D4\"\n          Square150x150Logo=\"Assets\\Med.png\" Square44x44Logo = 'Assets/List.png' Description=\"d\">\n        <uap:DefaultTile Wide310x150Logo=\"Assets\\Wide.png\" />\n      </uap:VisualElements>\n    </Application>\n    <Application Id=\"Second\" Executable=\"other.exe\">\n      <uap:VisualElements DisplayName=\"Other &amp; Co\" Logo=\"Assets\\Store.png\" />\n    </Application>\n  </Applications>\n</Package>"
+
+test "a manifest names its apps and their logos" {
+    let apps = parse(MANIFEST)
+    assert apps == [
+        App { id: "App", exe: "Test\\Test.exe", logos: [("Assets/List.png", 44u64), ("Assets\\Med.png", 150u64)], name: "ms-resource:AppName" }
+        // "Logo" is a word of its own, not the end of "Square44x44Logo".
+        App { id: "Second", exe: "other.exe", logos: [("Assets\\Store.png", 50u64)], name: "Other & Co" }
+    ]
+    assert parse("<Package/>").is_empty() && parse("").is_empty()
+    for odd in ["<Application ", "<Application Id=\"x", "<Application Id=x><VisualElements Logo", "<Application \n<uap:VisualElements Logo= "] {
+        for a in parse(odd) { assert a.logos.is_empty() && a.id == "" }
+    }
+}
+
+test "the app of a program" {
+    let apps = parse(MANIFEST)
+    for (id, exe, want) in [("second", "test.exe", "Second"), ("", "OTHER.EXE", "Second"), ("", "Test.exe", "App"), ("Nope", "zzz.exe", "App")] {
+        assert match pick(apps, id, exe) { .Some(a) => a.id == want, .None => false }
+    }
+    assert pick([], "", "a.exe") is .None
+}
+
+priv fn variants(files: Vec<str>, stem: str) -> Vec<Variant> {
+    let out: Vec<Variant> = []
+    for f in files { if variant(f, stem, "png", 44) is .Some(v) { out.push(v) } }
+    out
+}
+test "sizes and forms are read from the file names" {
+    let v = variants(["Square44x44Logo.scale-200.png", "Square44x44Logo.scale-200_contrast-black.png", "Square44x44Logo.targetsize-48.png", "Square44x44Logo.targetsize-48_altform-unplated.png", "Square44x44Logo.targetsize-48_altform-lightunplated.png", "Square44x44Logo.targetsize-48_altform-unplated_contrast-white.png", "square44x44logo.png", "Square44x44Logo2.png", "Square44x44Logo.language-de.png", "Other.png", "Square44x44Logo.targetsize-48.ico", "Square44x44Logo.targetsize-.png", "Square44x44Logo.scale-0.png", ".png"], "Square44x44Logo")
+    assert v == [
+        Variant { file: "Square44x44Logo.scale-200.png", edge: 88, form: 0 }
+        Variant { file: "Square44x44Logo.targetsize-48.png", edge: 48, form: 0 }
+        Variant { file: "Square44x44Logo.targetsize-48_altform-unplated.png", edge: 48, form: 1 }
+        Variant { file: "Square44x44Logo.targetsize-48_altform-lightunplated.png", edge: 48, form: 2 }
+        Variant { file: "square44x44logo.png", edge: 44, form: 0 }
+    ]
+}
+
+test "the smallest picture that is large enough is taken" {
+    let all = variants(["L.targetsize-16.png", "L.targetsize-32.png", "L.targetsize-48.png", "L.targetsize-256.png", "L.scale-100.png", "L.scale-200.png", "L.targetsize-64_altform-unplated.png"], "L")
+    for (px, want) in [(64u64, 88u64), (48u64, 48u64), (40u64, 44u64), (200u64, 256u64)] { assert match best(all, px) { .Some(v) => v.edge == want && v.form == 0, .None => false } }
+    assert match best(all[..2].to_vec(), 64) { .Some(v) => v.edge == 32, .None => false }
+    assert best([], 64) is .None
+}
+
+priv fn art(n: u64, r: u8, b: u8) -> Vec<u8> { winsys.bench.png(n, n, 6, winsys.bench.many([r, 0, b, 255], n), []) }
+@target(os: "windows") @timeout(ms: 60000)
+test "a package in a folder shows its logo and its name" {
+    provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, winsys.bench.C, std.sys.Host, std.sys.Threads.Live, winsys.WinApps } {
+        let base = winsys.bench.home()?
+        let root = "$base\\windowsapps\\Fake.App_1.0_x64__abc"
+        std.sys.Fs.make_dir_all("$root\\Assets")?
+        std.sys.write_text("$root\\AppxManifest.xml", "\u{FEFF}${MANIFEST.replace("ms-resource:AppName", "Fake App")}")?
+        std.sys.Fs.write("$root\\Assets\\List.targetsize-48.png", art(48, 200, 0))?
+        std.sys.Fs.write("$root\\Assets\\List.targetsize-256.png", art(256, 200, 0))?
+        std.sys.Fs.write("$root\\Assets\\List.targetsize-48_contrast-black.png", art(48, 0, 200))?
+        std.sys.Fs.write("$root\\Assets\\List.targetsize-64_altform-unplated.png", art(64, 0, 200))?
+        std.sys.Fs.write("$root\\Assets\\List.targetsize-64.png", std.bytes.of_str("broken"))? // must not hide the next one
+        let t = plat.Target { id: 0, path: "$root\\Test\\Test.exe" }
+        let icon = plat.Apps.icon(t, 64) ?? plat.Icon { name: "", size: 0, rgba: [] }
+        assert icon == plat.Icon { name: "Fake App", size: 64, rgba: winsys.bench.many([200, 0, 0, 255], 64 * 64) }
+        // Without the manifest there is only the program, and this one is not there.
+        std.sys.Fs.remove("$root\\AppxManifest.xml")?
+        assert plat.Apps.icon(t, 32) is .None
+        std.sys.Fs.remove_tree(base)?
+    } }
+}
+
+/// The pixels when it is a picture of 2 x 2, else nothing.
+priv fn read(file: str, data: Vec<u8>) -> Vec<u8> needs { winsys.sys.W, winsys.com.V, std.sys.Fs } {
+    let _ = try std.sys.Fs.write(file, data)
+    let p = winsys.com.inside(false) { => winsys.com.picture(file) }
+    match p { .Some((w, h, v)) => if w == 2 && h == 2 { v } else { [] }, .None => [] }
+}
+@target(os: "windows")
+test "logos of every colour type, and damaged ones" {
+    provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, winsys.bench.C, std.sys.Host } {
+        let file = "${winsys.bench.home()?}\\x.png"
+        let rgba = winsys.bench.png(2, 2, 6, winsys.bench.many([10, 20, 30, 40], 2), [])
+        assert read(file, rgba) == winsys.bench.many([10, 20, 30, 40], 4)
+        assert read(file, winsys.bench.png(2, 2, 2, winsys.bench.many([1, 2, 3], 2), [])) == winsys.bench.many([1, 2, 3, 255], 4)
+        assert read(file, winsys.bench.png(2, 2, 0, [90, 90], [])) == winsys.bench.many([90, 90, 90, 255], 4)
+        assert read(file, winsys.bench.png(2, 2, 4, winsys.bench.many([90, 128], 2), [])) == winsys.bench.many([90, 90, 90, 128], 4)
+        let extra: Vec<u8> = []
+        winsys.bench.chunk(mut extra, "PLTE", [255, 0, 0, 0, 255, 0])
+        winsys.bench.chunk(mut extra, "tRNS", [255, 0])
+        let idx = read(file, winsys.bench.png(2, 2, 3, [0, 1], extra))
+        assert idx.len() == 16 && idx[..4].to_vec() == [255u8, 0, 0, 255] && idx[7] == 0
+        assert read(file, std.bytes.of_str("not a png")).is_empty() && read(file, rgba[..30].to_vec()).is_empty()
+        let none = winsys.com.inside(false) { => winsys.com.picture("$file.nothing") }
+        assert none is .None
+        // The size in the header is looked at first.
+        assert read(file, winsys.bench.png(100_000, 100_000, 6, [], [])).is_empty()
+        std.sys.Fs.remove_tree(winsys.bench.home()?)?
+    } }
+}
