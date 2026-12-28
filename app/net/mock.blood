@@ -138,7 +138,7 @@ pub fn serve(answer: |Asked| -> Vec<Act> from { answer }) needs { Mock, std.sys.
             if hear(mut guests[i], answer) { busy = true }
             if act(mut guests[i]) { busy = true }
             if guests[i].left || guests[i].cut {
-                try { hang_up(guests.remove(i)?) } catch { std.NotFound { .. } => {} }
+                match move try guests.remove(i) { .Ok(g) => hang_up(move g), .Err(_) => break }
             } else { i += 1 }
         }
         if !busy { std.tasks.sleep(std.time.millis(1)) ?? break }

@@ -1,0 +1,180 @@
+/// Failures in the user's words. Speech and AI providers build on this.
+namespace api
+
+@derive(Copy, Eq, Show)
+pub enum Code {
+    AuthFailed, QuotaExhausted, AccessDenied, RateLimited, ModelNotFound, PayloadTooLarge, BadRequest, Timeout
+    Unavailable, Unreachable, NoSpeech, StreamingOnly, NotConfigured, Cancelled, Other
+}
+
+@derive(Eq, Show)
+pub struct Fault {
+    code: Code
+    /// For the user, "{provider} rejected your API key." and so on.
+    message: str
+    /// For the log: what the provider said, already without keys.
+    detail: str = ""
+    /// The HTTP status, if there was an answer.
+    status: Option<u32> = .None
+}
+/// Worth one more try after a short pause.
+pub fn Fault.retryable(f: Fault) -> bool { f.code is .Unavailable || f.code is .Unreachable || f.code is .RateLimited }
+
+/// Whom a message is about.
+@derive(Eq, Show)
+pub struct Peer {
+    /// "OpenAI"
+    name: str
+    model: Option<str> = .None
+    /// A server that the user runs: "Your server ...", and a 404 is a wrong address.
+    self_hosted: bool = false
+}
+
+priv const SELF_HOSTED: str = "Your server"
+
+pub fn message_for(code: Code, p: Peer) -> str {
+    let model: Option<str> = match p.model { .Some(m) => if kit.trim(m) == "" { .None } else { .Some(kit.trim(m)) }, .None => .None }
+    if p.self_hosted { return self_hosted_message(code, model) }
+    let who = p.name.clone()
+    match code {
+        .AuthFailed => "$who rejected your API key."
+        .AccessDenied => "$who denied access. Your key may not include this model."
+        .QuotaExhausted => "Your $who account is out of credit."
+        .RateLimited => "$who rate-limited the request. Wait a moment and try again."
+        .ModelNotFound => match model { .Some(m) => "$who doesn't recognize the model \u{201c}$m\u{201d}.", .None => "$who doesn't recognize the selected model." }
+        .PayloadTooLarge => "This recording is too large for $who."
+        .BadRequest => "$who couldn't process this request."
+        .Unavailable => "$who is having problems right now. Try again shortly."
+        .Timeout => "$who took too long to respond."
+        .Unreachable => "Couldn't reach $who. Check your connection."
+        _ => common_message(code, who, model)
+    }
+}
+
+priv fn self_hosted_message(code: Code, model: Option<str>) -> str {
+    match code {
+        .AuthFailed => "Your server rejected the API key."
+        .AccessDenied => "Your server denied access. The key may not include this model."
+        .QuotaExhausted => "Your server says the account is out of credit."
+        .RateLimited => "Your server rate-limited the request. Wait a moment and try again."
+        .ModelNotFound => match model { .Some(m) => "Your server doesn't recognize the model \u{201c}$m\u{201d}.", .None => "Your server doesn't recognize the selected model." }
+        .PayloadTooLarge => "This recording is too large for your server."
+        .BadRequest => "Your server couldn't process this request."
+        .Unavailable => "Your server is having problems right now. Try again shortly."
+        .Timeout => "Your server took too long to respond."
+        .Unreachable => "Couldn't reach your server. Check that it's running."
+        .NotConfigured => "No server URL is set for the custom endpoint."
+        _ => common_message(code, SELF_HOSTED, model)
+    }
+}
+
+priv fn common_message(code: Code, who: str, model: Option<str>) -> str {
+    match code {
+        .NoSpeech => "No audio detected"
+        .StreamingOnly => match model {
+            .Some(m) => "$who $m only supports live transcription. Turn on streaming or choose another model."
+            .None => "$who only supports live transcription. Choose another provider for file uploads and retries."
+        }
+        .NotConfigured => "No API key is set for $who. Add it in Settings."
+        .Cancelled => "Transcription cancelled."
+        _ => "$who returned an unexpected error."
+    }
+}
+
+pub fn code_for_status(status: u32, body: str, self_hosted: bool) -> Code {
+    let t = lower_ascii(body)
+    let refused = status == 400 || status == 403
+    if status == 401 || (refused && says_bad_key(t)) { return .AuthFailed }
+    if status == 402 || ((refused || status == 429) && has_any(t, QUOTA)) { return .QuotaExhausted }
+    match status {
+        403 => .AccessDenied
+        429 => .RateLimited
+        // On a server of the user's own a 404 is far more often a wrong address than a wrong model.
+        404 => if self_hosted && !says_bad_model(t) { .Other } else { .ModelNotFound }
+        413 => .PayloadTooLarge
+        400 => if says_bad_model(t) { .ModelNotFound } else { .BadRequest }
+        415 | 422 => .BadRequest
+        408 | 504 => .Timeout
+        _ => if status >= 500 && status < 600 { .Unavailable } else { .Other }
+    }
+}
+
+priv const QUOTA: [str; 7] = ["insufficient_quota", "credit balance", "insufficient credits", "insufficient balance", "insufficient funds", "out of credits", "payment required"]
+priv const BAD_KEY: [str; 4] = ["incorrect api key", "api_key_invalid", "authentication_error", "unauthorized"]
+priv const BAD_MODEL: [str; 4] = ["model_not_found", "unknown model", "invalid model", "unsupported model"]
+priv const MISSING: [str; 4] = ["not found", "does not exist", "not available", "is not supported"]
+
+priv fn has_any(t: str, all: [str]) -> bool {
+    for s in all { if t.contains(s) { return true } }
+    false
+}
+
+/// `invalid[ _-]?(x-)?api[ _-]?key`
+priv fn says_bad_key(t: str) -> bool {
+    if has_any(t, BAD_KEY) { return true }
+    for sep in ["", " ", "_", "-"] { for x in ["", "x-"] { for s in ["", " ", "_", "-"] { if t.contains("invalid$sep${x}api${s}key") { return true } } } }
+    false
+}
+
+/// `model[^.\n]{0,80}(not found|does not exist|not available|is not supported)`, or one of the names.
+priv fn says_bad_model(t: str) -> bool {
+    if has_any(t, BAD_MODEL) { return true }
+    let from = 0u64
+    while from < t.len() {
+        let start = from + (t[from..].find("model") ?? return false) + 5
+        let end = start
+        while end < t.len() && t.byte(end) != '.' && t.byte(end) != '\n' { end += 1 }
+        let part = t[start..end].clone()
+        for m in MISSING { if (part.find(m) ?? 81) <= 80 { return true } }
+        from = start
+    }
+    false
+}
+
+pub fn classify(p: Peer, status: u32, body: str, secrets: Vec<str>) -> Fault {
+    let code = code_for_status(status, body, p.self_hosted)
+    Fault { code, message: message_for(code, p), detail: "HTTP $status: ${tidy(body, secrets)}", status: .Some(status) }
+}
+
+/// The answer if it is a 2xx, otherwise its error with the number the provider gave the request.
+pub fn check(p: Peer, move r: net.Response, secrets: Vec<str>) -> net.Response fails { Fault } {
+    if r.ok() { return r }
+    let f = classify(p, r.status, r.text(), secrets)
+    for name in ["x-request-id", "request-id", "cf-ray"] {
+        if r.header(name) is .Some(id) { f.detail.push(" (request id ${redact(id, secrets)})"); break }
+    }
+    fail f
+}
+
+/// The error for a status and body; `secrets` never show up in it.
+pub fn from_response(provider: str, r: net.Response, secrets: Vec<str>) -> Fault {
+    let copy = net.Response { status: r.status, headers: r.headers.clone(), body: r.body.clone() }
+    let p = Peer { name: provider.clone() }
+    match try check(p, move copy, secrets) { .Err(f) => f, .Ok(x) => classify(p, x.status, x.text(), secrets) }
+}
+
+/// No answer came.
+pub fn from_transport(p: Peer, why: net.NetError, secrets: Vec<str>) -> Fault {
+    let who = if p.self_hosted { "your server" } else { p.name.clone() }
+    let detail = redact(why.text(), secrets)
+    match why {
+        .Timeout => Fault { code: .Timeout, message: message_for(.Timeout, p), detail }
+        .Network { .. } | .BadRequest { .. } => Fault { code: .Unreachable, message: message_for(.Unreachable, p), detail }
+        .Certificate { msg } => Fault { code: .Unreachable, message: "The secure connection to $who failed: $msg.", detail }
+        .Tls { .. } => Fault { code: .Unreachable, message: "The secure connection to $who failed.", detail }
+        .TooLarge => bad_response(p, detail, "", secrets)
+        .Cancelled => Fault { code: .Cancelled, message: message_for(.Cancelled, p) }
+    }
+}
+
+/// A 2xx answer that cannot be used; `what` says why, for the log.
+pub fn bad_response(p: Peer, what: str, body: str, secrets: Vec<str>) -> Fault {
+    let who = if p.self_hosted { SELF_HOSTED.clone() } else { p.name.clone() }
+    Fault { code: .Other, message: "$who returned an unexpected response.", detail: "$what: ${tidy(body, secrets)}" }
+}
+
+pub fn not_configured(provider: str) -> Fault { Fault { code: .NotConfigured, message: message_for(.NotConfigured, Peer { name: provider.clone() }) } }
+pub fn no_speech() -> Fault { Fault { code: .NoSpeech, message: "No audio detected" } }
+pub fn streaming_only(provider: str, model: str) -> Fault {
+    Fault { code: .StreamingOnly, message: message_for(.StreamingOnly, Peer { name: provider.clone(), model: .Some(model.clone()) }) }
+}

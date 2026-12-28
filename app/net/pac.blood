@@ -75,7 +75,7 @@ priv fn look_at_questions(mut asked: Vec<Question>, mut wait: u64) needs { Curl 
     let i = 0u64
     while i < asked.len_linear() {
         if now - asked[i].asked > SCRIPT_KEEP_NS {
-            try { drop_question(asked.remove(i)?) } catch { std.NotFound { .. } => {} }
+            match move try asked.remove(i) { .Ok(q) => drop_question(move q), .Err(_) => break }
             continue
         }
         if asked[i].answer is .None {

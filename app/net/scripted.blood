@@ -119,7 +119,7 @@ priv fn open_call(stage: std.sync.Shared<std.sync.Mutex<Stage>>, what: Sent.What
 priv fn said(stage: std.sync.Shared<std.sync.Mutex<Stage>>, id: u64, m: Message) {
     let (what, body) = match m { .Text { text } => (Sent.What.Text, std.bytes.of_str(text)), .Binary { bytes } => (Sent.What.Binary, bytes.clone()) }
     on_stage(stage) { mut s =>
-        s.sent.push(Sent { call: id, what: what.clone(), body: body.clone() })
+        s.sent.push(Sent { call: id, what, body: body.clone() })
         s.calls[id - 1].said += 1
     }
 }

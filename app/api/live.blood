@@ -1,0 +1,39 @@
+/// The words of live transcription. They differ from those of finished recordings, and both are kept.
+namespace api
+
+/// A refused WebSocket or a token that was not given.
+pub fn live_refused(provider: str, status: u32, body: str, secrets: Vec<str>) -> Fault {
+    let who = provider.clone()
+    let (code, message) = match status {
+        401 => (Code.AuthFailed, "$who rejected your API key.")
+        402 => (Code.QuotaExhausted, "$who quota or credit exhausted.")
+        403 => (Code.AccessDenied, "$who denied access for this key.")
+        404 => (Code.ModelNotFound, "$who could not find that model or endpoint.")
+        408 | 504 => (Code.Timeout, "$who timed out.")
+        413 => (Code.PayloadTooLarge, "$who rejected the audio as too large.")
+        429 => (Code.RateLimited, "$who rate limit reached. Try again shortly.")
+        _ => if status >= 500 && status < 600 { (Code.Unavailable, "$who is temporarily unavailable.") }
+            else { (Code.BadRequest, "$who rejected the request (HTTP $status).") }
+    }
+    Fault { code, message, detail: scrub(body, secrets), status: .Some(status) }
+}
+
+/// The socket failed.
+pub fn live_broken(provider: str, why: net.NetError, secrets: Vec<str>) -> Fault {
+    let who = provider.clone()
+    let detail = scrub(why.text(), secrets)
+    match why {
+        .Timeout => Fault { code: .Timeout, message: "$who did not respond in time.", detail }
+        .Certificate { msg } => Fault { code: .Unreachable, message: "Secure connection to $who failed: $msg.", detail }
+        .Tls { .. } => Fault { code: .Unreachable, message: "Secure connection to $who failed.", detail }
+        .Cancelled => live_cancelled()
+        .Network { msg } => if msg.contains("WebSocket") { Fault { code: .Other, message: "$who streaming failed.", detail } }
+            else { Fault { code: .Unreachable, message: "Could not reach $who.", detail } }
+        .BadRequest { .. } | .TooLarge => Fault { code: .Other, message: "$who streaming failed.", detail }
+    }
+}
+
+/// The server hung up without a goodbye.
+pub fn live_closed(provider: str) -> Fault { Fault { code: .Unreachable, message: "$provider closed the connection.", detail: "connection closed" } }
+pub fn live_cancelled() -> Fault { Fault { code: .Cancelled, message: "Dictation cancelled." } }
+pub fn live_not_configured(provider: str) -> Fault { Fault { code: .NotConfigured, message: "Add your $provider API key in Settings." } }

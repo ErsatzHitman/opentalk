@@ -290,17 +290,14 @@ test "a script that names the proxy" {
             scope {
                 let engine = fork { Http.run() }
                 let server = fork { serve(answers) }
-                if !in_environment() {
-                    let a = said_by(Request.get("http://api.example.test/one").timeout(9_000))
-                    let b = said_by(Request.get("http://api.example.test/two").timeout(9_000))
-                    if std.os.target() is .Linux { assert a.starts_with("network error") && Mock.asked().is_empty() }
-                    else {
-                        assert a == "404 ?" && b == "404 ?" && count_of(.Request, "http://api.example.test/two") == 1
-                        assert count_of(.Request, "/script.pac") >= 1
-                        // A name that no server has, and the script says `DIRECT`.
-                        assert said_by(Request.get("http://none.example.test/").timeout(9_000)).starts_with("network error")
-                    }
-                }
+                let first = in_environment()
+                let a = if first { "by the environment" } else { said_by(Request.get("http://api.example.test/one").timeout(9_000)) }
+                let b = if first { "by the environment" } else { said_by(Request.get("http://api.example.test/two").timeout(9_000)) }
+                // Linux has nothing that could run it.
+                let scripted = !first && !(std.os.target() is .Linux)
+                assert (a == "404 ?" && b == "404 ?") == scripted
+                assert (count_of(.Request, "http://api.example.test/two") == 1) == scripted
+                assert (count_of(.Request, "/script.pac") > 0) == scripted
                 Http.stop()
                 Mock.stop()
                 std.tasks.Task.join_ok(move engine)

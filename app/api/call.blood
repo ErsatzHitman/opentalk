@@ -1,0 +1,84 @@
+/// HTTP that a cancel ends.
+namespace api
+
+/// Numbers of jobs that were given up. A provider call looks at it at least every 100 ms.
+pub shareable service Cancels {
+    fn cancel(seq: u64)
+    fn is_cancelled(seq: u64) -> bool
+    /// The job answered: forget the number.
+    fn forget(seq: u64)
+}
+
+/// More than ever run at once; a number nobody forgets must not stay for good.
+priv const CANCELS_KEPT: u64 = 256
+
+pub layer Cancels.Live(): Cancels {
+    let all: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex<Vec<u64>>([])
+    fn cancel(seq: u64) {
+        std.sync.Shared.with_mutex(all) { mut v =>
+            if v.contains(seq) { return }
+            if v.len() >= CANCELS_KEPT { let _ = v.remove(0) ?? 0 }
+            v.push(seq)
+        }
+    }
+    fn is_cancelled(seq: u64) -> bool { std.sync.Shared.with_mutex(all) { mut v => v.contains(seq) } }
+    fn forget(seq: u64) { std.sync.Shared.with_mutex(all) { mut v => v.retain { x => x != seq } } }
+}
+
+/// How often a running call looks for its cancel.
+priv const LOOK_MS: u64 = 50
+/// For a request that names no limit of its own.
+priv const LIMIT_MS: u64 = 120_000
+/// What a call may last beyond the request's limit, should the engine not answer at all.
+priv const GRACE_MS: u64 = 300
+
+/// One request to `provider`; a cancel of `seq` ends it within 100 ms. `Fault` for no answer; an HTTP
+/// error status is an answer (see [[check]]). Lasts as long as the request's `timeout_ms`, or two
+/// minutes if it has none.
+pub fn call(seq: u64, provider: str, move req: net.Request) -> net.Response needs { net.Http, Cancels } fails { Fault } {
+    call_for(seq, Peer { name: provider.clone() }, move req)?
+}
+
+/// A question without a body that nobody answered is asked once more, for as long as its time lasts.
+/// Anything else is not: the first one may have arrived, and would be paid for twice.
+pub fn call_for(seq: u64, p: Peer, move req: net.Request) -> net.Response needs { net.Http, Cancels } fails { Fault } {
+    if req.timeout_ms == 0 { req.timeout_ms = LIMIT_MS }
+    let end = std.perf.now_ns() + req.timeout_ms * 1_000_000
+    let harmless = req.body.is_empty() && (req.method == "GET" || req.method == "HEAD")
+    let again = req.clone()
+    let why = match once(seq, move req) { .Ok(r) => return r, .Err(e) => e }
+    let now = std.perf.now_ns()
+    if harmless && why is .Network { .. } && now < end {
+        again.timeout_ms = (end - now) / 1_000_000 + 1
+        match once(seq, move again) { .Ok(r) => return r, .Err(e) => why = e }
+    }
+    fail from_transport(p, why, [])
+}
+
+priv fn once(seq: u64, move req: net.Request) -> Result<net.Response, net.NetError> needs { net.Http, Cancels } {
+    let end = std.perf.now_ns() + (req.timeout_ms + GRACE_MS) * 1_000_000
+    let max = req.max_body
+    if Cancels.is_cancelled(seq) { return .Err(.Cancelled) }
+    let c = net.Http.start(move req)
+    let r = collect(seq, c, end, max)
+    net.Http.close(move c)
+    r
+}
+
+priv fn collect(seq: u64, c: net.Call, end: u64, max: u64) -> Result<net.Response, net.NetError> needs { net.Http, Cancels } {
+    let r = net.Response { status: 0, headers: [], body: [] }
+    loop {
+        if Cancels.is_cancelled(seq) { return .Err(.Cancelled) }
+        if std.perf.now_ns() >= end { return .Err(.Timeout) }
+        match net.Http.next(c, LOOK_MS) {
+            .Some(.Head { status, headers }) => { r.status = status; r.headers = move headers }
+            .Some(.Data { bytes }) => {
+                if r.body.len() + bytes.len() > max { return .Err(.TooLarge) }
+                r.body.push_bytes(bytes)
+            }
+            .Some(.Done) => return .Ok(move r)
+            .Some(.Failed { why }) => return .Err(move why)
+            .Some(_) | .None => {}
+        }
+    }
+}

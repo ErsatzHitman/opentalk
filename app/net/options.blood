@@ -147,7 +147,7 @@ priv fn parse_head(raw: [u8]) -> (u32, Vec<Header>) {
             continue
         }
         let colon = line.find(":") ?? continue
-        headers.push(Header { name: line[..colon].trim(), value: line[colon + 1..].trim() })
+        headers.push(Header { name: line[..colon].trim(), value: line[colon + 1..].trim() })  // ascii
     }
     (status, headers)
 }

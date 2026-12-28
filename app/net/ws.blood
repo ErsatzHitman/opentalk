@@ -55,7 +55,10 @@ priv fn ws_new(req: Request, agent: str) -> Ws needs { std.sys.Random } {
 }
 
 /// What a server answers to `Sec-WebSocket-Key`.
-priv fn ws_accept(key: str) -> str { std.enc.base64_str(std.crypto.sha1("$key$WS_GUID"), .Standard) }
+priv fn ws_accept(key: str) -> str {
+    let digest = std.crypto.sha1("$key$WS_GUID")
+    std.enc.base64_str(digest, .Standard)
+}
 
 /// Appends one masked frame (a client masks everything it sends).
 priv fn put_frame(mut out: std.bytes.Bytes, opcode: u8, payload: [u8]) needs { std.sys.Random } {

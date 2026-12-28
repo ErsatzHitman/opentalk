@@ -15,8 +15,9 @@ pub fn desktop_proxies() -> Proxies needs { std.sys.Env, std.sys.Fs, std.sys.Pro
     let ask = std.sys.Command {
         args: ["list-recursively", "org.gnome.system.proxy"], timeout_ns: 2_000_000_000, ..std.sys.command("gsettings")
     }
-    let text = try { std.sys.Process.run(ask)?.stdout } catch { std.sys.Nonzero { .. } => "", std.sys.IoError { .. } => "" }
-    gnome_text(text)
+    // Without gsettings, or without such settings, there is no proxy to know of.
+    let out: Option<std.sys.Output> = try std.sys.Process.run(ask)
+    match out { .Some(o) => gnome_text(o.stdout), .None => Proxies {} }
 }
 
 /// Lines such as `org.gnome.system.proxy.https host 'proxy.corp'`.
