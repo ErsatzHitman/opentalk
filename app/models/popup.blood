@@ -33,7 +33,7 @@ priv fn popup_info() -> tearkit.host.Info {
         id: "popup", description: "Navigation and editing in the popup", max_steps: 50, bug: "lost-save"
         cover: [
             cover("saved", 20), cover("a page back", 20), cover("three pages deep", 3), cover("closed while typing", 3), cover("asked", 5), cover("answered yes", 1)
-            cover("recording a hotkey", 3), cover("news while typing", 2), cover("list", 4)
+            cover("recording a hotkey", 3), cover("news while typing", 2), cover("list", 4), cover("a line of the app", 5)
         ]
     }
 }
@@ -73,6 +73,8 @@ priv fn Tray.offer(x: Tray, mut out: tearkit.host.Choices) {
     out.op(2, "Time passes")
     out.upto(2, "News", "n", 5)
     if !x.made { return }
+    out.op(if x.p.toast is .Some(_) { 0 } else { 1 }, "App says")
+    if x.p.toast is .Some(_) { out.op(6, "Time passes") }
     out.upto(8, "Key", "n", KEYS.len() - 1)
     out.upto(3, "Point at", "n", 40)
     out.op(1, "Another window")
@@ -97,7 +99,16 @@ priv fn Tray.happens(mut x: Tray, a: tearkit.host.Action, mut t: tearkit.host.Tu
         "Tray icon" => { let e = if x.d.os is .Linux { tree.Event.TrayActivate {} } else { tree.Event.TrayActivate { x: 100, y: 10, w: 20, h: 20 } }; x.ui(e, mut t) }
         "Shortcut" => x.tell(.Order { order: .ToggleByKeys }, mut t)
         "Open" => x.tell(.Order { order: .Open { route: ROUTES[n] } }, mut t)
-        "Time passes" => { x.now += 3000; x.tell(.Tick, mut t) }
+        "Time passes" => {
+            if x.p.toast is .Some(_) { t.check.label("a line of the app") }
+            x.now += 3000
+            x.tell(.Tick, mut t)
+            t.check.that(x.p.toast is .None, "a-line-goes-again", "")
+        }
+        "App says" => {
+            x.tell(.Say { text: "Could not save settings" }, mut t)
+            t.check.that((x.p.toast is .Some(_)) == !x.p.stack.is_empty(), "a-line-for-the-page", "at ${x.p.route()}")
+        }
         "News" => x.news(n, mut t)
         "Key" => x.key(KEYS[n], mut t)
         "Point at" => x.ui(.Hover { win: 1, token: if n % 2 == 0 { look.token((100 + n / 2).to_u32(), .Main) } else { look.token((n / 2).to_u32(), .Frame) }, on: n % 5 > 0 }, mut t)
