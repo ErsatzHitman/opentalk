@@ -16,9 +16,9 @@ CA_CONF = '[ca]\ndefault_ca=x\n[x]\ndatabase=index\nserial=serial\nnew_certs_dir
 
 def make_certificates(folder):
     def openssl(*args):
-        done = subprocess.run(['openssl', *args], cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        if done.returncode != 0:
-            sys.exit('front.py: openssl ' + ' '.join(args) + ': ' + str(done.returncode) + '\n' + done.stdout.decode(errors='replace'))
+        done = subprocess.run(['openssl', *args], cwd=folder, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        if done.returncode:
+            sys.exit(f'openssl {" ".join(args)} ended with {done.returncode}: {done.stderr.decode(errors="replace")}')
 
     def write(name, text):
         with open(os.path.join(folder, name), 'w') as f:
