@@ -3,7 +3,8 @@
 ///     drive [--with-test-model] FOLDER ORDER...
 ///
 /// An order is one argument: `install ID`, `cancel ID`, `remove ID`, `warm ID`, `wait` (until nothing downloads),
-/// `transcribe ID WAV`, `stream ID WAV` (at the speed of speech), `sleep MS`, `show`.
+/// `transcribe ID WAV`, `stream ID WAV` (at the speed of speech), `sleep MS`, `show`, and `engine SYSTEM`, which installs
+/// the programs for `windows`, `macos-arm64`, `macos-x86_64` or `linux-aarch64` without running them.
 namespace local
 
 /// A small streaming model for tests; the catalog only has large ones.
@@ -49,9 +50,28 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env, std.sys.Fs, std.s
     let orders = [a.clone() for a in args[from + 1..]]
     provide { std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } {
         provide { net.Http.Live(net.Config {}), crypt.Crypt.Live, api.Cancels.Live() } {
+            if orders[0].starts_with("engine ") { foreign(dir, orders[0][7..].clone()); return }
             if extra { provide { Trial(dir) } { with_lanes(orders) } } else { provide { EngineLive(dir) } { with_lanes(orders) } }
         }
     }
+}
+
+/// The engine for another system: what is on the disk then can be looked at here.
+priv fn foreign(dir: str, name: str) needs { Tools, std.tasks.Tasks, std.sys.Stdio } {
+    let r = match name { "windows" => runtime_for(.Windows, false), "macos-arm64" => runtime_for(.MacOs, true), "macos-x86_64" => runtime_for(.MacOs, false), _ => runtime_for(.Linux, true) }
+    let shop = Shop { runtime: r, ..real_shop(dir) }
+    let (news, orders) = (open_bell(), open_bell())
+    let d = open_desk(news, orders)
+    scope {
+        let wires = fork { net.Http.run() }
+        let end = try install_runtime(d, shop, { _done, _all => () }, { || true })
+        say("engine $name: ${match end { .Ok(_) => shop.programs(), .Err(.Failed { why, .. }) => why.clone(), .Err(.Cancelled) => "cancelled" }}")
+        net.Http.stop()
+        std.tasks.Task.join_ok(move wires)
+    }
+    close_desk(move d)
+    close_bell(move news)
+    close_bell(move orders)
 }
 
 priv fn with_lanes(orders: Vec<str>) needs { Engine, net.Http, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {

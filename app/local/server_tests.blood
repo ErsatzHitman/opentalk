@@ -126,6 +126,7 @@ test "one server at a time, started again after a crash, gone when it is not wan
             wish(d, "two", "")
             // A crash
             let _ = try std.sys.Process.run_status(shell("kill -9 $b"))
+            for _ in 0..200u64 { if (d.with_mutex() { mut s => exited(mut s) is .Some(_) }) { break }; std.sys.Clock.sleep(std.time.millis(10)) }
             let c = served(d, shop, "two").0
             seen.push("after a crash ${c != b && runs(c)}")
             // Removing its model ends it
@@ -147,11 +148,12 @@ test "one server at a time, started again after a crash, gone when it is not wan
             seen.push("closed ${runs(f)} ${std.sys.Clock.now() - start < 1_000_000_000}")
             seen.push(served(d, shop, "one").1.clone())
         }
-        assert seen == [
+        let want: Vec<str> = [
             "true", "the same true", "another true, the first false", "in use true", "after a crash true", "removed false [one]"
             "Model two is not downloaded. Download it in Settings > Speech-to-Text. [not installed]", "Choose a local model in Settings > Speech-to-Text. [local model \"three\"]"
             "warm true", "cold false", "closed false true", api.live_cancelled().message
         ]
+        assert std.text.join(seen, "\n") == std.text.join(want, "\n")
     } }
 }
 
@@ -209,4 +211,12 @@ test "the settings choose the local model and the language" {
     c.language = "de"
     let o = options(c)
     assert o.model == "moonshine-tiny" && o.language == .Some("de")
+}
+
+test "on Windows no letter of the user's folder reaches the server" {
+    provide { std.sys.Host } {
+        let shop = shop_in("/nowhere", [])
+        assert seen_from_server(Shop { root: "C:\\Users\\Zo\u{eb}\\local", runtime: runtime_for(.Windows, false), ..shop.clone() }, "m") == "..\\models\\m"
+        assert seen_from_server(Shop { root: "/home/zo\u{eb}/local", ..shop.clone() }, "m") == "/home/zo\u{eb}/local/models/m"
+    }
 }

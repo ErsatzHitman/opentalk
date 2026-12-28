@@ -97,6 +97,10 @@ priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
     std.sys.Net.local_port(fd)?
 }
 
+/// The folder of a model as the server gets to hear it. On Windows the servers read their arguments in the code page of
+/// the system, which may not have the letters of the user's name, so they get a path that starts at their own folder.
+priv fn seen_from_server(shop: Shop, id: str) -> str { if shop.runtime.system is .Windows { "..\\models\\$id" } else { model_dir(shop.root, id) } }
+
 /// Starts the server for `m` and returns once it is known to be confined; its model still loads. The caller holds
 /// `starting`.
 priv fn launch(d: Shared<Mutex<State>>, shop: Shop, m: catalog.LocalModel, files: Manifest, key: Key, go: || -> bool from { go }) -> Live needs { Tools } fails { api.Fault } {
@@ -104,7 +108,7 @@ priv fn launch(d: Shared<Mutex<State>>, shop: Shop, m: catalog.LocalModel, files
     if confine(shop.runtime, dir, std.sys.Fs.read(shop.lib) ?? []) is .Err(why) { fail insecure(why) }
     if !runtime_ready(shop.runtime, dir) { restore(d, shop, go)? }
     let port = free_port() ?? { fail no_start("no free port") }
-    let (server, args) = match command(m, files, model_dir(shop.root, m.id), key.language, port, threads()) {
+    let (server, args) = match command(m, files, seen_from_server(shop, m.id), key.language, port, threads()) {
         .Ok(c) => c
         .Err(why) => fail fault(.NotConfigured, "${m.name} is incomplete. Download it again.", why)
     }
