@@ -23,5 +23,6 @@ Package {
     test_deps: [
         Dep { name: "fake", caps: [.Clock, .Fs] }
         Dep { name: "golden", caps: [.Env, .Fs] }
+        Dep { name: "hotkey" }
     ]
 }
