@@ -1,0 +1,189 @@
+namespace store
+
+priv const HOME: str = "/data/OpenTalk"
+
+priv fn entry(ts: i64, text: str) -> hist.Entry { hist.Entry { ts, text: text.clone(), raw: "um $text", provider: "groq" } }
+priv fn ids(entries: Vec<hist.Entry>) -> Vec<i64> { [e.id for e in entries] }
+priv fn put_file(text: str) needs { std.sys.Fs } fails { std.sys.IoError } { write_file(history_file(HOME), std.bytes.of_str(text).view_of())? }
+priv fn file_text() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(history_file(HOME))? }
+
+test "a history that is not there is empty" {
+    provide { std.sys.MemFs(), MemoryGuard(true) } {
+        assert recent(HOME, 5) == hist.Recent {} && recent_ok(HOME, 5).is_empty() && search(HOME, "x", 5) == hist.Recent {}
+        assert find(HOME, 1) is .None && totals(HOME) == hist.Totals {}
+        delete(HOME, 1)?
+        clear(HOME)?
+        assert prune(HOME, 7, 1_000_000_000_000)? == 0
+        // The first entry makes folder and file
+        assert append(HOME, entry(5, "a"))?.id == 5
+        assert ids(recent(HOME, 5).entries) == [5]
+    }
+}
+
+test "an id is larger than every one in the file, whoever wrote it" {
+    provide { std.sys.MemFs(), MemoryGuard(true) } {
+        assert append(HOME, entry(1000, "a"))?.id == 1000
+        assert append(HOME, entry(1000, "same moment"))?.id == 1001
+        assert append(HOME, entry(400, "the clock was set back"))?.id == 1002
+        assert append(HOME, hist.Entry { id: 77, ts: 5000 })?.id == 5000
+        // The Rust app counts from its own last id: a smaller one stands at the end now
+        add_line(HOME, hist.line(hist.Entry { id: 9000 }))?
+        add_line(HOME, hist.line(hist.Entry { id: 6000 }))?
+        assert append(HOME, entry(6000, "b"))?.id == 9001
+        // Another order of fields, blanks, a torn line, and what no clock says
+        add_line(HOME, "{ \"ts\": 1, \"id\": 12000 }")?
+        add_line(HOME, "{\"id\":12500,\"te")?
+        add_line(HOME, "{\"id\":9223372036854775807}")?
+        add_line(HOME, "{\"id\":99999999999999999999999}")?
+        assert append(HOME, entry(1, "c"))?.id == 12_501
+        assert append(HOME, entry(-5, "before 1970"))?.id == 12_502
+    }
+}
+
+test "an entry gets in when the lock does not come" {
+    provide { std.sys.MemFs(), MemoryGuard(false) } {
+        let e = append(HOME, entry(7, "a"))?
+        assert find(HOME, 7) == .Some(e)
+        delete(HOME, 7)?
+        assert file_text()? == ""
+    }
+}
+
+test "everything that changes the file holds the lock and gives it back" {
+    provide { std.sys.MemFs(), MemoryGuard(true) } {
+        let _ = append(HOME, entry(7, "a"))?
+        delete(HOME, 8)?
+        let _ = prune(HOME, 1, DAY_MS * 9)?
+        clear(HOME)?
+        save_config(HOME, conf.Config {})?
+        wipe(HOME)?
+        assert GuardLog.enters() == 6 && GuardLog.paired()
+        // A failure gives it back too
+        std.sys.Fs.make_dir_all(history_file(HOME))?
+        assert (try append(HOME, entry(1, "x"))).is_err() && GuardLog.enters() == 7 && GuardLog.paired()
+    }
+}
+
+test "lines that are no entries survive a rewrite byte for byte" {
+    provide { std.sys.MemFs(), MemoryGuard(true) } {
+        let a = hist.line(hist.Entry { id: 1, ts: 1 })
+        let b = hist.line(hist.Entry { id: 2, ts: 2 })
+        let odd = std.bytes.of_str("$a\n  from a newer version \r\n")
+        for x in b"\xff\xfe\x00\x01" { odd.push(x) }
+        odd.append_copy(std.bytes.of_str("\n\n \t\n$b\r\n{\"id\":2,\"te"))
+        write_file(history_file(HOME), odd.view_of())?
+        delete(HOME, 1)?
+        let want = std.bytes.of_str("  from a newer version \n")
+        for x in b"\xff\xfe\x00\x01" { want.push(x) }
+        let rest = want.clone()
+        want.append_copy(std.bytes.of_str("\n$b\n{\"id\":2,\"te\n"))
+        assert std.sys.Fs.read(history_file(HOME))? == want
+        assert prune(HOME, 1, DAY_MS * 2)? == 1
+        rest.append_copy(std.bytes.of_str("\n{\"id\":2,\"te\n"))
+        assert std.sys.Fs.read(history_file(HOME))? == rest
+    }
+}
+
+test "nothing is written when nothing goes" {
+    provide { std.sys.MemFs(), MemoryGuard(true) } {
+        // Rewritten it would lose the blank line and the \r
+        let text = "\n${hist.line(hist.Entry { id: 1, ts: 1 })}\r\n"
+        put_file(text)?
+        delete(HOME, 2)?
+        assert prune(HOME, 0, DAY_MS * 1000)? == 0 && prune(HOME, 1, DAY_MS + 1)? == 0
+        assert file_text()? == text
+    }
+}
+
+test "entries go after so many days" {
+    provide { std.sys.MemFs(), MemoryGuard(true) } {
+        let now = 100 * DAY_MS
+        for days in [10i64, 7, 6, 0] { let _ = append(HOME, entry(now - days * DAY_MS, "x"))? }
+        assert prune(HOME, 7, now)? == 1 && recent(HOME, 9).entries.len() == 3
+        assert prune(HOME, 1, now)? == 2 && prune(HOME, 1, now)? == 0
+        assert prune(HOME, 0xFFFF_FFFF, std.i64.MIN)? == 0
+        assert ids(recent(HOME, 9).entries) == [now]
+    }
+}
+
+/// `n` entries of about `size` bytes with the ids 1 to `n`.
+priv fn fill(n: i64, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let filler = std.text.repeat("x", size)
+    let text = ""
+    for i in 1..=n { text.push(hist.line(hist.Entry { id: i, ts: 1000 + i, text: "t$i $filler" })); text.push("\n") }
+    put_file(text)?
+}
+
+test "the window grows over a long file" {
+    provide { std.sys.MemFs(), MemoryGuard(true) } {
+        fill(400, 2000)?
+        let r = recent(HOME, 100)
+        assert r.more && r.entries.len() == 100 && r.entries[0].id == 400 && r.entries[99].id == 301
+        let all = recent(HOME, 500)
+        assert !all.more && all.entries.len() == 400
+        assert !recent(HOME, 400).more && recent(HOME, 399).more
+        for id in [400i64, 200, 1] { assert find(HOME, id) is .Some(e) && e.id == id }
+        assert find(HOME, 401) is .None && find(HOME, 40_000) is .None
+        assert ids(recent_ok(HOME, 60))[59] == 341
+    }
+}
+
+test "one entry larger than the window is still found" {
+    provide { std.sys.MemFs(), MemoryGuard(true) } {
+        fill(3, WINDOW * 5)?
+        assert ids(recent(HOME, 1).entries) == [3] && ids(recent_ok(HOME, 2)) == [3, 2]
+        assert find(HOME, 2) is .Some(e) && e.id == 2
+        assert append(HOME, entry(1, "a"))?.id == 4
+    }
+}
+
+test "the newest successful entries are found behind many failures" {
+    provide { std.sys.MemFs(), MemoryGuard(true) } {
+        let _ = append(HOME, entry(1, "good"))?
+        for i in 2i64..400 { let _ = append(HOME, hist.Entry { ts: i, status: .Failed, error: .Some("no connection to the server, try again later") })? }
+        let _ = append(HOME, entry(500, "  \u{a0} "))?
+        assert ids(recent_ok(HOME, 2)) == [1]
+    }
+}
+
+test "a search looks at everything the page shows" {
+    provide { std.sys.MemFs(), MemoryGuard(true) } {
+        let _ = append(HOME, hist.Entry { app_name: .Some("Slack"), ..entry(1, "hello world") })?
+        let _ = append(HOME, hist.Entry { status: .Failed, error: .Some("quota exceeded"), ..entry(2, "") })?
+        let _ = append(HOME, hist.Entry { status: .Discarded, ..entry(3, "maybe") })?
+        assert ids(search(HOME, "slack HELLO", 9).entries) == [1]
+        assert ids(search(HOME, "Quota", 9).entries) == [2]
+        let r = search(HOME, "groq", 2)
+        assert ids(r.entries) == [3, 2] && r.more
+        assert !search(HOME, "", 3).more && search(HOME, "nothing like this", 9) == hist.Recent {}
+        assert search(HOME, "", 0) == hist.Recent { more: true }
+        assert totals(HOME) == hist.Totals { count: 1, words: 2, failed: 1, discarded: 1 }
+    }
+}
+
+test "a file cut at any byte loses its last entry at most" {
+    provide { std.sys.MemFs(), MemoryGuard(true) } {
+        let lines: Vec<str> = []
+        for i in 1i64..=6 {
+            lines.push(hist.line(hist.Entry { id: i, ts: i, text: "Straße \"$i\"\n😀", original: if i % 2 == 0 { .Some("é") } else { .None } }))
+        }
+        let whole = std.bytes.of_str("${std.text.join(lines, "\n")}\n")
+        for cut in 0..=whole.len() {
+            let left = whole.view_of()[..cut]
+            write_file(history_file(HOME), left)?
+            // An entry counts as soon as its line is there, with or without its end
+            let there = 0i64
+            let end = 0u64
+            for l in lines { end += l.len(); if cut >= end { there += 1 }; end += 1 }
+            let kept = [there - i for i in 0..there]
+            let torn = cut > 0 && !(whole[cut - 1] is '\n')
+            assert ids(recent(HOME, 9).entries) == kept && ids(search(HOME, "", 9).entries) == kept && totals(HOME).count == there.to_u64()
+            let e = append(HOME, entry(50, "next"))?
+            kept.insert(0, 50)?
+            assert e.id == 50 && ids(recent(HOME, 9).entries) == kept
+            let now = std.sys.Fs.read(history_file(HOME))?
+            assert std.bytes.eq(now.view_of()[..cut], left)
+            assert std.text.from_utf8_lossy(now.view_of()[cut..]) == "${if torn { "\n" } else { "" }}${hist.line(e)}\n"
+        }
+    }
+}

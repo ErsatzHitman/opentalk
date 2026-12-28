@@ -1,0 +1,92 @@
+namespace store
+
+priv const LOGS: str = "/data/OpenTalk/logs"
+priv fn log_text(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(std.path.join(LOGS, name))? }
+
+test "a line is written as in the Rust app" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test } {
+        provide { FileLog(HOME, "") } {
+            Log.say("mute", "unmuted")
+            std.sys.Clock.sleep(std.time.nanos(12_340_000))
+            Log.warn("", "latency seq=1 total=5.0")
+            std.sys.Clock.sleep(std.time.seconds(3_000_000))
+            Log.error("ui", "first\nsecond")
+            Log.flush()
+        }
+        assert log_text("daemon.log")? == "[       0.0] INFO  mute: unmuted\n[      12.3] WARN  latency seq=1 total=5.0\n[3000000012.3] ERROR ui: first\nsecond\n"
+        // The next run goes on in the same file
+        provide { FileLog(HOME, "") } { Log.say("a", "b") }
+        assert log_text("daemon.log")?.ends_with("second\n[       0.0] INFO  a: b\n")
+    }
+}
+
+test "debug lines come only when asked for" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, FileLog(HOME, "--bench") } {
+        Log.debug("a", "no")
+        Log.show_debug(true)
+        Log.debug("a", "yes")
+        Log.show_debug(false)
+        Log.debug("a", "no")
+        assert log_text("bench.log")? == "[       0.0] DEBUG a: yes\n"
+    }
+}
+
+test "the name of a log cannot leave the folder" {
+    assert log_path("d", "--../../x\\y") == std.path.join(std.path.join("d", "logs"), ".._.._x_y.log")
+    assert log_path("d", "--") == std.path.join(std.path.join("d", "logs"), "daemon.log")
+}
+
+test "a log that has grown too large starts anew" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test } {
+        put_text("$LOGS/daemon.log", std.text.repeat("x", START_MAX))?
+        provide { FileLog(HOME, "") } {
+            Log.say("a", "still fits")
+            assert std.sys.Fs.stat("$LOGS/daemon.log")?.len > START_MAX
+        }
+        provide { FileLog(HOME, "") } {
+            Log.say("a", "new")
+            assert log_text("daemon.log")? == "[       0.0] INFO  a: new\n"
+            // While the app runs the old lines are kept in a second file, and only there
+            put_text("$LOGS/daemon.log", std.text.repeat("y", RUN_MAX + 1))?
+            Log.say("a", "next")
+            Log.say("a", "more")
+            assert log_text("daemon.log")? == "[       0.0] INFO  a: next\n[       0.0] INFO  a: more\n"
+            assert std.sys.Fs.stat("$LOGS/daemon.old.log")?.len == RUN_MAX + 1
+        }
+    }
+}
+
+test "a log whose old lines cannot be kept goes on without them" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test } {
+        put_text("$LOGS/daemon.old.log/inside", "x")?
+        provide { FileLog(HOME, "") } {
+            put_text("$LOGS/daemon.log", std.text.repeat("y", RUN_MAX + 1))?
+            Log.say("a", "next")
+            assert log_text("daemon.log")? == "[       0.0] INFO  a: next\n"
+        }
+    }
+}
+
+test "a log that cannot be written disturbs nobody" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test } {
+        // A file stands where the folder should be
+        put_text(LOGS, "x")?
+        provide { FileLog(HOME, "") } { Log.say("a", "b"); Log.flush() }
+        assert std.sys.Fs.read_text(LOGS)? == "x"
+        std.sys.Fs.remove(LOGS)?
+        std.sys.Fs.make_dir_all("$LOGS/daemon.log")?
+        provide { FileLog(HOME, "") } { Log.warn("a", "b"); Log.flush() }
+    }
+}
+
+test "tasks that write at the same time do not mix their lines" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { FileLog(dir.path(), "") } { std.tasks.parallel_for(8) { i => for n in 0..50 { Log.say("t$i", "line $n") } } }
+        let text = std.sys.Fs.read_text(log_path(dir.path(), ""))?
+        let lines = std.text.split(text, "\n")
+        assert lines.len() == 401 && lines[400] == ""
+        for i in 0u64..8 { assert [l.clone() for l in lines if l.contains("INFO  t$i: line ")].len() == 50 }
+    }
+}

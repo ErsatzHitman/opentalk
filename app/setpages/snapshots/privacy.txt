@@ -1,0 +1,15 @@
+# Privacy & Data
+
+## History
+  note: Stored only on this PC
+  [x] #1 Save history -- Keep a list of your dictations
+  choice #2 Keep transcripts for > Keep forever
+
+## Recordings
+  note: Audio is never kept on disk.
+  [x] #3 Keep the last failed recording -- In memory only, to retry after an error
+  [ ] #4 Save discarded dictations -- Cancelled or silent ones too
+
+## Your data
+  tools #10 Data folder -- <data folder> [Open data folder]
+  tools #11 Clear history [Clear history]
