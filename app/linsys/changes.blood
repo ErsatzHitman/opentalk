@@ -40,10 +40,10 @@ priv fn listen(me: linsys.mute.Client, job: Job) needs { linsys.os.Libc, linsys.
     defer linsys.mute.free(cell)
     if !me.subscribe(cell) { return }
     let due: u64 = 0
-    while !linsys.os.wait([job.stop], 0)[0] {
+    while true {
         let now = linsys.os.now_ms()
         if due > 0 && now >= due { due = 0; let _ = job.out.send(.DevicesChanged) }
-        if !me.step(if due > 0 { (due - now).to_i32() } else { -1 }) || !me.ready() { break }
+        if !me.step_until(if due > 0 { (due - now).to_i32() } else { -1 }, job.stop) || !me.ready() { break }
         if linsys.mute.take_change(cell) && due == 0 { due = linsys.os.now_ms() + SETTLE_MS }
     }
     me.unsubscribe()

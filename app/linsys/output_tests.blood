@@ -69,6 +69,14 @@ test "devices that come and go are one event each, and stopping does not wait" {
             let t0 = os.now_ms()
             plat.Host.release()
             assert os.now_ms() - t0 < 1000
+            // At any moment of the connection's life.
+            for i in 0..40u64 {
+                assert plat.Host.claim() is .First
+                bench.nap(i)
+                let t1 = os.now_ms()
+                plat.Host.release()
+                assert os.now_ms() - t1 < 1500
+            }
         }
     }
 }

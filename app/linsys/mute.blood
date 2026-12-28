@@ -80,14 +80,20 @@ pub fn connect(ms: u64) -> Option<Client> needs { Sys, linsys.os.Libc } {
     close(move me)
     .None
 }
-/// Run what is due, after waiting for it at most `ms` (-1: until [[wake]]). `false`: the connection is broken.
+/// Run what is due, after waiting for it at most `ms`. `false`: the connection is broken.
 pub fn Client.step(me: Client, ms: i32) -> bool needs { Sys } {
-    Sys.prepare(me.l, if ms < 0 { -1 } else { ms * 1000 }) >= 0 && Sys.poll(me.l) >= 0 && Sys.dispatch(me.l) >= 0
+    Sys.prepare(me.l, ms * 1000) >= 0 && Sys.poll(me.l) >= 0 && Sys.dispatch(me.l) >= 0
+}
+/// The same, at most `ms` or (-1) without limit, and until [[wake]] after the pipe `stop` was closed: then `false`.
+pub fn Client.step_until(me: Client, ms: i32, stop: i32) -> bool needs { Sys, linsys.os.Libc } {
+    // `pa_mainloop_prepare` forgets a wakeup that came before it, so `stop` is looked at between it and the wait.
+    if Sys.prepare(me.l, if ms < 0 { -1 } else { ms * 1000 }) < 0 || linsys.os.wait([stop], 0)[0] { return false }
+    Sys.poll(me.l) >= 0 && Sys.dispatch(me.l) >= 0
 }
 pub fn Client.ready(me: Client) -> bool needs { Sys } { Sys.ctx_state(me.c) == 4 }
 /// For [[wake]], valid until [[close]].
 pub fn Client.pointer(me: Client) -> u64 { me.l.raw }
-/// End a wait in [[Client.step]] from another thread.
+/// End a wait in [[Client.step_until]] from another thread.
 pub fn wake(l: u64) needs { Sys } { Sys.wakeup(Loop { raw: l }) }
 pub fn close(move me: Client) needs { Sys } {
     let Client { l, c, .. } = me
