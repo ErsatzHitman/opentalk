@@ -37,6 +37,7 @@ drive "$root" "install moonshine-tiny" "install test-streaming" wait "transcribe
 grep -F "heard:" "$W/logs/1"
 [ "$(grep -ciE 'heard:.*quarterly report.*end of day' "$W/logs/1")" = 4 ] || { cat "$W/logs/1"; fail "wrong words"; }
 [ -z "$(ls -A "$root/work")" ] || fail "something is left in work/"
+! grep -rqi quarterly "$root" --include=*.log --include=log.txt || fail "what was said is in a log"
 [ ! -e "$root/models/moonshine-tiny/test_wavs" ] || fail "samples were unpacked"
 
 echo "2. the server listens on 127.0.0.1 only, and is gone after OpenTalk was killed"

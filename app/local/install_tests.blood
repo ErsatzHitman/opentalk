@@ -438,7 +438,8 @@ test "a server that is not wanted any more goes when the last dictation is done 
             let _ = try { let (m, files) = selected(d, shop, "one")?; ensure(d, shop, m, files, "", 1)? }
             let a = server_pid(d)
             wish(d, "", "")
-            std.sys.Clock.sleep(std.time.millis(200))
+            // Whoever looks first, the lane or this, leaves it running
+            tend(d, shop)
             seen.push("in use ${a != 0 && server_pid(d) == a}")
             done_with(d)
             seen.push("gone ${soon({ || server_pid(d) == 0 })}")
@@ -475,7 +476,7 @@ test "what an old download left goes when the app starts, a fresh one stays" {
         let shop = shop_in(t.path(), [packed("one", "model.tar.bz2")])
         for m in ["one", "two", "three"] { fill_dir(shop.work(m), ["a.part", "x/b"]) }
         let _ = std.sys.Process.run_status(shell("cd '${shop.root}/work' && touch -t 202001010000 one/a.part one/x/b one/x one two/x/b two"))?
-        with_lane(shop, whole_server()) { d => let _ = soon({ || !(std.sys.Fs.exists(shop.work("one")) ?? true) }) }
+        with_lane(shop, whole_server()) { _d => let _ = soon({ || !(std.sys.Fs.exists(shop.work("one")) ?? true) }) }
         assert list_files("${shop.root}/work") == ["three/a.part", "three/x/b", "two/a.part", "two/x/b"]
     } }
 }
