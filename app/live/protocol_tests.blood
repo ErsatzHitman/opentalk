@@ -115,6 +115,51 @@ test "openai: a partial item is not lost, and one that fails is a hole in the te
     assert r == [.Broken { fault: api.Fault { code: .Other, message: "OpenAI could not transcribe a part of the recording.", detail: "no luck with [redacted]" } }]
 }
 
+test "openai: the server's own commit is no answer to ours" {
+    let p = realtime()
+    let _ = hear(mut p, item_says("input_audio_buffer.speech_stopped", "a", ",\"audio_end_ms\":900"))
+    let _ = finish(mut p)
+    // It ended item a when our question was on its way; the last words are in item b.
+    assert hear(mut p, item_says("input_audio_buffer.committed", "a", "")) == []
+    assert hear(mut p, item_says("conversation.item.input_audio_transcription.completed", "a", ",\"transcript\":\"first\"")) == []
+    assert hear(mut p, item_says("input_audio_buffer.committed", "b", "")) == []
+    assert hear(mut p, item_says("conversation.item.input_audio_transcription.completed", "b", ",\"transcript\":\"last\"")) == over("first last")
+    // Or nothing is left, and it says so.
+    let q = realtime()
+    let _ = hear(mut q, item_says("input_audio_buffer.speech_stopped", "a", ""))
+    let _ = finish(mut q)
+    let _ = hear(mut q, item_says("input_audio_buffer.committed", "a", ""))
+    assert hear(mut q, item_says("conversation.item.input_audio_transcription.completed", "a", ",\"transcript\":\"all\"")) == []
+    assert hear(mut q, r#"{"type":"error","error":{"code":"input_audio_buffer_commit_empty","message":"x"}}"#) == over("all")
+}
+
+priv fn speaks(mut s: Spoken, pcm: [i16], n: u64) { for _ in 0..n { let _ = s.sent(pcm) } }
+
+test "which speech the server has not answered" {
+    let (loud, quiet) = (Vec.filled<i16>(800, 8000), Vec.filled<i16>(800, 0))
+    let s = Spoken {}
+    speaks(mut s, loud, 5)
+    s.turn_over(true)
+    assert !s.unanswered()
+    // Two pieces, one answer: the second may be missing, unless it is an old one.
+    for (rest, open) in [(3u64, true), (50, false)] {
+        let t = Spoken {}
+        speaks(mut t, loud, 5); speaks(mut t, quiet, 12); speaks(mut t, loud, rest)
+        t.turn_over(true)
+        assert t.unanswered() == open
+        t.turn_over(true)
+        assert !t.unanswered()
+    }
+    // An answer while someone speaks cannot be about all of it. In a pause it is.
+    let u = Spoken {}
+    speaks(mut u, loud, 5)
+    u.turn_over(false)
+    assert u.unanswered()
+    speaks(mut u, quiet, 6)
+    u.turn_over(false)
+    assert !u.unanswered()
+}
+
 test "gemini replaces partial text and takes the finished turns off it" {
     let p = gemini()
     let _ = hear(mut p, r#"{"setupComplete":{}}"#)

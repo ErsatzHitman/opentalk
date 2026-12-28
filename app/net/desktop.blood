@@ -1,19 +1,24 @@
 /// The proxy settings of Linux desktops. Windows and macOS are asked in `proxy.blood`.
 namespace net
 
-/// What GNOME (and desktops that keep its settings) or KDE says. For [[Config]].system, and only
-/// used while the environment names no proxy. A script that decides cannot be run here.
-/// Takes a few milliseconds, two seconds at most. Empty on other systems.
-pub fn desktop_proxies() -> Proxies needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if !(std.os.target() is .Linux) { return Proxies {} }
-    let desktop = lower_ascii(std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "")
-    if desktop.contains("kde") {
-        let home = std.sys.Env.var("HOME") ?? ""
-        let dir = std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config"
-        return kde_text(std.sys.Fs.read_text("$dir/kioslaverc") ?? "")
-    }
+/// Where a Linux desktop keeps its proxies: a file of KDE, or a program that says them (GNOME, and desktops that keep
+/// its settings). Both empty on other systems.
+@derive(Eq, Show)
+pub struct Desktop { file: str = "", program: str = "" }
+
+pub fn Desktop.here() -> Desktop needs { std.sys.Env } {
+    if !(std.os.target() is .Linux) { return Desktop {} }
+    if !lower_ascii(std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "").contains("kde") { return Desktop { program: "gsettings" } }
+    Desktop { file: "${std.sys.Env.var("XDG_CONFIG_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/.config"}/kioslaverc" }
+}
+
+/// What the desktop says. Only used while the environment names no proxy. A script that decides cannot be run here.
+/// Takes a few milliseconds, two seconds at most: see [[Http.Desktop]].
+priv fn desktop_proxies(from: Desktop) -> Proxies needs { std.sys.Fs, std.sys.Process } {
+    if from.file != "" { return kde_text(std.sys.Fs.read_text(from.file) ?? "") }
+    if from.program == "" { return Proxies {} }
     let ask = std.sys.Command {
-        args: ["list-recursively", "org.gnome.system.proxy"], timeout_ns: 2_000_000_000, ..std.sys.command("gsettings")
+        args: ["list-recursively", "org.gnome.system.proxy"], timeout_ns: 2_000_000_000, ..std.sys.command(from.program)
     }
     // Without gsettings, or without such settings, there is no proxy to know of.
     let out: Option<std.sys.Output> = try std.sys.Process.run(ask)

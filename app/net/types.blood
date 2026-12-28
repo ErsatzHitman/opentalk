@@ -113,7 +113,7 @@ pub struct Config {
     /// `Some("")`: no proxy at all. `Some("http://host:port")`: that one.
     proxy: Option<str> = .None,
     /// The settings of the system. Leave it empty on Windows and macOS, they are read there for each
-    /// request; on Linux give it [[desktop_proxies]] once at the start.
+    /// request; on Linux [[Http.Desktop]] asks for them.
     system: Proxies = Proxies {},
     /// Seconds after which a kept connection is not used again: a router or a sleep may have dropped
     /// it silently, and a POST written to it would wait out its whole timeout.
