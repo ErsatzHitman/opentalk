@@ -1,0 +1,24 @@
+/// In a file of its own for the reason that tools/ci/test_packages.py gives.
+namespace seal
+
+test "sealed values open only with their key and unchanged" {
+    provide { Sys } {
+        assert start()
+        let key = random_bytes(32)
+        let a = seal(key, std.bytes.of_str("sk-test-123"))
+        assert a.len() == 1 + 24 + 11 + 16
+        assert unseal(key, a)? == std.bytes.of_str("sk-test-123")
+        assert (try unseal(random_bytes(32), a)).is_err()
+        for i in 0..a.len() {
+            let b = a.clone()
+            b[i] = b[i] ^ 1
+            let opened = try unseal(key, b)
+            assert opened.is_err()
+        }
+        for n in 0..a.len() {
+            let opened = try unseal(key, a[0..n])
+            assert opened.is_err()
+        }
+        assert unseal(key, seal(key, []))?.len() == 0
+    }
+}
