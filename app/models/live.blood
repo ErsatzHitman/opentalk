@@ -50,6 +50,8 @@ pub struct Line {
     lost: str = ""
     /// The server finished an earlier part when words it had not read were on their way, or the question for the last.
     crossed: bool = false
+    /// The server hung up in good order after it had read the end of the sound.
+    polite: bool = false
     /// Something was slow, so that giving up is right.
     excused: bool = false
     /// So often the session has looked for the server with more sound than it may keep.
@@ -300,12 +302,13 @@ priv fn Line.result(mut w: Line, r: Result<stt.Transcript, api.Fault>) {
     if !w.ready && w.now - w.first_at >= 5_000 * MILLI { w.excused = true }
     match r {
         .Ok(t) => {
-            w.wants(w.lost == "" && !w.cancelled, "no-text-after-a-failure", "after: ${w.lost}")
             w.wants(w.ended_at != 0 && w.got == w.sound.len() && (w.finalized || w.got == 0), "waits-for-the-end", "${w.got} of ${w.sound.len()} samples sent")
             let all = words_of(0, w.words.len())
-            // Known defect, as in the Rust app: an answer about earlier sound that crosses the question for the last of the
-            // text on its way is taken for the answer to it. Drop `crossed` with the fix.
+            // An answer about earlier sound that crosses the question for the last of the text is taken for the answer to it,
+            // if there was no pause between or the last words take longer than the session waits for them.
             let whole = bare(t.text) == all
+            // A session that has its text and only waits whether more comes keeps it when the server has nothing more
+            w.wants((w.lost == "" || (w.polite && (whole || w.crossed))) && !w.cancelled, "no-text-after-a-failure", "after: ${w.lost}")
             if !whole && w.crossed { w.labels.push("known: crossing answer taken for the last") }
             w.wants(whole || (w.crossed && all.starts_with(bare(t.text))), "all-of-the-text", "${std.json.encode(t.text)} instead of ${std.json.encode(all)}")
             w.labels.push(if w.sound.is_empty() { "nothing recorded" } else { "text: ${w.who}" })

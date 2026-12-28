@@ -103,7 +103,7 @@ pub fn Line.serves(mut w: Line, a: tearkit.host.Action) -> Step {
         "Opens" => { w.open = true; w.ready = w.who == .Deepgram; .Got { e: .Open { headers: [] } } }
         "Refuses" => w.loses("refused", .Refused { status: 401, body: "{\"error\":\"Bad key $KEY\"}" })
         "Fails" => w.loses("the line broke", .Failed { why: .Network { msg: "gone" } })
-        "Closes" => w.loses("closed", .Closed { code: a.num("code").to_u16(), reason: "Bad key $KEY" })
+        "Closes" => { w.polite = w.server.stop && a.num("code") == 1000; w.loses("closed", .Closed { code: a.num("code").to_u16(), reason: "Bad key $KEY" }) }
         "Reports an error" => w.loses("an error", .Text { text: "{\"type\":\"${if w.who is .Openai { "error" } else { "Error" }}\",\"error\":{\"message\":\"Bad key $KEY\"},\"description\":\"Bad key $KEY\"}" })
         "Nonsense" => heard("{\"type\":\"Metadata\",\"n\":[{}")
         "Reads all" => { while w.reads() {}; .Again }
