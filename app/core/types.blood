@@ -43,6 +43,18 @@ pub enum Outcome {
     Cancelled
 }
 
+/// When the recording or job that goes on began and ended, on the clock of [[State.at_ns]]; 0 =
+/// not at all. The latency line counts from these.
+@derive(Copy, Eq, Show)
+pub struct Times {
+    /// The key went down (or the click, or the order came). The first sound counts from here.
+    pub pressed_ns: u64 = 0
+    /// Recording began: the same moment, or the end of arming. The pill counts from here.
+    pub started_ns: u64 = 0
+    /// The sound was handed on.
+    pub stopped_ns: u64 = 0
+}
+
 @derive(Copy, Eq, Show)
 pub enum PillMode { Hidden, Idle, Preparing, Recording, Thinking }
 
@@ -90,6 +102,11 @@ pub enum Msg {
     TimerFired { timer: Timer, turn: u64 }
     /// The app in front changed.
     Front { target: plat.Target }
+    /// The computer is about to sleep: a recording ends here and what was said is kept.
+    Sleeping
+    /// Nobody listens for the hotkey (see [[plat.KeyEvent.Lost]]). Not for a permission that the
+    /// user still has to give: the setup page asks for that.
+    HotkeyLost { why: str }
     // --- settings
     /// From a page (`save`) or read again from disk.
     Settings { cfg: conf.Config, save: bool }

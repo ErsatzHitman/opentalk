@@ -247,6 +247,9 @@ pub fn Matcher.new_press(mut m: Matcher, vk: u32) -> Option<Event> {
     .Some(.Up)
 }
 
+/// Fn is held together with other keys, like a modifier; on other systems its code is unassigned.
+priv fn Matcher.is_fn(m: Matcher, vk: u32) -> bool { m.os is .Mac && vk == VK_FN }
+
 priv fn Matcher.required_ok(m: Matcher) -> bool {
     (!m.spec.ctrl || m.mods & CTRL_MASK != 0) && (!m.spec.alt || m.mods & ALT_MASK != 0) &&
         (!m.spec.shift || m.mods & SHIFT_MASK != 0) && (!m.spec.win || m.mods & WIN_MASK != 0)
@@ -254,7 +257,7 @@ priv fn Matcher.required_ok(m: Matcher) -> bool {
 
 priv fn Matcher.press(mut m: Matcher, mut out: Outcome, now_ms: f64) {
     m.active = true
-    if m.interrupts && (m.spec.vk == 0 || m.spec.vk == VK_FN) { m.interrupt_until = now_ms + INTERRUPT_MS }
+    if m.interrupts && (m.spec.vk == 0 || m.is_fn(m.spec.vk)) { m.interrupt_until = now_ms + INTERRUPT_MS }
     out.push(.Down)
 }
 
@@ -320,7 +323,7 @@ pub fn Matcher.step(mut m: Matcher, vk: u32, down: bool, injected: bool, held: H
     let main = m.spec.vk
     let bit = mod_bit(vk)
     let prev_down = m.last_down
-    let real_key_down = down && bit == 0 && vk != VK_FN
+    let real_key_down = down && bit == 0 && !m.is_fn(vk)
     if real_key_down || (down && main == vk) { m.last_down = vk }
 
     // Esc: the release of a swallowed Esc is always eaten, even if capture was turned off since.
@@ -352,7 +355,7 @@ pub fn Matcher.step(mut m: Matcher, vk: u32, down: bool, injected: bool, held: H
         // A missed release of the main key. A swallowed key never reaches the key state of Windows
         // and macOS, so there only another real key proves it (Fn excepted: every event tells).
         if m.active && main != 0 && vk != main {
-            let lost = if m.main_swallowed && main != VK_FN && !(m.os is .Linux) { real_key_down } else { !held.main }
+            let lost = if m.main_swallowed && !m.is_fn(main) && !(m.os is .Linux) { real_key_down } else { !held.main }
             if lost {
                 m.active = false
                 m.main_swallowed = m.main_swallowed && !(m.os is .Linux)
