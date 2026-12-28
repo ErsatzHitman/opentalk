@@ -1,0 +1,218 @@
+# Everything that needs a Mac. Called by ci.yml and release.yml.
+#
+# GitHub gives this repository about one Mac with Apple silicon at a time, and cancels a job that has waited 15 minutes
+# for one. So there is one job for each system and not one for each check: macos-26 builds the package and does
+# everything that system is needed for, then macos-15 does its part. Within a job a failed step does not stop the
+# others, only those that need what it makes; the job fails when any step failed. A new check for Apple silicon belongs
+# into these two jobs. Macs with Intel are given at once, so they have jobs of their own.
+name: macos
+
+on:
+  workflow_call:
+    inputs:
+      package:
+        description: Build the package and start it on every system
+        type: boolean
+        default: true
+      tests:
+        description: The Blood tests, the programs driven against macOS, a self-signed update, the local models
+        type: boolean
+        default: false
+      sign:
+        description: Sign the package with the secrets below. Not together with `tests`, which run other people's programs.
+        type: boolean
+        default: false
+    secrets:
+      MACOS_DEVELOPER_ID_P12: { required: false }
+      MACOS_DEVELOPER_ID_PASSWORD: { required: false }
+      MACOS_SELF_SIGNED_P12: { required: false }
+      MACOS_SELF_SIGNED_PASSWORD: { required: false }
+      NOTARY_KEY_P8: { required: false }
+      NOTARY_KEY_ID: { required: false }
+      NOTARY_ISSUER_ID: { required: false }
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  macos-26:
+    runs-on: macos-26
+    timeout-minutes: 240 # the sum of what the steps may take; about 30 when the libraries are in the cache
+    outputs:
+      package: ${{ steps.package.outcome }} # "success" when there is one to test, also when this job failed later
+    env: { DMG: build/macos/OpenTalk.dmg }
+    steps:
+      - &source
+        uses: actions/checkout@v4
+
+      - name: Refuse to sign beside tests
+        if: inputs.sign && inputs.tests
+        run: echo "sign and tests must not be on together" >&2; exit 1
+
+      # --- the package. First, while the machine is as GitHub made it.
+      - if: inputs.package
+        uses: ./.github/actions/native
+      - name: Import the signing certificate
+        if: inputs.package && inputs.sign
+        env:
+          MACOS_DEVELOPER_ID_P12: ${{ secrets.MACOS_DEVELOPER_ID_P12 }}
+          MACOS_DEVELOPER_ID_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD }}
+          MACOS_SELF_SIGNED_P12: ${{ secrets.MACOS_SELF_SIGNED_P12 }}
+          MACOS_SELF_SIGNED_PASSWORD: ${{ secrets.MACOS_SELF_SIGNED_PASSWORD }}
+        run: tools/macos/import_cert.sh
+      - name: Build, sign and pack
+        id: image
+        if: inputs.package
+        env:
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: tools/macos/bundle.sh
+      - name: Remove the signing certificate
+        if: ${{ always() && inputs.package && inputs.sign }}
+        run: |
+          keychain="$RUNNER_TEMP/opentalk-signing.keychain-db"
+          if [ -e "$keychain" ]; then security delete-keychain "$keychain"; fi
+      - name: Check
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        run: tools/macos/check.sh
+      # Also when the check found something: the other systems then still say what they find. Nothing is published,
+      # because this job has failed.
+      - name: Keep the package
+        id: package
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: opentalk-macos
+          path: |
+            build/macos/OpenTalk.dmg
+            build/macos/OpenTalk.dmg.sha256
+          compression-level: 0
+          if-no-files-found: error
+
+      # --- the package as a user gets it
+      - &unpack
+        name: Unpack the disk image
+        id: unpack
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        timeout-minutes: 5
+        run: tools/ci/unpack_mac.sh "$DMG" "$RUNNER_TEMP/OpenTalk.app"
+      - &smoke
+        name: Smoke test
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        timeout-minutes: 5
+        run: tools/ci/selftest.sh "$RUNNER_TEMP/OpenTalk.app/Contents/MacOS/OpenTalk"
+      - name: A self-signed certificate survives an update
+        if: ${{ !cancelled() && inputs.tests && steps.unpack.outcome == 'success' }}
+        timeout-minutes: 10
+        run: tools/ci/self_signed_mac.sh "$RUNNER_TEMP/OpenTalk.app"
+
+      # --- the code
+      - &libraries
+        name: Libraries for the tests
+        id: libraries
+        if: ${{ !cancelled() && inputs.tests }}
+        uses: ./.github/actions/native
+        with: { tests: "true" }
+      - &loopback
+        name: The library that confines the speech server
+        if: ${{ !cancelled() && steps.libraries.outcome == 'success' }}
+        timeout-minutes: 5
+        run: tools/loopback/test.sh build/native/loopback
+        env: { NEED_IPV6: "1" }
+      - &sound
+        name: A loopback sound device
+        if: ${{ !cancelled() && inputs.tests }}
+        timeout-minutes: 10
+        run: tools/ci/prepare_mac.sh --loopback
+      - &blood
+        name: Blood tests
+        if: ${{ !cancelled() && steps.libraries.outcome == 'success' }}
+        timeout-minutes: 30
+        run: |
+          packages=$(python3 tools/ci/test_packages.py macos)
+          cd app
+          # shellcheck disable=SC2086 # a list
+          blood test $packages
+        env:
+          # Tests run with an emptied environment, so the folder of the bridge goes into each test program
+          BLOOD_CC: ${{ github.workspace }}/tools/dev/cc/clang
+          OPENTALK_TEST_LIBS: ${{ github.workspace }}/app/ui/vendor/mac
+          OPENTALK_REQUIRE_BLACKHOLE: "1" # a test that plays and records must not pass without the device
+      # What needs a running program: permissions, orders from a second start, the keychain, muting, a paste
+      - &real
+        name: Our programs against macOS itself
+        if: ${{ !cancelled() && steps.libraries.outcome == 'success' }}
+        timeout-minutes: 30
+        run: python3 tools/ci/real_mac.py --all
+
+      # --- the on-device models with the Rust app, as long as it is in src/. Last, because it is the longest.
+      - &rust-cache
+        if: ${{ !cancelled() && inputs.tests }}
+        uses: Swatinem/rust-cache@v2
+        with: { cache-on-failure: true } # another check that failed says nothing about what was built here
+      - &models
+        name: Local models
+        if: ${{ !cancelled() && inputs.tests }}
+        timeout-minutes: 45
+        run: tools/ci/local_models_mac.sh
+
+  # After macos-26 because of the machines, and because that makes the package. The tests here do not need it.
+  macos-15:
+    needs: macos-26
+    if: ${{ !cancelled() && (inputs.tests || needs.macos-26.outputs.package == 'success') }}
+    runs-on: macos-15
+    timeout-minutes: 120
+    env: { DMG: dl/OpenTalk.dmg }
+    steps:
+      - *source
+      - &download
+        name: Get the package
+        id: image
+        if: needs.macos-26.outputs.package == 'success'
+        uses: actions/download-artifact@v4
+        with: { name: opentalk-macos, path: dl }
+      - *unpack
+      - *smoke
+      - *libraries
+      - *loopback
+      - *sound
+      - *blood
+      - *real
+
+  # The only place where the Intel half is ever run. Blood has no toolchain for Intel Macs, so no Blood tests.
+  intel:
+    name: ${{ matrix.runner }}
+    needs: macos-26
+    if: ${{ !cancelled() && needs.macos-26.outputs.package == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix: { runner: [macos-26-intel, macos-15-intel] }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env: { DMG: dl/OpenTalk.dmg }
+    steps:
+      - *source
+      - *download
+      - *unpack
+      - *smoke
+      # Here with OpenSSL 3, as on Linux; on macos-26 with Apple's openssl
+      - name: A self-signed certificate survives an update
+        if: ${{ !cancelled() && inputs.tests && matrix.runner == 'macos-26-intel' && steps.unpack.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          OPENSSL="$(brew --prefix openssl@3)/bin/openssl"; export OPENSSL
+          tools/ci/self_signed_mac.sh "$RUNNER_TEMP/OpenTalk.app"
+
+  intel-local-models:
+    name: local models macos-15-intel
+    if: inputs.tests
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - *source
+      - *rust-cache
+      - *models

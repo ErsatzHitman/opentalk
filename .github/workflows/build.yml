@@ -1,13 +1,9 @@
-# Builds the packages for every system. Called by ci.yml and release.yml, so both test the same files.
+# Builds the packages for Windows and Linux. Called by ci.yml and release.yml, so both test the same files.
+# The Mac's is made in macos.yml, by the job that also tests it.
 name: build
 
 on:
   workflow_call:
-    inputs:
-      sign:
-        description: Sign the Mac app with the repository's certificates
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -25,37 +21,6 @@ jobs:
         run: tools\windows\package.ps1
       - uses: actions/upload-artifact@v4
         with: { name: opentalk-windows, path: dist/*, compression-level: 0, if-no-files-found: error }
-
-  macos:
-    runs-on: macos-26
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/native
-      - name: Import the signing certificate
-        if: inputs.sign
-        env:
-          MACOS_DEVELOPER_ID_P12: ${{ secrets.MACOS_DEVELOPER_ID_P12 }}
-          MACOS_DEVELOPER_ID_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD }}
-          MACOS_SELF_SIGNED_P12: ${{ secrets.MACOS_SELF_SIGNED_P12 }}
-          MACOS_SELF_SIGNED_PASSWORD: ${{ secrets.MACOS_SELF_SIGNED_PASSWORD }}
-        run: tools/macos/import_cert.sh
-      - name: Build, sign and pack
-        env:
-          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
-          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
-          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
-        run: tools/macos/bundle.sh
-      - name: Check
-        run: tools/macos/check.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: opentalk-macos
-          path: |
-            build/macos/OpenTalk.dmg
-            build/macos/OpenTalk.dmg.sha256
-          compression-level: 0
-          if-no-files-found: error
 
   linux:
     strategy:
