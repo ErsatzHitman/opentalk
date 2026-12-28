@@ -1,58 +1,53 @@
-/// What the app knows about the master key (macOS and Linux). Pure: the task that owns the key file does the looking
-/// and the asking, and feeds the answers in here. Windows needs none of it: DPAPI never asks.
+/// Which master key counts, and what is known about the one in the keyring. Pure: [[linsys.LinuxSecrets]] does
+/// the looking and the asking and feeds the answers in here.
 namespace linsys.vault
 
+/// The keyring's side.
+@derive(Eq)
 pub enum State {
-    Unread
-    /// No key yet; the first saved value creates it.
+    /// Not looked yet, or the last look failed: `why`.
+    Unread { why: str }
+    /// It works and holds no key of ours.
     Missing
-    /// A dialog is, or is about to be, on screen.
+    /// Only a dialog can open it, and none is on screen. Also after the user closed one.
+    Locked
+    /// The dialog is on screen, or about to be.
     Asking
-    /// The user said no.
-    Refused
-    Ready(Vec<u8>)
-}
-pub enum Plan {
-    Use(Vec<u8>)
-    /// Look now, without a dialog.
-    Look
-    /// Tell the caller this and do nothing.
-    Say(str)
+    /// There is no keyring on this system, at least not now.
+    NoService
+    Ready { key: Vec<u8> }
 }
 pub const CONFIRM: str = "Unlock your keyring first, then try again"
 pub const NO_KEY: str = "the keyring has no key for the saved values"
+pub const NO_RING: str = "there is no keyring to open the saved values with"
 
-/// `create`: a value is being saved, so make a key when there is none, and ask again after a no.
-pub fn plan(s: State, create: bool) -> Plan {
-    match s {
-        .Ready(k) => .Use(k.clone())
-        .Asking => .Say(CONFIRM)
-        .Missing => if create { .Look } else { .Say(NO_KEY) }
-        .Refused => if create { .Look } else { .Say(CONFIRM) }
-        .Unread => .Look
-    }
-}
-/// The state after an answer. `NeedsUser` becomes `Asking`: the caller now starts the thread that may show a dialog.
 pub fn settle(f: linsys.keyring.Found) -> State {
     match f {
-        .Key(k) => .Ready(k.clone())
+        .Key(k) => .Ready { key: k.clone() }
         .Missing => .Missing
-        .NeedsUser => .Asking
-        .Refused => .Refused
-        .NoService | .Broken(_) => .Unread
+        .NeedsUser | .Refused => .Locked
+        .NoService => .NoService
+        .Broken(why) => .Unread { why: why.clone() }
     }
 }
-/// Which master key counts. There may be two: `master.key` from a time without a keyring, and one in
-/// the keyring. The file wins as long as it opens what is saved, and the keyring is then not even
-/// asked. No key is ever moved, replaced or deleted: a mistake would cost all saved keys.
+/// Is it time for another quiet look? A key is kept, and while the user is being asked there is nothing to see.
+/// Everything else can change behind our back (the user unlocks the keyring, a service starts), but a page that
+/// asks for ten values in a row gets by with one look. `age_ms`: since the last one.
+pub fn look_again(s: State, create: bool, age_ms: u64) -> bool {
+    match s { .Ready { .. } | .Asking => false, _ => create || age_ms >= 2000 }
+}
+
+/// There may be two keys: `master.key` from a time without a keyring, and one in the keyring. The file wins as
+/// long as it opens what is saved, and the keyring is then not even asked. No key is ever moved, replaced or
+/// deleted: a mistake would cost all saved keys.
 pub enum Pick {
     File(Vec<u8>)
     /// The keyring's key: ask for it, or use it when it was asked.
     Ring
 }
-/// `file`: the bytes of `master.key`, if there is one. `ring`: the keyring's answer, once it was
-/// `asked`. `opens(key)`: it opens at least one saved value, or nothing is saved. When neither key
-/// fits, the file serves for new values, and the old ones stay as they are, unreadable.
+/// `file`: the bytes of `master.key`, if there is one. `ring`: the keyring's answer, once it was `asked`.
+/// `opens(key)`: it opens at least one saved value, or nothing is saved. When neither key fits, the file serves
+/// for new values, and the old ones stay as they are, unreadable.
 pub fn pick(file: Option<Vec<u8>>, asked: bool, ring: Option<Vec<u8>>, opens: |Vec<u8>| -> bool) -> Pick {
     let .Some(f) = file else { return .Ring }
     if opens(f) { return .File(f.clone()) }
@@ -62,30 +57,23 @@ pub fn pick(file: Option<Vec<u8>>, asked: bool, ring: Option<Vec<u8>>, opens: |V
 test "file and keyring" {
     let (a, b): (Vec<u8>, Vec<u8>) = ([1], [2])
     // Only one of them, or both the same.
-    assert pick(.Some(a.clone()), false, .None, { k => true }) is .File(_)
-    assert pick(.None, false, .None, { k => true }) is .Ring
+    assert pick(.Some(a.clone()), false, .None, { _ => true }) is .File(_)
+    assert pick(.None, false, .None, { _ => true }) is .Ring
     assert pick(.Some(a.clone()), true, .Some(a.clone()), { k => k == a }) is .File(_)
     // A keyring that turns up later changes nothing.
     assert pick(.Some(a.clone()), true, .Some(b.clone()), { k => k == a }) is .File(_)
     // Two different ones: the one that fits.
     assert pick(.Some(a.clone()), false, .None, { k => k == b }) is .Ring
     assert pick(.Some(a.clone()), true, .Some(b.clone()), { k => k == b }) is .Ring
-    assert pick(.Some(a.clone()), true, .Some(b.clone()), { k => false }) is .File(_)
-    assert pick(.Some(a.clone()), true, .None, { k => false }) is .File(_)
+    assert pick(.Some(a.clone()), true, .Some(b.clone()), { _ => false }) is .File(_)
+    assert pick(.Some(a.clone()), true, .None, { _ => false }) is .File(_)
 }
 
-/// "Saved keys exist but wait for you": the Settings page and the start of a dictation ask this.
-pub fn waiting(s: State) -> bool { s is .Asking || s is .Refused }
-
-test "the key's life" {
-    let k: Vec<u8> = [1, 2]
-    assert plan(.Unread, false) is .Look
-    assert plan(settle(.Missing), false) is .Say(_)
-    assert plan(settle(.Missing), true) is .Look
-    assert plan(settle(.NeedsUser), true) is .Say(_)
-    assert waiting(settle(.NeedsUser)) && waiting(settle(.Refused)) && !waiting(settle(.Missing))
-    assert plan(settle(.Refused), true) is .Look
-    assert plan(settle(.Refused), false) is .Say(_)
-    assert plan(settle(.Key(k.clone())), false) is .Use(_)
-    assert plan(settle(.Broken("bus")), false) is .Look
+test "when the keyring is looked at again" {
+    let ready = settle(.Key([1, 2]))
+    assert ready == State.Ready { key: [1, 2] }
+    assert !look_again(ready, true, 99_999) && !look_again(.Asking, true, 99_999)
+    for s in [settle(.Missing), settle(.NeedsUser), settle(.Refused), settle(.NoService), settle(.Broken("bus"))] {
+        assert look_again(s, true, 0) && look_again(s, false, 2000) && !look_again(s, false, 100)
+    }
 }
