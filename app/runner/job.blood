@@ -14,15 +14,20 @@ priv struct Wanted { job: work.Job, source: u64, until_ns: u64 = 0 }
 @derive(Copy)
 priv struct Pace { seq: u64 = 0, pill_ms: f64 = -1.0, sound_ms: f64 = -1.0 }
 
-priv fn App.since_press(a: App) -> f64 needs { std.sys.Clock } {
-    (std.sys.Clock.now() - std.num.min(a.core.times.pressed_ns, std.sys.Clock.now())).to_f64() / 1000000.0
-}
+priv fn ms_since(from_ns: u64) -> f64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_sub(from_ns).to_f64() / 1000000.0 }
+
+/// A recording that is to begin, and until when it has to be known whether it may.
+@derive(Copy)
+priv struct Asked { seq: u64, until_ns: u64 }
+/// A keyring that does not answer, or a key that cannot be saved, must not leave the pill waiting for ever.
+priv const START_MS: u64 = 5000
 
 /// The pill first: it is the feedback, and what follows takes time.
 pub fn App.open_mic(mut a: App, seq: u64) needs { System, Inside } {
     a.send()
     a.live = seq
-    a.pace = Pace { seq, pill_ms: a.since_press() }
+    a.pace = Pace { seq, pill_ms: ms_since(a.core.times.started_ns) }
+    a.asked = .Some(Asked { seq, until_ns: std.sys.Clock.now() + START_MS * 1000000 })
     if a.gate.may_open(seq) { Queues.give(.Check { seq, cfg: a.core.cfg.clone() }) }
 }
 
@@ -30,6 +35,7 @@ pub fn App.open_mic(mut a: App, seq: u64) needs { System, Inside } {
 pub fn App.checked(mut a: App, seq: u64, move refused: Option<core.Card>, setup: bool) needs { System, Inside } {
     // Cancelled meanwhile, or already another one.
     if a.live != seq { return }
+    a.asked = .None
     if move refused is .Some(card) {
         a.live = 0
         if setup { a.open(.Setup) }
@@ -40,16 +46,29 @@ pub fn App.checked(mut a: App, seq: u64, move refused: Option<core.Card>, setup:
     mic.Mic.start(mic.Start { seq, device: a.core.cfg.mic_device_id.clone(), stream })
 }
 
+/// Nobody has said within [[START_MS]] whether the recording may begin. An answer that comes later does nothing.
+pub fn App.give_up_start(mut a: App, now: u64) needs { System, Inside } {
+    let .Some(s) = a.asked else { return }
+    if s.until_ns > now { return }
+    a.asked = .None
+    if a.live != s.seq { return }
+    a.live = 0
+    a.gate.forget(s.seq)
+    store.Log.warn("dictation", "recording #${s.seq}: no answer within $START_MS ms whether it may begin")
+    a.tell(.Refused { seq: s.seq, card: core.Card { title: "Something went wrong", body: "OpenTalk could not start recording." } })
+}
+
 pub fn App.hear_mic(mut a: App, move e: mic.Event) needs { System, Inside } {
     match move e {
         .Live { seq, activation_ms } => {
-            if a.pace.seq == seq { a.pace.sound_ms = a.since_press() }
+            if a.pace.seq == seq { a.pace.sound_ms = ms_since(a.core.times.pressed_ns) }
             store.Log.say("dictation", "recording #$seq started (pill ${kit.fixed(a.pace.pill_ms, 1)} ms, mic ${kit.fixed(activation_ms, 1)} ms)")
             a.tell(.MicLive { seq })
         }
         .Failed { seq, error } => a.mic_failed(seq, error)
         .Done { seq, audio, stats } => a.heard(seq, move audio, stats)
-        .LevelMoved => Queues.wave(true)
+        // One that was on its way when the recording ended would keep the bars busy until the next one.
+        .LevelMoved => if a.core.phase is .Recording { .. } { Queues.wave(true) }
     }
 }
 
@@ -135,7 +154,7 @@ pub fn App.job_done(mut a: App, seq: u64, ticket: core.Ticket, move done: work.D
 
 /// Nobody will ask for this recording any more.
 pub fn App.drop_mic(mut a: App, seq: u64) needs { System, Inside } {
-    if a.live == seq { a.live = 0 }
+    if a.live == seq { a.live = 0; a.asked = .None }
     a.gate.forget(seq)
     stt.Speech.drop(seq)
     mic.Mic.stop(seq)
@@ -161,7 +180,7 @@ pub fn App.give_later(mut a: App, move o: Order) needs { Queues } { if a.gate.pa
 /// The lane has saved a key, or not: what waited for it goes on.
 pub fn App.secret_saved(mut a: App, name: str, move why: Option<str>) needs { System, Inside } {
     match why {
-        .None => store.Log.say("keys", "'$name' is saved")
+        .None => ()
         .Some(w) => {
             store.Log.warn("keys", "cannot store '$name': $w")
             if !a.data.secrets_failed.contains(name) { a.data.secrets_failed.push(name.clone()) }

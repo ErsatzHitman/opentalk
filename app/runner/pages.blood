@@ -10,7 +10,9 @@ priv struct Opening { until_ns: u64 }
 /// this one come first.
 pub fn App.tell_popup(mut a: App, move i: popup.In) needs { System, Inside } {
     a.later.push(move i)
-    if a.speaking { return }
+    if !a.speaking { a.speak() }
+}
+priv fn App.speak(mut a: App) needs { System, Inside } {
     a.speaking = true
     while !a.later.is_empty() {
         if a.news { let d = a.snapshot(); a.feed(move d) }
@@ -27,10 +29,7 @@ pub fn App.tell_news(mut a: App) needs { System, Inside } {
     a.speaking = true
     let d = a.snapshot()
     a.feed(move d)
-    a.speaking = false
-    if a.later.is_empty() { a.popup_done(); return }
-    let next = a.later.remove(0) ?? { return }
-    a.tell_popup(move next)
+    a.speak()
 }
 
 priv fn App.feed(mut a: App, move i: popup.In) needs { System, Inside } {
@@ -90,7 +89,7 @@ priv fn App.effect(mut a: App, e: page.Effect, cfg: Option<conf.Config>) needs {
             Queues.give(.SetSecret { name: name.clone(), value: value.clone() })
         }
         .Test { kind } => a.tell(.RunTest { kind })
-        .Reset => Queues.give(.Reset)
+        .Reset => { a.behind = Behind {}; Queues.give(.Reset) }
         .Login { on } => Queues.give(.Login { on })
         .ClearHistory => a.tell(.ClearHistory)
         .DeleteEntry { id } => a.tell(.DeleteEntry { id })

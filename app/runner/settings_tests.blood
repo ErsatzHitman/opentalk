@@ -196,6 +196,73 @@ test "a reset right after a slow save leaves no settings and no history" {
     } }
 }
 
+test "what was written behind a reset does not outlive it" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        RulesCtl.holds(true)
+        r.press()
+        r.sees("check 1 key=")
+        RulesCtl.holds(false)
+        r.sees("room begin 1")
+        fake.SecretsCtl.takes_ms(80)
+        r.wants(.SetSecret { name: "openai", value: .Some("k") })
+        r.wants(.Reset)
+        // Both come while the lane is still busy with the key.
+        r.saves(conf.Config { audio_cues: false })
+        r.a.tell(.JobDone { seq: 99, ticket: core.Ticket { history: true, audio: true, history_epoch: 0, audio_epoch: 0 }, outcome: .Cancelled, entry: .Some(hist.Entry { ts: 5, text: "said before" }) })
+        r.until({ _ => logged("app data was deleted") })
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+        let (c, _) = store.load_config("/d")
+        assert c.audio_cues && store.recent("/d", 9).entries.is_empty()
+    } }
+}
+
+test "a new test ends the one before, so that tests never take the workers of a dictation" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        fake.SecretsCtl.has("openai", "k")
+        let r = Rig.new(conf.Config {})
+        RulesCtl.holds(true)
+        r.a.tell(.RunTest { kind: .Speech })
+        r.sees("probe key=k")
+        for _ in 0..4 { r.wants(.SetSecret { name: "openai", value: .Some("other") }); r.a.tell(.RunTest { kind: .Speech }) }
+        // The last one is on its way, the others are not.
+        r.until({ _ => times("probe key=other") == 1 })
+        r.rest()
+        assert times("probe key=other") == 1 && r.a.data.testing is .Some(.Speech) && r.a.data.result is .None
+        r.press()
+        r.sees("check 1 key=other")
+        fake.KeysCtl.type_keys("+Esc -Esc")
+        r.phase(.Idle)
+        RulesCtl.holds(false)
+        r.until({ a => a.data.result is .Some(_) })
+        assert r.a.data.answers == 1 && r.a.data.testing is .None
+        // And there can be another one.
+        r.a.tell(.RunTest { kind: .Ai })
+        r.until({ a => a.data.answers == 2 })
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "what the popup is to hear reaches it in order" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        r.page(.Settings { section: .Preferences })
+        r.a.later = [.Say { text: "the first line" }, .Say { text: "the second line" }]
+        r.a.news = true
+        r.a.tell_news()
+        let sent = std.text.from_utf8_lossy(r.a.out.bytes())
+        assert (sent.find("the first line") ?? sent.len()) < (sent.find("the second line") ?? 0)
+        assert r.a.later.is_empty()
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
 test "settings that cannot be written show their line, and count all the same" {
     provide { Stand, std.sys.Clock.Test } { scope {
         let world = fork { around("/d") }
@@ -349,7 +416,7 @@ test "a permission that is given later opens what it was missing for" {
         // Why there are no keys stands on that page.
         fake.KeysCtl.say(.Lost { why: "OpenTalk may not read the keyboard" })
         r.until({ a => a.data.key_trouble is .Some(_) })
-        assert !StageCtl.showed("The hotkey does not work")
+        assert !StageCtl.showed("Hotkey unavailable")
         let ready = times("mic prepare default 300")
         r.wants(.AskPermission { microphone: true })
         r.until({ a => a.data.permissions is .Some(p) && p.microphone is .Granted })

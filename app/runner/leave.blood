@@ -26,6 +26,7 @@ pub fn App.go(mut a: App) needs { System, Inside } {
     room.Room.tell(.Close)
     mic.Mic.quit()
     stt.Speech.stop()
+    a.forget_test()
     Queues.give(.Finish { part: .Board })
     Queues.give(.Finish { part: .Engine })
     for lane in LANES { Queues.end(lane) }

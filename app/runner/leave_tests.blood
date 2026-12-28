@@ -119,7 +119,7 @@ test "a disk that hangs costs 2.5 s, a local engine 2.7 s, a job 2.8 s, and ever
             let r = Rig.new(conf.Config {})
             if what == "job" || what == "all" {
                 RulesCtl.holds(true)
-                // Nothing cancels a test.
+                RulesCtl.deaf(true)
                 r.a.tell(.RunTest { kind: .Speech })
                 r.sees("probe key=")
             }
@@ -136,15 +136,28 @@ test "a disk that hangs costs 2.5 s, a local engine 2.7 s, a job 2.8 s, and ever
     }
 }
 
-test "three downloads and jobs at work do not keep the clipboard from being put back" {
+test "a provider that does not answer a test does not hold up the end" {
+    provide { Stand, std.sys.Clock.Live } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        RulesCtl.holds(true)
+        r.a.tell(.RunTest { kind: .Speech })
+        r.sees("probe key=")
+        assert r.takes() < 1000
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "jobs at work do not keep the clipboard from being put back" {
     provide { Stand, std.sys.Clock.Live } { scope {
         let world = fork { around("/d") }
         let r = Rig.new(conf.Config {})
         RulesCtl.holds(true)
         // Every worker but one has something that takes long.
         r.a.tell(.RunTest { kind: .Speech })
-        r.a.tell(.RunTest { kind: .Ai })
-        r.until({ _ => times("probe key=") == 2 })
+        r.press()
+        r.until({ _ => did("probe key=") && did("check 1 key=") })
+        RulesCtl.deaf(true)
         let ms = r.takes()
         assert fake.BoardCtl.calls().contains("finish") && did("engine shutdown") && ms < LEAVE_MS
         RulesCtl.holds(false)

@@ -217,8 +217,11 @@ priv shareable service RulesCtl {
     fn refuses(card: Option<core.Card>, setup: bool)
     /// How the next jobs end; `.None`: "hello" is pasted.
     fn ends(o: Option<core.Outcome>)
-    /// Nothing is answered; a cancelled job is.
+    /// Nothing is answered; a cancelled job or test is.
     fn holds(on: bool)
+    /// With [[holds]]: a cancel is not heard either.
+    fn deaf(on: bool)
+    fn hears_cancel() -> bool
     /// The clipboard belongs to a program that does not answer: it cannot be put back.
     fn board_hangs(on: bool)
     fn board_stuck() -> bool
@@ -230,12 +233,14 @@ priv shareable service RulesCtl {
     fn held() -> bool
 }
 @derive(Eq)
-priv struct RulesState { refusal: Option<core.Card> = .None, setup: bool = false, end: Option<core.Outcome> = .None, held: bool = false, stuck: bool = false, full: bool = false }
+priv struct RulesState { refusal: Option<core.Card> = .None, setup: bool = false, end: Option<core.Outcome> = .None, held: bool = false, deaf: bool = false, stuck: bool = false, full: bool = false }
 priv layer Rules(): RulesCtl {
     let state: std.sync.Mutex<RulesState> = std.sync.Mutex.new(RulesState {})
     fn refuses(card: Option<core.Card>, setup: bool) { state.with { mut s => { s.refusal = card.clone(); s.setup = setup } } }
     fn ends(o: Option<core.Outcome>) { state.with { mut s => s.end = o.clone() } }
     fn holds(on: bool) { state.with { mut s => s.held = on } }
+    fn deaf(on: bool) { state.with { mut s => s.deaf = on } }
+    fn hears_cancel() -> bool { state.with { mut s => !s.deaf } }
     fn board_hangs(on: bool) { state.with { mut s => s.stuck = on } }
     fn board_stuck() -> bool { state.with { mut s => s.stuck } }
     fn full(on: bool) { state.with { mut s => s.full = on } }
@@ -263,7 +268,7 @@ priv fn crew() needs { Queues, RulesCtl, Diary, plat.Board, plat.Secrets, local.
             }
             .Probe { token, kind, .. } => {
                 Diary.note("probe key=${plat.Secrets.get("openai") ?? ""}")
-                while RulesCtl.held() { nap(1) }
+                while RulesCtl.held() && !(RulesCtl.hears_cancel() && api.Cancels.is_cancelled(work.TEST_SEQ)) { nap(1) }
                 Queues.post(.Core { msg: .TestDone { token, result: core.TestResult { kind, ok: true, badge: "Transcribed", text: "sample" } } })
             }
             .Finish { part } => {

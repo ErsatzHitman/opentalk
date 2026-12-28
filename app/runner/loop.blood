@@ -39,8 +39,10 @@ pub struct App {
     waiting: Vec<Wanted> = []
     /// The recording whose microphone runs or is to be opened; 0: none.
     live: u64 = 0
+    asked: Option<Asked> = .None
     pace: Pace = Pace {}
     gate: Gate = Gate {}
+    probing: Probing = Probing {}
     // --- what the pages show, see `facts.blood`
     data: page.Data
     /// The popup has not been told of the newest `data`, settings or phase.
@@ -51,6 +53,8 @@ pub struct App {
     quarter: i64 = -1
     /// How often the settings were saved: older ones, read from the disk before that, do not count.
     saves: u64 = 0
+    /// What was given to lane Files after the last `Reset`.
+    behind: Behind = Behind {}
     /// The keys, and the place for the tray icon, are known: the first answer has come.
     keys_known: bool = false
     tray_known: bool = false
@@ -110,6 +114,7 @@ pub fn App.wait_ms(a: App, most_ms: u64) -> u64 needs { std.sys.Clock } {
     for w in a.waiting { if w.until_ns > 0 { first = std.num.min(first, w.until_ns) } }
     for at in [a.pill_at, a.popup_at] { if at is .Some(t) { first = std.num.min(first, t) } }
     if a.opening is .Some(o) { first = std.num.min(first, o.until_ns) }
+    if a.asked is .Some(s) { first = std.num.min(first, s.until_ns) }
     if first > now { (first - now + 999999) / 1000000 } else { 0 }
 }
 
@@ -148,6 +153,7 @@ priv fn App.ring(mut a: App) needs { System, Inside } {
     for m in ready { a.tell(m.clone()) }
     if a.pill_at is .Some(t) && t <= now { a.pill_at = .None; a.tell_pill(.Tick) }
     if a.popup_at is .Some(t) && t <= now { a.popup_at = .None; a.tell_popup(.Tick) }
+    a.give_up_start(now)
     a.salvage(now)
     a.open_at_start(now)
 }

@@ -40,8 +40,8 @@ priv fn App.carry(mut a: App, c: core.Cmd) needs { System, Inside } {
         // --- settings and history
         .SetHotkey { spec } => { store.Log.say("hotkey", "changed to ${a.core.cfg.hotkey}"); plat.Keys.tell(.SetHotkey { spec }) }
         .Apply { diff } => a.apply(diff)
-        .SaveConfig => { a.saves += 1; Queues.give(.SaveConfig { cfg: a.core.cfg.clone() }) }
-        .AddEntry { entry } => a.change_history(.AddEntry { entry: entry.clone() })
+        .SaveConfig => { a.saves += 1; a.behind.settings = true; Queues.give(.SaveConfig { cfg: a.core.cfg.clone() }) }
+        .AddEntry { entry } => { a.behind.entry = true; a.change_history(.AddEntry { entry: entry.clone() }) }
         .ClearHistory => a.change_history(.ClearHistory)
         .DeleteEntry { id } => a.change_history(.DeleteEntry { id })
         .Prune { days } => a.change_history(.Prune { days })
@@ -50,7 +50,7 @@ priv fn App.carry(mut a: App, c: core.Cmd) needs { System, Inside } {
             a.data.testing = .Some(kind)
             a.data.result = .None
             a.news = true
-            a.give_later(.Probe { token, kind, cfg: a.core.cfg.clone() })
+            a.start_test(.Probe { token, kind, cfg: a.core.cfg.clone() })
         }
         .ShowTest { result } => {
             a.data.testing = .None
@@ -80,4 +80,30 @@ priv fn App.apply(mut a: App, diff: conf.Diff) needs { System, Inside } {
 }
 
 /// The answer of a test with other settings or another key says nothing any more.
-pub fn App.forget_test(mut a: App) { a.data.testing = .None; a.data.result = .None; a.news = true }
+pub fn App.forget_test(mut a: App) needs { api.Cancels } {
+    a.data.testing = .None
+    a.data.result = .None
+    a.news = true
+    a.probing.next = .None
+    a.end_test()
+}
+
+/// Tests one after the other: a provider that does not answer takes one worker of the lane, never all of them.
+priv struct Probing {
+    /// `Probe` was given and has not answered.
+    runs: bool = false
+    next: Option<Order> = .None
+}
+/// A new test ends the one that runs, and begins when that has answered.
+priv fn App.start_test(mut a: App, move o: Order) needs { Queues, api.Cancels } {
+    if a.probing.runs { a.probing.next = .Some(move o); a.end_test(); return }
+    a.probing.runs = true
+    a.give_later(move o)
+}
+priv fn App.end_test(a: App) needs { api.Cancels } { if a.probing.runs { api.Cancels.cancel(work.TEST_SEQ) } }
+/// The test has answered, or was cancelled.
+pub fn App.test_done(mut a: App) needs { Queues, api.Cancels } {
+    api.Cancels.forget(work.TEST_SEQ)
+    a.probing.runs = false
+    if move a.probing.next.take() is .Some(o) { a.start_test(move o) }
+}

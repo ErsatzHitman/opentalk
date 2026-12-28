@@ -47,7 +47,8 @@ priv fn App.learn_permissions(mut a: App, move now: plat.Permissions) needs { Sy
     let old = std.mem.replace(mut a.data.permissions, .Some(now.clone()))
     if old is .Some(o) {
         if !(o.microphone is .Granted) && now.microphone is .Granted { a.prepare_mic() }
-        if !(o.control is .Granted) && now.control is .Granted { plat.Keys.tell(.Reset) }
+        if o.control != now.control && now.control is .Granted | .SomeApps { plat.Keys.tell(.Reset) }
+        if o.control != now.control || o.microphone != now.microphone { store.Log.say("permissions", "control ${now.control}, microphone ${now.microphone}") }
     }
     if a.lost.take() is .Some(why) && a.may_listen() { a.tell(.HotkeyLost { why: why.clone() }) }
 }
@@ -60,9 +61,15 @@ pub fn App.change_history(a: App, move o: Order) needs { Queues } {
 }
 pub fn App.fetch_newest(a: App) needs { Queues } { Queues.give(.Fetch { need: .History { limit: a.newest, query: "" } }) }
 
+/// The lane may still be busy when "Reset app data" is pressed. What it gets then comes from before the reset.
+@derive(Copy)
+priv struct Behind { settings: bool = false, entry: bool = false }
+
 /// The data folder is empty, and the settings are those of the first start.
 pub fn App.was_reset(mut a: App) needs { System, Inside } {
     store.Log.say("reset", "app data was deleted")
+    if a.behind.settings { a.saves += 1; Queues.give(.SaveConfig { cfg: a.core.cfg.clone() }) }
+    if a.behind.entry { Queues.give(.ClearHistory) }
     a.forget_test()
     a.data.secrets_failed = []
     Queues.give(.Fetch { need: .KeyState })

@@ -3,7 +3,12 @@ namespace runner
 
 pub fn App.hear(mut a: App, move n: Note) needs { System, Inside } {
     match move n {
-        .Core { msg } => { let reset = msg is .WasReset; a.tell(move msg); if reset { a.was_reset() } }
+        .Core { msg } => {
+            let (reset, tested) = (msg is .WasReset, msg is .TestDone { .. })
+            a.tell(move msg)
+            if reset { a.was_reset() }
+            if tested { a.test_done() }
+        }
         .Key { event } => a.hear_key(move event)
         .Host { event } => a.hear_host(move event)
         .Mic { event } => a.hear_mic(move event)

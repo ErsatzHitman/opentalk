@@ -101,6 +101,7 @@ pub fn lane_files(dir: str) needs { Queues, plat.Secrets, plat.Login, plat.Shell
             }
             .SetSecret { name, value } => {
                 let why: Option<str> = try { plat.Secrets.set(name, value)?; .None } catch { e => .Some(e.what.clone()) }
+                if why is .None { store.Log.say("keys", "'$name' is ${if value is .Some(_) { "saved" } else { "removed" }}") }
                 Queues.post(.SecretSaved { name, why })
             }
             .Login { on } => {
