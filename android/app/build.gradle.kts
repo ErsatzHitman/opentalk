@@ -30,7 +30,7 @@ plugins {
 // -PrustAbis=arm64-v8a,x86_64,armeabi-v7a selects the ABIs (default arm64-v8a,x86_64).
 // ---------------------------------------------------------------------------------------------------------
 abstract class BuildRustJni @Inject constructor(private val exec: ExecOperations) : DefaultTask() {
-    /** android/rust sources, desktop core sources the crate includes with #[path], and Cargo.lock. */
+    /** Everything in android/rust that the library is built from: src, shared, Cargo.toml and Cargo.lock. */
     @get:InputFiles
     @get:PathSensitive(PathSensitivity.RELATIVE)
     abstract val sources: ConfigurableFileCollection
@@ -86,7 +86,6 @@ abstract class BuildRustJni @Inject constructor(private val exec: ExecOperations
 val skipRust = providers.gradleProperty("skipRust").map { it.toBoolean() }.orElse(false)
 val rustAbis = providers.gradleProperty("rustAbis").map { it.split(",").map(String::trim).filter(String::isNotEmpty) }
     .orElse(listOf("arm64-v8a", "x86_64"))
-val repoRoot = rootProject.layout.projectDirectory.dir("..")
 
 val buildRustJni = tasks.register<BuildRustJni>("buildRustJni") {
     group = "build"
@@ -96,9 +95,6 @@ val buildRustJni = tasks.register<BuildRustJni>("buildRustJni") {
         rootProject.fileTree("rust") {
             exclude("target/**", "jniLibs/**")
         },
-        repoRoot.dir("src/core").asFileTree,
-        repoRoot.dir("src/llm").asFileTree,
-        repoRoot.file("src/stt/registry.rs"),
     )
     abis.set(rustAbis)
     skip.set(skipRust)
@@ -179,7 +175,7 @@ android {
             all {
                 it.maxHeapSize = "1g"
                 it.systemProperty("opentalk.testdata", rootProject.file("testdata").absolutePath)
-                it.systemProperty("opentalk.repoRoot", rootProject.file("..").absolutePath)
+                it.systemProperty("opentalk.androidDir", rootProject.projectDir.absolutePath)
             }
         }
     }

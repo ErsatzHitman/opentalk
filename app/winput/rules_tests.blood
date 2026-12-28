@@ -1,0 +1,89 @@
+/// What needs no Windows. The cases are those of the app before.
+namespace winput
+
+const OWN: u32 = 4242
+
+fn window(id: u64, pid: u32, exe: str, class_name: str) -> plat.Target {
+    plat.Target { id, pid, exe: std.text.ascii_lower_str(exe), path: "C:\\Apps\\$exe", class_name: class_name.clone() }
+}
+
+test "terminals are known by class or by program" {
+    for c in "ConsoleWindowClass CASCADIA_HOSTING_WINDOW_CLASS mintty VirtualConsoleClass PuTTY Alacritty org.wezfurlong.wezterm Hyper TMobaXterm kitty consolewindowclass MINTTY".split(" ") { assert is_terminal(c, "x.exe") }
+    for e in "termius.exe Tabby.exe WAVE.EXE rio.exe windowsterminal.exe wezterm-gui.exe alacritty.exe".split(" ") { assert is_terminal("Chrome_WidgetWin_1", e) }
+    for (c, e) in [("Notepad", "notepad.exe"), ("Chrome_WidgetWin_1", "code.exe"), ("CabinetWClass", "explorer.exe"), ("", ""), ("HyperText", "x.exe")] { assert !is_terminal(c, e) }
+}
+
+test "surfaces of the shell and our own windows are no target" {
+    for c in "Shell_TrayWnd Shell_SecondaryTrayWnd TopLevelWindowForOverflowXamlIsland NotifyIconOverflowWindow XamlExplorerHostIslandWindow MultitaskingViewFrame".split(" ") { assert is_ignored(window(1, 7, "explorer.exe", c), OWN) }
+    for e in "StartMenuExperienceHost.exe SearchHost.exe ShellExperienceHost.exe".split(" ") { assert is_ignored(window(1, 7, e, "Windows.UI.Core.CoreWindow"), OWN) }
+    assert is_ignored(window(1, OWN, "opentalk.exe", "OpenTalkPill"), OWN)
+}
+
+test "apps, the file manager and the desktop are targets" {
+    for (c, e) in [
+        ("CabinetWClass", "explorer.exe"), ("Notepad", "notepad.exe"), ("Chrome_WidgetWin_1", "chrome.exe"), ("ApplicationFrameWindow", "ApplicationFrameHost.exe"),
+        ("CASCADIA_HOSTING_WINDOW_CLASS", "WindowsTerminal.exe"), ("Progman", "explorer.exe"),
+    ] { assert !is_ignored(window(1, 7, e, c), OWN) }
+    // A program that cannot be read, and an unknown number of our own.
+    assert !is_ignored(plat.Target { id: 1, pid: 7 }, OWN)
+    assert !is_ignored(plat.Target { id: 1 }, 0)
+}
+
+test "the window in front wins unless it is no target" {
+    let notepad = window(10, 7, "notepad.exe", "Notepad")
+    let chrome = window(20, 8, "chrome.exe", "Chrome_WidgetWin_1")
+    let taskbar = window(30, 9, "explorer.exe", "Shell_TrayWnd")
+    let ours = window(40, OWN, "opentalk.exe", "Tray")
+    assert resolve(.Some(chrome.clone()), .Some(notepad.clone()), OWN) == .Some(chrome.clone())
+    assert resolve(.Some(taskbar.clone()), .Some(notepad.clone()), OWN) == .Some(notepad.clone())
+    assert resolve(.Some(ours), .Some(notepad.clone()), OWN) == .Some(notepad.clone())
+    assert resolve(.None, .Some(notepad.clone()), OWN) == .Some(notepad.clone())
+    assert resolve(.Some(taskbar), .None, OWN) is .None
+    assert resolve(.Some(chrome.clone()), .None, OWN) == .Some(chrome.clone())
+}
+
+test "editable values, edit controls and text documents take text" {
+    assert (Facts { read_only: .Some(false) }).takes_text()
+    assert (Facts { edit: true }).takes_text()
+    assert (Facts { document: true, text: true }).takes_text()
+}
+
+test "pages that can only be read, buttons and lists do not" {
+    assert !(Facts { document: true, text: true, read_only: .Some(true) }).takes_text()
+    assert !(Facts { edit: true, read_only: .Some(true) }).takes_text()
+    assert !(Facts {}).takes_text()
+    assert !(Facts { document: true }).takes_text()
+}
+
+test "a glance is enough for the desktop, terminals and a text cursor" {
+    for c in "Progman WorkerW Shell_TrayWnd Shell_SecondaryTrayWnd".split(" ") { assert glance(c, "explorer.exe", true) == .Some(false) }
+    assert glance("Notepad", "notepad.exe", true) == .Some(true)
+    assert glance("mintty", "mintty.exe", false) == .Some(true)
+    assert glance("Chrome_WidgetWin_1", "chrome.exe", false) is .None
+}
+
+fn units(text: str) -> str {
+    let b = clip_text(text)
+    let u: Vec<u16> = []
+    for i in 0..b.len() / 2 { u.push(b[2 * i].to_u16() | (b[2 * i + 1].to_u16() << 8)) }
+    assert u[u.len() - 1] == 0
+    from_wide(u, u.len())
+}
+
+test "text for the clipboard is UTF-16 with CR LF and a NUL" {
+    assert clip_text("a") == [97, 0, 0, 0] && clip_text("") == [0, 0]
+    assert units("a") == "a" && units("a\nb") == "a\r\nb" && units("a\r\nb") == "a\r\nb" && units("a\n\nb\n") == "a\r\n\r\nb\r\n"
+    assert units("한국어 😀\nü") == "한국어 😀\r\nü"
+}
+
+test "file names" { assert file_name("C:\\Windows\\explorer.exe") == "explorer.exe" && file_name("a.exe") == "a.exe" && file_name("") == "" && file_name("C:\\") == "" }
+
+test "waiting for the clipboard has an end" {
+    for (p, total) in [(Patience.Short, 90u32), (Patience.Long, 950)] {
+        let n: u32 = 0
+        let sum: u32 = 0
+        let last: u32 = 0
+        while p.after(n) is .Some(ms) { assert ms >= last; last = ms; sum += ms; n += 1 }
+        assert n == 9 && sum == total
+    }
+}

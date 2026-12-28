@@ -5,9 +5,10 @@ import com.opentalk.android.model.LlmProviderId
 
 /**
  * What the client needs to know about a provider: API base, secret name, default model and whether it is an enterprise
- * (self-signing) provider. The source of truth is the Rust registry (`TextCore.registries().llm`, desktop
- * `llm/registry.rs`); [BUILT_IN] is the same table so a client built without a registry (and the case where the native
- * library failed to load) still works. `LlmProviderDefaultsTest` checks it against `src/llm/registry.rs`.
+ * (self-signing) provider. The source of truth is the Rust registry (`TextCore.registries().llm`,
+ * `rust/shared/llm/registry.rs`); [BUILT_IN] is the same table so a client built without a registry
+ * (and the case where the native library failed to load) still works. `LlmProviderDefaultsTest` checks it against that
+ * file.
  */
 data class LlmProviderDefaults(
     val baseUrl: String,

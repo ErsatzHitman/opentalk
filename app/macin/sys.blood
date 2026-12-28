@@ -1,11 +1,24 @@
+/// The system calls of this package. Everything Objective-C runs inside [[pooled]].
 namespace macin
 
-/// An Objective-C object. Everything here runs inside [[pooled]], which keeps autoreleased objects
-/// alive until its end, so a copyable handle is enough. Never keep one longer unless retained.
+/// An Objective-C object, or a CoreFoundation one: they are the same thing for strings, numbers,
+/// dictionaries and the rest. A pool keeps autoreleased objects alive until its end, so a copyable
+/// handle is enough. Never keep one longer unless retained.
 @derive(Copy) @repr(transparent) pub struct Obj { priv raw: u64 }
 @derive(Copy) @repr(transparent) pub struct Cls { priv raw: u64 }
 @derive(Copy) @repr(transparent) pub struct Sel { priv raw: u64 }
 
+/// `CFRunLoopSourceContext`.
+@repr(C) @derive(Copy)
+priv struct SourceContext {
+    version: i64, info: u64, retain: u64, release: u64, describe: u64, equal: u64, hash: u64, schedule: u64, cancel: u64
+    perform: std.ffi.CFn<fn(u64) -> ()>
+}
+/// `CFMachPortContext`.
+@repr(C) @derive(Copy)
+priv struct PortContext { version: i64, info: u64, retain: u64, release: u64, describe: u64 }
+
+@target(os: "macos")
 pub shareable extern service Os {
     // Event taps and events. CF objects are plain words: 0 is a legal answer of most calls.
     fn tap_create(place: u32, at: u32, options: u32, mask: u64, f: std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>, user: u64) -> u64 = "CGEventTapCreate"
@@ -23,20 +36,40 @@ pub shareable extern service Os {
     fn set_text(e: u64, n: u64, @ptr units: [u16]) = "CGEventKeyboardSetUnicodeString"
     fn post(place: u32, e: u64) = "CGEventPost"
     fn post_to(pid: i32, e: u64) = "CGEventPostToPid"
+    /// Owned by the caller.
+    fn session_info() -> Option<Obj> = "CGSessionCopyCurrentDictionary"
     @c_symbol("otk_tap") fn tap_proc() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
 
+    fn cf_retain(o: u64) -> u64 = "CFRetain"
     fn cf_release(o: u64) = "CFRelease"
-    fn port_source(alloc: u64, port: u64, order: i64) -> u64 = "CFMachPortCreateRunLoopSource"
-    fn port_invalidate(port: u64) = "CFMachPortInvalidate"
+    fn cf_type(o: u64) -> u64 = "CFGetTypeID"
+    fn cf_equal(a: u64, b: u64) -> u8 = "CFEqual"
+    fn string_type() -> u64 = "CFStringGetTypeID"
+    fn boolean_type() -> u64 = "CFBooleanGetTypeID"
+    fn boolean(o: u64) -> u8 = "CFBooleanGetValue"
+    fn data_ptr(d: u64) -> u64 = "CFDataGetBytePtr"
     fn run_loop() -> u64 = "CFRunLoopGetCurrent"
+    fn new_loop_source(alloc: u64, order: i64, context: SourceContext) -> u64 = "CFRunLoopSourceCreate"
+    fn signal(src: u64) = "CFRunLoopSourceSignal"
+    fn wake_loop(rl: u64) = "CFRunLoopWakeUp"
     fn add_source(rl: u64, src: u64, mode: u64) = "CFRunLoopAddSource"
     fn remove_source(rl: u64, src: u64, mode: u64) = "CFRunLoopRemoveSource"
     fn run_mode(mode: u64, seconds: f64, return_after_one: bool) -> i32 = "CFRunLoopRunInMode"
     fn stop_loop(rl: u64) = "CFRunLoopStop"
-    fn wake_loop(rl: u64) = "CFRunLoopWakeUp"
-    fn data_ptr(d: u64) -> u64 = "CFDataGetBytePtr"
+    fn port_source(alloc: u64, port: u64, order: i64) -> u64 = "CFMachPortCreateRunLoopSource"
+    fn port_invalidate(port: u64) = "CFMachPortInvalidate"
+    fn port_with(alloc: u64, port: u32, f: std.ffi.CFn<fn(u64, u64, i64, u64) -> ()>, context: PortContext, free_info: u64) -> u64 = "CFMachPortCreateWithPort"
+    @c_symbol("otk_woken") fn woken_proc() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("otk_privacy") fn privacy_proc() -> std.ffi.CFn<fn(u64, u64, i64, u64) -> ()>
 
-    // Keyboard layout: main thread only.
+    fn notify_port(name: std.ffi.CStr, mut port: u32, flags: i32, mut token: i32) -> u32 = "notify_register_mach_port"
+    fn notify_cancel(token: i32) -> u32 = "notify_cancel"
+    fn is_main() -> i32 = "pthread_main_np"
+    @c_symbol("_dispatch_main_q") fn main_queue() -> std.ffi.Ptr<u8>
+    fn async_f(queue: std.ffi.Ptr<u8>, ctx: u64, work: std.ffi.CFn<fn(u64) -> ()>) = "dispatch_async_f"
+    @c_symbol("otk_main") fn main_proc() -> std.ffi.CFn<fn(u64) -> ()>
+
+    // Keyboard layout and secure input: main thread only, elsewhere macOS ends the process.
     fn layout_now() -> u64 = "TISCopyCurrentKeyboardLayoutInputSource"
     fn layout_ascii() -> u64 = "TISCopyCurrentASCIICapableKeyboardLayoutInputSource"
     fn source_now() -> u64 = "TISCopyCurrentKeyboardInputSource"
@@ -45,38 +78,52 @@ pub shareable extern service Os {
     fn translate(layout: u64, key: u16, action: u16, mods: u32, keyboard: u32, options: u32, mut dead: u32, max: u64, mut n: u64, @ptr mut out: [u16]) -> i32 = "UCKeyTranslate"
     fn secure_input() -> u8 = "IsSecureEventInputEnabled"
 
+    // Accessibility. An element is owned by whoever created or copied it.
     fn is_trusted() -> u8 = "AXIsProcessTrusted"
+    fn is_trusted_with(options: Obj) -> u8 = "AXIsProcessTrustedWithOptions"
+    fn element(pid: i32) -> u64 = "AXUIElementCreateApplication"
+    fn element_type() -> u64 = "AXUIElementGetTypeID"
+    fn element_timeout(el: u64, seconds: f32) -> i32 = "AXUIElementSetMessagingTimeout"
+    fn element_get(el: u64, name: Obj, mut value: u64) -> i32 = "AXUIElementCopyAttributeValue"
+    fn element_set(el: u64, name: Obj, value: u64) -> i32 = "AXUIElementSetAttributeValue"
+
     fn set_qos(class: u32, relative: i32) -> i32 = "pthread_set_qos_class_self_np"
     /// Handle -2 (RTLD_DEFAULT): the address of an exported variable.
     fn dlsym(handle: i64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn sysctl(name: std.ffi.CStr, @ptr mut old: [u8], mut n: u64, new: u64, new_n: u64) -> i32 = "sysctlbyname"
     fn copy_in(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
     fn copy_out(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy"
     fn usleep(us: u32) -> i32 = "usleep"
+    fn own_pid() -> i32 = "getpid"
 
     // Objective-C runtime
     fn pool_push() -> u64 = "objc_autoreleasePoolPush"
     fn pool_pop(p: u64) = "objc_autoreleasePoolPop"
-    fn retain(o: Obj) -> Option<Obj> = "objc_retain"
     fn release(o: Obj) = "objc_release"
     fn class_named(name: std.ffi.CStr) -> Option<Cls> = "objc_getClass"
     fn protocol_named(name: std.ffi.CStr) -> u64 = "objc_getProtocol"
     fn new_class(parent: Cls, name: std.ffi.CStr, extra: u64) -> Option<Cls> = "objc_allocateClassPair"
     fn register_class(c: Cls) = "objc_registerClassPair"
-    fn add_method(c: Cls, s: Sel, f: std.ffi.CFn<fn(Obj, Sel, u64, Obj, Obj) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_provide(c: Cls, s: Sel, f: std.ffi.CFn<fn(Obj, Sel, u64, Obj, Obj) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_note(c: Cls, s: Sel, f: std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
     fn add_protocol(c: Cls, p: u64) -> bool = "class_addProtocol"
     fn make(c: Cls, extra: u64) -> Option<Obj> = "class_createInstance"
     fn extra_bytes(o: Obj) -> u64 = "object_getIndexedIvars"
-    @c_symbol("otk_provide") fn provide_proc() -> std.ffi.CFn<fn(Obj, Sel, u64, Obj, Obj) -> ()>
     fn sel(name: std.ffi.CStr) -> Sel = "sel_registerName"
+    @c_symbol("otk_provide") fn provide_proc() -> std.ffi.CFn<fn(Obj, Sel, u64, Obj, Obj) -> ()>
+    @c_symbol("otk_front") fn front_proc() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>
 
     @objc_class("NSObject") fn ns_object() -> Cls
     @objc_class("NSString") fn ns_string() -> Cls
     @objc_class("NSData") fn ns_data() -> Cls
     @objc_class("NSMutableArray") fn ns_array() -> Cls
+    @objc_class("NSDictionary") fn ns_dictionary() -> Cls
     @objc_class("NSPasteboard") fn ns_pasteboard() -> Cls
     @objc_class("NSPasteboardItem") fn ns_item() -> Cls
     @objc_class("NSWorkspace") fn ns_workspace() -> Cls
+    @objc_class("NSWorkspaceOpenConfiguration") fn ns_open_how() -> Cls
     @objc_class("NSRunningApplication") fn ns_app() -> Cls
+    @objc_class("NSApplication") fn ns_application() -> Cls
 
     @objc("alloc") fn alloc(c: Cls) -> Obj
     @objc("new") fn new(c: Cls) -> Obj
@@ -91,6 +138,9 @@ pub shareable extern service Os {
     @objc("addObject:") fn array_add(a: Obj, o: Obj)
     @objc("count") fn count(a: Obj) -> u64
     @objc("objectAtIndex:") fn at(a: Obj, i: u64) -> Obj
+    @objc("dictionaryWithObject:forKey:") fn dictionary(c: Cls, value: Obj, key: Obj) -> Obj
+    @objc("objectForKey:") fn entry(d: Obj, key: Obj) -> Option<Obj>
+    @objc("intValue") fn int_value(n: Obj) -> i32
 
     @objc("generalPasteboard") fn general(c: Cls) -> Obj
     @objc("changeCount") fn change_count(pb: Obj) -> i64
@@ -99,6 +149,7 @@ pub shareable extern service Os {
     @objc("pasteboardItems") fn items(pb: Obj) -> Option<Obj>
     @objc("types") fn types(item: Obj) -> Obj
     @objc("dataForType:") fn data_for(item: Obj, t: Obj) -> Option<Obj>
+    @objc("stringForType:") fn string_for(pb: Obj, t: Obj) -> Option<Obj>
     @objc("setData:forType:") fn set_data(item: Obj, data: Obj, t: Obj) -> bool
     @objc("setString:forType:") fn set_string(item: Obj, s: Obj, t: Obj) -> bool
     @objc("setDataProvider:forTypes:") fn set_provider(item: Obj, p: Obj, types: Obj) -> bool
@@ -107,17 +158,36 @@ pub shareable extern service Os {
     @objc("writeObjects:") fn write(pb: Obj, list: Obj) -> bool
 
     @objc("sharedWorkspace") fn workspace(c: Cls) -> Obj
+    @objc("notificationCenter") fn center(w: Obj) -> Obj
+    @objc("addObserver:selector:name:object:") fn observe(center: Obj, who: Obj, s: Sel, name: Obj, from: u64)
+    @objc("removeObserver:") fn unobserve(center: Obj, who: Obj)
+    @objc("userInfo") fn user_info(note: Obj) -> Option<Obj>
     @objc("frontmostApplication") fn front(w: Obj) -> Option<Obj>
     @objc("processIdentifier") fn pid(app: Obj) -> i32
     @objc("bundleIdentifier") fn bundle_id(app: Obj) -> Option<Obj>
     @objc("bundleURL") fn bundle_url(app: Obj) -> Option<Obj>
+    @objc("executableURL") fn executable_url(app: Obj) -> Option<Obj>
+    @objc("localizedName") fn localized_name(app: Obj) -> Option<Obj>
     @objc("path") fn url_path(url: Obj) -> Option<Obj>
     @objc("runningApplicationWithProcessIdentifier:") fn app_with_pid(c: Cls, pid: i32) -> Option<Obj>
     @objc("activateWithOptions:") fn activate(app: Obj, options: u64) -> bool
     @objc("isTerminated") fn is_terminated(app: Obj) -> bool
     @objc("isHidden") fn is_hidden(app: Obj) -> bool
     @objc("unhide") fn unhide(app: Obj) -> bool
+    @objc("configuration") fn open_how(c: Cls) -> Obj
+    @objc("setActivates:") fn how_activates(how: Obj, on: bool)
+    @objc("setAddsToRecentItems:") fn how_recent(how: Obj, on: bool)
+    @objc("openApplicationAtURL:configuration:completionHandler:") fn open_app(w: Obj, url: Obj, how: Obj, done: u64)
+    @objc("sharedApplication") fn application(c: Cls) -> Obj
+    @objc("yieldActivationToApplication:") fn yield_to(us: Obj, app: Obj)
+    @objc("isActive") fn is_active(us: Obj) -> bool
+    @objc("keyWindow") fn key_window(us: Obj) -> Option<Obj>
+    @objc("orderOut:") fn order_out(window: Obj, sender: u64)
 }
+
+/// A line for the log on its way from a thread to whoever may write it. Never holds dictated text.
+pub struct Note { warning: bool, line: str }
+pub fn Note.write(n: Note) needs { store.Log } { if n.warning { store.Log.warn("macin", n.line) } else { store.Log.say("macin", n.line) } }
 
 /// Run `f` with an autorelease pool.
 pub fn pooled<R: ?Discard>(f: || -> R from { f }) -> R needs { Os } {
@@ -138,16 +208,49 @@ pub fn text_of(o: Obj) -> str needs { Os } {
     if n > 0 { let _ = Os.copy_in(mut v.items.slice_mut(0, n), Os.utf8(o), n) }
     std.text.from_utf8(v) ?? ""
 }
+priv fn text_or_empty(o: Option<Obj>) -> str needs { Os } { match o { .Some(t) => text_of(t), .None => "" } }
 
-/// The value of an exported CFStringRef variable such as kTISPropertyUnicodeKeyLayoutData.
-pub fn constant(name: std.ffi.CStr) -> u64 needs { Os } {
-    let at = Os.dlsym(-2, name)
-    if at == 0 { return 0 }
+priv fn word_at(address: u64) -> u64 needs { Os } {
+    if address == 0 { return 0 }
     let b: [u8; 8] = [0u8; 8]
-    let _ = Os.copy_in(mut b, at, 8)
-    let v: u64 = 0
-    for i in 0..8 { v = v | (b[i].to_u64() << (8 * i)) }
-    v
+    let _ = Os.copy_in(mut b, address, 8)
+    std.bytes.load_u64_le(b, 0)
 }
 
+/// The value of an exported CFStringRef variable such as kTISPropertyUnicodeKeyLayoutData.
+pub fn constant(name: std.ffi.CStr) -> u64 needs { Os } { word_at(Os.dlsym(-2, name)) }
+
+/// An object of a class of ours. It carries the handle of a `std.hot` box in the bytes behind its own.
+priv fn with_handle(c: Cls, handle: u64) -> Option<Obj> needs { Os } {
+    let .Some(o) = Os.make(c, 8) else { return .None }
+    let b: [u8; 8] = [0u8; 8]
+    for i in 0..8 { b[i] = ((handle >> (8 * i)) & 255).to_u8() }
+    let _ = Os.copy_out(Os.extra_bytes(o), b, 8)
+    .Some(o)
+}
+priv fn handle_of(o: Obj) -> u64 needs { Os } { word_at(Os.extra_bytes(o)) }
+
+/// Marks our own events ("OTPS", kCGEventSourceUserData), so that our tap can tell them from the user's.
 pub const PASTE_MARK: i64 = 0x4F545053
+/// The app's bundle id.
+pub const BUNDLE_ID: str = "com.opentalk.OpenTalk"
+
+/// For the programs that use this package: `if <never true> { macin.keep_callbacks() }` in their
+/// `main`. Callbacks of another package are otherwise left out of the program.
+pub fn keep_callbacks() needs { Os } {
+    let nothing = Obj { raw: 0 }
+    let _ = tap_proc(0, 0, 0, 0)
+    privacy_changed(0, 0, 0, 0)
+    woken(0)
+    main_turn(0)
+    app_activated(nothing, Sel { raw: 0 }, nothing)
+    provide_text(nothing, Sel { raw: 0 }, 0, nothing, nothing)
+}
+
+/// Serves the main thread's loop for a while: what sends us keys, news and errands arrives there.
+pub fn run_main_loop() needs { Os } {
+    pooled(|| {
+        let _ = Os.application(Os.ns_application())
+        let _ = Os.run_mode(constant(c"kCFRunLoopDefaultMode"), 0.2, false)
+    })
+}

@@ -1,5 +1,5 @@
-//! The desktop logging macros (`src/core/logging.rs:34-40`) under the same names, because the included
-//! desktop files call `crate::log_warn!` and friends. On Android they write to logcat (tag
+//! The logging macros of the desktop app in Rust (`core/logging.rs`) under the same names, because the files in
+//! `shared/` call `crate::log_warn!` and friends. On Android they write to logcat (tag
 //! `OpenTalkCore`); on the host they evaluate the format arguments and discard them. Dictated text and
 //! keys are never passed to these macros by the bridge: config problems log key NAMES only.
 
