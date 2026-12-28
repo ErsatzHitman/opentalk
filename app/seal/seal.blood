@@ -1,5 +1,5 @@
 /// The sealed value format of macOS and Linux: `1 | nonce (24) | XChaCha20-Poly1305 ciphertext + tag (16)`,
-/// associated data `OpenTalk`, under one 32-byte master key. Same bytes as the Rust app's `secrets/mac.rs`.
+/// associated data `OpenTalk`, under one 32-byte master key. Same bytes as in the Rust app.
 /// The cipher is libsodium's (audited); Blood's own `std.crypto` must not be used for this.
 namespace seal
 

@@ -74,6 +74,7 @@ fn trace_line(e: TraceStep) -> str { "${e.vk} ${e.down} ${e.injected}: ${std.tex
 test "all recorded key scripts give the same events, swallows and masks" {
     provide { std.sys.Host } {
         let n: u32 = 0
+        let mended: u32 = 0
         for c in golden.cases("hotkey/hotkey.matcher_trace.json")? {
             let given = std.json.decode<TraceIn>(c.given)?
             let want = std.json.decode<TraceOut>(c.want)?
@@ -90,7 +91,12 @@ test "all recorded key scripts give the same events, swallows and masks" {
                 let events: Vec<str> = []
                 for x in o.events() { events.push("$x".replace("Event.", "")) }
                 let got = TraceStep { vk: e.vk, down: e.down, injected: e.injected, swallow: o.swallow, mask: o.mask, active: m.is_active(), events }
-                assert trace_line(got) == trace_line(e)
+                if !e.down && e.swallow && !o.swallow {
+                    // The one wanted difference: the apps saw this key go down, so they see it come up. The Rust app kept
+                    // the release, and the key stayed down for them.
+                    mended += 1
+                    assert trace_line(TraceStep { swallow: true, ..got }) == trace_line(e)
+                } else { assert trace_line(got) == trace_line(e) }
             }
             if want.capture_state is .Some(w) {
                 assert m.capture_preview() == w.preview
@@ -99,6 +105,6 @@ test "all recorded key scripts give the same events, swallows and masks" {
             }
             n += 1
         }
-        assert n == 275
+        assert n == 275 && mended == 3
     }
 }

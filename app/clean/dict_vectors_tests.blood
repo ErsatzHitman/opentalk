@@ -1,4 +1,4 @@
-/// Every case recorded from the Rust app's `core/dictionary`, `core/rewrite.rs` and `core/dictview.rs`.
+/// Every case recorded from the Rust app's dictionary, rewrite phrase and lists of the pages.
 /// `core.dictionary.nfc`, `one_line` and `truncate` are in `kit`.
 namespace clean
 

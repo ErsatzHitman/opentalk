@@ -1,4 +1,4 @@
-/// Every case recorded from `daemon/app/pipeline.rs` and `latency.rs` of the Rust app.
+/// Every case recorded from the Rust app's pipeline and its latency line.
 namespace work
 
 @derive(std.Json) priv struct GivenHttp { status: u32, detail: str }

@@ -1,5 +1,5 @@
 /// A page is data: items from a function of its state and the app's `Data`; input comes back as
-/// events and turns into effects. Mirrors `daemon/tray/page/mod.rs`.
+/// events and turns into effects.
 namespace page
 
 // Item numbers (`id: u32`) are stable for one page, so that focus and scroll survive a new tree.

@@ -1,6 +1,6 @@
 # Local speech-to-text models
 
-OpenTalk can transcribe on your PC or Mac instead of a cloud provider: **Settings → Speech-to-Text → Use a local model**.
+OpenTalk can transcribe on your own computer instead of a cloud provider: **Settings → Speech-to-Text → Use a local model**.
 There is no API key, and the audio never leaves the machine. A model is downloaded once. It then runs in a
 background process, kept loaded so dictations don't wait for it.
 
@@ -15,16 +15,17 @@ background process, kept loaded so dictations don't wait for it.
   - **`onnxruntime.dll` renamed:** it is installed as `ot-onnxrt.dll`, and the executables' import tables are patched
     to load it. This avoids the older `onnxruntime.dll` that Windows 11 ships in System32, a fix taken from
     OpenWhispr.
-  - **macOS** is different: see [On a Mac](#on-a-mac).
+  - **macOS** is different: see [On a Mac](#on-a-mac). **Linux** works like the Mac, with the wheels for Linux (30 MB)
+    and `ot-net.so`.
 - **Models:** the official int8 exports of the sherpa-onnx `asr-models` release.
   - Qwen3-ASR 1.7B is the exception: it is a community export on Hugging Face, because GitHub cannot host its files.
-  - Archives are unpacked with the system's own `tar` (Windows' `tar.exe`, macOS' `/usr/bin/tar`), and only the files the model uses are kept.
+  - Every download is checked against a SHA-256 in the app before it is unpacked, and only the files the model uses are kept.
 - **Inference:** sherpa-onnx's websocket server on `127.0.0.1`, started for the chosen model and kept warm.
   - On Windows the server is in a kill-on-close job object, so it ends with OpenTalk.
   - Long dictations are cut at pauses: 28 s pieces for Whisper, 120 s for Parakeet and Qwen.
   - Nemotron streams while you speak.
 - **Files:** everything lives under `%APPDATA%\OpenTalk\local`, on a Mac under
-  `~/Library/Application Support/OpenTalk/local`. Delete a model from its row (the × on hover).
+  `~/Library/Application Support/OpenTalk/local`, on Linux under `~/.local/share/opentalk/local`. Delete a model from its row (the × on hover).
 - **Mirror:** `OPENTALK_LOCAL_MIRROR=https://your.mirror/folder` downloads the same file names from a mirror, for
   offline or managed installs.
 

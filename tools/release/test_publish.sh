@@ -47,6 +47,8 @@ holds() { # TAG FILE...: exactly these
   got=$(cd "$FAKE_GITHUB/$tag/assets" && printf '%s\n' * | sort); want=$(printf '%s\n' "$@" | sort)
   [ "$got" = "$want" ] || wrong "$tag holds: ${got//$'\n'/ }"
 }
+apk_stays() { [ "$(cat "$FAKE_GITHUB/latest/assets/OpenTalk.apk")" = apk ] || wrong "the apk is lost"; }
+at_commit() { [ "$(cat "$FAKE_GITHUB/$1/commit")" = "$GITHUB_SHA" ] || wrong "the tag $1 was not moved"; }
 option() { grep -qF -- "$2" "$FAKE_GITHUB/$1/options" || { wrong "$1 lacks the option $2"; cat "$FAKE_GITHUB/$1/options"; }; }
 new=(OpenTalk-windows-x64.zip OpenTalk-windows-x64.zip.sha256 OpenTalk.dmg OpenTalk.dmg.sha256
   OpenTalk-linux-x86_64.tar.gz OpenTalk-linux-x86_64.tar.gz.sha256 OpenTalk-x86_64.AppImage OpenTalk-x86_64.AppImage.sha256)
@@ -65,7 +67,7 @@ option next --prerelease; option next --latest=false; option next "$GITHUB_SHA"
 
 start "next, run by hand again, from another branch" next
 files "$FAKE_GITHUB/next/assets" OpenTalk-windows-x64.zip OpenTalk-linux-aarch64.tar.gz; echo note > "$FAKE_GITHUB/next/assets/by-hand.txt"
-publish workflow_dispatch refs/heads/other "$tmp/dist"; passes; calls "delete next,create next,"; holds next "${new[@]}" by-hand.txt; latest_untouched
+publish workflow_dispatch refs/heads/other "$tmp/dist"; passes; calls "upload next,drop OpenTalk-linux-aarch64.tar.gz,drop OpenTalk-linux-aarch64.tar.gz.sha256,tag next,edit next,"; holds next "${new[@]}" by-hand.txt; at_commit next; latest_untouched
 
 start "next needs no last Rust release" next
 mv "$FAKE_GITHUB/$last" "$tmp/gone"; publish workflow_dispatch $main "$tmp/dist"; passes; latest_untouched
@@ -80,16 +82,18 @@ start "a channel nobody knows" stable
 publish push $main "$tmp/dist"; stops "must be next or latest"; calls
 
 # --- channel latest ---
+# What makes the release of the Rust app one of this app, without ever deleting it
+replaced="upload latest,drop opentalk.exe,drop opentalk.exe.sha256,tag latest,edit latest,"
 start "latest, push to main" latest
 publish push $main plan; passes; says "publishes latest"; calls
-publish push $main "$tmp/dist"; passes; calls "delete latest,create latest,"; holds latest "${new[@]}" OpenTalk.apk
-[ "$(cat "$FAKE_GITHUB/latest/assets/OpenTalk.apk")" = apk ] || wrong "another apk"
+publish push $main "$tmp/dist"; passes; calls "$replaced"; holds latest "${new[@]}" OpenTalk.apk; apk_stays; at_commit latest
 cmp -s "$tmp/dist/OpenTalk.dmg" "$FAKE_GITHUB/latest/assets/OpenTalk.dmg" || wrong "the old disk image stayed"
-option latest --prerelease; option latest "kept from the release before: OpenTalk.apk."; option latest "releases/tag/$last"
+option latest --prerelease; option latest --latest=false; option latest "added by hand: OpenTalk.apk."; option latest "releases/tag/$last"
 holds "$last" opentalk.exe opentalk.exe.sha256 OpenTalk.dmg OpenTalk.dmg.sha256
 
 start "latest, run by hand" latest
-publish workflow_dispatch $main "$tmp/dist"; passes; calls "delete latest,create latest,"
+publish workflow_dispatch $main "$tmp/dist"; passes; calls "$replaced"
+publish push $main "$tmp/dist"; passes; calls "${replaced}upload latest,tag latest,edit latest,"; holds latest "${new[@]}" OpenTalk.apk; apk_stays
 
 start "latest, first release ever" latest
 mv "$FAKE_GITHUB/latest" "$tmp/gone"; publish push $main "$tmp/dist"; passes; calls "create latest,"; holds latest "${new[@]}"
@@ -121,21 +125,30 @@ publish push "refs/tags/$version" "$tmp/dist"; passes; option "$version" "docs/r
 start "latest, tag of another version" latest
 publish push refs/tags/v9.9.9 "$tmp/dist"; stops "does not fit the app"; calls
 
-start "the old files cannot be fetched" latest
-FAKE_FAIL=download publish push $main "$tmp/dist"; stops "download fails"; calls; latest_untouched
-start "the old release cannot be deleted" latest
-FAKE_FAIL=delete publish push $main "$tmp/dist"; stops "could not be deleted"; calls; latest_untouched
-start "the old release is deleted, its tag is not" latest
-FAKE_FAIL=tag publish push $main "$tmp/dist"; passes; calls "delete latest,create latest,"; holds latest "${new[@]}" OpenTalk.apk
+start "GitHub does not answer" latest
+real_gh=$(command -v gh)
+# Only the question about the rolling release fails, as in a network that went away meanwhile
+mkdir "$tmp/bin"; printf '#!/bin/bash\nif [ "$2 $3" = "view latest" ]; then echo "connection reset" >&2; exit 1; fi\nexec "%s" "$@"\n' "$real_gh" > "$tmp/bin/gh"; chmod +x "$tmp/bin/gh"
+PATH="$tmp/bin:$PATH" publish push $main "$tmp/dist"; stops "is left alone: connection reset"; calls; latest_untouched
+start "nothing can be uploaded" latest
+FAKE_FAIL=upload publish push $main "$tmp/dist"; stops "could not be uploaded"; calls; latest_untouched
+start "an upload breaks off once" latest
+FAKE_FAIL=upload1 publish push $main "$tmp/dist"; passes; calls "upload latest,$replaced"; holds latest "${new[@]}" OpenTalk.apk; apk_stays
+start "the tag cannot be moved" latest
+FAKE_FAIL=api publish push $main "$tmp/dist"; passes; says "could not be moved"; holds latest "${new[@]}" OpenTalk.apk; apk_stays
+for step in delete-asset edit; do
+  start "$step fails, the next run repairs it" latest
+  FAKE_FAIL=$step publish push $main "$tmp/dist"; stops "$([ $step = edit ] && echo "its text is not" || echo "could not be taken from")"; apk_stays
+  publish push $main "$tmp/dist"; passes; holds latest "${new[@]}" OpenTalk.apk; apk_stays; option latest "releases/tag/$last"
+done
 start "a package is missing" latest
 mv "$tmp/dist/OpenTalk.dmg" "$tmp/gone"; publish push $main "$tmp/dist"; stops "OpenTalk.dmg is missing"; calls; latest_untouched
 start "a package is damaged" latest
 echo x >> "$tmp/dist/OpenTalk.dmg"; publish push $main "$tmp/dist"; stops "did NOT match"; calls; latest_untouched
-start "creating fails once" latest
-FAKE_FAIL=create1 publish push $main "$tmp/dist"; passes; holds latest "${new[@]}" OpenTalk.apk
-start "creating fails for good" latest
-FAKE_FAIL=create publish push $main "$tmp/dist"; stops "could not be created"
-[ "$(cat "$RUNNER_TEMP"/kept-latest.*/OpenTalk.apk)" = apk ] || wrong "the apk is lost"
+start "creating fails once" next
+FAKE_FAIL=create1 publish workflow_dispatch $main "$tmp/dist"; passes; holds next "${new[@]}"
+start "creating fails for good" next
+FAKE_FAIL=create publish workflow_dispatch $main "$tmp/dist"; stops "could not be created"; latest_untouched
 
 [ $failed != 0 ] || echo "publish.sh: all $cases cases pass"
 exit $failed

@@ -1,4 +1,4 @@
-/// One line of the log per dictation; `--bench latency` and the scripts in `bench/` read it. All times in ms.
+/// One line of the log per dictation; `--bench latency` reads it. All times in ms.
 namespace work
 
 @derive(Eq, Show)

@@ -1,4 +1,4 @@
-/// Every case recorded from `core/cleanup` of the Rust app.
+/// Every case recorded from the Rust app's cleanup.
 namespace clean
 
 test "words are judged as in Rust" {

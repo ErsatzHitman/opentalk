@@ -162,6 +162,12 @@ pub struct Matcher {
     priv last_down: u32 = 0
     priv cap: Capture = Capture {}
     priv interrupt_until: f64 = 0.0
+    /// Keys whose press went to the apps and whose release has not come yet.
+    priv passed: KeySet = KeySet {}
+    /// Most recent key and, if none came after it, modifier pressed, whatever they were for: another press of
+    /// either is a repeat. A modifier does not stop a key from repeating.
+    priv newest: u32 = 0
+    priv newest_mod: u32 = 0
 }
 
 pub fn Matcher.new(os: Os, spec: Spec) -> Matcher { Matcher { os, spec, interrupts: !(os is .Windows) } }
@@ -240,7 +246,11 @@ pub fn Matcher.claims_fn(m: Matcher, injected: bool) -> bool {
 /// `vk` went down and is certainly not repeating (macOS and X11 can tell). A press still remembered
 /// lost its release: end it, so this one counts. Call before [[Matcher.step]].
 pub fn Matcher.new_press(mut m: Matcher, vk: u32) -> Option<Event> {
-    if m.spec.vk != vk || m.cap.active { return .None }
+    if m.newest == vk { m.newest = 0 }
+    if m.newest_mod == vk { m.newest_mod = 0 }
+    if m.cap.active { return .None }
+    m.cap.held.put(norm(vk), false)
+    if m.spec.vk != vk { return .None }
     m.main_swallowed = false
     if !m.active { return .None }
     m.active = false
@@ -309,15 +319,33 @@ priv fn Matcher.step_capture(mut m: Matcher, raw_vk: u32, down: bool, now_ms: f6
 
 /// One key event. `injected`: made by another program, not by a keyboard. O(1), allocation-free.
 pub fn Matcher.step(mut m: Matcher, vk: u32, down: bool, injected: bool, held: Held, now_ms: f64) -> Outcome {
+    let out = m.decide(vk, down, injected, held, now_ms)
+    if injected && !m.allow_injected { return out }
+    if down {
+        let again = m.repeats(vk)
+        if mod_bit(vk) != 0 { m.newest_mod = vk } else { m.newest = vk; m.newest_mod = 0 }
+        if !out.swallow { m.passed.put(vk, true) } else if !again { m.passed.put(vk, false) }
+    } else if m.passed.has(vk) {
+        // An app saw the press, so it must see the release, even if repeats in between were kept.
+        m.passed.put(vk, false)
+        out.swallow = false
+    }
+    out
+}
+
+priv fn Matcher.repeats(m: Matcher, vk: u32) -> bool { if mod_bit(vk) != 0 { m.newest_mod == vk } else { m.newest == vk } }
+
+priv fn Matcher.decide(mut m: Matcher, vk: u32, down: bool, injected: bool, held: Held, now_ms: f64) -> Outcome {
     let out = Outcome {}
     if m.cap.active {
         return if injected && !m.allow_injected { out } else { m.step_capture(vk, down, now_ms) }
     }
-    // The release of a key whose press capture swallowed is eaten too.
-    if !down && m.cap.held.has(norm(vk)) {
-        m.cap.held.put(norm(vk), false)
-        out.swallow = true
-        return out
+    // The repeats and the release of a key whose press capture swallowed are eaten too: it starts nothing. After
+    // another key it does not repeat any more, so then it is a new press and its release was missed.
+    if m.cap.held.has(norm(vk)) && !(down && injected && !m.allow_injected) {
+        let kept = !down || m.repeats(vk)
+        if !down || !kept { m.cap.held.put(norm(vk), false) }
+        if kept { out.swallow = true; return out }
     }
     if injected && !m.allow_injected { return out }
     let main = m.spec.vk

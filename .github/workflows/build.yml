@@ -1,5 +1,8 @@
-# Builds the packages for Windows and Linux. Called by ci.yml and release.yml, so both test the same files.
-# The Mac's is made in macos.yml, by the job that also tests it.
+# Builds the packages for Windows and Linux, unpacks them on clean systems and starts them there with
+# `opentalk --selftest`, which loads every library, opens the pill and the popup, uses a scratch data folder and makes one
+# HTTPS request that succeeds and one to a self-signed server that is refused. What counts as a pass is in
+# tools/ci/selftest.sh. Called by ci.yml and release.yml, so both test the same files. The Mac's package is made and
+# started in macos.yml.
 name: build
 
 on:
@@ -22,7 +25,28 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: opentalk-windows, path: dist/*, compression-level: 0, if-no-files-found: error }
 
+  # The packages are started when their own is there, whatever became of the others
+  windows-start:
+    needs: windows
+    strategy:
+      fail-fast: false
+      matrix: { runner: [windows-2022, windows-2025] }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: opentalk-windows, path: dl }
+      - shell: pwsh
+        run: |
+          Expand-Archive dl\OpenTalk-windows-x64.zip app-unpacked
+          # No GPU here: Direct3D 12 draws on the processor (WARP)
+          tools\ci\selftest.ps1 app-unpacked\OpenTalk\opentalk.exe
+
   linux:
+    outputs: # "true" for each package there is; one job's outputs serve the whole matrix, so each has its own name
+      x86_64: ${{ steps.made.outputs.x86_64 }}
+      aarch64: ${{ steps.made.outputs.aarch64 }}
     strategy:
       fail-fast: false
       matrix:
@@ -48,3 +72,35 @@ jobs:
         run: tools/linux/package.sh dist
       - uses: actions/upload-artifact@v4
         with: { name: "opentalk-linux-${{ matrix.arch }}", path: dist/*, compression-level: 0, if-no-files-found: error }
+      - id: made
+        run: echo "${{ matrix.arch }}=true" >> "$GITHUB_OUTPUT"
+
+  linux-start:
+    needs: linux
+    if: ${{ !cancelled() && needs.linux.outputs.x86_64 == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix: { image: ["ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04", "debian:12", "fedora:44"] }
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: opentalk-linux-x86_64, path: dl }
+      - run: tools/linux/smoke.sh dl
+        shell: bash
+
+  linux-arm64-start:
+    needs: linux
+    if: ${{ !cancelled() && needs.linux.outputs.aarch64 == 'true' }}
+    runs-on: ubuntu-24.04-arm
+    container: debian:12
+    continue-on-error: true # as its build: these packages are extra
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: opentalk-linux-aarch64, path: dl }
+      - run: tools/linux/smoke.sh dl
+        shell: bash

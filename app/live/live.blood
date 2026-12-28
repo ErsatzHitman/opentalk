@@ -33,7 +33,7 @@ pub fn wanted(c: conf.Config) -> bool {
 }
 
 /// Runs one session: takes packets (16 kHz) from `next` until an empty one, then waits for the final
-/// text, at most 8 s. All of the text or a `Fault`, never a part; then the whole recording has to be
+/// text, at most 8 s (AssemblyAI: 8 s from its token, if that came later). All of the text or a `Fault`, never a part; then the whole recording has to be
 /// sent. After a `Fault` in the middle of the sound it returns with the next packet.
 pub fn session(seq: u64, c: conf.Config, o: stt.Options, l: stt.Login, next: || -> Vec<i16>) -> stt.Transcript
     needs { net.Http, api.Cancels, std.sys.Clock, std.tasks.Tasks } fails { api.Fault } {

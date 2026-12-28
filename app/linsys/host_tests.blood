@@ -78,12 +78,16 @@ test "another user is not listened to, and nonsense is not obeyed" {
 /// Only root can become somebody else; for others the test above has to do.
 test "a process of another user is refused even in an open folder" {
     provide { bench.C, os.Libc, std.sys.Host } {
-        let dir = "${bench.home()?}/data"
+        let home = bench.home()?
+        let dir = "$home/data"
         if os.Libc.uid() != 0 { return }
         let .Mine(h) = instance.acquire(dir) else { assert false; return }
-        let c = std.sys.command("chmod")
-        c.args = ["-R", "a+rwx", std.path.parent(std.path.parent(dir) ?? "/") ?? "/nonexistent"]
-        let _ = std.sys.Process.run(c)?
+        // Of the folder above only itself: in it are the files of other tests, which come and go.
+        for (how, what) in [("-R", home.clone()), ("-c", std.path.parent(home) ?? "/nonexistent")] {
+            let c = std.sys.command("chmod")
+            c.args = [how.clone(), "a+rwx", what.clone()]
+            let _ = std.sys.Process.run(c)?
+        }
         let child = bench.C.fork()
         if child == 0 {
             if bench.C.setuid(65534) != 0 { bench.C.exit(3) }
