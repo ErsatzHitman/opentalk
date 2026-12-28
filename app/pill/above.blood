@@ -1,0 +1,119 @@
+/// What stands over the pill: the toast and the tooltip. And the light behind it while it thinks.
+namespace pill
+
+priv const CARD: f32 = 28.0
+/// The least distance from the window's sides.
+priv const CARD_RIM: f32 = 4.0
+priv const TIP: f32 = 25.0
+priv const TIP_RIM: f32 = 2.0
+
+/// Puts what `f` draws over (or below) the pill, centred on `cx` and moved inwards where the window ends.
+pub fn Scene.centred(s: Scene, mut u: tree.Ui, cx: f32, f: |mut tree.Ui| -> ()) {
+    // Two equal springs hold it in the middle; the room beside them gives way first.
+    let more = 2.0 * cx - s.w
+    if more > 0.0 { room(mut u, more) }
+    u.box { mut u => u.grow(); u.w(0.0) }
+    f(mut u)
+    u.box { mut u => u.grow(); u.w(0.0) }
+    if more < 0.0 { room(mut u, -more) }
+}
+priv fn room(mut u: tree.Ui, w: f32) { u.box { mut u => u.w(w); u.shrink() } }
+
+/// A message, rising out of the pill.
+pub fn Scene.card(s: Scene, mut u: tree.Ui) {
+    let cx = s.x + s.wide / 2.0
+    let top = if s.below { s.y + s.tall + APART } else { s.y - APART - CARD }
+    let w = s.w - 2.0 * CARD_RIM
+    u.row { mut u =>
+        u.key("toast"); u.pin(.Some(CARD_RIM), .Some(top), .None, .None); u.size(w, CARD); u.origin((cx - CARD_RIM) / w, 0.5)
+        s.slides(mut u, s.told, 0.4, 0.0, s.y + s.tall / 2.0 - (top + CARD / 2.0))
+        if s.toast is .Some(t) { s.centred(mut u, cx) { mut u => s.message(mut u, t, w) } }
+    }
+}
+priv fn Scene.message(s: Scene, mut u: tree.Ui, t: Toast, w: f32) {
+    u.row { mut u =>
+        u.key("message${t.came}"); u.role(if t.error { "button" } else { "note" })
+        u.label("${t.text}${if t.more.is_empty() { "" } else { ". ${t.more}" }}${if t.retry { " (Retry)" } else { "" }}")
+        // "Copied" lets the pointer through.
+        if t.error && s.told { u.hit(); u.on_press(ON_TOAST); u.on_hover(ON_TOAST); u.pointer(.Hand) } else if !s.told { u.inert() }
+        u.h(CARD); u.max_w(w); s.surface(mut u, CARD / 2.0); s.message_shows(mut u, GLASS_IN, GLASS_OUT)
+        s.rim(mut u, CARD / 2.0)
+        u.row { mut u =>
+            u.key("words"); u.inert(); u.h(CARD); u.max_w(w); u.pad(16.0, 0.0); u.items(.Center); u.gap(5.0); s.message_shows(mut u, SIGN_IN, SIGN_OUT)
+            u.box { mut u => u.size(9.0, 13.0); u.box { mut u =>
+                u.pin(.Some(-2.0), .Some(0.0), .None, .None); u.size(13.0, 13.0)
+                u.icon(if t.error { ALERT } else { CHECK }, 13.0) { mut u => u.fg(if t.error { s.c.err } else { s.c.text }) }
+            } }
+            u.text(t.text) { mut u => u.shrink(); u.truncate(); u.font_with(tree.Font { size: 11.0, weight: 500.0 }); u.fg(s.c.text) }
+            if t.retry { u.icon(assets.Icon.Retry.number(), 12.0) { mut u => u.fg(if s.over.toast { s.c.text } else { s.c.muted }) } }
+        }
+    }
+}
+/// A new message fades in as a new node, so that new words never stretch from the old ones.
+priv fn Scene.message_shows(s: Scene, mut u: tree.Ui, enter: tree.Curve, leave: tree.Curve) {
+    u.opacity(if s.told { 1.0 } else { 0.0 })
+    s.on(mut u, if s.told { AT_ONCE } else { leave })
+    if !s.still { u.comes_on(tree.Away {}, enter, AT_ONCE) }
+}
+priv const AT_ONCE: tree.Curve = tree.Curve { dur: 0.001 }
+
+pub fn Scene.tooltip(s: Scene, mut u: tree.Ui, words: str) {
+    let on_app = !s.over.pill && s.over.bubble
+    let top = if s.below { s.y + s.tall + APART } else { s.y - APART - TIP }
+    // The stage is pushed to the left as a whole; the tooltip stays inside the window.
+    let left = TIP_RIM + s.push
+    u.row { mut u =>
+        u.key("tip"); u.inert(); u.pin(.Some(left), .Some(top), .None, .None); u.size(s.w - 2.0 * TIP_RIM - if s.push > 0.0 { s.push } else { 0.0 }, TIP)
+        let end = s.w - TIP_RIM - (s.x + s.wide)
+        let cx = if on_app { s.x - APART - s.tall / 2.0 } else { s.x + s.wide / 2.0 }
+        if on_app || s.position is .BottomCenter { s.centred(mut u, cx) { mut u => s.words(mut u, words, .Center) } }
+        else if s.position is .BottomRight { u.justify(.End); s.words(mut u, words, .End); room(mut u, end) }
+        else { room(mut u, s.x - left); s.words(mut u, words, .Start) }
+    }
+}
+/// `arrow`: at which end of the box it points at the pill.
+priv fn Scene.words(s: Scene, mut u: tree.Ui, words: str, arrow: tree.At) {
+    u.box { mut u =>
+        u.h(TIP); u.max_w(s.w - 2.0 * TIP_RIM); u.radius(TIP / 2.0); u.bg(s.c.tip); u.border(1.0, s.c.tip_line)
+        u.shadow_at(0.0, 10.0, 15.0, -3.0, 0x0000001A); u.shadow_at(0.0, 4.0, 6.0, -4.0, 0x0000001A)
+        u.pad(7.0, 5.0)
+        u.box { mut u => u.pin(.Some(1.0), .Some(1.0), .Some(1.0), .Some(1.0)); u.radius(TIP / 2.0 - 1.0); u.inner_shadow(0.0, 1.0, 0.0, 0.0, s.c.rim_top) }
+        // A square on its corner, of which the lower half shows.
+        u.row { mut u =>
+            u.pin(.Some(13.0), .None, .Some(13.0), .Some(1.0 - ARROW / 2.0)); u.h(ARROW); u.justify(arrow)
+            if s.below { u.pin(.Some(13.0), .Some(1.0 - ARROW / 2.0), .Some(13.0), .None) }
+            u.box { mut u => u.size(4.0, ARROW); u.box { mut u => u.pin(.Some(2.0 - ARROW / 2.0), .Some(0.0), .None, .None); u.size(ARROW, ARROW); u.rotate(std.f32.PI / 4.0); u.bg(s.c.tip) } }
+        }
+        u.text(words) { mut u => u.font_with(tree.Font { size: 10.0, line: 15.0 }); u.fg(s.c.text); u.truncate() }
+    }
+}
+priv const ARROW: f32 = 2.83
+
+const HALO: [(f32, u32); 4] = [(0.0, 0x2563EBE6), (0.45, 0x2563EBE6), (0.75, 0x6366F1B3), (1.0, 0x6366F100)]
+priv const RING: [(f32, u32); 5] = [(0.0, 0x2563EB40), (0.45, 0x6366F18C), (0.75, 0x2563EBFF), (0.94, 0x38BDF8FF), (1.0, 0xEAF6FFFF)]
+priv const COMET: [(f32, u32); 4] = [(0.0, 0x2563EB00), (0.55, 0x2563EB00), (0.82, 0x2563EBB3), (1.0, 0x38BDF8FF)]
+/// One turn of the light, and one breath of the halo, in seconds.
+priv const TURN: f32 = 1.6
+priv const BREATHES: f32 = 1.9
+
+/// A halo that breathes, a ring that turns, and a blurred head of light on it.
+pub fn Scene.glow(s: Scene, mut u: tree.Ui) {
+    let d = CIRCLE
+    u.box { mut u =>
+        u.key("glow"); u.inert(); u.pin(.Some(s.x), .Some(s.y), .None, .None); u.size(d, d)
+        if !s.still { u.comes_on(tree.Away {}, ease(0.22), ease(0.22)) }
+        ring(mut u, d, 4.0) { mut u =>
+            u.opacity(if s.dark { 0.8 } else { 0.7 })
+            u.box { mut u =>
+                u.fill_w(); u.fill_h(); u.radius(d); u.blur(5.0); u.radial(0.5, 0.5, d / 2.0 + 4.0, d / 2.0 + 4.0, HALO)
+                u.swing(tree.Curve { dur: BREATHES / 2.0, x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0 }, tree.Seen { opacity: 0.55, scale: 0.96 }, tree.Seen { scale: 1.05 })
+            }
+        }
+        ring(mut u, d, 2.0) { mut u => u.conic(0.0, RING); u.spin(TURN) }
+        ring(mut u, d, 4.0) { mut u => u.opacity(if s.dark { 0.95 } else { 0.85 }); u.blur(4.0); u.conic(0.0, COMET); u.spin(TURN) }
+    }
+}
+/// A disc that reaches `out` points over the pill, which covers its middle.
+priv fn ring(mut u: tree.Ui, d: f32, out: f32, f: |mut tree.Ui| -> ()) {
+    u.box { mut u => u.pin(.Some(-out), .Some(-out), .None, .None); u.size(d + 2.0 * out, d + 2.0 * out); u.radius(d / 2.0 + out); f(mut u) }
+}

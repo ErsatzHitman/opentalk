@@ -1,0 +1,107 @@
+/// Colours as the bridge wants them, 0xRRGGBBAA. One solid colour with less alpha is `fade`.
+namespace look
+
+/// Of the popup, its pages and its dialogs.
+@derive(Copy, Eq, Show)
+pub struct Palette {
+    pub card: u32, pub card_line: u32, pub field: u32, pub field_line: u32, pub text: u32, pub muted: u32, pub faint: u32
+    pub hover: u32, pub press: u32, pub accent: u32, pub on_accent: u32, pub ok: u32, pub warn: u32, pub err: u32, pub divider: u32
+    pub shadow: u32
+    /// The window lies on the system's own material, which brings surface, shadow and corners. Only
+    /// what floats over it, such as a dialog, is filled with `card`.
+    pub glass: bool
+    /// `card_line` and `field_line` under the pointer.
+    pub card_line_hot: u32, pub field_line_hot: u32
+    pub dark: bool
+    /// Whose names the keys have.
+    pub os: hotkey.Os
+}
+
+pub fn palette(dark: bool, os: hotkey.Os) -> Palette {
+    let glass = os is .Mac
+    let ink: u32 = if dark { 0xFFFFFFFF } else { 0x000000FF }
+    let text: u32 = if dark { 0xE8E8E8FF } else { 0x171717FF }
+    let muted: u32 = match (glass, dark) { (false, false) => 0x525252FF, (false, true) => 0x8F8F8FFF, (true, false) => 0x454548FF, (true, true) => 0xC4C4CAFF }
+    let line: u32 = if glass { fade(ink, if dark { 0.16 } else { 0.12 }) } else if dark { 0x383B3EFF } else { 0xE5E5E5FF }
+    let line_hot: u32 = if glass { fade(ink, if dark { 0.30 } else { 0.24 }) } else if dark { 0x4A4D53FF } else { 0xD4D4D4FF }
+    let card: u32 = if dark { 0x292B30FF } else { 0xFFFFFFFF }
+    let wash: f32 = if dark { 0.08 } else { 0.055 }
+    Palette {
+        card, card_line: line, card_line_hot: line_hot, divider: line
+        field: if dark { over(card, fade(ink, 0.035)) } else { card }
+        field_line: fade(text, 0.24), field_line_hot: fade(text, 0.36)
+        text, muted, faint: fade(muted, 0.75)
+        hover: fade(ink, wash), press: fade(ink, wash * 2.0)
+        accent: if dark { 0x3E89FFFF } else { 0x4577E9FF }, on_accent: 0xFFFFFFFF
+        ok: if dark { 0x45BA50FF } else { 0x16A34AFF }, warn: if dark { 0xF0A23AFF } else { 0xC2750AFF }, err: if dark { 0xEE343BFF } else { 0xDC2626FF }
+        shadow: fade(0x000000FF, if dark { 0.55 } else { 0.16 })
+        glass, dark, os
+    }
+}
+
+/// A shadow; `y`, `blur` and `spread` in points.
+@derive(Copy, Eq, Show)
+pub struct Shade { pub y: f32, pub blur: f32, pub spread: f32, pub color: u32 }
+
+/// Of the pill, its cancel button, its bubble and its cards. On Windows and Linux nothing shows
+/// through: the faces are what the frosted glass looks like over a neutral desktop.
+@derive(Copy, Eq, Show)
+pub struct Glass {
+    /// From top to bottom. On macOS a thin tint over the material.
+    pub face: (u32, u32), pub face_hot: (u32, u32)
+    pub line: u32, pub line_dim: u32
+    /// Light on the edge, one point wide: along the top, all round, along the bottom.
+    pub rim_top: u32, pub rim: u32, pub rim_bottom: u32
+    pub shade: Shade, pub shade_hot: Shade
+    pub text: u32, pub muted: u32, pub divider: u32, pub err: u32
+    /// The ring and the halo while it thinks.
+    pub glow: u32, pub glow_core: u32, pub glow_deep: u32, pub glow_head: u32
+    pub tip: u32, pub tip_shades: (Shade, Shade)
+    /// The faces lie on `tree.material(0)`.
+    pub material: bool
+}
+
+pub fn glass(dark: bool, os: hotkey.Os) -> Glass {
+    let mac = os is .Mac
+    let desk: u32 = if dark { 0x30333AFF } else { 0xD9DCE3FF }
+    let frost: u32 = if dark { fade(0x0E0F13FF, 0.69) } else { fade(0xFFFFFFFF, 0.56) }
+    let tint: u32 = if dark { fade(0x0E0F13FF, 0.15) } else { fade(0xFFFFFFFF, 0.10) }
+    let under = if mac { tint } else { over(desk, frost) }
+    let line: u32 = if dark { fade(0xFFFFFFFF, 0.08) } else { fade(0x1E212DFF, 0.12) }
+    let p = palette(dark, .Windows)
+    Glass {
+        face: tinted(under, 0.06), face_hot: tinted(under, 0.11), line, line_dim: fade(line, 0.6)
+        rim_top: fade(0xFFFFFFFF, if dark { 0.50 } else { 0.55 }), rim: fade(0xFFFFFFFF, if dark { 0.10 } else { 0.12 }), rim_bottom: fade(0xFFFFFFFF, 0.06)
+        shade: if dark { black(4.0, 10.0, 0.0, 0.32) } else { black(3.0, 9.0, 0.0, 0.13) }
+        shade_hot: if dark { black(6.0, 13.0, -1.0, 0.36) } else { black(5.0, 12.0, -1.0, 0.16) }
+        text: p.text, muted: p.muted, divider: p.divider, err: if dark { 0xF87171FF } else { 0xDC2626FF }
+        glow: 0x38BDF8FF, glow_core: 0x2563EBFF, glow_deep: 0x6366F1FF, glow_head: 0xEAF6FFFF
+        tip: over(desk, fade(if dark { 0x16161BFF } else { 0xF6F7F9FF }, 0.74))
+        tip_shades: (black(10.0, 15.0, -3.0, 0.10), black(4.0, 6.0, -4.0, 0.10))
+        material: mac
+    }
+}
+
+/// White to grey over `under`, as light falls on it.
+priv fn tinted(under: u32, part: f32) -> (u32, u32) { (over(under, fade(0xFFFFFFFF, part)), over(under, fade(0xB3B3B3FF, part))) }
+priv fn black(y: f32, blur: f32, spread: f32, part: f32) -> Shade { Shade { y, blur, spread, color: fade(0x000000FF, part) } }
+
+/// `c` with only `part` of its opacity.
+pub fn fade(c: u32, part: f32) -> u32 { c & 0xFFFFFF00 | (((c & 0xFF).to_f32() * part + 0.5).to_u32()) }
+
+/// What is seen when `top` lies on `under`.
+pub fn over(under: u32, top: u32) -> u32 {
+    let a = (top & 0xFF).to_f32() / 255.0
+    let b = (under & 0xFF).to_f32() / 255.0 * (1.0 - a)
+    let all = a + b
+    if all <= 0.0 { return 0 }
+    let out: u32 = (all * 255.0 + 0.5).to_u32()
+    for shift in [8u32, 16, 24] {
+        let v = ((top >> shift & 0xFF).to_f32() * a + (under >> shift & 0xFF).to_f32() * b) / all
+        out = out | (v + 0.5).to_u32() << shift
+    }
+    out
+}
+
+/// The colour of a notice, a chip or a result.
+pub fn tone(p: Palette, t: page.Tone) -> u32 { match t { .Info => p.accent, .Warn => p.warn, .Ok => p.ok, .Err => p.err } }

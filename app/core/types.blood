@@ -56,7 +56,12 @@ pub struct Times {
 }
 
 @derive(Copy, Eq, Show)
-pub enum PillMode { Hidden, Idle, Preparing, Recording, Thinking }
+pub enum PillMode {
+    Hidden, Idle, Preparing, Recording, Thinking
+    /// The microphone went away while it recorded and may come back. Nothing here sends it: a lost
+    /// microphone ends the recording.
+    Unavailable
+}
 
 @derive(Copy, Eq, Show)
 pub enum Source {

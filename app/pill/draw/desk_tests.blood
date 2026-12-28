@@ -1,0 +1,126 @@
+/// The pill beside a Rune without a screen, on a clock of the test.
+namespace pilldraw
+
+pub struct Desk {
+    pub pill: pill.Pill, pub bars: pill.Bars, pub u: tree.Ui, pub buf: std.bytes.Bytes, pub asked: u32
+    pub now: u64, pub frames: u64, pub wake: Option<u64>, pub recording: bool, pub level: Option<f32>, pub zero: u64, pub live: std.bytes.Bytes
+    /// `level`: of the microphone, or somebody talks. `zero`: when the time of the pictures begins.
+    /// The pill hears nothing any more.
+    pub deaf: bool
+    /// What the pill answered, without `Draw` and `Wake`.
+    pub outs: Vec<pill.Out>
+    pub seen: Vec<tree.Event>
+}
+pub fn Desk.new(cfg: conf.Config, dark: bool, os: hotkey.Os) -> Desk needs { ui.Raw } {
+    let d = Desk {
+        pill: pill.Pill.new(cfg, os), bars: pill.Bars.new(), u: tree.Ui.new(), buf: std.bytes.Bytes.new(), asked: 0
+        now: 100000, frames: 6000, wake: .None, recording: false, level: .None, zero: 100000, live: std.bytes.Bytes.new(), deaf: false, outs: [], seen: []
+    }
+    for i in assets.icons() { d.u.icon_def(i.number(), i.svg()) }
+    d.tell(.Settings { cfg: cfg.clone(), dark, still: false })
+    d.tell(.Mode { mode: .Idle })
+    d
+}
+/// The settings of the pictures: their shortcut was held to talk.
+pub fn settings() -> conf.Config { conf.Config {} }
+/// The next picture's time begins now.
+pub fn Desk.begin(mut d: Desk) { d.zero = d.now }
+
+/// Tells the pill, and does what it answers.
+pub fn Desk.tell(mut d: Desk, i: pill.In) needs { ui.Raw } {
+    if i is .Mode { mode } { d.recording = mode is .Recording }
+    let outs = d.pill.on(i, d.now)
+    d.wake = .None
+    for o in outs { match o { .Draw => d.pill.draw(mut d.u), .Wake { ms } => d.wake = .Some(d.now + ms.to_u64()), _ => d.outs.push(o.clone()) } }
+    ui.send(mut d.u)
+    if i is .Mode { .. } { d.hear() }
+}
+/// Sends what was written and waits until the bridge has done `asked`. Its answer.
+priv fn Desk.wait(mut d: Desk) -> str needs { ui.Raw } {
+    ui.send(mut d.u)
+    let all: Vec<tree.Event> = []
+    let answer = ""
+    loop {
+        let e = ui.next(mut d.buf, 30000)
+        assert !(e is .Closed) && !(e is .Woken)
+        if e is .Refused { why, .. } { assert why == "" }
+        if e is .Test { req, ok, text } && req == d.asked { assert ok; answer = text.clone(); break }
+        all.push(move e)
+    }
+    for e in all { d.seen.push(e.clone()); if !d.deaf { d.tell(.Ui { event: e.clone() }) } }
+    answer
+}
+priv fn Desk.next(mut d: Desk) -> u32 { d.asked += 1; d.asked }
+/// An item of the system's menu that is open, 0 for none.
+pub fn Desk.pick(mut d: Desk, item: u32) needs { ui.Raw } { let n = d.next(); d.u.t_pick(n, item); let _ = d.wait() }
+/// Rune and the pill go on by `ms`, a frame of a sixtieth of a second at a time.
+pub fn Desk.go(mut d: Desk, ms: u64) needs { ui.Raw } {
+    d.until(d.now + ms)
+}
+/// So many frames are lost: the pill's clock goes on, and nothing is drawn.
+pub fn Desk.skip(mut d: Desk, frames: u64) needs { ui.Raw } { d.frames += frames; d.now = d.frames * 1000 / 60; if d.wake is .Some(t) && t <= d.now { d.tell(.Tick) } }
+/// The frame that is nearest to `end`.
+pub fn Desk.until(mut d: Desk, end: u64) needs { ui.Raw } {
+    while (d.frames + 1) * 1000 / 60 <= end + 8 {
+        d.frames += 1
+        d.now = d.frames * 1000 / 60
+        if d.wake is .Some(t) && t <= d.now { d.tell(.Tick) }
+        d.hear()
+        let n = d.next()
+        d.u.t_step(n, 0.016)
+        let _ = d.wait()
+    }
+}
+priv fn Desk.hear(mut d: Desk) needs { ui.Raw } {
+    let (values, _, _, _) = d.bars.step(d.level ?? speech(d.now.to_i64() - d.zero.to_i64()), d.recording, d.now)
+    ui.set_live(mut d.live, values)
+}
+/// Moves the pointer to a node of the pill's window, or away.
+pub fn Desk.point(mut d: Desk, key: str) needs { ui.Raw } { let n = d.next(); d.u.t_hover(n, pill.WINDOW, key); let _ = d.wait() }
+pub fn Desk.press(mut d: Desk, win: u32, key: str) needs { ui.Raw } { let n = d.next(); d.u.t_press(n, win, key); let _ = d.wait() }
+pub fn Desk.rpress(mut d: Desk, key: str) needs { ui.Raw } { let n = d.next(); d.u.t_rpress(n, pill.WINDOW, key); let _ = d.wait() }
+pub fn Desk.drag(mut d: Desk, key: str, dx: f32, dy: f32) needs { ui.Raw } { let n = d.next(); d.u.t_drag(n, pill.WINDOW, key, dx, dy); let _ = d.wait() }
+pub fn Desk.key(mut d: Desk, win: u32, name: str) needs { ui.Raw } { let n = d.next(); d.u.t_key(n, win, name, 0); let _ = d.wait() }
+pub fn Desk.dump(mut d: Desk, win: u32) -> str needs { ui.Raw } { let n = d.next(); d.u.t_dump(n, win); d.wait() }
+pub fn Desk.save(mut d: Desk, win: u32, path: str) needs { ui.Raw } { let n = d.next(); d.u.t_png(n, win, path); let _ = d.wait() }
+pub fn Desk.hover(mut d: Desk, token: u64, on: bool) needs { ui.Raw } { d.tell(.Ui { event: .Hover { win: pill.WINDOW, token, on } }) }
+
+/// A picture of the pill as it is, before a wall of one grey: the shadows count too.
+pub fn Desk.save_on(mut d: Desk, grey: u32, path: str) needs { ui.Raw } {
+    let (w, h) = d.pill.size()
+    let s = d.pill.scene(false)
+    d.u.open_window(WALL, "Wall", w, h, tree.BORDERLESS, .Center)
+    d.u.tree_at_once(WALL, 1) { mut u => u.box { mut u => u.fill_w(); u.fill_h(); u.bg(grey); s.draw(mut u) } }
+    d.save(WALL, path)
+    d.u.close(WALL)
+}
+pub const WALL: u32 = 9
+pub fn Desk.leave(mut d: Desk) needs { ui.Raw } {
+    d.deaf = true
+    d.u.close(pill.WINDOW)
+    let _ = d.dump_nothing()
+}
+priv fn Desk.dump_nothing(mut d: Desk) -> str needs { ui.Raw } { let n = d.next(); d.u.t_step(n, 0.0); d.wait() }
+
+/// Levels as of somebody who talks, the same numbers that the Rust app made its pictures with:
+/// phrases of 1.1 seconds, with pauses and syllables in them.
+priv fn speech(t: i64) -> f32 {
+    let into = ((t % 1100 + 1100) % 1100).to_f32() / 1100.0
+    if into >= 0.82 { return 0.0 }
+    let slot = if t >= 0 { (t / 80).to_u64() } else { std.u64.wrapping_neg(((79 - t) / 80).to_u64()) }
+    let h = std.u64.wrapping_mul(slot, 0x9E3779B97F4A7C15)
+    h = std.u64.wrapping_mul(h ^ h >> 29, 0xBF58476D1CE4E5B9)
+    let part = ((h ^ h >> 32) & 0xFFFF).to_f32() / 65535.0
+    if part < 0.12 { 0.0 } else { std.f32.clamp(std.f32.pow(std.f32.sin(std.f32.PI * into / 0.82), 0.6) * (0.2 + 0.8 * part), 0.0, 1.0) }
+}
+
+/// Runs `f` beside a Rune that draws with the font of the reference pictures. Whether Rune ended in order.
+pub fn with_rune(f: || -> ()) -> bool needs { ui.Raw, std.tasks.Tasks } {
+    scope {
+        let ran = fork { ui.run_with(ui.Options { headless: true, app_id: "test", name: "Test", sans: "Liberation Sans, Arial" }) }
+        f()
+        let u = tree.Ui.new()
+        u.quit(); ui.send(mut u)
+        std.tasks.Task.join_ok(move ran) == 0
+    }
+}

@@ -1,0 +1,125 @@
+/// The right-click menu: the system's own on Windows and macOS, a drawn one on Linux, which has none.
+namespace pill
+
+@derive(Copy, Eq, Show)
+priv enum Menu {
+    Closed
+    /// At `x, y` in the pill's window. `asked`: the bridge has been told.
+    Native { x: f32, y: f32, asked: bool }
+    /// `at`: the item the keys are on.
+    Drawn { open: bool, at: u32 }
+    /// Its window is still to be closed.
+    Leaving
+}
+priv const LISTEN: u32 = 1
+priv const HIDE: u32 = 2
+priv const HOME: u32 = 3
+priv const QUIT: u32 = 4
+priv const CLOSES: u64 = 9
+priv const ITEM: f32 = 28.0
+priv const MENU_W: f32 = 168.0
+/// Room for the shadow around it.
+priv const MENU_RIM: f32 = 16.0
+
+pub fn Pill.items(p: Pill) -> Vec<tree.Item> {
+    let busy = p.mode is .Thinking
+    [
+        tree.Item { id: LISTEN, label: if is_wide(p.mode) { "Stop listening" } else { "Start listening" }, disabled: busy }
+        tree.Item { id: HIDE, label: "Hide for now" }
+        tree.Item { id: HOME, label: "Open OpenTalk" }
+        tree.line()
+        tree.Item { id: QUIT, label: "Quit OpenTalk" }
+    ]
+}
+
+pub fn Pill.open_menu(mut p: Pill, x: f32, y: f32) -> bool {
+    if !(p.menu is .Closed) { return false }
+    p.menu = if p.os is .Linux { .Drawn { open: false, at: 0 } } else { .Native { x, y, asked: false } }
+    true
+}
+pub fn Pill.close_menu(mut p: Pill) -> bool {
+    p.menu = if p.menu is .Drawn { open, .. } && open { .Leaving } else { .Closed }
+    // The pointer may be anywhere now, and nobody told of it while the menu was open.
+    p.forget_pointer()
+    true
+}
+pub fn Pill.pick(mut p: Pill, id: u64, mut out: Vec<Out>) -> bool {
+    if p.menu is .Closed || p.menu is .Leaving { return false }
+    match id.to_u32() {
+        LISTEN => { if p.mode is .Thinking { return p.menu is .Native { .. } && p.close_menu() }; out.push(.Clicked) }
+        HIDE => out.push(.Hide)
+        HOME => out.push(.OpenHome)
+        QUIT => out.push(.Quit)
+        _ => ()
+    }
+    p.close_menu()
+}
+
+/// Up and Down go over what can be picked, round and round.
+pub fn Pill.menu_key(mut p: Pill, name: str, mut out: Vec<Out>) -> bool {
+    let .Drawn { open, at } = p.menu else { return false }
+    let first: u32 = if p.mode is .Thinking { HIDE } else { LISTEN }
+    let next = match name {
+        "Down" => if at < first || at >= QUIT { first } else { at + 1 }
+        "Up" => if at <= first { QUIT } else { at - 1 }
+        "Home" => first
+        "End" => QUIT
+        "Enter" | "Space" | " " => return at > 0 && p.pick(at.to_u64(), mut out)
+        _ => return false
+    }
+    p.menu = .Drawn { open, at: next }
+    true
+}
+/// Gone, without the keys, or pressed beside it.
+pub fn Pill.menu_window(mut p: Pill, state: u8) -> bool {
+    if state == 0 { p.menu = .Closed; p.forget_pointer(); return true }
+    (state == 4 || state == 5) && p.menu is .Drawn { .. } && p.close_menu()
+}
+
+pub fn Pill.draw_menu(mut p: Pill, mut u: tree.Ui) {
+    match p.menu {
+        .Closed => ()
+        .Leaving => { u.close(MENU); p.menu = .Closed }
+        .Native { x, y, asked } => if !asked { u.menu_with(WINDOW, x, y, p.items()); p.menu = .Native { x, y, asked: true } }
+        .Drawn { open, at } => {
+            let items = p.items()
+            let h = (items.len() - 1).to_f32() * ITEM + 9.0 + 10.0
+            if !open {
+                // Its bottom left corner is at the pointer, as the pill is at the bottom of the screen.
+                u.open(tree.Open {
+                    win: MENU, overlay: true, title: "OpenTalk", w: MENU_W + 2.0 * MENU_RIM, h: h + 2.0 * MENU_RIM, flags: tree.HIDDEN | tree.TOP | tree.KEYS | tree.NO_TASKBAR | tree.OUTSIDE
+                    place: .Pointer { dx: -MENU_RIM, dy: -(h + MENU_RIM) }, display: .Pointer
+                })
+            }
+            p.win.serial = p.win.serial % 1000000000 + 1
+            let c = skin(p.dark, false)
+            u.tree(MENU, p.win.serial) { mut u => menu_tree(mut u, c, items, h, at) }
+            if !open { u.show(MENU, true) }
+            if at > 0 { u.focus(MENU, "item$at") } else if !open { u.focus(MENU, "menu") }
+            p.menu = .Drawn { open: true, at }
+        }
+    }
+}
+priv fn menu_tree(mut u: tree.Ui, c: Skin, items: Vec<tree.Item>, h: f32, at: u32) {
+    u.box { mut u =>
+        u.fill_w(); u.fill_h()
+        u.col { mut u =>
+            u.key("menu"); u.role("menu"); u.label("OpenTalk"); u.focusable(); u.on_escape(CLOSES); u.on_key(CLOSES, false); u.hit()
+            u.pin(.Some(MENU_RIM), .Some(MENU_RIM), .None, .None); u.size(MENU_W, h); u.pad(4.0, 4.0); u.radius(10.0)
+            u.bg(c.tip); u.border(1.0, c.tip_line); u.shadow_at(0.0, 6.0, 16.0, -2.0, 0x00000033)
+            for i in items { entry(mut u, c, i, i.id == at) }
+        }
+    }
+}
+priv fn entry(mut u: tree.Ui, c: Skin, i: tree.Item, on: bool) {
+    if i.label.is_empty() {
+        u.box { mut u => u.h(9.0); u.fill_w(); u.pad(6.0, 4.0); u.box { mut u => u.h(1.0); u.fill_w(); u.bg(c.divider) } }
+        return
+    }
+    u.row { mut u =>
+        u.key("item${i.id}"); u.role("menuitem"); u.label(i.label); u.on_press(i.id.to_u64()); u.disabled(i.disabled); u.focusable()
+        u.h(ITEM); u.fill_w(); u.pad(10.0, 0.0); u.items(.Center); u.radius(6.0); u.hover_bg(fade(c.text, 0.08)); u.press_bg(fade(c.text, 0.14));
+        if on { u.bg(fade(c.text, 0.08)) }
+        u.text(i.label) { mut u => u.font_with(tree.Font { size: 12.5, line: 18.0 }); u.fg(if i.disabled { fade(c.muted, 0.6) } else { c.text }) }
+    }
+}
