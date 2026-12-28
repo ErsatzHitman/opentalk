@@ -1,6 +1,7 @@
 /// Microphone, resampling, levels, silence detection, WAV and the sounds.
 Package {
     name: "mic"
+    test_caps: [.Env]
     ffi: Ffi {
         symbols: [
             "@indirect", "CoIncrementMTAUsage", "CoCreateInstance", "CoTaskMemFree", "PropVariantClear",
