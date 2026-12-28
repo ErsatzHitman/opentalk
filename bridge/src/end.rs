@@ -89,8 +89,9 @@ mod xlib {
     }
 }
 
-/// Cmd+Q, "Quit" in the Dock, log out, restart and shut down all come as one question. Rune would
-/// answer it at once, or with "no" while the program saves, which cancels a log-out.
+/// "Quit" in the Dock, log out, restart and shut down all come as one question, and Cmd+Q of an
+/// app with a menu bar. Rune would answer it at once, or with "no" while the program saves, which
+/// cancels a log-out.
 #[cfg(target_os = "macos")]
 mod appkit {
     use super::Duration;

@@ -37,7 +37,7 @@ pub fn draw_pill(state: str, ms: u64, path: str, a: Args) -> (u64, u64) needs { 
     let dark = a.has("--dark")
     let at: conf.PanelPosition = match a.value("--position") ?? "" { "bottom-left" => .BottomLeft, "center" | "bottom-center" => .BottomCenter, _ => .BottomRight }
     let cfg = conf.Config { panel_position: at }
-    let d = Desk { s: Stage.new(), p: pill.Pill.new(cfg, a.os()), level: if a.number("--level") is .Some(l) { .Some(std.num.clamp(l, 0.0, 1.0)) } else { .None } }
+    let d = Desk { s: Stage.new(a.os()), p: pill.Pill.new(cfg, a.os()), level: if a.number("--level") is .Some(l) { .Some(std.num.clamp(l, 0.0, 1.0)) } else { .None } }
     d.s.set_env(dark, a.scale())?
     d.tell(.Settings { cfg: cfg.clone(), dark, still: false })
     d.tell(.Mode { mode: .Idle })

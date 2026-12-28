@@ -34,7 +34,7 @@ pub fn next(mut buf: std.bytes.Bytes, timeout_ms: i64) -> tree.Event needs { Raw
 }
 
 /// The protocol this package and `tree` speak.
-pub const ABI: u32 = 2
+pub const ABI: u32 = 3
 /// Returned by `run` when the library beside the program is of another version.
 pub const WRONG_LIBRARY: i32 = 90
 /// What `submit` and `next_event` answer after an error inside the bridge.

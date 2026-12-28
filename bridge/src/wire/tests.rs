@@ -137,7 +137,7 @@ fn the_tables_of_nodes_properties_and_commands_are_those_of_the_code() {
     check("property", &table("## Properties"), |p| tree(&with_property(p)), &below);
     let commands = [table("## Commands"), table("### Headless only")].concat();
     check("command", &commands, <[u8]>::to_vec, &[]);
-    assert_eq!((nodes.len(), table("## Properties").len(), commands.len()), (9, 99, 42));
+    assert_eq!((nodes.len(), table("## Properties").len(), commands.len()), (9, 99, 44));
 }
 
 /// One event of each kind.
@@ -260,6 +260,6 @@ fn options_say_what_is_wrong() {
     assert!(o.headless && !o.accessory && o.x11_overlays && o.app_id == "id" && o.name == "Name");
     assert_eq!(options(&b[..9]).unwrap_err(), "the options for rb_run are wrong at byte 7");
     b[0] = 1;
-    assert_eq!(options(&b).unwrap_err(), "this library speaks protocol 2, the program 1");
+    assert_eq!(options(&b).unwrap_err(), format!("this library speaks protocol {ABI}, the program 1"));
     assert_eq!(options(&[]).unwrap_err(), "rb_run needs options");
 }

@@ -151,7 +151,7 @@ priv fn settings(mut x: Screen) needs { ui.Raw } fails { Failed } {
     must(x.saved("way to talk")?.activation_mode is .Hold && x.dump()?.named("Push to talk")?.is("checked"), "the way to talk did not change")?
     x.order(.Open { route: .Settings { section: .Cleanup } })?
     x.press("i2")?
-    x.key("a", 2)?
+    x.key("a", popup.main_key(x.d.os))?
     x.typed("make it short")?
     x.key("Enter")?
     must(x.saved("phrase")?.rewrite_trigger == "make it short", "the phrase was not saved")?

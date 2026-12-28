@@ -3,7 +3,7 @@ use crate::{
     end, lock,
     place::{self, Ask, Target, displays_json},
     push, reg, system, take_cmds,
-    view::{Drags, Mover, Spot, Win, view},
+    view::{Drags, Mover, Spot, Win, left_over, view},
     wire::{Able, Cmd, Ev, Options, Place},
 };
 use rune::*;
@@ -340,7 +340,9 @@ impl Hub {
     fn window(&self, w: Want, state: Win, t: Target, plain: bool) -> Host {
         let on = |f: u32| w.flags & f != 0;
         let always = |f: u32| plain || on(f);
-        let mut app = App::new(AppSpec::new(w.title, w.size, || unreachable!("state is given"), view))
+        let mut spec = AppSpec::new(w.title, w.size, || unreachable!("state is given"), view);
+        spec.on_key = Some(left_over);
+        let mut app = App::new(spec)
             .with_state(state)
             .app_id(self.app_id.clone())
             .on_window_geometry(geometry)
@@ -394,6 +396,7 @@ impl Hub {
             let mut spec = OverlaySpec::new(name, size, view)
                 .options(options)
                 .on_focus(focus)
+                .on_key(left_over)
                 .on_availability(available)
                 .on_placement(placed);
             if catch {
@@ -539,6 +542,11 @@ impl Hub {
                 push(Ev::Refused { at: win, why: "no native menu here".into() })
             }
             Cmd::Menu { win, at, items } => self.with(win, move |_, tx| menu(win, at, items, tx)),
+            Cmd::Symbols => {
+                if !system::open_symbols() {
+                    no_symbols()
+                }
+            }
             Cmd::Scheme(v) => {
                 self.scheme = [ColorScheme::System, ColorScheme::Light, ColorScheme::Dark][v.min(2) as usize];
                 let s = self.scheme;
@@ -763,6 +771,10 @@ pub fn stores(cmd: Cmd) {
     if let Err(why) = r {
         push(Ev::Refused { at: 0, why })
     }
+}
+
+pub fn no_symbols() {
+    push(Ev::Refused { at: 0, why: "no picker for symbols here".into() })
 }
 
 fn identity(id: &str, name: &str) {

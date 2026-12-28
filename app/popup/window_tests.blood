@@ -84,10 +84,17 @@ test "what a closing window still says does not reach the next one" {
 test "macos: the emoji picker takes the keys and the popup waits" {
     let x = Desk.with(.Dictionary, conf.Config {}, data_on(.Mac))
     let _ = x.typed(10, "Smile ")
-    let _ = x.ui(.Key { win: 1, token: look.token(look.PAGE, .Frame), mods: CTRL | CMD, name: " " })
+    let picker: tree.Event = .Key { win: 1, token: look.token(look.PAGE, .Frame), mods: CTRL | CMD, name: " " }
+    assert x.ui(picker).any({ o => o is .Symbols })
     assert !hides(x.ui(.Window { win: 1, state: 4 })) && x.p.editing()
     let _ = x.ui(.Window { win: 1, state: 3 })
     assert hides(x.ui(.Window { win: 1, state: 4 }))
+    // Without a field there is nowhere to put what is picked
+    let y = Desk.with(.SettingsIndex, conf.Config {}, data_on(.Mac))
+    assert !y.ui(picker).any({ o => o is .Symbols }) && hides(y.ui(.Window { win: 1, state: 4 }))
+    let z = Desk.with(.Dictionary, conf.Config {}, data())
+    let _ = z.typed(10, "Smile ")
+    assert !z.ui(picker).any({ o => o is .Symbols })
 }
 
 test "displays that change close it, and an answer about them does not" {

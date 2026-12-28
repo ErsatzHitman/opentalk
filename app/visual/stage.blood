@@ -18,9 +18,12 @@ pub struct Stage {
     /// What came with the answers, until `take`.
     events: Vec<tree.Event> = []
 }
-pub fn Stage.new() -> Stage {
+/// The shortcuts are those of `os`, whichever system this runs on.
+pub fn Stage.new(os: hotkey.Os = hotkey.Os.current()) -> Stage {
     let s = Stage { u: tree.Ui.new(), buf: std.bytes.Bytes.new() }
     for i in assets.icons() { s.u.icon_def(i.number(), i.svg()) }
+    let n = s.next()
+    s.u.t_keyboard(n, match os { .Windows => .Windows, .Mac => .Mac, .Linux => .Linux })
     s
 }
 /// Runs `f` beside a Rune without a screen. What it says went wrong, or that Rune

@@ -10,6 +10,8 @@
 # With OPENTALK_VENDOR=<folder>, laid out like app/ (another checkout's app/ will do), files come from there.
 # Otherwise from this checkout's bridge/target/release, then from OPENTALK_BUILT, a folder that checkouts on one
 # machine share: a library put into its vendor/ (laid out like app/) goes before the older ones beside it.
+# A bridge for one protocol only goes into its vendor-<number>/, so that checkouts of before and after a new
+# number find each their own.
 # What this system needs and nobody has is built by tools/native/build.sh. A missing library of another
 # system is only reported.
 # Files are copied, because Blood refuses links, and only when they differ.
@@ -24,12 +26,13 @@ case "$(uname -s)" in
   *) echo "unknown system $(uname -s)" >&2; exit 1 ;;
 esac
 
+protocol=$(sed -n 's/^pub const ABI: u32 = \([0-9]*\);.*/\1/p' bridge/src/wire.rs)
 failed=0
 # lib SYSTEMS PART FILE SOURCE...: fills app/FILE from the first source that exists
 lib() {
   local systems=" $1 " part=$2 to="app/$3" name=$3 from='' s; shift 3
   if [ -n "${OPENTALK_VENDOR:-}" ]; then set -- "$OPENTALK_VENDOR/$name"
-  else set -- "bridge/target/release/${name##*/}" "$built/vendor/$name" "$@"; fi
+  else set -- "bridge/target/release/${name##*/}" "$built/vendor-$protocol/$name" "$built/vendor/$name" "$@"; fi
   for s in "$@"; do if [ -f "$s" ]; then from=$s; break; fi; done
   if [ -n "$from" ]; then
     if [ ! -L "$to" ] && cmp -s "$from" "$to"; then return; fi

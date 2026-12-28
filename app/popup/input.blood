@@ -6,13 +6,20 @@ pub const SHIFT: u8 = 1
 pub const CTRL: u8 = 2
 pub const ALT: u8 = 4
 pub const CMD: u8 = 8
+/// The key of shortcuts.
+pub fn main_key(os: hotkey.Os) -> u8 { if os is .Mac { CMD } else { CTRL } }
 
 pub fn Popup.event(mut p: Popup, mut t: Todo, e: tree.Event) {
     if e is .Displays { json, .. } { p.win.displays(json) }
     if e is .TrayActivate { x, y, w, h } { p.win.icon = .Some((x, y, w, h)); p.toggle(mut t, false); return }
     if p.win.is_past(e) || !p.is_open() || p.window_event(mut t, e) { return }
     if e is .Key { name, .. } { p.last_key = name.clone() }
-    if e is .Key { name: " ", mods, .. } && p.d.os is .Mac && mods & (CTRL | CMD) == CTRL | CMD { p.emoji = p.editing(); return }
+    if e is .Key { name: " ", mods, .. } && p.d.os is .Mac && mods & (CTRL | CMD) == CTRL | CMD {
+        // Other Mac apps have it in their Edit menu.
+        p.emoji = p.editing()
+        if p.emoji { t.out.push(.Symbols) }
+        return
+    }
     if e is .Focus { on, .. } { p.lost = if on { .None } else { .Some(std.u64.saturating_add(p.now, LOST_MS)) } }
     if p.ask is .Some(_) { p.answer_event(mut t, e) } else if p.stack.is_empty() { p.menu_event(mut t, e) } else { p.page_event(mut t, e) }
     if e is .Press { .. } { p.last_key = "" }
@@ -23,6 +30,8 @@ pub fn Popup.window_key(mut p: Popup, mut t: Todo, name: str, mods: u8) -> bool 
     if !(p.d.os is .Mac) || mods & CMD == 0 { return false }
     match name {
         "cmd:w" | "w" | "cmd:." | "." => p.close(mut t)
+        // In other apps an item of the menu bar, which one without a Dock icon does not have
+        "cmd:q" => { if mods != CMD { return false }; t.out.push(.Quit) }
         "cmd:," | "," => if !(p.route() is .SettingsIndex) { p.go_only(mut t, .SettingsIndex) }
         _ => { return false }
     }
@@ -120,24 +129,26 @@ priv fn Popup.page_key(mut p: Popup, mut t: Todo, name: str, mods: u8) {
     if p.window_key(mut t, name, mods) { return }
     let typing = p.editing()
     let mac = p.d.os is .Mac
-    let jump = if mac { CMD } else { CTRL }
+    let jump = main_key(p.d.os)
     match (name, mods) {
         ("Tab", 0) => if p.astray() { p.step(mut t, "Down") }
         ("Tab", SHIFT) => if p.astray() { p.step(mut t, "Up") }
-        ("Up", 0) | ("Down", 0) => if !typing || p.one_line() { p.step(mut t, name) }
+        // Of a field these come only from its first and its last line
+        ("Up", 0) | ("Down", 0) => p.step(mut t, name)
         ("Home", 0) | ("End", 0) => if !typing { p.step(mut t, name) }
         ("Home", CTRL) | ("Up", CMD) => if !typing && mods == (if name == "Up" { jump } else { CTRL }) { t.scroll = .Some(TOP) }
         ("End", CTRL) | ("Down", CMD) => if !typing && mods == (if name == "Down" { jump } else { CTRL }) { t.scroll = .Some(END) }
         ("Enter", 0) => if p.parked() && p.spot() is .Item { id } { let fx = p.go_to(mut t, .Item { id }); p.run(mut t, fx) }
         ("Backspace", 0) => if !typing { p.run(mut t, [.Back]) }
         ("Left", ALT) => if !mac { p.run(mut t, [.Back]) }
-        ("Left", CMD) | ("[", CMD) | ("cmd:[", _) => if mac && !typing { p.run(mut t, [.Back]) }
+        ("Left", CMD) => if mac && !typing { p.run(mut t, [.Back]) }
+        // Means nothing in a text, so it leads back from there too
+        ("[", CMD) | ("cmd:[", _) => if mac { p.run(mut t, [.Back]) }
         _ => ()
     }
 }
 /// Rune does not know where Tab should go on: nothing is chosen, or a field that was left with Escape.
 pub fn Popup.astray(p: Popup) -> bool { p.spot() is .None || p.parked() }
-pub fn Popup.one_line(p: Popup) -> bool { if p.spot() is .Item { id } && p.text_field(id) is .Some(k) { !(k is .Multiline { .. }) } else { true } }
 priv fn Popup.step(mut p: Popup, mut t: Todo, name: str) {
     let s = p.stops()
     let at: Option<u64> = if p.spot() is .Item { id } { s.place(id) } else { .None }

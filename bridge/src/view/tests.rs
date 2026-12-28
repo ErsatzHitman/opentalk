@@ -226,3 +226,137 @@ fn typing_into_a_field_that_has_just_gone_is_lost_and_harms_nothing() {
         rt.frame(0.016);
     }
 }
+
+const SHIFT: u8 = 1;
+const CTRL: u8 = 2;
+const ALT: u8 = 4;
+const CMD: u8 = 8;
+const LOGO: u8 = 16;
+use KeyPlatform::{Linux, Mac, Windows};
+
+/// What a field with "one two" is after these keys, on a system `on`: the caret begins at the end.
+fn typed(on: KeyPlatform, keys: &[(&str, u8)]) -> String {
+    let mut rt = runtime(Win::new(9), (200.0, 100.0));
+    rt.set_key_platform(on);
+    rt.use_clipboard(&clipboard::memory());
+    let size = [number(16, &[80.0]), number(17, &[30.0])].concat();
+    let field = [&[7, 7, 0, 0, 0][..], b"one two", &[80, 1, 0, 0, 0, b'k', 152], &size, &[0]].concat();
+    show(&mut rt, read(&[&[1][..], &field, &[0]].concat()));
+    let (x, y) = rt.find("k").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.016);
+    for (key, held) in [("End", 0)].iter().chain(keys) {
+        rt.key(crate::headless::pressed(crate::headless::parse_key(key).unwrap(), *held, on));
+        rt.frame(0.016);
+        rt.frame(0.0);
+    }
+    let text = Arc::new(Mutex::new(String::new()));
+    let kept = text.clone();
+    rt.update(move |w, _| *lock(&kept) = w.text_of("k"));
+    rt.frame(0.016);
+    drop(rt);
+    Arc::into_inner(text).unwrap().into_inner().unwrap()
+}
+
+#[test]
+fn a_field_knows_the_shortcuts_of_the_system() {
+    for on in [Windows, Mac, Linux] {
+        let is = |keys: &[(&str, u8)], want: &str| assert_eq!(typed(on, keys), want, "{on:?} {keys:?}");
+        let mac = on == Mac;
+        let (main, word) = if mac { (CMD, ALT) } else { (CTRL, CTRL) };
+        is(&[("a", main), ("x", 0)], "x");
+        is(&[("a", main), ("x", main)], "");
+        is(&[("a", main), ("x", main), ("v", main), ("v", main)], "one twoone two");
+        is(&[("a", main), ("c", main), ("End", 0), ("v", main)], "one twoone two");
+        is(&[("a", main), ("x", 0), ("z", main)], "one two");
+        is(&[("a", main), ("x", 0), ("z", main), ("z", main | SHIFT)], "x");
+        is(&[("a", main), ("x", 0), ("z", main), ("y", main)], if mac { "one two" } else { "x" });
+        is(&[("Left", word), ("x", 0)], "one xtwo");
+        is(&[("Left", word | SHIFT), ("x", 0)], "one x");
+        is(&[("Home", 0), ("Right", word), ("x", 0)], if mac { "onex two" } else { "one xtwo" });
+        is(&[("Backspace", word)], "one ");
+        is(&[("Home", 0), ("Delete", word)], if mac { " two" } else { "two" });
+        if mac {
+            is(&[("Left", CMD), ("x", 0)], "xone two");
+            is(&[("Up", CMD), ("Right", CMD), ("x", 0)], "one twox");
+            is(&[("Left", CMD | SHIFT), ("x", 0)], "x");
+            is(&[("Backspace", CMD)], "");
+            // Those of every text on a Mac, which Ctrl elsewhere uses for something else.
+            is(&[("a", CTRL), ("x", 0)], "xone two");
+            is(&[("a", CTRL), ("e", CTRL), ("x", 0)], "one twox");
+            is(&[("a", CTRL), ("k", CTRL)], "");
+        } else {
+            is(&[("Home", CTRL), ("x", 0)], "xone two");
+            is(&[("Home", SHIFT), ("Insert", CTRL), ("End", 0), ("Insert", SHIFT)], "one twoone two");
+            is(&[("Home", SHIFT), ("Delete", SHIFT), ("Insert", SHIFT)], "one two");
+        }
+    }
+}
+
+/// Rune says Command and Ctrl twice, once as the key and once as "that of shortcuts".
+#[test]
+fn a_key_that_is_held_is_told_once() {
+    let live =
+        |ctrl: bool, logo: bool, mac: bool| Mods { ctrl, logo, cmd: if mac { logo } else { ctrl }, ..Mods::NONE };
+    for on in [Windows, Linux] {
+        assert_eq!(mods(&live(true, false, false), on), CTRL);
+        assert_eq!(mods(&live(false, true, false), on), LOGO);
+    }
+    assert_eq!(mods(&live(true, false, true), Mac), CTRL);
+    assert_eq!(mods(&live(false, true, true), Mac), CMD);
+    assert_eq!(mods(&live(true, true, true), Mac), CTRL | CMD);
+    // And as the keys of a test are held.
+    for (on, own) in [(Windows, LOGO), (Linux, LOGO), (Mac, CMD)] {
+        for held in 0..8 {
+            for held in [held, held | own] {
+                let e = crate::headless::pressed(Key::End, held, on);
+                assert_eq!(mods(&e.mods, on), held, "{on:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_letter_with_the_key_of_shortcuts_is_a_shortcut() {
+    let name = |held: u8, on: KeyPlatform| key_name(&crate::headless::pressed(Key::Text("W".into()), held, on).key);
+    assert_eq!([Windows, Linux, Mac].map(|on| name(CTRL, on)), ["cmd:w", "cmd:w", "W"]);
+    assert_eq!([Windows, Linux, Mac].map(|on| name(CMD, on)), ["W", "W", "cmd:w"]);
+    // On Windows that is AltGr.
+    assert_eq!([Windows, Linux, Mac].map(|on| name(CTRL | ALT, on)), ["W", "cmd:w", "W"]);
+}
+
+/// While an input method writes a word its keys are not the page's: Down picks the next
+/// proposal, and must not lead out of the field.
+#[test]
+fn keys_of_an_input_method_stay_in_the_field() {
+    let mut rt = runtime(Win::new(8), (200.0, 100.0));
+    rt.on_key = Some(left_over);
+    rt.set_key_platform(Mac);
+    let size = [number(16, &[80.0]), number(17, &[30.0])].concat();
+    let field = [&[7, 0, 0, 0, 0, 80, 1, 0, 0, 0, b'k', 152][..], &size, &[0]].concat();
+    // A page that hears of keys and swallows them.
+    show(&mut rt, read(&[&[1, 98, 7, 0, 0, 0, 0, 0, 0, 0, 1][..], &field, &[0]].concat()));
+    let (x, y) = rt.find("k").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.016);
+    let told = Arc::new(Mutex::new(None));
+    let press = |rt: &mut Runtime<Win>, key: Key, held: u8| {
+        let e = crate::headless::pressed(key, held, Mac);
+        let into = told.clone();
+        rt.update(move |w, tx| *lock(&into) = around(w, &e, tx));
+        rt.frame(0.016);
+        lock(&told).take()
+    };
+    let close = || Key::Text("w".into());
+    assert_eq!(press(&mut rt, Key::Down, 0), Some(true));
+    assert_eq!(press(&mut rt, close(), CMD), Some(true));
+    rt.ime(Ime::Preedit("n".into(), None, vec![]));
+    rt.frame(0.016);
+    assert_eq!(press(&mut rt, Key::Down, 0), None);
+    assert_eq!(press(&mut rt, close(), CMD), None);
+    rt.ime(Ime::Commit("n".into()));
+    rt.frame(0.016);
+    assert_eq!(press(&mut rt, Key::Down, 0), Some(true));
+}

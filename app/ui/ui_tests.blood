@@ -140,10 +140,10 @@ priv fn command(mut u: tree.Ui, number: u8) {
         40 => u.tray_with(1, 1, [255, 0, 0, 255], true, "x", [tree.Item { id: 1, label: "x", check: true, checked: true }, tree.line()], false),
         41 => u.tray_highlight(true), 42 => u.hold_shortcut(1, "Ctrl+F9", "id", "x"),
         50 => u.clip_set_secret("copied"), 51 => u.clip_get(n), 52 => u.displays(n), 53 => u.open_url("https://example.com"), 54 => u.notify("id", "x", "x", false),
-        55 => u.menu_with(1, 5.0, 5.0, [tree.Item { id: 8, label: "x", disabled: true }]), 56 => u.scheme(.Dark), 57 => u.quit(), 58 => u.announce(1, "x"),
+        55 => u.menu_with(1, 5.0, 5.0, [tree.Item { id: 8, label: "x", disabled: true }]), 56 => u.scheme(.Dark), 57 => u.quit(), 58 => u.announce(1, "x"), 59 => u.symbols(),
         90 => u.t_step(n, 0.5), 91 => u.t_press(n, 1, "field"), 92 => u.t_text(n, 1, "typed"), 93 => u.t_key(n, 1, "Enter", 1), 94 => u.t_wheel(n, 1, "field", -5.0),
         95 => u.t_hover(n, 1, "field"), 96 => u.t_png(n, 1, "/dev/null"), 97 => u.t_dump(n, 1), 98 => u.t_drag(n, 1, "field", 5.0, 0.0),
-        99 => u.t_env(n, true, 1.5, true), 100 => u.t_pick(n, 8), 101 => u.t_event(n, [46, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+        99 => u.t_env(n, true, 1.5, true), 100 => u.t_pick(n, 8), 102 => u.t_keyboard(n, .Windows), 101 => u.t_event(n, [46, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
         _ => ()
     }
 }
@@ -225,7 +225,7 @@ test "tree writes and reads every number of the protocol as the tables say" {
         }
         let commands = table(doc, "## Commands")
         commands.append_move(move table(doc, "### Headless only"))
-        assert commands.len() == 42
+        assert commands.len() == 44
         for l in commands {
             let u = tree.Ui.new()
             command(mut u, l.number)
@@ -273,7 +273,7 @@ priv fn everything(doc: str, png: str) -> Vec<tree.Event> needs { Raw } {
     for l in table(doc, "## Commands") { if l.number > 2 && l.number != 5 && l.number != 57 { command(mut u, l.number) } }
     for l in table(doc, "### Headless only") { if l.number == 96 { u.t_png(96, 1, png) } else { command(mut u, l.number) } }
     send(mut u)
-    later.append_move(move until(mut buf, 101))
+    later.append_move(move until(mut buf, 102))
     command(mut u, 5); command(mut u, 57); send(mut u)
     loop {
         let e = next(mut buf, -1)
@@ -299,7 +299,8 @@ test "the bridge takes every property and command, and answers" {
             assert std.tasks.Task.join_ok(move ran) == 0
             let wrong: Vec<str> = []
             for e in seen {
-                if e is .Refused { why, .. } { wrong.push("refused: $why") }
+                // Only the picker for symbols, which needs a Mac with a screen
+                if e is .Refused { why, .. } && why != "no picker for symbols here" { wrong.push("refused: $why") }
                 // Without a graphics driver there is no picture, and that is said in words.
                 if e is .Test { req, ok, text } { if !ok && !(req == 96 && text.contains("graphics driver")) { wrong.push("command $req: $text") } }
             }
@@ -314,7 +315,8 @@ test "the bridge takes every property and command, and answers" {
             assert seen.contains(tree.Event.MenuItem { win: 1, id: 8 })
             assert seen.contains(tree.Event.Reopened { windows: true })
             assert seen.contains(tree.Event.Window { win: 1, state: 2 })
-            for req in 90u32..102 { assert seen.any(|e| e is .Test { req: r, .. } && r == req) }
+            assert seen.any({ e => e is .Refused { .. } })
+            for req in 90u32..103 { assert seen.any(|e| e is .Test { req: r, .. } && r == req) }
             assert seen[seen.len() - 2] == .Closed && seen[seen.len() - 1] == .Closed
         }
     }

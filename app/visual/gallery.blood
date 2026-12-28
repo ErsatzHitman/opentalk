@@ -79,7 +79,7 @@ priv struct Gallery { s: Stage, b: page.Body, title: str, p: look.Palette, most:
 /// Takes the arguments of a page; `--edit` works on fields only.
 pub fn draw_gallery(path: str, a: Args, list: bool) -> Picture needs { ui.Raw, std.sys.Fs } fails { Failed } {
     let g = Gallery {
-        s: Stage.new(), b: if list { long_list() } else { page.Body { head: all_kinds() } }, title: if list { "History" } else { "Gallery" }
+        s: Stage.new(a.os()), b: if list { long_list() } else { page.Body { head: all_kinds() } }, title: if list { "History" } else { "Gallery" }
         p: look.palette(a.has("--dark"), a.os()), most: height_of(a), a: Args { list: a.list.clone() }
     }
     if a.id("--edit") is .Some(id) && !g.is_field(id) { fail Failed { why: "no field '$id'", wrong: true } }
@@ -125,7 +125,7 @@ priv fn Gallery.shoot(mut g: Gallery, path: str, over: u32) -> Picture needs { u
         if id == HOTKEY { g.now.hotkey = .Some((id, "")) }
         g.show()?
         if a.value("--type") is .Some(text) { let n = g.s.next(); g.s.u.t_text(n, WIN, text); let _ = g.s.wait()? }
-        if a.has("--select-all") { let n = g.s.next(); g.s.u.t_key(n, WIN, "a", 2); let _ = g.s.wait()? }
+        if a.has("--select-all") { let n = g.s.next(); g.s.u.t_key(n, WIN, "a", popup.main_key(a.os())); let _ = g.s.wait()? }
     }
     let u = tree.Ui.new()
     lay_out(mut u, w, g.most + margin) { mut u => g.draw(mut u) }
