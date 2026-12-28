@@ -1,0 +1,136 @@
+/// For the tests: the popup with a clock and a runner that does what it is told. The events are those
+/// the bridge sends for the same key or press; `popup/screen` checks that with the bridge itself.
+namespace popup
+
+pub struct Desk { p: Popup, d: page.Data, now: u64 = 10000, outs: Vec<Out> = [] }
+
+pub fn data() -> page.Data { data_on(.Windows) }
+pub fn data_on(os: hotkey.Os) -> page.Data {
+    page.Data { os, version: "2.0.0", now_ms: 1791547200000, utc_offset: 0, history_limit: 200, cleanup_prompt: "Built-in", paths: page.Paths { data: "D", config: "", history: "", logs: "L", models: "" } }
+}
+pub fn entry(id: i64, text: str) -> hist.Entry { hist.Entry { id, ts: 1791547100000 - id * 1000, text: text.clone(), duration_ms: 1000 } }
+pub fn with_history(n: i64) -> page.Data { let d = data(); d.history = hist.Recent { entries: [entry(i, "Dictation $i") for i in 1..n + 1] }; d }
+
+pub fn Desk.new(c: conf.Config, d: page.Data) -> Desk { Desk { p: Popup.new(c, d.clone()), d: d.clone() } }
+/// Open at `r`, with all that came of it forgotten.
+pub fn Desk.at(r: nav.Route) -> Desk { Desk.with(r, conf.Config {}, data()) }
+pub fn Desk.with(r: nav.Route, c: conf.Config, d: page.Data) -> Desk {
+    let x = Desk.new(c, d)
+    let _ = x.order(if r is .Home { .Toggle } else { .Open { route: r } })
+    x.now += 1000
+    x
+}
+/// What the popup says to it. `Focus` is answered as the bridge does.
+pub fn Desk.on(mut x: Desk, move i: In) -> Vec<Out> {
+    let out = x.p.on(move i, x.now)
+    for o in out.clone() { if o is .Focus { key } { out.append_move(x.granted(key)) } }
+    out
+}
+priv fn Desk.granted(mut x: Desk, key: str) -> Vec<Out> {
+    let token = token_of(key)
+    if token == look.token(look.PAGE, .Frame) { return [] }
+    x.p.on(.Ui { event: .Focus { win: 1, token, on: true } }, x.now)
+}
+/// Of a control's key: a letter for the kind and its number.
+pub fn token_of(key: str) -> u64 {
+    let id = key[1..].parse_u64() ?? 0
+    look.token(id.to_u32(), if key.starts_with("i") { .Main } else { .Frame })
+}
+pub fn Desk.order(mut x: Desk, o: Order) -> Vec<Out> { x.on(.Order { order: o.clone() }) }
+pub fn Desk.ui(mut x: Desk, e: tree.Event) -> Vec<Out> { x.on(.Ui { event: e.clone() }) }
+pub fn Desk.fresh(mut x: Desk, c: conf.Config, phase: core.Phase = .Idle) -> Vec<Out> { let d = x.d.clone(); x.on(.Data { cfg: c.clone(), data: move d, phase, dark: false }) }
+
+/// A key as the bridge tells it: the control that has the keys comes first, then the page.
+pub fn Desk.key(mut x: Desk, name: str, mods: u8 = 0) -> Vec<Out> {
+    let at = x.p.keys_at()
+    let page_token = look.token(look.PAGE, .Frame)
+    if x.p.ask is .Some(_) { return x.ui(.Key { win: 1, token: look.token(look.DISMISS, .Frame), mods, name: name.clone() }) }
+    if x.p.stack.is_empty() {
+        let token = token_of(at)
+        if name == "Escape" && token == page_token { return x.ui(.Escape { win: 1, token }) }
+        return x.ui(.Key { win: 1, token, mods, name: name.clone() })
+    }
+    let typing = x.p.editing()
+    let moves = !x.p.astray()
+    if name == "Escape" { return x.ui(.Escape { win: 1, token: page_token }) }
+    if typing && name != "Tab" { return [] }
+    let out: Vec<Out> = []
+    if token_of(at) != page_token { out.append_move(x.ui(.Key { win: 1, token: token_of(at), mods, name: name.clone() })) }
+    out.append_move(x.ui(.Key { win: 1, token: page_token, mods, name: name.clone() }))
+    if name == "Tab" && moves { out.append_move(x.tab(mods == SHIFT)) }
+    if name == " " && token_of(at) != page_token { out.append_move(x.ui(.Press { win: 1, token: token_of(at), clicks: 1 })) }
+    out
+}
+/// Rune goes on to the next control by itself, round over the back button.
+priv fn Desk.tab(mut x: Desk, back: bool) -> Vec<Out> {
+    let s = x.p.stops()
+    let n = s.count() + 1
+    let at: u64 = if x.p.spot() is .Item { id } { (s.place(id) ?? 0) + 1 } else { 0 }
+    let to = if back { (at + n - 1) % n } else { (at + 1) % n }
+    let old = token_of(x.p.keys_at())
+    let out = x.ui(.Focus { win: 1, token: old, on: false })
+    let new = if to == 0 { look.token(look.BACK, .Frame) } else { look.token(s.at(to - 1) ?? 0, .Main) }
+    out.append_move(x.ui(.Focus { win: 1, token: new, on: true }))
+    out
+}
+pub fn Desk.keys(mut x: Desk, all: [str]) -> Vec<Out> { let out: Vec<Out> = []; for k in all { out.append_move(x.key(k)) }; out }
+
+/// A press with the pointer: the control gets the keys first.
+pub fn Desk.press(mut x: Desk, id: u32) -> Vec<Out> {
+    let out = x.focus(id)
+    out.append_move(x.ui(.Press { win: 1, token: look.token(id, .Main), clicks: 1 }))
+    out
+}
+pub fn Desk.focus(mut x: Desk, id: u32) -> Vec<Out> {
+    let out: Vec<Out> = []
+    let old = token_of(x.p.keys_at())
+    let new = look.token(id, .Main)
+    if old == new { return out }
+    if old != look.token(look.PAGE, .Frame) { out.append_move(x.ui(.Focus { win: 1, token: old, on: false })) }
+    out.append_move(x.ui(.Focus { win: 1, token: new, on: true }))
+    out
+}
+pub fn Desk.back(mut x: Desk) -> Vec<Out> {
+    let old = token_of(x.p.keys_at())
+    let out = if old != look.token(look.PAGE, .Frame) { x.ui(.Focus { win: 1, token: old, on: false }) } else { [] }
+    out.append_move(x.ui(.Press { win: 1, token: look.token(look.BACK, .Frame), clicks: 1 }))
+    out
+}
+/// The text of field `id` is now `text`.
+pub fn Desk.typed(mut x: Desk, id: u32, text: str) -> Vec<Out> { let out = x.focus(id); out.append_move(x.ui(.Edit { win: 1, token: look.token(id, .Main), text: text.clone() })); out }
+pub fn Desk.enter(mut x: Desk, id: u32, text: str) -> Vec<Out> { x.ui(.Submit { win: 1, token: look.token(id, .Main), text: text.clone() }) }
+pub fn Desk.wait(mut x: Desk, ms: u64) -> Vec<Out> { x.now += ms; x.on(.Tick) }
+
+/// What a field shows, and its `rev`.
+pub fn Desk.field(x: Desk, id: u32) -> (str, u32) {
+    if !x.p.stack.is_empty() { for t in x.p.stack[x.p.stack.len() - 1].texts { if t.id == id { return (t.text.clone(), t.rev) } } }
+    ("no field", 0)
+}
+/// The settings that were handed out last.
+pub fn saved(outs: Vec<Out>) -> Option<conf.Config> {
+    let last: Option<conf.Config> = .None
+    for o in outs { if o is .Effect { effect: .Saved, cfg: .Some(c) } { last = .Some(c.clone()) } }
+    last
+}
+pub fn effects(outs: Vec<Out>) -> Vec<page.Effect> { let v: Vec<page.Effect> = []; for o in outs { if o is .Effect { effect, .. } { v.push(effect.clone()) } }; v }
+pub fn hides(outs: Vec<Out>) -> bool { outs.any({ o => o is .Hide }) }
+pub fn focus_of(outs: Vec<Out>) -> str { let v = ""; for o in outs { if o is .Focus { key } { v = key.clone() } }; v }
+pub fn scroll_of(outs: Vec<Out>) -> str { let v = ""; for o in outs { if o is .Scroll { key } { v = key.clone() } }; v }
+/// Whether the tree has exactly these texts among others, in this order.
+pub fn draws(p: Popup, texts: Vec<str>) -> bool {
+    let u = tree.Ui.new()
+    p.draw(mut u)
+    let all = u.bytes()
+    let from: u64 = 0
+    for t in texts {
+        let one = tree.Ui.new()
+        one.text(t) { mut _ => () }
+        let want = one.bytes()
+        // The last byte ends the node, whose style comes before that.
+        let n = want.len() - 1
+        while from + n <= all.len() && all.view_of()[from..from + n] != want.view_of()[..n] { from += 1 }
+        if from + n > all.len() { return false }
+        from += n
+    }
+    true
+}

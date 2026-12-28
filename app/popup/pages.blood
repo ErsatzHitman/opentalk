@@ -1,0 +1,37 @@
+/// The pages of both packages behind one type.
+namespace popup
+
+pub enum Sheet { Set { s: setpages.Page }, List { s: datapages.Page } }
+
+/// `.None`: there is no such page here, for example the macOS permissions elsewhere.
+pub fn open_sheet(r: nav.Route, c: conf.Config, d: page.Data) -> Option<(Sheet, Vec<page.Effect>)> {
+    if (setpages.open(r, c, d)) is .Some((s, first)) { return .Some((.Set { s: s.clone() }, first.clone())) }
+    if (datapages.open(r, c, d)) is .Some((s, first)) { return .Some((.List { s: s.clone() }, first.clone())) }
+    .None
+}
+
+pub fn Sheet.title(s: Sheet) -> str { match s { .Set { s } => s.title(), .List { s } => s.title() } }
+pub fn Sheet.body(s: Sheet, c: conf.Config, d: page.Data) -> page.Body {
+    match s { .Set { s } => s.body(c, d), .List { s } => s.body(c, d) }
+}
+pub fn Sheet.row(s: Sheet, i: u32, c: conf.Config, d: page.Data) -> page.Row {
+    match s { .Set { s } => s.row(i, c, d), .List { s } => s.row(i, c, d) }
+}
+pub fn Sheet.on(mut s: Sheet, mut c: conf.Config, d: page.Data, id: u32, e: page.Event) -> Vec<page.Effect> {
+    match move s {
+        .Set { s: x } => { let t = x; let out = t.on(mut c, d, id, e); s = .Set { s: t }; out }
+        .List { s: x } => { let t = x; let out = t.on(mut c, d, id, e); s = .List { s: t }; out }
+    }
+}
+pub fn Sheet.confirmed(mut s: Sheet, mut c: conf.Config, d: page.Data, what: page.Confirm) -> Vec<page.Effect> {
+    match move s {
+        .Set { s: x } => { let t = x; let out = t.confirmed(mut c, d, what); s = .Set { s: t }; out }
+        .List { s: x } => { let t = x; let out = t.confirmed(mut c, d, what); s = .List { s: t }; out }
+    }
+}
+pub fn Sheet.fresh(mut s: Sheet, mut c: conf.Config, d: page.Data) -> Vec<page.Effect> {
+    match move s {
+        .Set { s: x } => { let t = x; let out = t.fresh(mut c, d); s = .Set { s: t }; out }
+        .List { s: x } => { let t = x; let out = t.fresh(mut c, d); s = .List { s: t }; out }
+    }
+}
