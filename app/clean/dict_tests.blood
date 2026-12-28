@@ -1,0 +1,181 @@
+/// What must hold for any text, and what the recorded cases do not show.
+namespace clean
+
+priv fn next(mut seed: u64) -> u64 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    seed
+}
+
+priv fn pick(mut seed: u64, from: [str]) -> str { from[next(mut seed) % from.len()].clone() }
+
+priv const TERMS: [str; 28] = [
+    "OpenAI", "iPhone 17 Pro", "Node.js", "New York", "C++", "R", "AI", "OpenWhispr", "Kubernetes", "Kubernetis", "big kubernetis", "Parakeet", "Parakeets", "Mellow", "Mallow",
+    "NewYork Citi", "São Paulo", "İstanbul", "ışık", "ΣΟΦΟΣ", "Straße", "東京都庁前", " Siobhan ", "", "  ", "don't", "New  York", "@home",
+]
+priv const PIECES: [str; 40] = [
+    "openai", "OPENAI’s", "iphone", "17", "pro", "node", "js", "new", "York", "city", "c++", "r", "open", "whisper", "cuberneties", "kubernetis", "big", "parakeat", "parakeets", "mxllow",
+    "mellaw", "sao", "paulo", "İSTANBUL", "Işık", "σοφος", "STRASSE", "東京", "都庁前", "siobhan", "imza", "my sig", "e\u{301}", "\u{301}", "😀", "\u{0}", "請", "ß", "\u{200B}", "don't",
+]
+priv const GAPS: [str; 20] = [" ", " ", " ", " ", " ", "  ", "\t", "\n", "\u{A0}", ", ", ". ", ".", "...", "-", ":", "/", "'", "’", "!", ""]
+priv const TRIGGERS: [str; 16] = ["İmza", "imza", "ışık", "Işık", "my sig", "sig", "openai", ".", "...", "hi!", "東京", "e\u{301}", "ß", "I", " ", "new york"]
+priv const TEXTS: [str; 9] = ["Best regards,\nUmut", "X", "", "me@example.com", "Thanks!", "Cheers,", "see: ", "…", "be right back"]
+
+priv fn some_text(mut seed: u64) -> str {
+    let out = ""
+    for _ in 0..next(mut seed) % 14 {
+        out.push(pick(mut seed, PIECES))
+        out.push(pick(mut seed, GAPS))
+    }
+    out
+}
+priv fn some_terms(mut seed: u64) -> Vec<str> { [pick(mut seed, TERMS) for _ in 0..1 + next(mut seed) % 7] }
+priv fn some_snippets(mut seed: u64) -> Vec<conf.Snippet> { [conf.Snippet { trigger: pick(mut seed, TRIGGERS), replacement: pick(mut seed, TEXTS) } for _ in 0..1 + next(mut seed) % 6] }
+
+test "the dictionary's capitals are put in once and for all" {
+    let seed: u64 = 11
+    let changed: u64 = 0
+    for _ in 0..4000 {
+        let terms = some_terms(mut seed)
+        let text = "${some_text(mut seed)} ${kit.lower(pick(mut seed, terms.view_of()))}${some_text(mut seed)}"
+        let once = case_fix(text, terms)
+        if once != text { changed += 1 }
+        assert case_fix(once, terms) == once
+    }
+    assert changed > 1000
+}
+
+test "without a dictionary or snippets nothing changes" {
+    let seed: u64 = 12
+    for _ in 0..1000 {
+        let text = some_text(mut seed)
+        assert case_fix(text, []) == text && fuzzy_fix(text, []) == text && expand_snippets(text, []) == text
+        assert case_fix(text, ["", "  "]) == text && fuzzy_fix(text, ["", "\t"]) == text
+        assert expand_snippets(text, [conf.Snippet { trigger: " ", replacement: "x" }]) == text
+    }
+}
+
+/// Pieces that are no term, nor near one, and that end words.
+priv const APART: [str; 6] = [", ", ". ", "! ", "\n", " (", "; "]
+
+test "words that already are a term stay as they are" {
+    let seed: u64 = 13
+    for _ in 0..4000 {
+        let terms = some_terms(mut seed)
+        let text = ""
+        for _ in 0..1 + next(mut seed) % 5 {
+            text.push(kit.trim(terms[next(mut seed) % terms.len()]).clone())
+            text.push(pick(mut seed, APART))
+        }
+        // As the cleanup does it: two spellings of a term become one
+        let cased = case_fix(text, terms)
+        assert fuzzy_fix(cased, terms) == cased
+    }
+}
+
+test "a term inside another keeps its place" {
+    // The Rust app makes "big Kubernetes" and "NewYork Citi" of these, though the user added the words as they are
+    assert fuzzy_fix("the big kubernetis runs", ["Kubernetes", "big kubernetis"]) == "the big kubernetis runs"
+    assert fuzzy_fix("in New York City now", ["New York", "NewYork Citi"]) == "in New York City now"
+    assert fuzzy_fix("in new york city now", ["NewYork Citi"]) == "in NewYork Citi now"
+}
+
+test "triggers stand on characters and never over each other" {
+    let seed: u64 = 14
+    let found: u64 = 0
+    for _ in 0..4000 {
+        let (text, snippets) = (kit.nfc(some_text(mut seed)), some_snippets(mut seed))
+        let done: u64 = 0
+        for s in triggers_in(text, known_snippets(snippets)) {
+            assert done <= s.start && s.start < s.end && s.end <= text.len()
+            assert text.is_char_boundary(s.start) && text.is_char_boundary(s.end)
+            done = s.end
+            found += 1
+        }
+        if done == 0 { assert expand_snippets(text, snippets) == text }
+    }
+    assert found > 1000
+}
+
+test "a mark that is itself a trigger is not lost behind another one" {
+    // The Rust app ends with an error here
+    let both: Vec<conf.Snippet> = [conf.Snippet { trigger: "hi!", replacement: "Hello!" }, conf.Snippet { trigger: ".", replacement: " STOP" }]
+    assert expand_snippets("hi!. ok", both) == "Hello! STOP ok"
+    assert expand_snippets("hi!. ok", [both[0].clone()]) == "Hello! ok"
+}
+
+test "a cut prompt is the start of the whole one, within its limit" {
+    let seed: u64 = 15
+    for _ in 0..4000 {
+        let words = trimmed(some_terms(mut seed))
+        let whole = std.text.join(words, ", ")
+        let limit = next(mut seed) % 60
+        let cut = hint_prompt(words, limit)
+        assert whole.starts_with(cut) && cut.char_count() <= limit
+        assert cut == whole || whole.char_count() > limit
+        // Only a first word that is too long is cut into
+        assert cut == whole || whole[cut.len()..].starts_with(",") || !cut.contains(",")
+    }
+}
+
+test "what stands before the rewrite phrase is a clean part of the text" {
+    let phrase = Trigger { words: ["rewrite", "this", "concisely"] }
+    let seed: u64 = 16
+    let found: u64 = 0
+    for _ in 0..4000 {
+        let text = "${pick(mut seed, GAPS)}${some_text(mut seed)} ${pick(mut seed, ["and then ", "", "Please, ", "(", "— "])}${pick(mut seed, ["rewrite this concisely", "Re-write THIS, concisely"])}${pick(mut seed, ["", ".", ", thank you", " and make it short", "!! so 請"])}"
+        match detect(text, phrase) {
+            .No => assert false
+            .OnlyPhrase => {}
+            .Yes { body, instructions } => {
+                found += 1
+                assert !body.is_empty() && kit.trim(body) == body && text.contains(body) && word_count(body) > 0
+                assert instructions is .None || text.contains(instructions ?? "-")
+                let (said, kept) = (spoken_words(text), spoken_words(body))
+                for i in 0..kept.len() { assert kept[i].text == said[i].text }
+            }
+        }
+    }
+    assert found > 2000
+}
+
+test "long texts stay fast" {
+    let phrase = Trigger { words: ["rewrite", "this", "concisely"] }
+    assert detect("${"word and then ".repeat(20000)}rewrite this concisely", phrase) != .No
+    assert detect("${"and ".repeat(50000)}rewrite this concisely", phrase) == .OnlyPhrase
+    assert detect("x rewrite this concisely ${"and ".repeat(50000)}", phrase) == .Yes { body: "x", instructions: .None }
+    let word = "a".repeat(200000)
+    assert fuzzy_fix(word, ["Kubernetes"]) == word && case_fix(word, ["Kubernetes"]) == word
+}
+
+test "a file that is no list is read as plain words" {
+    let deep = "[".repeat(100000)
+    assert parse_import(deep) == Imported { words: [deep], snippets: [] }
+    assert parse_import("\u{FEFF}\u{FEFF} one; two\r\nONE") == Imported { words: ["one", "two"], snippets: [] }
+    // On purpose: the Rust app gives up the whole file for a broken character or a number out of range
+    assert parse_import("[\"a\", \"\\ud800\", 1e999]") == Imported { words: ["a", "\u{FFFD}"], snippets: [] }
+}
+
+test "an exported file comes back whole" {
+    let seed: u64 = 17
+    for _ in 0..500 {
+        let words = parse_words(std.text.join(some_terms(mut seed), "\n"))
+        assert parse_import(export_words(words)) == Imported { words, snippets: [] }
+        let list = some_snippets(mut seed)
+        assert parse_import(export_snippets(list)) == Imported { words: [], snippets: list }
+    }
+}
+
+test "every problem of a phrase has its line" {
+    assert Problem.TooLong.message() == "Use at most 80 characters."
+    assert (try checked("x ".repeat(50), { p => p.clone() })) == .Err(.TooLong)
+    assert (try checked("${"a".repeat(40)} ${"b".repeat(39)}", { p => p.clone() })).is_ok()
+}
+
+test "everyday words are known in lower case" {
+    for w in ["able", "yourself", "their", "open", "rust"] { assert is_common_english(w) }
+    for w in ["openwhispr", "abl", "ble", ""] { assert !is_common_english(w) }
+    assert is_function_word("the") && is_function_word("a") && !is_function_word("they") && !is_function_word("th")
+    for line in COMMON_WORDS { assert line.starts_with(" ") && line.ends_with(" ") }
+}
