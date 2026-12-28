@@ -63,8 +63,9 @@ pub fn Action.num(a: Action, name: str) -> u64 { std.json.Cursor.new(a.raw).u64_
 /// Collects the actions offered for the next step, in a stable order.
 pub struct Choices { priv out: std.bytes.Bytes = std.bytes.Bytes.new(), priv n: u64 = 0 }
 
-/// Offers one exact action: `action` is a whole JSON value, `{"op":"KeyDown"}` by convention.
+/// Offers one exact action: `action` is a whole JSON value, `{"op":"KeyDown"}` by convention. Weight 0 offers nothing.
 pub fn Choices.add(mut c: Choices, weight: u64, action: str) {
+    if weight == 0 { return }
     Choices.sep(mut c)
     c.out.push_str("{\"weight\":")
     c.out.push_u64(weight)

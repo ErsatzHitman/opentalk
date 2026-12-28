@@ -5,15 +5,18 @@ namespace models
 priv fn cover(label: str, min_percent: u64) -> tearkit.host.Cover { tearkit.host.Cover { label: label.clone(), min_percent } }
 
 /// Name and planted bugs of each model.
-priv const MODELS: [str; 4] = [
+priv const MODELS: [str; 7] = [
     "dictation stale-result old-timer late-microphone forgotten-room",
     "paste blind-to-copies deaf-to-cancel own-text-saved",
     "matcher lost-release swallow-forgotten mask-forgotten",
     "popup lost-save stale-news back-twice",
+    "queues wrong-lane",
+    "sessions answer-of-another drop-forgotten",
+    "settings no-gate reset-overtakes old-test",
 ]
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let name = std.sys.Env.arg(0) ?? "list"
         if name == "list" {
             for line in MODELS { std.sys.Stdio.write_out("$line\n") ?? () }
@@ -23,7 +26,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn serve(name: str) needs { std.sys.Fs, std.sys.Net, std.sys.Env } fails { tearkit.host.HostError } {
+priv fn serve(name: str) needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.tasks.Tasks } fails { tearkit.host.HostError } {
     let ch = tearkit.host.Channel.connect()?
     defer ch.close()
     let why: Option<tearkit.host.HostError> = provide { tearkit.host.Stage.On(ch) } {
@@ -32,6 +35,9 @@ priv fn serve(name: str) needs { std.sys.Fs, std.sys.Net, std.sys.Env } fails { 
             "paste" => while tearkit.host.Stage.begin(paste_info()) is .Some(o) { paste(o) }
             "matcher" => while tearkit.host.Stage.begin(matcher_info()) is .Some(o) { matcher(o) }
             "popup" => while tearkit.host.Stage.begin(popup_info()) is .Some(o) { popup_model(o) }
+            "queues" => while tearkit.host.Stage.begin(queues_info()) is .Some(o) { queues(o) }
+            "sessions" => while tearkit.host.Stage.begin(sessions_info()) is .Some(o) { sessions(o) }
+            "settings" => while tearkit.host.Stage.begin(settings_info()) is .Some(o) { settings(o) }
             _ => ()
         }
         tearkit.host.Stage.problem()

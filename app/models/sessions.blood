@@ -1,0 +1,146 @@
+/// The way of a live session between the app, the packet pump, the session lane and the job. The lane is a task of its
+/// own and blocks as it does in the app; after every step the model waits until it has done what it can.
+namespace models
+
+/// What the lane has done so far.
+priv shareable service Diary {
+    fn began(seq: u64)
+    fn heard(seq: u64, samples: u64)
+    /// The end of the sound of `seq`, or it is not live any more.
+    fn over(seq: u64)
+    /// The number of the talk the lane is at, the samples it heard and whether it is through; waits until `ok` or 2 s.
+    fn wait(seq: u64, samples: u64, through: bool) -> (u64, u64, bool)
+}
+@derive(Copy, Eq, Show)
+priv struct Page { seq: u64 = 0, samples: u64 = 0, through: bool = false }
+priv fn drop_pages(move c: std.sync.Channel<Page>) { std.sync.Channel.release(move c) }
+priv layer Notebook(): Diary {
+    /// What each call added, for the one who waits.
+    let news: std.sync.Channel<Page> = std.sync.Channel.new(0)
+    defer drop_pages(move news)
+    let page: std.sync.Mutex<Page> = std.sync.Mutex.new(Page { through: true })
+    fn began(seq: u64) { let _ = news.send(Page { seq }) }
+    fn heard(seq: u64, samples: u64) { let _ = news.send(Page { seq, samples }) }
+    fn over(seq: u64) { let _ = news.send(Page { seq, through: true }) }
+    fn wait(seq: u64, samples: u64, through: bool) -> (u64, u64, bool) {
+        let now = page.with { mut p => p }
+        while now != (Page { seq, samples, through }) {
+            let .Ok(x) = news.recv_timeout(2_000_000_000) else { break }
+            now = if x.seq != now.seq { x } else { Page { seq: x.seq, samples: now.samples + x.samples, through: x.through } }
+            page.with { mut p => p = now }
+        }
+        (now.seq, now.samples, now.through)
+    }
+}
+
+/// Counts the samples of each talk and answers with their number.
+priv fn session_lane(bug: str) needs { work.Sessions, Diary } {
+    while work.Sessions.next() is .Some(t) {
+        Diary.began(t.seq)
+        let n: u64 = 0
+        loop {
+            let p = work.Sessions.packet(t.seq)
+            if p.is_empty() { break }
+            n += p.len()
+            Diary.heard(t.seq, p.len())
+        }
+        work.Sessions.answer(if bug == "answer-of-another" && t.seq > 1 { t.seq - 1 } else { t.seq }, .Text { t: stt.Transcript { text: "$n" } })
+        Diary.over(t.seq)
+    }
+}
+
+/// The oracle: numbers of recordings, the one that is live, and what the lane must have got.
+priv struct Talks {
+    newest: u64 = 0
+    live: u64 = 0
+    /// The talk the lane is at, its samples, and whether it is through with it.
+    lane: Page = Page { through: true }
+    /// The end packet of the live one was sent.
+    ended: bool = false
+    /// Answers in the queue, oldest first.
+    answers: Vec<(u64, u64)> = []
+}
+
+priv fn sessions_info() -> tearkit.host.Info {
+    tearkit.host.Info {
+        id: "sessions", description: "The way of a live session between four tasks", max_steps: 30, bug: "answer-of-another"
+        cover: [cover("answered", 20), cover("dropped while it hears", 10), cover("replaced while it hears", 10), cover("asked too late", 10), cover("fed after the drop", 5)]
+    }
+}
+
+priv fn sessions(o: tearkit.host.Open) needs { tearkit.host.Stage, std.tasks.Tasks } {
+    let w = Talks {}
+    provide { work.Sessions.Live(), Notebook() } {
+        scope {
+            let lane = fork { session_lane(o.bug) }
+            let t = tearkit.host.Turn {}
+            loop {
+                w.offer(mut t.choices)
+                t.seen = "{\"newest\":${w.newest},\"live\":${w.live},\"samples\":${w.lane.samples},\"ended\":${w.ended}}"
+                let a = tearkit.host.Stage.turn(move t) ?? break
+                t = tearkit.host.Turn {}
+                w.happens(a, o.bug, mut t.check)
+                let (seq, samples, through) = Diary.wait(w.lane.seq, w.lane.samples, w.lane.through)
+                t.check.that((Page { seq, samples, through }) == w.lane, "lane-follows", "at $seq with $samples samples, through: $through; not ${w.lane}")
+            }
+            work.Sessions.stop()
+            std.tasks.Task.join_ok(move lane)
+        }
+    }
+}
+
+priv fn Talks.offer(w: Talks, mut out: tearkit.host.Choices) {
+    out.op(4, "Open")
+    if w.newest == 0 { return }
+    // The live one and one before it, which nobody wants any more
+    for seq in [w.newest, w.newest - 1] {
+        if seq == 0 { continue }
+        if !(seq == w.live && w.ended) { out.with(6, "Feed", "seq", seq); out.with(3, "End", "seq", seq) }
+        out.with(1, "Drop", "seq", seq)
+        out.with(4, "Wait", "seq", seq)
+    }
+}
+
+/// The lane leaves the talk it is at: it has nothing more to hear.
+priv fn Talks.leaves(mut w: Talks) { w.lane.through = true }
+
+priv fn Talks.happens(mut w: Talks, a: tearkit.host.Action, bug: str, mut c: tearkit.host.Check) needs { work.Sessions } {
+    let seq = a.num("seq")
+    match a.op() {
+        "Open" => {
+            w.newest += 1
+            if w.live != 0 && !w.ended { c.label("replaced while it hears") }
+            let before = work.Sessions.open(w.newest, conf.Config {})
+            c.that(before == w.live, "replaced-is-told", "told $before, not ${w.live}")
+            w.live = w.newest
+            w.ended = false
+            w.lane = Page { seq: w.newest }
+        }
+        "Feed" => {
+            work.Sessions.feed(seq, [1i16, 2, 3])
+            if seq == w.live { w.lane.samples += 3 } else { c.label("fed after the drop") }
+        }
+        "End" => {
+            work.Sessions.feed(seq, [])
+            if seq == w.live { w.ended = true; w.leaves(); w.answers.push((seq, w.lane.samples)) }
+        }
+        "Drop" => {
+            if seq == w.live && !w.ended { c.label("dropped while it hears") }
+            if bug != "drop-forgotten" { work.Sessions.drop(seq) }
+            if seq == w.live { w.live = 0; w.leaves() }
+        }
+        _ => {
+            // It is given once
+            let there = seq == w.live && w.answers.any({ x => x.0 == seq })
+            let h = work.Sessions.wait(seq, if there { 1000 } else { 1 })
+            if there {
+                c.that(h is .Text { t } && t.text == "${w.lane.samples}", "answer-of-all-sound", "${h}, not ${w.lane.samples}")
+                c.label("answered")
+                w.answers = []
+            } else {
+                c.that(h is .Nothing, "nothing-for-the-dropped", "$h for $seq, live: ${w.live}")
+                if seq != w.live { c.label("asked too late") }
+            }
+        }
+    }
+}

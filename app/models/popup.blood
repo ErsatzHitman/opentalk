@@ -40,12 +40,17 @@ priv fn popup_info() -> tearkit.host.Info {
 
 priv fn entry_of(id: i64) -> hist.Entry { hist.Entry { id, ts: 1791547100000 + id * 1000, text: "Dictation $id", duration_ms: 1000 } }
 
+priv fn empty_data(os: hotkey.Os) -> page.Data {
+    page.Data {
+        os, version: "2.0.0", now_ms: 1791547200000, utc_offset: 0, history_limit: 200, cleanup_prompt: "Built-in"
+        paths: page.Paths { data: "D", config: "", history: "", logs: "L", models: "" }
+    }
+}
+
 priv fn popup_model(o: tearkit.host.Open) needs { tearkit.host.Stage } {
     let os: hotkey.Os = if o.seed % 3 == 0 { .Windows } else if o.seed % 3 == 1 { .Mac } else { .Linux }
-    let d = page.Data {
-        os, version: "2.0.0", now_ms: 1791547200000, utc_offset: 0, history_limit: 200, cleanup_prompt: "Built-in"
-        paths: page.Paths { data: "D", config: "", history: "", logs: "L", models: "" }, history: hist.Recent { entries: [entry_of(i) for i in 1i64..6] }
-    }
+    let d = empty_data(os)
+    d.history.entries = [entry_of(i) for i in 1i64..6]
     let c = conf.Config { dictionary: ["OpenTalk", "Blood"], snippets: [conf.Snippet { trigger: "sig", replacement: "Regards" }] }
     let x = Tray { p: popup.Popup.new(c, d.clone()), d, bug: o.bug.clone(), saved: c }
     let t = tearkit.host.Turn {}
