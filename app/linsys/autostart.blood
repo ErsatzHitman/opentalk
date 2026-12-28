@@ -1,10 +1,10 @@
-/// Launch at login on Linux: an XDG autostart entry. GNOME, KDE, Xfce, Cinnamon, MATE, LXQt and (through
-/// systemd's xdg-autostart-generator) most others start it.
+/// Launch at login: an XDG autostart entry. GNOME, KDE, Xfce, Cinnamon, MATE, LXQt and (through systemd's
+/// xdg-autostart-generator) most others start it.
 namespace linsys.autostart
 
 priv const FILE: str = "opentalk.desktop"
 
-priv fn path() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+priv fn path() -> str needs { linsys.os.Libc } fails { std.sys.IoError } {
     std.path.join(std.path.join(linsys.place.base("XDG_CONFIG_HOME", ".config")?, "autostart"), FILE)
 }
 
@@ -21,59 +21,55 @@ pub fn quote_exec(arg: str) -> str {
 }
 
 pub fn entry(exe: str) -> str {
-    "[Desktop Entry]\nType=Application\nVersion=1.5\nName=OpenTalk\nComment=Dictate anywhere\nExec=${quote_exec(exe)} --hidden\nIcon=opentalk\nTerminal=false\nStartupNotify=false\nX-GNOME-Autostart-enabled=true\n"
+    "[Desktop Entry]\nType=Application\nVersion=1.5\nName=OpenTalk\nComment=Dictate anywhere\nExec=${quote_exec(exe)} --hidden\nIcon=com.opentalk.OpenTalk\nTerminal=false\nStartupNotify=false\nX-GNOME-Autostart-enabled=true\n"
 }
 
 /// The program to start: an AppImage's own file, not the folder it is mounted at.
-pub fn target() -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    let app = std.sys.Env.var("APPIMAGE") ?? ""
-    if app.starts_with("/") { return app }
-    std.sys.Process.self_path()?
+pub fn target() -> str needs { linsys.os.Libc, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let (app, own) = (linsys.os.env("APPIMAGE"), std.sys.Process.self_path()?)
+    if app.starts_with("/") && lies_in(own, linsys.os.env("APPDIR")) { app } else { own }
+}
+/// A program started from the terminal of another AppImage or Snap (editors have one) inherits that one's variables,
+/// so they count only when we lie in the folder they name.
+priv fn lies_in(program: str, dir: str) -> bool needs { std.sys.Fs } {
+    if !dir.starts_with("/") { return false }
+    let real = std.sys.Fs.resolve(dir) ?? dir
+    program.starts_with("${real.strip_suffix("/") ?? real}/")
 }
 
-/// The value of `key` in the `[Desktop Entry]` group.
-pub fn value(text: str, key: str) -> Option<str> {
-    let inside = false
-    for l in text.split("\n") {
-        let line = l.trim()
-        if line.starts_with("[") { inside = line == "[Desktop Entry]"; continue }
-        if !inside || line.starts_with("#") { continue }
-        if (try line.find("=")) is .Ok(i) {
-            if line[0..i].trim() == key { return .Some(line[i + 1..line.len()].trim().clone()) }
-        }
-    }
-    .None
+/// A second instance must not change the login of the first; and in a Flatpak or Snap our `~/.config` is not the
+/// one the desktop reads.
+pub fn possible() -> bool needs { linsys.os.Libc, std.sys.Fs, std.sys.Process } {
+    if linsys.place.isolated().len() > 0 || linsys.os.env("FLATPAK_ID").len() > 0 { return false }
+    !lies_in(std.sys.Process.self_path() ?? "", linsys.os.env("SNAP"))
 }
 
 /// A desktop's own switch writes `Hidden=true` or `X-GNOME-Autostart-enabled=false` into our file.
-pub fn is_enabled() -> bool needs { std.sys.Env, std.sys.Fs } {
-    let p = path() catch { _ => return false }
-    let text = std.sys.Fs.read_text(p) catch { _ => return false }
-    (value(text, "Hidden") ?? "false") != "true" && (value(text, "X-GNOME-Autostart-enabled") ?? "true") != "false" && (value(text, "Exec") ?? "").len() > 0
+pub fn is_enabled() -> bool needs { linsys.os.Libc, std.sys.Fs } {
+    let g = current() ?? return false
+    linsys.desktop.value(g, "Hidden") != "true" && linsys.desktop.value(g, "X-GNOME-Autostart-enabled") != "false" && linsys.desktop.value(g, "Exec").len() > 0
+}
+priv fn current() -> Option<Map<str, str>> needs { linsys.os.Libc, std.sys.Fs } {
+    let p = path() ?? return .None
+    let text = std.sys.Fs.read_text(p) ?? return .None
+    .Some(linsys.desktop.entry(text))
 }
 
-pub fn set_enabled(on: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+pub fn set_enabled(on: bool) needs { linsys.os.Libc, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if on { write(target()?)?; return }
+    match try std.sys.Fs.remove(path()?) { .Ok(_) => (), .Err(e) => if !(e.kind is .NotFound) { fail e.clone() } }
+}
+priv fn write(exe: str) needs { linsys.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    // Desktops replace `%` signs in the program's own name differently, or not at all.
+    if exe.contains("%") || exe.contains("\n") { fail std.sys.io(.Invalid, exe) }
     let p = path()?
-    if on {
-        std.sys.Fs.make_dir_all(std.path.parent(p) ?? "/")?
-        std.sys.Fs.write(p, std.bytes.of_str(entry(target()?)))?
-    } else {
-        try { std.sys.Fs.remove(p)? } catch { std.sys.IoError { kind: .NotFound, .. } => {}, _ => ? }
-    }
+    std.sys.Fs.make_dir_all(std.path.parent(p) ?? "/")?
+    std.sys.Fs.write(p, std.bytes.of_str(entry(exe)))?
 }
 
-/// At start: point an enabled entry at where the program is now. Never creates one, never re-enables one.
-pub fn sync() needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
-    if !is_enabled() { return }
-    let p = path()?
-    let want = entry(target()?)
-    let have = std.sys.Fs.read_text(p) catch { _ => return }
-    if value(have, "Exec") != value(want, "Exec") { std.sys.Fs.write(p, std.bytes.of_str(want))? }
-}
-
-test "exec quoting" {
-    assert quote_exec("/opt/Open Talk/opentalk") == "\"/opt/Open Talk/opentalk\""
-    assert quote_exec("/a%b$$c\"d\\e") == "\"/a%%b\\\\$$c\\\\\"d\\\\\\\\e\""
-    assert value("[Desktop Entry]\nHidden = true\n[Other]\nExec=x\n", "Hidden") == Option.Some("true")
-    assert value("[Desktop Entry]\nHidden=true\n[Other]\nExec=x\n", "Exec") == Option.None
+/// At start: point an enabled entry at where the program is now. Never creates one, never enables one again.
+pub fn sync() needs { linsys.os.Libc, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let have = current() ?? return
+    let exe = target()?
+    if is_enabled() && linsys.desktop.value(have, "Exec") != linsys.desktop.value(linsys.desktop.entry(entry(exe)), "Exec") { write(exe)? }
 }

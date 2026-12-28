@@ -1,0 +1,207 @@
+/// What the tests of this package share: a home, buses and a sound server of their own, and stand-ins for
+/// logind, a player and a Secret Service. Every test is a process of its own, so it may change its environment.
+namespace linsys.bench
+
+pub shareable extern service C {
+    priv fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, over: i32) -> i32 = "setenv"
+    pub fn fork() -> i32 = "fork"
+    pub fn exit(code: i32) = "_exit"
+    pub fn kill(pid: i32, sig: i32) -> i32 = "kill"
+    pub fn setuid(uid: u32) -> i32 = "setuid"
+    priv fn setrlimit(kind: i32, @ptr both: [u64]) -> i32 = "setrlimit"
+}
+/// No file may grow beyond `n` bytes: what a full disk does to a write.
+pub fn largest_file(n: u64) needs { C, linsys.os.Libc } {
+    let _ = linsys.os.Libc.signal(25, 1) // SIGXFSZ, or the write ends the process
+    let _ = C.setrlimit(1, [n, 0xFFFFFFFFFFFFFFFF])
+}
+/// How many descriptors this process may have; the system's own limit is 4096 or more.
+pub fn descriptors(n: u64) needs { C } { let _ = C.setrlimit(7, [n, 4096]) }
+pub fn set(name: str, value: str) needs { C } {
+    provide { std.mem.Arena } {
+        let n = std.ffi.CStr.from_str(name) ?? return
+        let v = std.ffi.CStr.from_str(value) ?? return
+        let _ = C.setenv(n, v, 1)
+    }
+}
+/// A folder of this test, as home, runtime folder and temporary folder. No bus and no sound server can be reached.
+pub fn home() -> str needs { C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = "${std.sys.Env.var("TMPDIR") ?? "/nonexistent"}/${std.sys.Process.pid()}"
+    std.sys.Fs.make_dir_all("$dir/run")?
+    std.sys.Fs.make_dir_all("$dir/data")?
+    for (k, v) in [("HOME", dir.clone()), ("OPENTALK_HOME", "$dir/data"), ("XDG_RUNTIME_DIR", "$dir/run"), ("XDG_CONFIG_HOME", "$dir/config"), ("XDG_DATA_HOME", "$dir/share"), ("XDG_DATA_DIRS", "$dir/usr"), ("XDG_CACHE_HOME", "$dir/cache"), ("APPIMAGE", ""), ("XDG_ACTIVATION_TOKEN", ""), ("DESKTOP_STARTUP_ID", ""), ("PULSE_SERVER", "unix:$dir/run/none"), ("DBUS_SESSION_BUS_ADDRESS", "unix:path=$dir/none"), ("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=$dir/none")] { set(k, v) }
+    dir
+}
+
+/// Runs `line` in a shell with `$$1` = `dir`, in the background and for at most 50 s; returns its process id.
+priv fn background(line: str, dir: str) -> u64 needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let c = std.sys.command("sh")
+    c.args = ["-c", "exec 9>&1 >/dev/null 2>&1; timeout 50 $line & echo $$! >&9", "sh", dir.clone()]
+    std.text.parse_u64(std.sys.Process.run(c)?.stdout.trim()) ?? 0 // ascii
+}
+pub fn stop(pid: u64) needs { std.sys.Process } { if pid > 0 { let _ = try std.sys.Process.kill(pid, 15) } }
+priv fn appears(path: str) needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..500u64 { if std.sys.Fs.exists(path) ?? false { return }; nap(10) }
+}
+pub fn nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+
+/// Stops (`-STOP`) or continues (`-CONT`) what [[bus]] started, which is the child of `timeout`.
+pub fn tell(pid: u64, sig: str) needs { std.sys.Process } { let c = std.sys.command("pkill"); c.args = [sig.clone(), "-P", "$pid"]; let _ = std.sys.Process.run(c) ?? return }
+/// One bus that serves as session and as system bus. End it with [[stop]].
+pub fn bus(dir: str) -> u64 needs { C, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
+    let conf = "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\" \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\"><busconfig><type>session</type><listen>unix:path=$dir/bus</listen><servicedir>$dir/services</servicedir><auth>EXTERNAL</auth><policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/><allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>"
+    std.sys.Fs.write("$dir/bus.conf", std.bytes.of_str(conf))?
+    let pid = background("dbus-daemon --nofork --config-file=\"$$1/bus.conf\"", dir)?
+    appears("$dir/bus")
+    for k in ["DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS"] { set(k, "unix:path=$dir/bus") }
+    pid
+}
+/// A PulseAudio server with two outputs that go nowhere, `one` (the default) and `two`.
+pub fn sound(dir: str) -> u64 needs { C, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
+    let pid = background("pulseaudio -n --daemonize=no --exit-idle-time=-1 --disable-shm=yes --use-pid-file=no --system=no -L \"module-native-protocol-unix socket=$$1/sound auth-anonymous=1\" -L \"module-null-sink sink_name=one\" -L \"module-null-sink sink_name=two\"", dir)?
+    appears("$dir/sound")
+    set("PULSE_SERVER", "unix:$dir/sound")
+    for _ in 0..200u64 { if pactl("get-default-sink") == "one" { break }; nap(20) }
+    pid
+}
+pub fn pactl(words: str) -> str needs { std.sys.Process } {
+    let c = std.sys.command("pactl")
+    c.args = words.split(" ")
+    (std.sys.Process.run(c) ?? return "failed").stdout.trim().clone() // ascii
+}
+
+/// Waits until `ready`, at most `ms`.
+pub fn eventually(ms: u64, ready: || -> bool) -> bool needs { std.sys.Clock } {
+    let until = linsys.os.now_ms() + ms
+    while linsys.os.now_ms() < until { if ready() { return true }; nap(5) }
+    ready()
+}
+
+// --- logind
+
+/// `say`: signals to send next. `held`: what still delays the machine.
+pub struct Login { pub say: Vec<str> = [], pub held: Vec<str> = [], pub taken: u64 = 0, pub quit: bool = false }
+pub fn logind(st: std.sync.Mutex<Login>) needs { dbus.Sys, linsys.os.Libc } {
+    let b = dbus.Bus.system() ?? return
+    defer b.close()
+    let _ = try b.own_name("org.freedesktop.login1")
+    let locks: Vec<(str, i32)> = []
+    while !(st.with { mut s => s.quit }) {
+        if (move b.next(10)) is .Some(m) {
+            if !(m.kind is .Call) { m.drop() }
+            else if m.member == "Get" { let _ = try b.reply(move m, [dbus.variant(.Struct([.Str("c1"), .Path("/org/freedesktop/login1/session/c1")]))]) }
+            else if m.member == "Inhibit" && linsys.os.pipe() is .Some((r, w)) {
+                locks.push((m.args[0].text() ?? "", r))
+                st.with { mut s => s.taken += 1 }
+                let _ = try b.reply(move m, [.Fd(w)])
+                linsys.os.shut(w)
+            } else { b.reply_error(move m, "org.freedesktop.login1.NoSessionForPID", "none") }
+        }
+        let still: Vec<(str, i32)> = []
+        for l in locks { if linsys.os.wait([l.1], 0)[0] { linsys.os.shut(l.1) } else { still.push(l.clone()) } }
+        locks = still
+        let next = st.with { mut s => s.held = locks.map { l => l.0.clone() }; let q = s.say.clone(); s.say = []; q }
+        for what in next { announce(b, what) }
+    }
+}
+priv fn announce(b: dbus.Bus, what: str) needs { dbus.Sys } {
+    let (mg, ss) = ("/org/freedesktop/login1", "/org/freedesktop/login1/session/c1")
+    let (manager, session, saver) = ("org.freedesktop.login1.Manager", "org.freedesktop.login1.Session", "org.freedesktop.ScreenSaver")
+    let _ = match what {
+        "sleep" => try b.emit(mg, manager, "PrepareForSleep", [.Bool(true)])
+        "wake" => try b.emit(mg, manager, "PrepareForSleep", [.Bool(false)])
+        "down" => try b.emit(mg, manager, "PrepareForShutdown", [.Bool(true)])
+        "lock" => try b.emit(ss, session, "Lock", [])
+        "unlock" => try b.emit(ss, session, "Unlock", [])
+        "other lock" => try b.emit("/org/freedesktop/login1/session/other", session, "Lock", [])
+        "saver on" => try b.emit("/ScreenSaver", saver, "ActiveChanged", [.Bool(true)])
+        "saver off" => try b.emit("/ScreenSaver", saver, "ActiveChanged", [.Bool(false)])
+        _ => try b.emit("/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings", "SettingChanged", [.Str("org.freedesktop.appearance"), .Str("color-scheme"), dbus.variant(.U32(1))])
+    }
+}
+
+// --- a player
+
+/// `slow_ms`: every answer takes this long. `calls`: Pause and Play as they came.
+pub struct Playing { pub name: str, pub status: str = "Playing", pub can: bool = true, pub slow_ms: u64 = 0, pub calls: Vec<str> = [], pub up: bool = false, pub quit: bool = false }
+pub fn player(st: std.sync.Mutex<Playing>) needs { dbus.Sys, std.sys.Clock } {
+    let b = dbus.Bus.session() ?? return
+    defer b.close()
+    let _ = try b.own_name("org.mpris.MediaPlayer2.${st.with { mut s => s.name.clone() }}")
+    st.with { mut s => s.up = true }
+    while !(st.with { mut s => s.quit }) {
+        let .Some(m) = b.next(10) else { continue }
+        if !(m.kind is .Call) { m.drop(); continue }
+        nap(st.with { mut s => s.slow_ms })
+        let what = if m.args.len() > 1 { m.args[1].text() ?? "" } else { "" }
+        let out: Vec<dbus.Val> = st.with { mut s =>
+            if m.member == "Get" { return [dbus.variant(if what == "CanPause" { .Bool(s.can) } else { .Str(s.status.clone()) })] }
+            s.calls.push(m.member.clone())
+            s.status = if m.member == "Pause" { "Paused" } else { "Playing" }
+            []
+        }
+        let _ = try b.reply(move m, out)
+    }
+}
+
+// --- a Secret Service
+
+/// `items`: secrets of 32 bytes in base64, all with our attributes. `ask_ms`: how long the user thinks; `agree`:
+/// what they do then. `home`: is there a keyring at all? `asked`, `shut`: dialogs shown and closed from outside.
+/// `sleepy`: does not answer at all.
+pub struct Ring { pub items: Vec<str> = [], pub locked: bool = false, pub home: bool = true, pub agree: bool = true, pub ask_ms: u64 = 0, pub sleepy: bool = false
+    pub asked: u64 = 0, pub shut: u64 = 0, pub looks: u64 = 0, pub label: str = "", pub kind: str = "", pub up: bool = false, pub quit: bool = false }
+priv const COLLECTION: str = "/org/freedesktop/secrets/collection/login"
+priv const DIALOG: str = "/org/freedesktop/secrets/prompt/p1"
+
+pub fn keyring(st: std.sync.Mutex<Ring>) needs { dbus.Sys } {
+    let b = dbus.Bus.session() ?? return
+    defer b.close()
+    let _ = try b.own_name("org.freedesktop.secrets")
+    st.with { mut s => s.up = true }
+    let due: u64 = 0
+    while !(st.with { mut s => s.quit }) {
+        if due > 0 && linsys.os.now_ms() >= due {
+            due = 0
+            let yes = st.with { mut s => if s.agree { s.locked = false; s.home = true }; s.agree }
+            let _ = try b.emit(DIALOG, "org.freedesktop.Secret.Prompt", "Completed", [.Bool(!yes), dbus.variant(.Str(""))])
+        }
+        let .Some(m) = b.next(5) else { continue }
+        if !(m.kind is .Call) || (st.with { mut s => s.sleepy }) { m.drop(); continue }
+        match m.member {
+            "Prompt" => { st.with { mut s => s.asked += 1 }; due = linsys.os.now_ms() + st.with { mut s => s.ask_ms } + 1; let _ = try b.reply(move m, []) }
+            "Dismiss" => { if due > 0 { st.with { mut s => s.shut += 1 } }; due = 0; let _ = try b.reply(move m, []) }
+            _ => { let out = st.with { mut s => serve(mut s, m) }; let _ = try b.reply(move m, out) }
+        }
+    }
+}
+priv fn paths(p: Vec<str>) -> dbus.Val { .Arr { of: "o", items: [dbus.Val.Path(x.clone()) for x in p] } }
+priv fn serve(mut s: Ring, m: dbus.Msg) -> Vec<dbus.Val> {
+    let none: dbus.Val = paths([])
+    match m.member {
+        "OpenSession" => [dbus.variant(.Str("")), .Path("/org/freedesktop/secrets/session/s1")]
+        "SearchItems" => {
+            s.looks += 1
+            let want = m.args[0].items().len() == 3
+            let all: Vec<str> = []
+            for i in 0..s.items.len() { if want { all.push("$COLLECTION/$i") } }
+            if s.locked { [none, paths(all)] } else { [paths(all), none] }
+        }
+        "Unlock" => if s.locked { [none, .Path(DIALOG)] } else { [m.args[0].clone(), .Path("/")] }
+        "ReadAlias" => [.Path(if s.home { COLLECTION } else { "/" })]
+        "CreateCollection" => [.Path("/"), .Path(DIALOG)]
+        "Get" => [dbus.variant(.Bool(s.locked))]
+        "CreateItem" => {
+            let secret = m.args[1].items()
+            s.items.push(std.text.from_utf8_lossy(secret[2].bytes()))
+            s.kind = secret[3].text() ?? ""
+            for e in m.args[0].items() { if e is .Entry { key, value } { if key.view().text() == Option.Some("org.freedesktop.Secret.Item.Label") { s.label = value.view().text() ?? "" } } }
+            [.Path("$COLLECTION/${s.items.len() - 1}"), .Path("/")]
+        }
+        "GetSecret" => {
+            let n = std.text.parse_u64(std.path.file_name(m.path) ?? "") ?? 0
+            [.Struct([.Path("/org/freedesktop/secrets/session/s1"), .Bytes([]), dbus.byte_array(std.bytes.of_str(s.items[n])), .Str("text/plain")])]
+        }
+        _ => []
+    }
+}

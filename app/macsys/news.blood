@@ -1,0 +1,129 @@
+/// What the system and other processes tell us, as records of 12 bytes (code, word; little-endian) in one pipe. The
+/// C functions that hear of something can reach nothing of ours but a number known in advance, so the pipe's end
+/// has one. Its reader is a thread of [[macsys.MacHost]].
+namespace macsys.news
+
+/// Far above what the system hands out by itself, and below the 256 that a program started from the Dock may use.
+pub const FD: i32 = 200
+
+/// Orders keep their number from `nav`, 0x8001 and up; these are ours.
+pub const LOCKED: u32 = 0x9001
+pub const UNLOCKED: u32 = 0x9002
+pub const THEME: u32 = 0x9003
+pub const LAYOUT: u32 = 0x9004
+pub const WOKE: u32 = 0x9005
+pub const SLEEPING: u32 = 0x9006
+pub const ENDING: u32 = 0x9007
+pub const DEVICES: u32 = 0x9008
+pub const SOUND_RESTARTED: u32 = 0x9009
+pub const PERMISSIONS: u32 = 0x900A
+pub const STOP: u32 = 0x900B
+
+/// Notes that macOS sends to every process.
+pub const TO_ALL: Vec<(str, u32)> = [
+    ("com.apple.screenIsLocked", LOCKED), ("com.apple.screenIsUnlocked", UNLOCKED), ("AppleInterfaceThemeChangedNotification", THEME)
+    ("com.apple.Carbon.TISNotifySelectedKeyboardInputSourceChanged", LAYOUT)
+]
+/// Notes of NSWorkspace. Another user in front is, for us, the same as a locked screen.
+pub const OF_WORKSPACE: Vec<(str, u32)> = [
+    ("NSWorkspaceDidWakeNotification", WOKE), ("NSWorkspaceWillSleepNotification", SLEEPING), ("NSWorkspaceWillPowerOffNotification", ENDING)
+    ("NSWorkspaceSessionDidResignActiveNotification", LOCKED), ("NSWorkspaceSessionDidBecomeActiveNotification", UNLOCKED)
+    ("NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification", THEME)
+]
+
+pub enum Meaning { Tell(plat.HostEvent), Permissions, SoundRestarted, Stop, Nothing }
+
+pub fn meaning(code: u32, word: u64) -> Meaning {
+    match code {
+        LOCKED => .Tell(.Locked)
+        UNLOCKED => .Tell(.Unlocked)
+        THEME => .Tell(.ThemeChanged)
+        LAYOUT => .Tell(.LayoutChanged)
+        WOKE => .Tell(.Woke)
+        SLEEPING => .Tell(.Sleeping)
+        ENDING => .Tell(.SessionEnds)
+        DEVICES => .Tell(.DevicesChanged)
+        SOUND_RESTARTED => .SoundRestarted
+        PERMISSIONS => .Permissions
+        STOP => .Stop
+        // The question for the phase is answered where it arrives; what `nav` does not know is no order.
+        _ => match nav.Order.decode(code, word) { .None | .Some(.QueryPhase) => .Nothing, .Some(order) => .Tell(.Order { order }) }
+    }
+}
+
+pub fn record(code: u32, word: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_le(code)
+    b.push_u64_le(word)
+    b
+}
+/// From any thread. A record is written whole; the reader is always there, so this does not wait.
+pub fn post(code: u32, word: u64) needs { macsys.os.Libc } {
+    let _ = macsys.os.Libc.write(FD, record(code, word), std.ffi.CSize.from_u64(12))
+}
+/// Everything that waits, in order. `rest`: a record cut by the size of the read, for the next time.
+pub fn take(fd: i32, mut rest: Vec<u8>) -> Vec<(u32, u64)> needs { macsys.os.Libc } {
+    let part = Vec.filled<u8>(512, 0)
+    let n = macsys.os.Libc.read(fd, mut part, std.ffi.CSize.from_u64(512))
+    if n > 0 { for i in 0..n.to_u64() { rest.push(part[i]) } }
+    split(mut rest)
+}
+priv fn split(mut rest: Vec<u8>) -> Vec<(u32, u64)> {
+    let out: Vec<(u32, u64)> = []
+    let at: u64 = 0
+    while at + 12 <= rest.len() { out.push((std.bytes.load_u32_le(rest, at), std.bytes.load_u64_le(rest, at + 4))); at += 12 }
+    rest = rest[at..rest.len()].to_vec()
+    out
+}
+
+/// One of the two times when the permissions are looked at without being told to. The window server can learn of a
+/// change a moment after the note about it: look twice. The note is undocumented: while something is missing, look
+/// every two seconds, which costs next to nothing.
+pub fn next_look(now: u64, second: u64, missing: bool, last: u64) -> i32 {
+    let at = if second > 0 { second } else if missing { last + 2000 } else { return -1 }
+    if at <= now { 0 } else { std.num.clamp(at - now, 1, 60_000).to_i32() }
+}
+
+test "what a record means" {
+    assert meaning(LOCKED, 0) is .Tell(.Locked) && meaning(ENDING, 0) is .Tell(.SessionEnds)
+    assert meaning(PERMISSIONS, 0) is .Permissions && meaning(STOP, 0) is .Stop && meaning(SOUND_RESTARTED, 0) is .SoundRestarted
+    assert meaning(0x8004, 7) is .Tell(.Order { order: .Toggle })
+    assert meaning(0x8007, 0) is .Tell(.Order { order: .Quit })
+    // Nobody outside may ask for what is not an order.
+    for code in [0u32, 0x8000, 0x8002, 0x800A, 0x8010, 0xFFFFFFFF] { assert meaning(code, 1) is .Nothing }
+    // Every note of the system leads to an event, and none has two meanings.
+    let seen: Vec<str> = []
+    for (name, code) in TO_ALL { assert meaning(code, 0) is .Tell(_) && !seen.contains(name); seen.push(name.clone()) }
+    for (name, code) in OF_WORKSPACE { assert meaning(code, 0) is .Tell(_) && !seen.contains(name); seen.push(name.clone()) }
+}
+test "records on the wire" {
+    assert record(0x800B, 0x0102030405060708) == [0x0B, 0x80, 0, 0, 8, 7, 6, 5, 4, 3, 2, 1]
+    let rest: Vec<u8> = []
+    for b in record(1, 2) { rest.push(b) }
+    for b in record(3, 0xFFFFFFFFFFFFFFFF) { rest.push(b) }
+    let cut = rest[20..24].to_vec()
+    rest.truncate(20)
+    assert split(mut rest) == [(1u32, 2u64)] && rest.len() == 8
+    for b in cut { rest.push(b) }
+    assert split(mut rest) == [(3u32, 0xFFFFFFFFFFFFFFFFu64)] && rest.is_empty()
+}
+test "a pipe full of records" {
+    provide { macsys.os.Libc } {
+        let (r, w) = macsys.os.pipe() ?? return
+        assert macsys.os.Libc.dup2(w, FD) == FD
+        for i in 0..100u64 { post(DEVICES, i) }
+        let rest: Vec<u8> = []
+        let n: u64 = 0
+        while n < 100 {
+            assert macsys.os.wait([r], 1000)[0]
+            for (code, word) in take(r, mut rest) { assert code == DEVICES && word == n; n += 1 }
+        }
+        assert !macsys.os.wait([r], 0)[0] && rest.is_empty()
+    }
+}
+test "when to look at the permissions again" {
+    assert next_look(1000, 0, false, 900) == -1
+    assert next_look(1000, 0, true, 900) == 1900
+    assert next_look(1000, 1400, true, 900) == 400 && next_look(1000, 1400, false, 900) == 400
+    assert next_look(5000, 0, true, 900) == 0 && next_look(5000, 4000, false, 900) == 0
+}

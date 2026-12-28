@@ -9,9 +9,16 @@ Package {
         Dep { name: "dbus", allow_ffi: true }
         Dep { name: "seal", allow_ffi: true }
     ]
+    test_deps: [
+        Dep { name: "golden", caps: [.Env, .Fs] }
+    ]
     ffi: Ffi {
         symbols: [
-            "pa_*", "ot_*", "memmove", "calloc", "free", "strncpy", "getuid", "dup2",
+            "pa_*", "ot_*", "memmove", "calloc", "free", "strncpy",
+            "getenv", "getuid", "getpid", "dup2", "dup3", "close", "fcntl", "open", "flock", "chmod", "waitpid", "write", "read",
+            "signal", "pipe2", "poll", "socket", "bind", "listen", "accept4", "connect", "getsockopt", "send",
+            // The tests: an environment of their own and a second process.
+            "setenv", "fork", "_exit", "kill", "setuid", "setrlimit",
         ]
         linux: Link { libs: ["pulse"] }
     }

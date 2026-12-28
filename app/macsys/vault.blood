@@ -1,0 +1,59 @@
+/// What is known about the master key in the keychain, and what follows from it. Pure: [[macsys.MacSecrets]] does the
+/// looking and the asking.
+namespace macsys.vault
+
+@derive(Eq)
+pub enum State {
+    /// Not looked yet, or the last look failed: `why`.
+    Unread { why: str }
+    /// A thread is looking, quietly.
+    Looking
+    /// The keychain has no key yet; the first saved value makes it.
+    Missing
+    /// A dialog is, or is about to be, on the screen.
+    Asking
+    /// The user said no, or did not answer.
+    Refused
+    Ready { key: Vec<u8> }
+}
+pub const CONFIRM: str = "macOS wants you to confirm access to the keychain first. Choose Always Allow, then try again"
+pub const NO_KEY: str = "the keychain has no key for the saved values"
+pub const SILENT: str = "the keychain does not answer"
+
+pub enum Plan { Use(Vec<u8>), Say(str), Look, Wait }
+/// `create`: a value is being saved, so make a key if there is none, and ask the user again if they said no before.
+pub fn plan(s: State, create: bool) -> Plan {
+    match s {
+        .Ready { key } => .Use(key.clone())
+        .Looking => .Wait
+        .Asking => .Say(CONFIRM)
+        .Refused => if create { .Look } else { .Say(CONFIRM) }
+        .Missing => if create { .Look } else { .Say(NO_KEY) }
+        .Unread { .. } => .Look
+    }
+}
+/// `asked`: the keychain was allowed to show its dialog. Only a "no" from the user is remembered as one; everything
+/// else that goes wrong (service busy, no default keychain) is tried again next time.
+pub fn settle(f: macsys.keychain.Found, asked: bool) -> State {
+    match f {
+        .Key(k) => .Ready { key: k.clone() }
+        .Missing => .Missing
+        .NeedsUser => if asked { .Refused } else { .Asking }
+        .Broken(why) => .Unread { why: why.clone() }
+    }
+}
+
+priv fn said(p: Plan) -> str { if p is .Say(why) { why.clone() } else { "" } }
+test "the keychain's answer decides what happens next" {
+    let ready = settle(.Key([7]), false)
+    for create in [false, true] { assert (if plan(ready, create) is .Use(k) { k == [7u8] } else { false }) }
+    let none = settle(.Missing, false)
+    assert plan(none, true) is .Look && said(plan(none, false)) == NO_KEY
+    let asking = settle(.NeedsUser, false)
+    assert asking == State.Asking && said(plan(asking, true)) == CONFIRM && said(plan(asking, false)) == CONFIRM
+    let no = settle(.NeedsUser, true)
+    assert no == State.Refused && plan(no, true) is .Look && said(plan(no, false)) == CONFIRM
+    let hiccup = settle(.Broken("keychain error -25291"), true)
+    assert hiccup == State.Unread { why: "keychain error -25291" } && plan(hiccup, false) is .Look
+    assert plan(.Looking, true) is .Wait
+}
