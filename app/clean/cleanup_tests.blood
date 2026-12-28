@@ -255,35 +255,35 @@ priv const DOUBLES: [str; 13] = ["he had had enough", "I know that that is true"
 priv const LINES_OF_THINGS: [str; 4] = ["I added a new line of products", "start the new line of code", "this new line is long", "new line of work"]
 
 /// By language: hesitations of other languages, "um" and "er" where they are words, French blanks, hardly any speech.
-priv struct Spoken { priv language: str, priv speech_ms: u64, priv said: str, priv clean: str }
-priv const LANGUAGES: [Spoken; 27] = [
-    Spoken { language: "de", speech_ms: 5000, said: "Ähm, ich glaube, äh, wir gehen um fünf Uhr.", clean: "Ich glaube wir gehen um fünf Uhr." }
-    Spoken { language: "de", speech_ms: 5000, said: "Er sagt, um drei sind wir da.", clean: "Er sagt, um drei sind wir da." }
-    Spoken { language: "de", speech_ms: 5000, said: "Um, hallo.", clean: "Um, hallo." }
-    Spoken { language: "fr", speech_ms: 5000, said: "Euh, je pense, euh, que oui.", clean: "Je pense que oui." }
-    Spoken { language: "it", speech_ms: 5000, said: "Ehm, allora andiamo.", clean: "Allora andiamo." }
-    Spoken { language: "ja", speech_ms: 5000, said: "えーと、今日は晴れです。", clean: "今日は晴れです。" }
-    Spoken { language: "ja", speech_ms: 5000, said: "今日はえっと晴れです。", clean: "今日は晴れです。" }
-    Spoken { language: "zh", speech_ms: 5000, said: "呃，我觉得可以。", clean: "我觉得可以。" }
-    Spoken { language: "pt", speech_ms: 5000, said: "Um dia eu vou.", clean: "Um dia eu vou." }
-    Spoken { language: "en-US", speech_ms: 5000, said: "Um, send it.", clean: "Send it." }
-    Spoken { language: "en_GB", speech_ms: 5000, said: "Er, send it.", clean: "Send it." }
-    Spoken { language: "tr", speech_ms: 5000, said: "istanbul güzel. iyi", clean: "İstanbul güzel. İyi" }
-    Spoken { language: "auto", speech_ms: 5000, said: "Um fünf Uhr gehen wir.", clean: "Um fünf Uhr gehen wir." }
-    Spoken { language: "auto", speech_ms: 5000, said: "Um dia não foi suficiente.", clean: "Um dia não foi suficiente." }
-    Spoken { language: "auto", speech_ms: 5000, said: "Um, send it to John.", clean: "Send it to John." }
-    Spoken { language: "auto", speech_ms: 5000, said: "Äh, wir gehen.", clean: "Wir gehen." }
-    Spoken { language: "auto", speech_ms: 5000, said: "Mama i tata.", clean: "Mama i tata." }
-    Spoken { language: "auto", speech_ms: 5000, said: "well i think the plan is good", clean: "Well I think the plan is good" }
-    Spoken { language: "fr", speech_ms: 5000, said: "Bonjour !", clean: "Bonjour !" }
-    Spoken { language: "fr", speech_ms: 5000, said: "Bonjour\u{202F}!", clean: "Bonjour\u{202F}!" }
-    Spoken { language: "auto", speech_ms: 5000, said: "Merci beaucoup , vous ?", clean: "Merci beaucoup, vous ?" }
-    Spoken { language: "en", speech_ms: 599, said: "Thank you for watching!", clean: "" }
-    Spoken { language: "en", speech_ms: 600, said: "Thank you for watching!", clean: "Thank you for watching!" }
-    Spoken { language: "en", speech_ms: 0, said: "Продолжение следует...", clean: "" }
-    Spoken { language: "en", speech_ms: 0, said: "Thank you for watching. Please subscribe.", clean: "" }
-    Spoken { language: "en", speech_ms: 100, said: "Thank you.", clean: "Thank you." }
-    Spoken { language: "en", speech_ms: 100, said: "Thank you for watching the kids.", clean: "Thank you for watching the kids." }
+priv struct InLanguage { priv language: str, priv speech_ms: u64, priv said: str, priv clean: str }
+priv const LANGUAGES: [InLanguage; 27] = [
+    InLanguage { language: "de", speech_ms: 5000, said: "Ähm, ich glaube, äh, wir gehen um fünf Uhr.", clean: "Ich glaube wir gehen um fünf Uhr." }
+    InLanguage { language: "de", speech_ms: 5000, said: "Er sagt, um drei sind wir da.", clean: "Er sagt, um drei sind wir da." }
+    InLanguage { language: "de", speech_ms: 5000, said: "Um, hallo.", clean: "Um, hallo." }
+    InLanguage { language: "fr", speech_ms: 5000, said: "Euh, je pense, euh, que oui.", clean: "Je pense que oui." }
+    InLanguage { language: "it", speech_ms: 5000, said: "Ehm, allora andiamo.", clean: "Allora andiamo." }
+    InLanguage { language: "ja", speech_ms: 5000, said: "えーと、今日は晴れです。", clean: "今日は晴れです。" }
+    InLanguage { language: "ja", speech_ms: 5000, said: "今日はえっと晴れです。", clean: "今日は晴れです。" }
+    InLanguage { language: "zh", speech_ms: 5000, said: "呃，我觉得可以。", clean: "我觉得可以。" }
+    InLanguage { language: "pt", speech_ms: 5000, said: "Um dia eu vou.", clean: "Um dia eu vou." }
+    InLanguage { language: "en-US", speech_ms: 5000, said: "Um, send it.", clean: "Send it." }
+    InLanguage { language: "en_GB", speech_ms: 5000, said: "Er, send it.", clean: "Send it." }
+    InLanguage { language: "tr", speech_ms: 5000, said: "istanbul güzel. iyi", clean: "İstanbul güzel. İyi" }
+    InLanguage { language: "auto", speech_ms: 5000, said: "Um fünf Uhr gehen wir.", clean: "Um fünf Uhr gehen wir." }
+    InLanguage { language: "auto", speech_ms: 5000, said: "Um dia não foi suficiente.", clean: "Um dia não foi suficiente." }
+    InLanguage { language: "auto", speech_ms: 5000, said: "Um, send it to John.", clean: "Send it to John." }
+    InLanguage { language: "auto", speech_ms: 5000, said: "Äh, wir gehen.", clean: "Wir gehen." }
+    InLanguage { language: "auto", speech_ms: 5000, said: "Mama i tata.", clean: "Mama i tata." }
+    InLanguage { language: "auto", speech_ms: 5000, said: "well i think the plan is good", clean: "Well I think the plan is good" }
+    InLanguage { language: "fr", speech_ms: 5000, said: "Bonjour !", clean: "Bonjour !" }
+    InLanguage { language: "fr", speech_ms: 5000, said: "Bonjour\u{202F}!", clean: "Bonjour\u{202F}!" }
+    InLanguage { language: "auto", speech_ms: 5000, said: "Merci beaucoup , vous ?", clean: "Merci beaucoup, vous ?" }
+    InLanguage { language: "en", speech_ms: 599, said: "Thank you for watching!", clean: "" }
+    InLanguage { language: "en", speech_ms: 600, said: "Thank you for watching!", clean: "Thank you for watching!" }
+    InLanguage { language: "en", speech_ms: 0, said: "Продолжение следует...", clean: "" }
+    InLanguage { language: "en", speech_ms: 0, said: "Thank you for watching. Please subscribe.", clean: "" }
+    InLanguage { language: "en", speech_ms: 100, said: "Thank you.", clean: "Thank you." }
+    InLanguage { language: "en", speech_ms: 100, said: "Thank you for watching the kids.", clean: "Thank you for watching the kids." }
 ]
 
 priv fn english(mode: conf.FillerMode) -> Context {
