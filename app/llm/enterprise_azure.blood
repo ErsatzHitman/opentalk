@@ -1,0 +1,102 @@
+/// Azure OpenAI: `POST {endpoint}/openai/deployments/{deployment}/chat/completions`, the key in `api-key`.
+namespace llm
+
+priv const AZURE_VERSION: str = "2024-10-21"
+
+priv fn azure(mut e: Errand, base: str, a: Ask, c: conf.Config, task: conf.LlmTask) -> str
+    needs { net.Http, api.Cancels, plat.Secrets } fails { api.Fault } {
+    let endpoint = if base != "" { base } else { safe_base(azure_endpoint(c.ai_cleanup.azure_endpoint) ?? { fail not_set_up("no https address of the Azure resource") })? }
+    let deployment = or_else(catalog.azure_deployment(c, task), a.model)
+    let version = or_else(c.ai_cleanup.azure_api_version, AZURE_VERSION)
+    if deployment == "" { fail not_set_up("no Azure deployment") }
+    let key = login_secret("azure_openai")?
+    e.hidden.push(key.clone())
+    // The name of a deployment is free text and often says nothing about the model behind it.
+    let thinks = openai_thinks(or_else(c.ai_cleanup.azure_model, deployment))
+    let effort = azure_effort(or_else(c.ai_cleanup.azure_model, deployment), version)
+    let r = ask_cloud(e, azure_request(endpoint, deployment, version, key, azure_body(thinks, effort, a.system, a.user)))?
+    if !r.ok() && azure_other_body(r.status, r.text(), thinks, effort, a.system, a.user) is .Some(body) {
+        r = ask_cloud(e, azure_request(endpoint, deployment, version, key, body))?
+    }
+    azure_text(cloud_json(e, r, "JSON")?)?
+}
+
+priv fn or_else(s: str, otherwise: str) -> str { let t = kit.trim(s); if t == "" { kit.trim(otherwise).clone() } else { t.clone() } }
+
+/// `https://<resource>.openai.azure.com` for what the user typed. `.None` for nothing and for `http://`: the key
+/// would cross the network in clear text.
+priv fn azure_endpoint(typed: str) -> Option<str> {
+    let all = kit.trim(typed).clone()
+    let at: Option<u64> = try all.find("://")
+    if at is .Some(i) && !net.eq_ignore_case(all[..i], "https") { return .None }
+    let rest = if at is .Some(i) { all[i + 3..].clone() } else { all }
+    while rest.ends_with("/") { rest = rest[..rest.len() - 1].clone() }
+    if rest == "" { .None } else { .Some("https://$rest") }
+}
+
+priv fn azure_request(endpoint: str, deployment: str, version: str, key: str, body: str) -> net.Request {
+    let url = "$endpoint/openai/deployments/${crypt.percent_encode(deployment)}/chat/completions?api-version=${crypt.percent_encode(version)}"
+    json_post(url, body).with("api-key", key)
+}
+
+/// `thinks`: the form for models that think first. Their thoughts are paid from the same budget, hence its size.
+priv fn azure_body(thinks: bool, effort: Option<str>, system: str, user: str) -> str {
+    let budget = output_budget(user)
+    let messages = "[{\"content\":${std.json.encode(system)},\"role\":\"system\"},{\"content\":${std.json.encode(user)},\"role\":\"user\"}]"
+    if !thinks { return "{\"max_tokens\":$budget,\"messages\":$messages,\"temperature\":0}" }
+    let least = if effort is .Some(x) { ",\"reasoning_effort\":\"$x\"" } else { "" }
+    "{\"max_completion_tokens\":${std.num.max(budget, 4_096u32)},\"messages\":$messages$least}"
+}
+
+/// Older versions of the interface would refuse the field.
+priv fn azure_effort(model: str, version: str) -> Option<str> { if azure_knows_effort(version) { openai_effort(model) } else { .None } }
+
+/// From 2025-04-01 on, and in `v1` and `preview`, which have no date.
+priv fn azure_knows_effort(version: str) -> bool {
+    let raw = std.bytes.of_str(version)
+    raw.len() < 10 || !std.text.is_ascii_digit(raw[0]) || !(std.bytes.cmp(raw.view_of()[..10], "2025-04-01") is .Less)
+}
+
+/// The body to try once more after a refusal that blames the form of the first one: the other form, or the same
+/// without `reasoning_effort`.
+priv fn azure_other_body(status: u32, said: str, thinks: bool, effort: Option<str>, system: str, user: str) -> Option<str> {
+    if azure_switch(status, said, thinks) is .Some(other) { return .Some(azure_body(other, effort, system, user)) }
+    if thinks && effort is .Some(_) && azure_refuses_effort(status, said) { return .Some(azure_body(true, .None, system, user)) }
+    .None
+}
+
+/// `Some(true)`: the deployment wants the form for models that think, `Some(false)`: the other one.
+priv fn azure_switch(status: u32, said: str, thinks: bool) -> Option<bool> {
+    let names: Vec<str> = if thinks { ["max_completion_tokens"] } else { ["temperature", "max_tokens"] }
+    if status == 400 && azure_blames(said, names) { .Some(!thinks) } else { .None }
+}
+
+priv fn azure_refuses_effort(status: u32, said: str) -> bool { status == 400 && azure_blames(said, ["reasoning_effort"]) }
+
+/// Does this error say that one of the fields `names` is not known here? With a code that is meant for that, and a
+/// `param` if there is one. "max_tokens is too large" (`invalid_value`) is no such error. The general code of
+/// Azure, `BadRequest`, counts only with the words for it; without a code the names alone do.
+priv fn azure_blames(said: str, names: Vec<str>) -> bool {
+    let v = match try std.json.decode<std.json.Value>(said) { .Ok(x) => x.clone(), .Err(_) => std.json.Value.Null }
+    let words = azure_error(v, "message") ?? std.text.ascii_lower_str(said)
+    let named = names.any() { n => words.contains(n) }
+    match azure_error(v, "code") {
+        .None => named
+        .Some(code) => {
+            if !(code is "unsupported_parameter" | "unsupported_value" | "unknown_parameter") { return named && words.contains("unrecognized request argument") }
+            if azure_error(v, "param") is .Some(p) { names.contains(p) } else { named }
+        }
+    }
+}
+priv fn azure_error(v: std.json.Value, name: str) -> Option<str> {
+    let s = std.text.ascii_lower_str(text_at(part(v, "error"), name) ?? "")
+    if s == "" { .None } else { .Some(s) }
+}
+
+/// The text of the answer: a string, or a list of parts.
+priv fn azure_text(v: std.json.Value) -> str fails { api.Fault } {
+    let message = part(first(v, "choices"), "message")
+    let text = text_at(message, "content") ?? texts(list(message, "content"))
+    if kit.trim(text) == "" { fail api.ai_invalid("empty completion") }
+    text
+}

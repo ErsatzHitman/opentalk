@@ -1,0 +1,57 @@
+/// AWS Bedrock: `POST https://bedrock-runtime.{region}.amazonaws.com/model/{model}/converse`, signed with
+/// Signature Version 4.
+namespace llm
+
+/// `session` is "" unless the credentials are temporary.
+priv struct AwsLogin { access: str, secret: str, session: str = "" }
+
+priv fn bedrock(mut e: Errand, base: str, a: Ask, c: conf.Config) -> str
+    needs { net.Http, api.Cancels, crypt.Crypt, plat.Secrets, std.sys.Clock } fails { api.Fault } {
+    let area = kit.trim(c.ai_cleanup.bedrock_region).clone()
+    let model = kit.trim(a.model).clone()
+    if !is_host_label(area) { fail not_set_up("no usable AWS region") }
+    if model == "" { fail not_set_up("no Bedrock model") }
+    let l = AwsLogin { access: login_secret("aws_access_key_id")?, secret: login_secret("aws_secret_access_key")? }
+    l.session = stored("aws_session_token")
+    for s in [l.access.clone(), l.secret.clone(), l.session.clone()] { if s != "" { e.hidden.push(s.clone()) } }
+    let origin = if base != "" { base } else { "https://bedrock-runtime.$area.amazonaws.com" }
+    let r = bedrock_request(origin, area, model, l, crypt.amz_date(unix_now()), bedrock_body(model, a.system, a.user))
+    // Good for a few minutes, and AWS repeats what it was sent when a signature does not match.
+    for h in r.headers { if h.name == "authorization" { e.hidden.push(h.value[(h.value.find("Signature=") ?? 0) + 10..].clone()) } }
+    let answer = ask_cloud(e, move r)?
+    bedrock_text(cloud_json(e, answer, "JSON")?)?
+}
+
+priv fn unix_now() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000_000 }
+
+/// The signature covers the body, `content-type`, `host`, the time and the session token.
+priv fn bedrock_request(origin: str, area: str, model: str, l: AwsLogin, amz_date: str, body: str) -> net.Request needs { crypt.Crypt } {
+    let path = "/model/${crypt.percent_encode(model)}/converse"
+    let signed: Vec<(str, str)> = [("content-type", "application/json"), ("host", sent_host(origin)), ("x-amz-date", amz_date.clone())]
+    if l.session != "" { signed.push(("x-amz-security-token", l.session.clone())) }
+    // An address of the user's own may have a path before ours
+    let before = origin[net.origin(origin).len()..].clone()
+    let s = crypt.sigv4("POST", "$before$path", "", signed, body, area, "bedrock", amz_date, l.access, l.secret)
+    let r = json_post("$origin$path", body).with("x-amz-date", amz_date).with("authorization", s.authorization)
+    if l.session != "" { r = r.with("x-amz-security-token", l.session) }
+    r
+}
+
+/// As curl puts it into `Host`: without the port that the scheme has anyway.
+priv fn sent_host(url: str) -> str {
+    let a = net.authority(url)
+    let usual = if url.starts_with("https://") { ":443" } else { ":80" }
+    (a.strip_suffix(usual) ?? a).clone()
+}
+
+priv fn bedrock_body(model: str, system: str, user: str) -> str {
+    let temperature = if claude_refuses_temperature(model) { "" } else { ",\"temperature\":0" }
+    let messages = "[{\"content\":[{\"text\":${std.json.encode(user)}}],\"role\":\"user\"}]"
+    "{\"inferenceConfig\":{\"maxTokens\":${output_budget(user)}$temperature},\"messages\":$messages,\"system\":[{\"text\":${std.json.encode(system)}}]}"
+}
+
+priv fn bedrock_text(v: std.json.Value) -> str fails { api.Fault } {
+    let text = texts(list(part(part(v, "output"), "message"), "content"))
+    if kit.trim(text) == "" { fail api.ai_invalid("empty completion") }
+    text
+}

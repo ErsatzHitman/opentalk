@@ -1,6 +1,94 @@
-/// Providers with a login of their own (07, section 6.3).
+/// AI through a company's own cloud account: Azure OpenAI, AWS Bedrock and Google Vertex AI (07, section 6.5).
 namespace llm
 
-/// Azure, Bedrock (SigV4) and Vertex (service account); the plain providers are in `llm-core`.
+/// One completion with the enterprise provider of `c`, as the model wrote it. A second request (another form of
+/// the body, a new token) stays within `a.timeout_ms` too. The output budget follows from the length of `a.user`,
+/// not from `a.max_tokens`: these clouds bill a reservation by it.
 pub fn ask_enterprise(seq: u64, a: Ask, c: conf.Config, task: conf.LlmTask) -> str
-    needs { net.Http, api.Cancels, crypt.Crypt, plat.Secrets, std.sys.Clock } fails { api.Fault } { fail api.Fault { code: .Other, message: "" } } // STUB llm-enterprise
+    needs { net.Http, api.Cancels, api.Tokens, crypt.Crypt, plat.Secrets, std.sys.Clock } fails { api.Fault } {
+    ask_enterprise_at("", seq, a, c, task)?
+}
+
+/// The same with `base` in place of scheme and host of every address, as `OPENTALK_LLM_BASE_URL` asks for; "" is
+/// the real cloud. The keys go there: it must be `https://`, this computer or a private network.
+pub fn ask_enterprise_at(base: str, seq: u64, a: Ask, c: conf.Config, task: conf.LlmTask) -> str
+    needs { net.Http, api.Cancels, api.Tokens, crypt.Crypt, plat.Secrets, std.sys.Clock } fails { api.Fault } {
+    let at = if kit.trim(base) == "" { "" } else { safe_base(base)? }
+    let e = Errand { seq, end_ns: std.perf.now_ns() + std.num.min(a.timeout_ms, net.LONGEST_MS) * 1_000_000 }
+    match c.ai_cleanup.provider {
+        .AzureOpenai => azure(mut e, at, a, c, task)?
+        .Bedrock => bedrock(mut e, at, a, c)?
+        .Vertex => vertex(mut e, at, a, c)?
+        _ => { fail not_set_up("not an enterprise provider") }
+    }
+}
+
+priv fn safe_base(url: str) -> str fails { api.Fault } {
+    match move try api.check_base(url) { .Ok(u) => u, .Err(_) => fail not_set_up("the address cannot be used, or is not safe") }
+}
+
+/// `what` is for the log: which setting or key is missing or unusable, never its content.
+priv fn not_set_up(what: str) -> api.Fault { let f = api.ai_not_configured(); f.detail = what.clone(); f }
+
+/// A key that must be there. Out of reach counts as missing, and the detail has the system's words for it.
+priv fn login_secret(name: str) -> str needs { plat.Secrets } fails { api.Fault } {
+    let v = stored(name)
+    if v == "" { fail not_set_up(no_key(name).message) }
+    v
+}
+
+/// The requests of one completion: they share one limit, and what `hidden` holds never shows up in an error.
+priv struct Errand { seq: u64, end_ns: u64, hidden: Vec<str> = [] }
+
+/// Lasts until the errand's limit at most. Any status is an answer.
+priv fn ask_cloud(e: Errand, move r: net.Request) -> net.Response needs { net.Http, api.Cancels } fails { api.Fault } {
+    let now = std.perf.now_ns()
+    if now >= e.end_ns { fail api.ai_broken(.Timeout, []) }
+    r.timeout_ms = (e.end_ns - now) / 1_000_000 + 1
+    match move try api.call(e.seq, "The AI provider", move r) { .Ok(answer) => answer, .Err(f) => fail unanswered(f, e.hidden) }
+}
+
+/// The JSON of a 2xx answer; `what` names it when it is none.
+priv fn cloud_json(e: Errand, r: net.Response, what: str) -> std.json.Value fails { api.Fault } {
+    let body = r.text()
+    if !r.ok() { fail api.ai_refused(r.status, api.ai_login_detail(beginning(without_escapes(body)), e.hidden)) }
+    match move try std.json.decode<std.json.Value>(body) { .Ok(v) => v, .Err(why) => fail api.ai_invalid("bad $what: ${where_json_ends(why, body)}") }
+}
+
+/// The search for keys takes seconds in an answer of many megabytes, and 300 characters are all that is shown.
+priv const SEARCHED_BYTES: u64 = 65_536
+priv fn beginning(body: str) -> str { body[..body.floor_char_boundary(std.num.min(body.len(), SEARCHED_BYTES))].clone() }
+
+/// The same JSON without needless escapes: in `ab\/cd` or `ab\u002fcd` nobody finds the key `ab/cd`.
+priv fn without_escapes(body: str) -> str {
+    if !body.contains("\\") { return body.clone() }
+    match move try std.json.decode<std.json.Value>(body) { .Ok(v) => v.encode(), .Err(_) => body.clone() }
+}
+
+/// Where a body stops being JSON, in the words of the Rust app if it never was. Quotes nothing of it: that could
+/// be a piece of a key.
+priv fn where_json_ends(why: std.json.Bad, body: str) -> str {
+    let raw = std.bytes.of_str(body)
+    let start = raw.len() - std.bytes.of_str(kit.trim_start(body)).len()
+    let first = std.json.Bad { at: start, ..why.clone() }.location(raw)
+    if start == raw.len() { return "EOF while parsing a value at line ${first.line} column ${first.column - 1}" }
+    for word in ["null", "true", "false"] {
+        if raw[start] != word.byte(0) { continue }
+        for i in 1..word.len() {
+            if start + i < raw.len() && raw[start + i] != word.byte(i) { return "expected ident at line ${first.line} column ${first.column + i}" }
+        }
+    }
+    let json = raw[start] is '{' | '[' | '"' | '-' | 'n' | 't' | 'f' || std.text.is_ascii_digit(raw[start])
+    if !json { return "expected value at line ${first.line} column ${first.column}" }
+    let there = why.location(raw)
+    "expected ${why.expected} at line ${there.line} column ${there.column}"
+}
+
+/// A cleanup is about as long as what goes in, at three bytes a token.
+priv fn output_budget(user: str) -> u32 { std.num.clamp(user.len() / 3, 256u64, 4_096u64).to_u32() }
+
+/// Part of a host name: nothing in it can lead to another one.
+priv fn is_host_label(s: str) -> bool {
+    for i in 0..s.len() { let b = s.byte(i); if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-') { return false } }
+    s != ""
+}
