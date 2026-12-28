@@ -23,7 +23,7 @@ priv struct Said { start: u64, end: u64, text: str }
 /// Replaces spoken snippet triggers. Always the last step.
 pub fn expand_snippets(text: str, snippets: Vec<conf.Snippet>) -> str {
     if text.is_empty() || snippets.is_empty() { return text.clone() }
-    let known = Snippets.of(snippets)
+    let known = known_snippets(snippets)
     if known.all.is_empty() { return text.clone() }
     // A decomposed character of the transcript must meet the composed one of a trigger
     let whole = kit.nfc(text)
@@ -39,7 +39,7 @@ pub fn expand_snippets(text: str, snippets: Vec<conf.Snippet>) -> str {
     out
 }
 
-priv fn Snippets.of(snippets: Vec<conf.Snippet>) -> Snippets {
+priv fn known_snippets(snippets: Vec<conf.Snippet>) -> Snippets {
     let order: Vec<str> = []
     let texts: Map<str, str> = Map.new()
     for s in snippets {

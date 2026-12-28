@@ -1,0 +1,142 @@
+/// Every word, mark and limit of the rules once; the recorded cases leave many of them out.
+namespace clean
+
+priv fn near(text: str) -> str { fuzzy_fix(text, ["OpenWhispr", "Kubernetes", "Quinn", "Sarah", "1234567", "Rest", "Abc"]) }
+
+test "words of a term are joined over blanks in one line only" {
+    for gap in [" ", "  ", "\t", "\u{A0}", "\u{3000}"] { assert near("an open${gap}whisper") == "an OpenWhispr" }
+    for gap in ["\n", "\r\n", " \n ", "\r", ", ", ". ", "-", "/", "_"] { assert near("an open${gap}whisper") == "an open${gap}whisper" }
+    assert fuzzy_fix("i phone seven", ["iPhone Seven"]) == "i phone seven" && fuzzy_fix("my phones even", ["Phone Seven"]) == "my Phone Seven"
+}
+
+test "first letters that sound alike count as one" {
+    assert near("cuinn, kuinn") == "Quinn, Quinn" && near("cubernetes qubernetis") == "Kubernetes Kubernetes" && near("zarah") == "Sarah"
+    assert near("juinn tubernetes tarah") == "juinn tubernetes tarah"
+}
+
+test "how far a word may be from its term" {
+    // One letter up to eight letters, two from nine on
+    assert fuzzy_fix("parakxet parakxxt", ["Parakeet"]) == "Parakeet parakxxt"
+    assert fuzzy_fix("alcahestx alcxhxstz alcxxxstz", ["Alcahestz"]) == "Alcahestz Alcahestz alcxxxstz"
+    assert near("abd bbc abcd ab c") == "abd bbc abcd ab c" && near("resd") == "Rest"
+    // Terms of 48 letters are the longest
+    let (longest, too_long) = ("Q${"a".repeat(47)}", "Q${"a".repeat(48)}")
+    assert fuzzy_fix("q${"a".repeat(47)}bb", [longest.clone()]) == longest && fuzzy_fix("q${"a".repeat(47)}bbb", [longest.clone()]) == "q${"a".repeat(47)}bbb"
+    assert fuzzy_fix("q${"a".repeat(47)}b", [too_long.clone()]) == "q${"a".repeat(47)}b"
+}
+
+test "words that are meant as they are stay" {
+    for said in ["quinns", "1234568", "kubernetis/x", "x/kubernetis", "kubernetis-like", "un-kubernetis", "me@kubernetis", "kubernetis@me", "kubernetis.io", "www.kubernetis", "a:kubernetis", "kubernetis:8", "kubernetis'x", "x’kubernetis", "$$kubernetis", "kubernetis_", "#kubernetis", "kubernetis%", "&kubernetis", "kubernetis+", "=kubernetis", "~kubernetis", "kubernetis*", "<kubernetis", "kubernetis>", "\\kubernetis", "x\u{2011}kubernetis"] {
+        assert near(said) == said
+        assert case_fix(said.replace("kubernetis", "kubernetes"), ["Kubernetes"]) == said.replace("kubernetis", "kubernetes")
+    }
+    for (said, want) in [("kubernetis's", "Kubernetes's"), ("kubernetis’S", "Kubernetes’S"), ("kubernetis'", "Kubernetes'"), ("kubernetis.", "Kubernetes."), ("kubernetis: x", "Kubernetes: x"), ("-kubernetis", "-Kubernetes"), ("“kubernetis”", "“Kubernetes”")] { assert near(said) == want }
+    assert fuzzy_fix("is that rest, or the best", ["Rusts", "Thar", "Bests"]) == "is that rest, or the best"
+    assert fuzzy_fix("rust the", ["Rustthe"]) == "rust the" && fuzzy_fix("rust tha", ["Rustthe"]) == "Rustthe"
+}
+
+priv fn put_in(trigger: str, replacement: str, text: str) -> str { expand_snippets(text, [conf.Snippet { trigger: trigger.clone(), replacement: replacement.clone() }]) }
+
+test "what ends a trigger" {
+    for c in [" ", "\t", "\u{A0}", "\u{FEFF}", ",", "-", "_", "😀", "€", "“", "/"] { assert put_in("sig", "X", "${c}sig$c") == "${c}X$c" }
+    for c in ["a", "7", "é", "東", "\u{0}", "\u{301}", "\u{1AB0}", "\u{1DC0}", "\u{20D0}", "\u{FE0F}", "\u{FE20}", "\u{200B}", "\u{200D}", "\u{202A}", "\u{2060}"] {
+        assert put_in("sig", "X", "sig$c") == kit.nfc("sig$c") && put_in("sig", "X", "${c}sig") == "${c}sig"
+    }
+}
+
+test "a mark behind a snippet that would be one too many" {
+    for end in [".", "!", "?", "…"] {
+        for c in [".", ",", ";"] { assert put_in("sig", "Bye$end", "sig$c ok") == "Bye$end ok" }
+        for c in ["!", "?", ":", "…"] { assert put_in("sig", "Bye$end", "sig$c ok") == "Bye$end$c ok" }
+    }
+    for end in [",", ";", ":"] {
+        for c in [".", ",", ";", ":"] { assert put_in("sig", "Bye$end \n", "sig$c") == "Bye$end \n" }
+        for c in ["!", "?", "…"] { assert put_in("sig", "Bye$end", "sig$c") == "Bye$end$c" }
+    }
+    for text in ["Best,\nSam", "me@x", "/etc/x", "x.y", " 1.5 ", "é.é"] {
+        assert put_in("sig", text, "sig.") == text && put_in("sig", text, "sig,") == "$text," && put_in("sig", text, "sig...") == "$text..." && put_in("sig", text, "sig.?") == "$text.?"
+    }
+    for text in ["be right back", "1.5 kg", "", ".x", "x..y", "a b@c"] { assert put_in("sig", text, "sig.") == "$text." }
+}
+
+test "a trigger that somebody typed wins over the other reading of a capital I" {
+    let both: Vec<conf.Snippet> = [conf.Snippet { trigger: "ışık", replacement: "light" }, conf.Snippet { trigger: "IŞIK", replacement: "LIGHT" }]
+    assert expand_snippets("ışık Işık IŞIK işik", both) == "light light LIGHT LIGHT"
+    // The last text of a trigger counts, and the longest trigger goes first
+    let some: Vec<conf.Snippet> = [conf.Snippet { trigger: "sig", replacement: "a" }, conf.Snippet { trigger: "my sig", replacement: "b" }, conf.Snippet { trigger: "SIG", replacement: "c" }]
+    assert expand_snippets("my sig sig", some) == "b c"
+}
+
+test "how much of the hints makes an echo" {
+    // Seven of ten hints, and nine of ten words
+    let ten = "a, b, c, d, e, f, g, h, i, j"
+    assert is_prompt_echo("a b c d e f g", ten) && !is_prompt_echo("a b c d e f", ten)
+    assert is_prompt_echo("a b c d e f g h i x", ten) && !is_prompt_echo("a b c d e f g h x", ten)
+    assert is_prompt_echo("İ", "i") && is_prompt_echo("x-ray", "XRAY") && !is_prompt_echo("x ray", "XRAY")
+}
+
+test "limits of the hints by model" {
+    assert prompt_limit(true, "gpt-4o-transcribe") == 890 && prompt_limit(false, " GPT-4o-mini-transcribe ") == 8000
+    assert prompt_limit(false, "GPT-transcribe") == 65536 && prompt_limit(false, "gpt-transcribe-2") == 900 && prompt_limit(false, "") == 900
+}
+
+priv fn heard(before: str, after: str) -> Detected { detect("${before}rewrite this concisely$after", Trigger { words: ["rewrite", "this", "concisely"] }) }
+priv fn only(body: str) -> Detected { .Yes { body: body.clone(), instructions: .None } }
+
+test "what leads to the rewrite phrase is left out" {
+    for w in ["and", "then", "so", "please", "also", "And then", "SO, PLEASE", "and also"] { assert heard("Ship it, $w ", "") == only("Ship it") && heard("$w ", "") == .OnlyPhrase }
+    for w in ["but", "just", "now", "thanks", "sandy"] { assert heard("Ship it $w ", "") == only("Ship it $w") }
+    for c in [",", ";", ":", "-", "–", "—", "…", "，", "、", "；", "：", "－", "“", "„", "«", "‹", "(", "[", "{", "「", "『", " - ("] { assert heard("Ship it$c", "") == only("Ship it") }
+    for c in [".", "!", "?", "。", "”", "»", ")", "]", "\"", "..."] { assert heard("Ship it$c ", "") == only("Ship it$c") }
+}
+
+test "politeness after the rewrite phrase asks for nothing" {
+    for w in ["please", "thanks", "thank", "you", "very", "much", "so", "a", "lot", "thanks a lot", "please thank you so very much"] { assert heard("Ship it ", ", $w.") == only("Ship it") }
+    for w in ["and", "then", "also", "so", "but", "just", "and then", "so, just"] {
+        for c in [", ", ". ", "! ", "? ", "。", "！", "？", " - "] { assert heard("Ship it ", "$c$w make it short ") == .Yes { body: "Ship it", instructions: .Some("make it short") } }
+    }
+    assert heard("Ship it ", " and. please make a list!") == .Yes { body: "Ship it", instructions: .Some("please make a list!") }
+    // The phrase once more is the one that counts
+    assert heard("rewrite this concisely ", " now") == .Yes { body: "rewrite this concisely", instructions: .Some("now") }
+}
+
+test "marks inside words of the phrase" {
+    let t = Trigger { words: ["dont", "ramble"] }
+    for c in ["'", "’", "‘", "`", "ʼ", "＇"] { assert detect("Ok. Don${c}t ramble", t) == only("Ok.") }
+    assert detect("Ok. Don t ram-ble", t) == only("Ok.") && detect("Ok. Don't rambles", t) == .No && detect("Ok. Adon't ramble", t) == .No
+    // Marks belong to the word before them; only vowel signs begin one
+    for c in ["\u{301}", "\u{483}", "\u{591}", "\u{E47}", "\u{200C}", "\u{200D}", "\u{20D0}", "\u{FE0F}"] {
+        assert word_count("a${c}b") == 1 && detect("Ok. dont ramble$c", t) == .No && detect("Ok. ${c}dont ramble", t) != .No
+    }
+    for c in ["\u{64B}", "\u{670}", "\u{93E}", "\u{E31}", "\u{E34}"] { assert word_count("a${c}b") == 1 && detect("Ok. ${c}dont ramble", t) == .No }
+    assert word_count("簡潔に ｱ ㇰ 㐀 豈 𠀀 ａ１") == 9
+}
+
+test "what makes a rewrite phrase long enough" {
+    for (phrase, want) in [("", Problem.Empty), (" ?! ", .Empty), ("concisely", .TooShort), ("ab cde", .TooShort), ("請 a", .TooShort), ("a b c d e", .TooShort)] {
+        assert (try checked(phrase, { p => p.clone() })) == .Err(want)
+    }
+    assert (try checked("ab cdef", { p => p.clone() })).is_ok() && (try checked("請簡化", { p => p.clone() })).is_ok()
+    assert (try checked("um uh", { _ => "" })) == .Err(.Fillers) && (try checked("um rewrite", { _ => "rewrite" })) == .Err(.FillersLeaveTooLittle)
+}
+
+test "an import takes the members it knows, from any depth" {
+    assert parse_import("{\"x\":[\"no\"],\"snippets\":[{\"trigger\":\"t\",\"replacement\":\"r\",\"words\":[\"w\"]}],\"dictionary\":[\"a;b\",1,null,[\"c\"]]}")
+        == Imported { words: ["a", "b", "c", "w"], snippets: [conf.Snippet { trigger: "t", replacement: "r" }] }
+    assert parse_import("[{\"trigger\":\"t\"},{\"replacement\":\"r\"},{\"trigger\":1,\"replacement\":\"r\"}]") == Imported { words: [], snippets: [] }
+    for text in ["[\"a\",]", "{\"words\":[\"a\"]} x", "[a]"] { assert parse_import(text).words == parse_words(text) }
+    let list: Vec<conf.Snippet> = [conf.Snippet { trigger: " Sig ", replacement: "x" }]
+    let more: Vec<conf.Snippet> = [conf.Snippet { trigger: "SIG", replacement: "y" }, conf.Snippet { trigger: "a", replacement: " \n" }, conf.Snippet { trigger: " b ", replacement: " r " }, conf.Snippet { trigger: "B", replacement: "r" }]
+    assert merge_snippets(mut list, more) == 1 && list[1] == conf.Snippet { trigger: "b", replacement: " r " }
+    assert trigger_taken(list, .None, "sig") && !trigger_taken(list, .Some(0), "sig") && !trigger_taken(list, .None, " ")
+}
+
+test "snippets fill the limit of the hints too" {
+    let words = ["w$i" for i in 0u64..100]
+    let c = conf.Config { stt: conf.SttConfig { provider: .Deepgram }, dictionary: words }
+    assert budget_warning(c) is .None
+    c.snippets.push(conf.Snippet { trigger: " W1 ", replacement: "x" })
+    assert budget_warning(c) is .None
+    c.snippets.push(conf.Snippet { trigger: "sig", replacement: "x" })
+    assert budget_warning(c) == .Some("Deepgram accepts about 100 terms of hints, so only the first 100 of 101 words are sent. Remove rarely used words to stay under the limit.")
+}
