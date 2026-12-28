@@ -969,7 +969,7 @@ pub fn batch(b: &[u8]) -> R<Vec<Cmd>> {
 /// Bytes before an event's own fields.
 pub const HEAD: usize = 13;
 
-/// 0 no, 1 yes, 2 not known yet.
+/// 0 no, 1 yes, 2 not known yet, 3 an overlay through which nothing shows.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Able {
     pub tray: u8,

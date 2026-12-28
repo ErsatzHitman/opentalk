@@ -10,6 +10,8 @@ pub struct Palette {
     /// The window lies on the system's own material, which brings surface, shadow and corners. Only
     /// what floats over it, such as a dialog, is filled with `card`.
     pub glass: bool
+    /// Nothing shows through the window: no room for a shadow, and square corners.
+    pub flat: bool = false
     /// `card_line` and `field_line` under the pointer.
     pub card_line_hot: u32, pub field_line_hot: u32
     pub dark: bool

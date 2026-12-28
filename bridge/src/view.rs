@@ -626,7 +626,7 @@ fn property(e: El, w: &Win, n: &Node, p: Prop, radius: f32) -> El {
         P::Placeholder(t, v) => e.placeholder(t.to_string(), c(v)),
         P::Secure | P::Rev(_) => e,
         P::SingleLine => e.single_line(),
-        P::ReturnNewline => e.return_inserts_newline(true),
+        P::ReturnNewline => e.return_inserts_newline(true).reveal_caret_on_focus(true),
         P::MaxLen(v) => e.max_len(v as usize),
     }
 }

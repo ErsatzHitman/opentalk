@@ -16,12 +16,13 @@ mod linux {
 
     /// Set for the program under test, to the name of what it does.
     const ROLE: &str = "LIVE_ROLE";
-    const ROLES: [(&str, fn()); 6] = [
+    const ROLES: [(&str, fn()); 7] = [
         ("closed by the user", closed_by_the_user),
         ("closed and opened in one go", closed_and_opened_in_one_go),
         ("height of the content", height_of_the_content),
         ("shortcut", shortcut),
         ("keys", keys),
+        ("what shows through", what_shows_through),
         (NO_DRIVER, without_a_driver),
     ];
 
@@ -195,6 +196,42 @@ mod linux {
         let seen = until("cannot show it", |e| e[0] == 23);
         let why = String::from_utf8_lossy(&seen.last().unwrap()[17..]).into_owned();
         assert!(why.starts_with("there is no graphics driver that works here"), "{}", why.replace('"', ""));
+    }
+
+    /// As a compositor does it: the selection belongs to a window, until the process ends.
+    fn compose() {
+        // SAFETY: Xlib's own signatures; the connection stays open.
+        unsafe {
+            let lib = libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_NOW);
+            let call = |name: &CStr| libc::dlsym(lib, name.as_ptr());
+            let open: unsafe extern "C" fn(*const c_char) -> *mut c_void = std::mem::transmute(call(c"XOpenDisplay"));
+            let atom: unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_long =
+                std::mem::transmute(call(c"XInternAtom"));
+            let root: unsafe extern "C" fn(*mut c_void) -> c_long = std::mem::transmute(call(c"XDefaultRootWindow"));
+            type Create =
+                unsafe extern "C" fn(*mut c_void, c_long, c_int, c_int, u32, u32, u32, c_long, c_long) -> c_long;
+            let create: Create = std::mem::transmute(call(c"XCreateSimpleWindow"));
+            let own: unsafe extern "C" fn(*mut c_void, c_long, c_long, c_long) -> c_int =
+                std::mem::transmute(call(c"XSetSelectionOwner"));
+            let sync: unsafe extern "C" fn(*mut c_void, c_int) -> c_int = std::mem::transmute(call(c"XSync"));
+            let display = open(std::ptr::null());
+            let window = create(display, root(display), 0, 0, 1, 1, 0, 0, 0);
+            own(display, atom(display, c"_NET_WM_CM_S0".as_ptr(), 0), window, 0);
+            sync(display, 0);
+        }
+    }
+
+    /// Without a compositor what an overlay does not paint is black, and the app must know.
+    fn what_shows_through() {
+        let overlay = |e: &[u8], able: u8| e[0] == 22 && e[1..5] == 1u32.to_le_bytes() && e[14] == able;
+        submit(&open(1, 1, "", (200.0, 100.0), 0));
+        until("nothing shows through", |e| overlay(e, 3));
+        until("size", |e| e[0] == 21);
+        compose();
+        // It is asked for again with the commands, but not with each of them.
+        std::thread::sleep(Duration::from_millis(2500));
+        submit(&[52, 1, 0, 0, 0]);
+        until("now it does", |e| overlay(e, 1));
     }
 
     fn hold(chord: &str) -> Vec<u8> {
