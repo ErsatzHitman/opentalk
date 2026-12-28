@@ -21,9 +21,14 @@ versions() ( # numbers that stand in more than one file
   exit "$wrong"
 )
 
+portable() { # what works on Linux and means something else, or nothing, to the grep and sed of macOS
+  if grep -nE '^[^#]*[\\][|]' tools/{ci,dev,loopback,macos,native}/*.sh; then echo "alternatives need grep -E or sed -E, where the bar has no backslash; a bar itself is [|]"; return 1; fi
+}
+
 mapfile -t scripts < <(git ls-files -co --exclude-standard 'tools/*.sh' 'tools/*/cc/clang' 'tools/*/fake/gh')
 # Left out: functions called by a trap, and single quotes and names that are meant
 step "shellcheck, ${#scripts[@]} files" shellcheck -x -e SC2317,SC2016,SC1003,SC2153 "${scripts[@]}"
+step "patterns for macOS" portable
 if have actionlint; then step actionlint actionlint -config-file tools/ci/actionlint.yaml .github/workflows/*.yml; fi
 # shellcheck disable=SC2016 # this is PowerShell
 parse='$bad = 0

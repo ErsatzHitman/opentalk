@@ -201,12 +201,14 @@ way with a throwaway certificate.
 
 ## CI and releases
 
-- [`ci.yml`](../.github/workflows/ci.yml), on pull requests and `main`: unit tests, desktop tests and screenshots on
-  macOS 26 and 15 (Apple silicon) and 15 (Intel); on macOS 26 with either processor the bundle with its checks, a
-  dictation with the bundled app and (Intel, whose image cannot open TextEdit) the pill; the
-  local model engine; unit tests on Windows. Screenshots and the DMG are attached to the run.
-- [`release.yml`](../.github/workflows/release.yml), on `main` and on `v*` tags: builds `opentalk.exe` and `OpenTalk.dmg`,
-  and publishes them together with their SHA-256 when both succeeded.
+- [`ci.yml`](../.github/workflows/ci.yml), on pull requests and `main`: scripts, types, rules and tests on Linux and
+  Windows, the packages, and their start on clean systems.
+- [`macos.yml`](../.github/workflows/macos.yml), called by the other two: everything on a Mac. One job for each system
+  with Apple silicon, because GitHub gives few of these machines: macOS 26 builds and checks the package, starts it,
+  updates it with a self-signed certificate, runs the Blood tests, `tools/ci/real_mac.py` and the local model engine;
+  macOS 15 follows with the start and the tests. On Intel: the start, the update and the local model engine.
+- [`release.yml`](../.github/workflows/release.yml), on `main` and on `v*` tags: builds and starts the packages for all
+  systems and publishes them, as `tools/release/channel` allows. It also runs the Mac tests for `main`.
 
 The runners have Reduce Transparency and Reduce Motion on, so `tools/ci/prepare_mac.sh` turns them off first; without that
 the glass is drawn opaque.

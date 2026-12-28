@@ -1,6 +1,6 @@
 # Unpacks the finished packages on clean systems and starts them with `opentalk --selftest`, which loads every library,
 # opens the pill and the popup, uses a scratch data folder and makes one HTTPS request that succeeds and one to a
-# self-signed server that is refused. What counts as a pass is in tools/ci/selftest.sh.
+# self-signed server that is refused. What counts as a pass is in tools/ci/selftest.sh. For the Macs see macos.yml.
 name: smoke
 
 on:
@@ -25,24 +25,6 @@ jobs:
           Expand-Archive dl\OpenTalk-windows-x64.zip app-unpacked
           # No GPU here: Direct3D 12 draws on the processor (WARP)
           tools\ci\selftest.ps1 app-unpacked\OpenTalk\opentalk.exe
-
-  macos:
-    strategy:
-      fail-fast: false
-      max-parallel: 1 # see the job `macos` in ci.yml
-      # The two Intel runners are the only place where the Intel half is ever run
-      matrix: { runner: [macos-15, macos-26, macos-15-intel, macos-26-intel] }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with: { name: opentalk-macos, path: dl }
-      - run: |
-          mkdir "$RUNNER_TEMP/dmg"
-          hdiutil attach -quiet -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg" dl/OpenTalk.dmg
-          ditto "$RUNNER_TEMP/dmg/OpenTalk.app" "$RUNNER_TEMP/OpenTalk.app"
-          tools/ci/selftest.sh "$RUNNER_TEMP/OpenTalk.app/Contents/MacOS/OpenTalk"
 
   linux:
     strategy:
