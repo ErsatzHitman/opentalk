@@ -3,10 +3,10 @@ namespace linsys.apps
 
 pub struct App { name: str, desktop_id: str, icon_path: Option<str> }
 
-priv fn data_dirs() -> Vec<str> needs { std.sys.Env } {
+priv fn data_dirs() -> Vec<str> needs { linsys.os.Libc } {
     let out: Vec<str> = []
     if (try linsys.place.base("XDG_DATA_HOME", ".local/share")) is .Ok(d) { out.push(d) }
-    let more = std.sys.Env.var("XDG_DATA_DIRS") ?? ""
+    let more = linsys.os.env("XDG_DATA_DIRS")
     if more.len() == 0 { more = "/usr/local/share:/usr/share" }
     for d in more.split(":") { if d.starts_with("/") { out.push(d.clone()) } }
     // Flatpak and Snap export here; a program started outside the desktop session lacks them in XDG_DATA_DIRS.
@@ -21,7 +21,7 @@ pub fn exe_of(pid: u32) -> Option<str> needs { std.sys.Fs } {
     .Some(p.strip_suffix(" (deleted)") ?? p)
 }
 
-priv fn read_entry(path: str, id: str) -> Option<App> needs { std.sys.Env, std.sys.Fs } {
+priv fn read_entry(path: str, id: str) -> Option<App> needs { linsys.os.Libc, std.sys.Fs } {
     let text = std.sys.Fs.read_text(path) catch { _ => return .None }
     let name = linsys.autostart.value(text, "Name") ?? return .None
     let icon = linsys.autostart.value(text, "Icon") ?? ""
@@ -30,7 +30,7 @@ priv fn read_entry(path: str, id: str) -> Option<App> needs { std.sys.Env, std.s
 
 /// By application id: the Wayland `app_id`, or the X11 `WM_CLASS` class. The file `<id>.desktop` first, then
 /// an entry whose `StartupWMClass` is the id, then one whose program is `exe`.
-pub fn find(app_id: str, exe: str) -> Option<App> needs { std.sys.Env, std.sys.Fs } {
+pub fn find(app_id: str, exe: str) -> Option<App> needs { linsys.os.Libc, std.sys.Fs } {
     let base = std.path.file_name(exe) ?? ""
     let ids = [app_id.clone(), std.text.ascii_lower_str(app_id), base.clone()]
     let dirs = data_dirs()
@@ -69,7 +69,7 @@ priv fn program(exec: str) -> str {
 
 /// A PNG or SVG for an `Icon=` value: an absolute path, or a name in the hicolor theme (every application must
 /// install its icon there), then `pixmaps`. Big ones first: the card draws at up to 64 px.
-pub fn find_icon(icon: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+pub fn find_icon(icon: str) -> Option<str> needs { linsys.os.Libc, std.sys.Fs } {
     if icon.len() == 0 { return .None }
     if icon.starts_with("/") { return if std.sys.Fs.exists(icon) ?? false { .Some(icon.clone()) } else { .None } }
     let dirs = data_dirs()

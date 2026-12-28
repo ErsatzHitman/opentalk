@@ -1,0 +1,160 @@
+/// The process among others, with a second process, a private bus and a logind that follows orders.
+namespace linsys
+
+/// The next event that is no news of the sound server.
+priv fn heard(ms: u64) -> Option<plat.HostEvent> needs { plat.Host } {
+    while plat.Host.next(ms) is .Some(e) { if !(e is .DevicesChanged) { return .Some(e) } }
+    .None
+}
+
+@timeout(ms: 60000)
+test "a second start hands its order over and leaves" {
+    provide { bench.C, os.Libc, HostEntry, dbus.Sys, mute.Sys, mute.Entry, std.sys.Host, std.sys.Threads.Live } {
+        let dir = bench.home()?
+        let me = os.Libc.pid()
+        // The other process. It has only this one thread, as this one has when it is made.
+        let child = bench.C.fork()
+        if child == 0 {
+            bench.nap(100) // it may be early: `send` waits for a starting instance
+            bench.set("XDG_ACTIVATION_TOKEN", "token-1")
+            let ok: i32 = provide { LinuxHost() } {
+                let open: nav.Order = .OpenHome
+                let a = plat.Host.claim() is .Taken
+                let b = plat.Host.send(open, 3000) == Option.Some(0)
+                let c = plat.Host.send(.Press, 1000) == Option.Some(0) && plat.Host.send(.Release, 1000) == Option.Some(0)
+                let d = plat.Host.send(.QueryPhase, 1000) == Option.Some(3)
+                if a && b && c && d { 0 } else { 1 }
+            }
+            let _ = bench.C.kill(me, 15)
+            bench.C.exit(ok)
+        }
+        provide { LinuxHost() } {
+            assert plat.Host.send(.Reload, 0) == Option.None
+            assert plat.Host.claim() is .First
+            assert plat.Host.claim() is .First
+            plat.Host.set_phase(3)
+            assert std.sys.Fs.exists("$dir/data/daemon.sock")?
+            assert heard(5000) == Option.Some(.Token { token: "token-1" })
+            assert heard(1000) == Option.Some(.Order { order: .OpenHome })
+            assert heard(1000) == Option.Some(.Token { token: "token-1" })
+            assert heard(1000) == Option.Some(.Order { order: .Press })
+            assert heard(1000) is .Some(.Token { .. })
+            assert heard(1000) == Option.Some(.Order { order: .Release })
+            assert heard(5000) == Option.Some(.SessionEnds)
+            let status = os.Libc.waitpid(child, 0, 0)
+            assert status == child
+            plat.Host.release()
+            assert !std.sys.Fs.exists("$dir/data/daemon.sock")?
+            assert plat.Host.claim() is .First
+        }
+        assert !std.sys.Fs.exists("$dir/data/daemon.sock")?
+    }
+}
+
+test "another user is not listened to, and nonsense is not obeyed" {
+    provide { bench.C, os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = "${bench.home()?}/data"
+        let .Mine(h) = instance.acquire(dir) else { assert false; return }
+        assert instance.acquire(dir) is .Taken
+        let uid = os.Libc.uid()
+        let got: std.sync.Mutex<Vec<u32>> = std.sync.Mutex.new([])
+        for (who, id, want) in [(uid, 0x8003u32, Option.Some(7u64)), (uid + 1, 0x8003u32, Option.None), (uid, 1u32, Option.None)] {
+            scope {
+                let t = fork { instance.serve_one(h.listener, who) { c => got.with { mut g => g.push(c.id) }; if c.id == 0x8003 { .Some(7) } else { .None } } }
+                assert instance.send(dir, instance.Command { id, word: 0 }, 2000) == want
+                std.tasks.Task.join_ok(move t)
+            }
+        }
+        assert std.sync.Mutex.into_inner(move got) == [0x8003u32, 1u32]
+        instance.release(h, dir)
+        assert instance.send(dir, instance.Command { id: 0x8003, word: 0 }, 50) == Option.None
+    }
+}
+
+/// Only root can become somebody else; for others the test above has to do.
+test "a process of another user is refused even in an open folder" {
+    provide { bench.C, os.Libc, std.sys.Host } {
+        let dir = "${bench.home()?}/data"
+        if os.Libc.uid() != 0 { return }
+        let .Mine(h) = instance.acquire(dir) else { assert false; return }
+        let c = std.sys.command("chmod")
+        c.args = ["-R", "a+rwx", std.path.parent(std.path.parent(dir) ?? "/") ?? "/nonexistent"]
+        let _ = std.sys.Process.run(c)?
+        let child = bench.C.fork()
+        if child == 0 {
+            if bench.C.setuid(65534) != 0 { bench.C.exit(3) }
+            // It gets through to the socket, so the refusal is the check of the user and not of the file.
+            let r = instance.send(dir, instance.Command { id: 0x8003, word: 0 }, 3000)
+            bench.C.exit(if r == Option.None { 0 } else { 1 })
+        }
+        assert os.wait([h.listener], 5000)[0]
+        let seen: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+        instance.serve_one(h.listener, 0) { _ => seen.with { mut n => n += 1 }; .Some(1) }
+        assert std.sync.Mutex.into_inner(move seen) == 0
+        let _ = os.Libc.waitpid(child, 0, 0)
+        instance.release(h, dir)
+    }
+}
+
+test "the socket works in a folder with a very long name" {
+    provide { bench.C, os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = "${bench.home()?}/${"long".repeat(40)}"
+        std.sys.Fs.make_dir_all(dir)?
+        let .Mine(h) = instance.acquire(dir) else { assert false; return }
+        scope {
+            let t = fork { instance.serve_one(h.listener, os.Libc.uid()) { c => .Some(c.word + 1) } }
+            assert instance.send(dir, instance.Command { id: 1, word: 41 }, 2000) == Option.Some(42)
+            std.tasks.Task.join_ok(move t)
+        }
+        instance.release(h, dir)
+    }
+}
+
+priv fn holds(st: std.sync.Mutex<bench.Login>, what: str) -> bool { st.with { mut s => s.held.contains(what) } }
+priv fn say(st: std.sync.Mutex<bench.Login>, what: str) { st.with { mut s => s.say.push(what.clone()) } }
+@timeout(ms: 60000)
+test "sleep waits for the recording, lock tells once, shutdown is held until release" {
+    provide { bench.C, os.Libc, HostEntry, dbus.Sys, mute.Sys, mute.Entry, std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let dir = bench.home()?
+        let pid = bench.bus(dir)?
+        defer bench.stop(pid)
+        let st: std.sync.Mutex<bench.Login> = std.sync.Mutex.new(bench.Login {})
+        scope {
+            let fakes = fork { bench.logind(st) }
+            defer std.tasks.Task.join_ok(move fakes)
+            defer st.with { mut s => s.quit = true }
+            bench.nap(300)
+            provide { LinuxHost() } {
+                assert plat.Host.claim() is .First
+                assert bench.eventually(5000) { => holds(st, "sleep") && holds(st, "shutdown") }
+                plat.Host.set_phase(3)
+                say(st, "sleep")
+                assert heard(3000) == Option.Some(.Sleeping)
+                bench.nap(500)
+                assert holds(st, "sleep")
+                plat.Host.set_phase(1)
+                assert bench.eventually(1000) { => !holds(st, "sleep") }
+                say(st, "wake")
+                assert heard(3000) == Option.Some(.Woke)
+                assert bench.eventually(1000) { => holds(st, "sleep") }
+                // A recording that does not end cannot keep the machine awake.
+                plat.Host.set_phase(3)
+                say(st, "sleep")
+                assert heard(3000) == Option.Some(.Sleeping)
+                assert bench.eventually(3000) { => !holds(st, "sleep") }
+                for w in ["other lock", "lock", "saver on", "saver off", "unlock", "theme"] { say(st, w); bench.nap(30) }
+                assert heard(3000) == Option.Some(.Locked)
+                assert heard(3000) == Option.Some(.Unlocked)
+                assert heard(3000) == Option.Some(.ThemeChanged)
+                say(st, "down")
+                assert heard(3000) == Option.Some(.SessionEnds)
+                say(st, "down")
+                assert heard(300) == Option.None
+                assert holds(st, "shutdown")
+                plat.Host.release()
+                assert bench.eventually(1000) { => !holds(st, "shutdown") }
+            }
+        }
+        let _ = st.into_inner()
+    }
+}

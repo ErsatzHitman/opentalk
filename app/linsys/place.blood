@@ -1,33 +1,43 @@
 /// Where OpenTalk keeps its files on Linux.
 namespace linsys.place
 
-/// The data folder, made when missing (0700). `OPENTALK_HOME` replaces it (tests, second instance).
-pub fn data_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    let dir = match std.sys.Env.var("OPENTALK_HOME") {
-        .Some(h) if h.len() > 0 => h
-        _ => std.path.join(base("XDG_DATA_HOME", ".local/share")?, "opentalk")
-    }
+/// `OPENTALK_HOME`: a second, separate instance (tests). Empty when unset.
+pub fn isolated() -> str needs { linsys.os.Libc } { linsys.os.env("OPENTALK_HOME") }
+
+/// The data folder, made when missing (0700).
+pub fn data_dir() -> str needs { linsys.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let own = isolated()
+    let dir = if own.len() > 0 { own } else { std.path.join(base("XDG_DATA_HOME", ".local/share")?, "opentalk") }
     if !std.sys.Fs.exists(dir)? {
         std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
-        try { std.sys.Fs.create_dir_mode(dir, 448)? } catch { std.sys.IoError { kind: .Exists, .. } => {}, _ => ? }
+        private_dir(dir)?
     }
     dir
 }
-/// `$XDG_RUNTIME_DIR/opentalk`; with `OPENTALK_HOME`, or without a runtime folder, the data folder itself.
-pub fn runtime_dir(data: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    let isolated = std.sys.Env.var("OPENTALK_HOME") ?? ""
-    let run = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
-    if isolated.len() > 0 || !run.starts_with("/") { return data.clone() }
+/// `$XDG_RUNTIME_DIR/opentalk`; with `OPENTALK_HOME`, or without a runtime folder of our own, the data folder itself.
+pub fn runtime_dir(data: str) -> str needs { linsys.os.Libc, std.sys.Fs } {
+    let run = linsys.os.env("XDG_RUNTIME_DIR")
+    if isolated().len() > 0 || !run.starts_with("/") { return data.clone() }
     let dir = std.path.join(run, "opentalk")
+    if (try private_dir(dir)) is .Ok(_) { dir } else { data.clone() }
+}
+/// Make `dir` with 0700, or take one that is there and is ours.
+priv fn private_dir(dir: str) needs { linsys.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
     match try std.sys.Fs.create_dir_mode(dir, 448) {
-        .Ok(_) => dir
-        .Err(e) => if e.kind is .Exists { dir } else { data.clone() }
+        .Ok(_) => return
+        .Err(e) => if !(e.kind is .Exists) { fail e.clone() }
+    }
+    provide { std.mem.Arena } {
+        // Only the owner (or root) may do this, so it is also the test for "ours".
+        let c = std.ffi.CStr.from_str(dir) catch { _ => fail std.sys.io(.Invalid, dir) }
+        if linsys.os.Libc.chmod(c, 448) != 0 { fail std.sys.io(.Denied, dir) }
     }
 }
-pub fn base(var: str, under_home: str) -> str needs { std.sys.Env } fails { std.sys.IoError } {
-    let v = std.sys.Env.var(var) ?? ""
+/// The folder an XDG variable names, else `under_home` in the home folder.
+pub fn base(name: str, under_home: str) -> str needs { linsys.os.Libc } fails { std.sys.IoError } {
+    let v = linsys.os.env(name)
     if v.starts_with("/") { return v } // the specification says to ignore a relative one
-    let home = std.sys.Env.var("HOME") ?? ""
+    let home = linsys.os.env("HOME")
     if home.len() == 0 { fail std.sys.io(.NotFound, "HOME") }
     std.path.join(home, under_home)
 }

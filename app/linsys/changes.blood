@@ -1,0 +1,50 @@
+/// Microphones and speakers that come or go, from the sound server's own announcements.
+namespace linsys.changes
+
+/// `lp`: the running loop, so that [[wake]] can end its wait; 0 while there is none.
+pub struct Job { pub stop: i32, pub lp: std.sync.Shared<std.sync.Mutex<u64>>, pub out: std.sync.Sink<plat.HostEvent> }
+pub fn Job.drop(move j: Job) { let Job { lp, out, .. } = move j; lp.release_mutex(); out.release() }
+
+/// A Bluetooth headset announces itself in several steps; they become one event.
+priv const SETTLE_MS: u64 = 200
+/// Without a sound server, or after it went away.
+priv const RETRY_MS: i32 = 30_000
+priv const AGAIN_MS: i32 = 2000
+
+/// Ends a wait in [[run]]; close the stop pipe first.
+pub fn wake(lp: std.sync.Shared<std.sync.Mutex<u64>>) needs { linsys.mute.Sys } {
+    lp.with_mutex { mut l => if l != 0 { linsys.mute.wake(l) } }
+}
+
+pub fn run(move job: Job) needs { linsys.os.Libc, linsys.mute.Sys, linsys.mute.Entry } {
+    let before = false
+    while !linsys.os.wait([job.stop], 0)[0] {
+        let had = false
+        if (move linsys.mute.connect(1000)) is .Some(me) {
+            had = true
+            // After a restart of the server everything may be different.
+            if before { let _ = job.out.send(.DevicesChanged) }
+            before = true
+            job.lp.with_mutex { mut l => l = me.pointer() }
+            listen(me, job)
+            job.lp.with_mutex { mut l => l = 0 }
+            linsys.mute.close(move me)
+        }
+        if linsys.os.wait([job.stop], if had { AGAIN_MS } else { RETRY_MS })[0] { break }
+    }
+    job.drop()
+}
+/// Until the server goes or it is time to stop.
+priv fn listen(me: linsys.mute.Client, job: Job) needs { linsys.os.Libc, linsys.mute.Sys, linsys.mute.Entry } {
+    let cell = linsys.mute.cell()
+    defer linsys.mute.free(cell)
+    if !me.subscribe(cell) { return }
+    let due: u64 = 0
+    while !linsys.os.wait([job.stop], 0)[0] {
+        let now = linsys.os.now_ms()
+        if due > 0 && now >= due { due = 0; let _ = job.out.send(.DevicesChanged) }
+        if !me.step(if due > 0 { (due - now).to_i32() } else { -1 }) || !me.ready() { break }
+        if linsys.mute.take_change(cell) && due == 0 { due = linsys.os.now_ms() + SETTLE_MS }
+    }
+    me.unsubscribe()
+}

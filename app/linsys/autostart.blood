@@ -4,7 +4,7 @@ namespace linsys.autostart
 
 priv const FILE: str = "opentalk.desktop"
 
-priv fn path() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+priv fn path() -> str needs { linsys.os.Libc } fails { std.sys.IoError } {
     std.path.join(std.path.join(linsys.place.base("XDG_CONFIG_HOME", ".config")?, "autostart"), FILE)
 }
 
@@ -25,8 +25,8 @@ pub fn entry(exe: str) -> str {
 }
 
 /// The program to start: an AppImage's own file, not the folder it is mounted at.
-pub fn target() -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    let app = std.sys.Env.var("APPIMAGE") ?? ""
+pub fn target() -> str needs { linsys.os.Libc, std.sys.Process } fails { std.sys.IoError } {
+    let app = linsys.os.env("APPIMAGE")
     if app.starts_with("/") { return app }
     std.sys.Process.self_path()?
 }
@@ -46,13 +46,13 @@ pub fn value(text: str, key: str) -> Option<str> {
 }
 
 /// A desktop's own switch writes `Hidden=true` or `X-GNOME-Autostart-enabled=false` into our file.
-pub fn is_enabled() -> bool needs { std.sys.Env, std.sys.Fs } {
+pub fn is_enabled() -> bool needs { linsys.os.Libc, std.sys.Fs } {
     let p = path() catch { _ => return false }
     let text = std.sys.Fs.read_text(p) catch { _ => return false }
     (value(text, "Hidden") ?? "false") != "true" && (value(text, "X-GNOME-Autostart-enabled") ?? "true") != "false" && (value(text, "Exec") ?? "").len() > 0
 }
 
-pub fn set_enabled(on: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+pub fn set_enabled(on: bool) needs { linsys.os.Libc, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let p = path()?
     if on {
         std.sys.Fs.make_dir_all(std.path.parent(p) ?? "/")?
@@ -63,7 +63,7 @@ pub fn set_enabled(on: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } 
 }
 
 /// At start: point an enabled entry at where the program is now. Never creates one, never re-enables one.
-pub fn sync() needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+pub fn sync() needs { linsys.os.Libc, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     if !is_enabled() { return }
     let p = path()?
     let want = entry(target()?)

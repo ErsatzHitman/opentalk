@@ -1,0 +1,74 @@
+/// Muting and device news against a PulseAudio server with two outputs that go nowhere.
+namespace linsys
+
+@timeout(ms: 60000)
+test "the default output is muted once and given back, device or no device" {
+    provide { bench.C, os.Libc, mute.Sys, mute.Entry, std.sys.Host } {
+        let dir = bench.home()?
+        provide { PulseOutput } {
+            // No server: nothing happens, and at once.
+            let t0 = os.now_ms()
+            assert plat.Output.mute({ _ => assert false }) == Option.None
+            assert !plat.Output.unmute("one")
+            assert os.now_ms() - t0 < 1700
+            let pid = bench.sound(dir)?
+            defer bench.stop(pid)
+            let told: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+            let first = plat.Output.mute({ t => told.with { mut v => v.push("$t ${bench.pactl("get-sink-mute one")}") } })
+            assert first == Option.Some("one")
+            assert bench.pactl("get-sink-mute one") == "Mute: yes"
+            assert bench.pactl("get-sink-mute two") == "Mute: no"
+            // Already silent: not ours to undo.
+            assert plat.Output.mute({ t => told.with { mut v => v.push(t.clone()) } }) == Option.None
+            // The marker was written before the device went silent.
+            assert std.sync.Mutex.into_inner(move told) == ["one Mute: no"]
+            // Undone on the device that was muted, whatever is the default now.
+            let _ = bench.pactl("set-default-sink two")
+            assert plat.Output.unmute("one")
+            assert bench.pactl("get-sink-mute one") == "Mute: no"
+            assert plat.Output.unmute("one")
+            assert !plat.Output.unmute("gone")
+            // Unplugged while muted: remembered until it is back.
+            assert plat.Output.mute({ _ => () }) == Option.Some("two")
+            let _ = bench.pactl("unload-module 2")
+            assert !plat.Output.unmute("two")
+        }
+    }
+}
+
+test "the marker file keeps eight devices, the newest" {
+    provide { os.Libc, mute.Sys, mute.Entry, PulseOutput } {
+        assert plat.Output.tokens("") == []
+        assert plat.Output.tokens("a b.c\t\nz\tHeadset\r\n\n\ta\nz\n") == ["a b.c", "z"]
+        assert plat.Output.file(["x", "y"]) == "x\t\ny\t\n"
+        let many = ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+        assert plat.Output.tokens(plat.Output.file(many)) == ["2", "3", "4", "5", "6", "7", "8", "9"]
+        assert plat.Output.margin_ms() == 60
+    }
+}
+
+@timeout(ms: 60000)
+test "devices that come and go are one event each, and stopping does not wait" {
+    provide { bench.C, os.Libc, HostEntry, dbus.Sys, mute.Sys, mute.Entry, std.sys.Host, std.sys.Threads.Live } {
+        let dir = bench.home()?
+        let pid = bench.sound(dir)?
+        defer bench.stop(pid)
+        provide { LinuxHost() } {
+            assert plat.Host.claim() is .First
+            // The first announcement can only come once the thread listens.
+            let there = bench.eventually(5000) { => bench.pactl("list short clients").contains("OpenTalk") }
+            bench.nap(300)
+            let _ = bench.pactl("load-module module-null-sink sink_name=three")
+            assert plat.Host.next(3000) == Option.Some(.DevicesChanged)
+            bench.nap(300)
+            while plat.Host.next(0) is .Some(_) {}
+            let _ = bench.pactl("set-sink-volume one 50%")
+            assert plat.Host.next(500) == Option.None
+            let _ = bench.pactl("set-default-sink three")
+            assert plat.Host.next(3000) == Option.Some(.DevicesChanged)
+            let t0 = os.now_ms()
+            plat.Host.release()
+            assert os.now_ms() - t0 < 1000
+        }
+    }
+}

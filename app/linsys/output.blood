@@ -1,0 +1,11 @@
+/// Speakers and other players: the layers over [[linsys.mute]] and [[linsys.media]].
+namespace linsys
+
+/// The token is the PulseAudio name of the sink, which stays the same over restarts.
+pub layer PulseOutput: plat.Output needs { linsys.mute.Sys, linsys.mute.Entry, linsys.os.Libc } {
+    fn mute(mark: |str| -> ()) -> Option<str> { linsys.mute.mute(mark) }
+    fn unmute(token: str) -> bool { linsys.mute.unmute(token) }
+    fn tokens(file: str) -> Vec<str> { linsys.mute.tokens(file) }
+    fn file(tokens: Vec<str>) -> str { linsys.mute.file(tokens) }
+    fn margin_ms() -> u64 { 60 }
+}

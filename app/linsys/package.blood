@@ -11,7 +11,11 @@ Package {
     ]
     ffi: Ffi {
         symbols: [
-            "pa_*", "ot_*", "memmove", "calloc", "free", "strncpy", "getuid", "dup2",
+            "pa_*", "ot_*", "memmove", "calloc", "free", "strncpy",
+            "getenv", "getuid", "getpid", "dup2", "dup3", "close", "fcntl", "open", "flock", "chmod", "waitpid", "write", "read",
+            "signal", "pipe2", "poll", "socket", "bind", "listen", "accept4", "connect", "getsockopt", "send",
+            // The tests: an environment of their own and a second process.
+            "setenv", "fork", "_exit", "kill", "setuid",
         ]
         linux: Link { libs: ["pulse"] }
     }
