@@ -236,9 +236,12 @@ test "a recording that takes the place of another is the only one that counts" {
             assert stt.Speech.begin(1, deepgram())
             speak(1, 20, true)
             assert soon({ || upgrades().len() == 1 })
+            let start = std.sys.Clock.now()
             assert stt.Speech.begin(2, deepgram())
             speak(2, 10, true)
             assert result(try stt.Speech.finish(2, deepgram(), tone(200))) == "um heard 3200 samples true"
+            // At once, not when the first has run out of time
+            assert whole_ms(start) < 4_000
             stt.Speech.stop()
             std.tasks.Task.join_ok(move wire)
         }
@@ -265,6 +268,103 @@ test "a cancel during the wait for the answer" {
             std.tasks.Task.join_ok(move wire)
         }
     }
+}
+
+test "a cancel after the session broke leaves nothing behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, crypt.Crypt.Live, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live(), api.Tokens.Live(), Sessions.Live(), Keyring
+        Lines(), fake.Board(), fake.Apps(), fake.Keys(), Beside, PlotEngine(), SpeechLive() } {
+        scope {
+            let wire = fork { on_wire({ a => if a.what == .Binary { [.Cut] } else { good_server(a) } }) }
+            assert stt.Speech.begin(1, deepgram())
+            speak(1, 20, false)
+            assert soon({ || net.Mock.asked().any({ a => a.what == .Binary }) })
+            // Speaks on until the session has told of its end, and then some more
+            speak(1, 5, false)
+            nap(200)
+            speak(1, 5, false)
+            nap(200)
+            stt.Speech.drop(1)
+            assert soon({ || !api.Cancels.is_cancelled(1 | LIVE) })
+            stt.Speech.stop()
+            std.tasks.Task.join_ok(move wire)
+        }
+    }
+}
+
+/// A session that never answers, without the wait.
+priv layer NoAnswer(ms: u64): Sessions {
+    let now: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn open(seq: u64, c: conf.Config) -> u64 { now.swap(seq, .AcqRel) }
+    fn live() -> u64 { now.load(.Acquire) }
+    fn feed(seq: u64, move pcm: Vec<i16>) {}
+    fn drop(seq: u64) { now.store(0, .Release) }
+    fn stop() {}
+    fn wait(seq: u64, limit: u64) -> Heard { assert limit == ms; .Nothing }
+    fn next() -> Option<Talk> { .None }
+    fn packet(seq: u64) -> Vec<i16> { [] }
+    fn answer(seq: u64, move h: Heard) {}
+}
+
+/// Only `OPENTALK_STT_BASE_URL` is set, and it is for sessions: "ws://".
+priv layer OneServer: Servers needs { net.Mock } {
+    fn speech() -> str { let u = net.Mock.url(); " ws${u[4..]}" }
+    fn live() -> str { "" }
+    fn ai() -> str { "" }
+}
+
+test "one address can stand for the sessions as well" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, crypt.Crypt.Live, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live(), api.Tokens.Live(), Sessions.Live(), Keyring
+        Lines(), fake.Board(), fake.Apps(), fake.Keys(), OneServer, PlotEngine(), SpeechLive() } {
+        scope {
+            let wire = fork { on_wire({ a => good_server(a) }) }
+            assert stt.Speech.begin(1, deepgram())
+            speak(1, 10, true)
+            assert result(try stt.Speech.finish(1, deepgram(), tone(200))) == "um heard 3200 samples true"
+            stt.Speech.stop()
+            std.tasks.Task.join_ok(move wire)
+        }
+    }
+}
+
+test "a session that never answers" {
+    // Getting a token and then opening the connection may take 8 s each
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, crypt.Crypt.Live, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live(), api.Tokens.Live(), NoAnswer(17_000), Keyring
+        Lines(), fake.Board(), fake.Apps(), fake.Keys(), Beside, PlotEngine(), SpeechLive() } {
+        scope {
+            let wires = fork { net.Http.run() }
+            let server = fork { net.serve({ a => good_server(a) }) }
+            assert stt.Speech.begin(1, deepgram())
+            assert result(try stt.Speech.finish(1, deepgram(), tone(400))) == "um sent in one piece false" && logged("WARN speech: the live session gave no answer")
+            // The user has a model that only streams, so advice to turn streaming on would be wrong
+            let c = deepgram()
+            c.stt.provider = .Assemblyai
+            assert stt.Speech.begin(2, c)
+            assert result(try stt.Speech.finish(2, c, tone(400))) == "Code.Timeout: Streaming transcription timed out."
+            assert api.Cancels.is_cancelled(2 | LIVE) && Sessions.live() == 0
+            net.Http.stop()
+            net.Mock.stop()
+            std.tasks.Task.join_ok(move wires)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "an answer that cannot be read is not written down, it may be the text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, crypt.Crypt.Live, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live(), api.Tokens.Live(), Sessions.Live(), Keyring
+        Lines(), fake.Board(), fake.Apps(), fake.Keys(), Beside, PlotEngine(), SpeechLive() } {
+        scope {
+            let wire = fork { on_wire({ a => if a.method == "POST" { [net.reply(200, "My doctor called today.")] } else { good_server(a) } }) }
+            let c = deepgram()
+            c.stt.prefer_streaming = false
+            let done = run(whole_way(c))
+            assert title(done) == "Transcription failed" && body(done) == "Deepgram returned an unexpected response."
+            assert logged("WARN speech: transcription failed: Code.Other Deepgram returned an unexpected response. [invalid JSON (") && !logged("doctor")
+            stt.Speech.stop()
+            std.tasks.Task.join_ok(move wire)
+        }
+    }
+    let refused = api.Fault { code: .BadRequest, message: "x", detail: "HTTP 400: no such language: xx", status: .Some(400) }
+    assert loggable(refused) == refused.detail
 }
 
 test "a sound that was saved from a hanging microphone is sent whole" {
@@ -307,15 +407,21 @@ test "the local engine: streaming, whole, warmed" {
             assert stt.Speech.begin(4, offline(STREAMS))
             speak(4, 10, true)
             assert result(try stt.Speech.finish(4, offline(STREAMS), tone(600))) == "heard here in one piece false"
+            // Nothing was said: once is enough
+            LocalCtl.breaks(api.no_speech())
+            assert stt.Speech.begin(5, offline(STREAMS))
+            speak(5, 10, true)
+            assert result(try stt.Speech.finish(5, offline(STREAMS), tone(800))) == "Code.NoSpeech: No audio detected"
             assert LocalCtl.calls() == [
                 "warm_for $STREAMS en", "stream 3200 with $STREAMS", "warm_for $WHOLE en", "transcribe 2 200 ms with $WHOLE"
                 "warm_for $STREAMS en", "transcribe 3 400 ms with $STREAMS", "warm_for $STREAMS en", "transcribe 4 600 ms with $STREAMS"
+                "warm_for $STREAMS en"
             ]
             // Nothing leaves this computer
             assert net.Mock.asked().is_empty()
             // The cloud lets the local engine go
             stt.Speech.warm(plain())
-            assert LocalCtl.calls()[8] == "warm "
+            assert LocalCtl.calls()[9..] == ["warm "]
             stt.Speech.stop()
             std.tasks.Task.join_ok(move wire)
         }

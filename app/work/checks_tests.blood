@@ -52,6 +52,10 @@ test "a server of one's own needs an address and no key" {
         assert card(ready(c)) == "Set up speech-to-text | The custom transcription endpoint is invalid or unsupported."
         c.stt.custom_base_url = "http://127.0.0.1:9"
         assert ready(c) is .None
+        // For a test the address comes from outside
+        c.stt.custom_base_url = ""
+        provide { Servers.At("http://127.0.0.1:9", "", "") } { assert ready(c) is .None }
+        provide { Servers.At("http://example.com", "", "") } { assert card(ready(c)) == "Set up speech-to-text | The custom transcription endpoint is invalid or unsupported." }
     }
 }
 

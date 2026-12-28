@@ -1,9 +1,10 @@
 /// Which engine hears a recording: cloud, live or local, by the settings.
 namespace work
 
-/// How long a job waits for its session. A provider has 8 s after the last packet; this is for a session that does not
-/// keep to it. A local one may still have to load its model (180 s) and then to catch up (60 s).
-priv const ANSWER_MS: u64 = 9_000
+/// How long a job waits for its session, which has limits of its own: 8 s to get a token (AssemblyAI) and 8 s from then,
+/// or from the last packet, until the text. This is for a session that does not keep to them. A local one may still have
+/// to load its model (180 s) and then to catch up (60 s).
+priv const ANSWER_MS: u64 = 17_000
 priv const LOCAL_ANSWER_MS: u64 = 250_000
 
 /// A session is cancelled by a number of its own: when it is dropped, its recording may still be sent whole.
@@ -26,7 +27,9 @@ pub layer SpeechLive(): stt.Speech needs { Net, local.Engine, Sessions, std.task
     }
     fn feed(seq: u64, move pcm: Vec<i16>) { Sessions.feed(seq, move pcm) }
     fn finish(seq: u64, c: conf.Config, audio: mic.Audio) -> (stt.Transcript, bool) fails { api.Fault } {
-        let heard = Sessions.wait(seq, if is_local(c) { LOCAL_ANSWER_MS } else { ANSWER_MS })
+        let ms = if is_local(c) { LOCAL_ANSWER_MS } else { ANSWER_MS }
+        let heard = Sessions.wait(seq, ms)
+        let late = heard is .Nothing && Sessions.live() == seq
         // The lane has to be free for the next recording
         if heard is .Nothing { end_session(seq) } else { Sessions.drop(seq) }
         let why = api.no_speech()
@@ -34,10 +37,14 @@ pub layer SpeechLive(): stt.Speech needs { Net, local.Engine, Sessions, std.task
             .Text { t } => if kit.trim(t.text) != "" { return (t, true) }
             .Broken { fault } => {
                 if fault.code is .NoSpeech || fault.code is .Cancelled { fail fault }
-                store.Log.warn("speech", "the live session failed (${fault.code}: ${fault.message} [${fault.detail}]); sending the whole recording")
+                store.Log.warn("speech", "the live session failed (${fault.code}: ${fault.message} [${loggable(fault)}]); sending the whole recording")
                 why = fault
             }
-            .Nothing => return (whole(seq, c, audio)?, false)
+            .Nothing => {
+                if !late { return (whole(seq, c, audio)?, false) }
+                store.Log.warn("speech", "the live session gave no answer within $ms ms; sending the whole recording")
+                why = api.Fault { code: .Timeout, message: "Streaming transcription timed out." }
+            }
         }
         match move try whole(seq, c, audio) {
             .Ok(t) => (t, false)
@@ -52,6 +59,9 @@ pub layer SpeechLive(): stt.Speech needs { Net, local.Engine, Sessions, std.task
             let seq = talk.seq
             let h: Heard = match move try hear(seq, talk.cfg) { .Ok(t) => .Text { t }, .Err(fault) => .Broken { fault } }
             Sessions.answer(seq, move h)
+            // Until the job is done with it. A session that broke leaves the rest of the sound here, where it would stay
+            // in memory until the next one; and a cancel may still come, whose number has to be forgotten
+            while Sessions.live() == seq { let _ = Sessions.packet(seq) }
             api.Cancels.forget(seq | LIVE)
         }
     }
@@ -70,6 +80,13 @@ priv fn connect_ahead(c: conf.Config) needs { Net, local.Engine } {
     if is_local(c) { local.Engine.warm_for(kit.trim(c.stt.local_model).clone(), c.language); return }
     local.Engine.warm("")
     stt.warm(c, Servers.speech())
+}
+
+/// The detail of a failure without what was said: an answer that could not be read is quoted there, and it may be the
+/// transcript, as from a server that sends plain text.
+priv fn loggable(f: api.Fault) -> str {
+    if f.status is .Some(_) || !f.message.ends_with("returned an unexpected response.") { return f.detail.clone() }
+    f.detail[..f.detail.find(": ") ?? f.detail.len()].clone()
 }
 
 /// One live session, on the session lane.

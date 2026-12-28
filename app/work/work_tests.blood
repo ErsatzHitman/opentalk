@@ -89,8 +89,9 @@ priv struct Play {
 priv struct Seen {
     done: Done
     calls: Vec<str>
-    /// Texts the model was asked about.
+    /// Texts the model was asked about, and all it was told.
     asked: Vec<str>
+    told: Vec<str>
     pasted: Vec<fake.Pasted>
     clipboard: Option<str>
     log: Vec<str>
@@ -124,7 +125,8 @@ priv fn play(p: Play) -> Seen needs { std.sys.Host, crypt.Crypt } {
                 let done = run(move job)
                 Seen {
                     done, calls: Scene.calls(), pasted: fake.BoardCtl.pasted(), clipboard: fake.BoardCtl.holds().0, log: Written.lines()
-                    asked: [question(s.request) for s in net.Script.sent() if s.what == .Request], warmed: [s.request.url.clone() for s in net.Script.sent() if s.what == .Prewarm]
+                    asked: [question(s.request) for s in net.Script.sent() if s.what == .Request], told: [std.text.from_utf8_lossy(s.request.body) for s in net.Script.sent() if s.what == .Request]
+                    warmed: [s.request.url.clone() for s in net.Script.sent() if s.what == .Prewarm]
                 }
             }
         }
@@ -279,6 +281,9 @@ test "the spoken rewrite" {
             let e = entry(s)
             assert e.rewritten && !e.ai_cleaned && e.original == .Some(BODY) && e.raw == "$WORDY rewrite this concisely"
         }
+        // Words after the phrase say how, and then a short text is worth the trip
+        let how = play(Play { cfg: with_ai(), plot: says("Hello team, rewrite this concisely translate it to Spanish"), replies: ["Hola equipo."] })
+        assert text_of(how) == "Hola equipo. " && how.told.len() == 1 && how.told[0].contains("translate it to Spanish") && !how.asked[0].contains("Spanish")
         let phrase = play(Play { cfg: with_ai(), plot: says("Rewrite this concisely.") })
         assert phrase.done.outcome == .Failed { card: core.Card { title: "Nothing to rewrite", body: "Say your message first, then \"rewrite this concisely\"." }, kept: false }
         assert phrase.asked.is_empty() && phrase.done.entry is .None && phrase.pasted.is_empty()
@@ -323,6 +328,7 @@ test "a paste that did not work" {
         assert entry(held).status is .Ok && held.clipboard == .Some("$BODY ")
         let desktop = play(Play { cfg: plain(), plot: says("Hello there."), paste: .Some(.NoTextField) })
         assert desktop.done.outcome == .Done { card: .None, copied: true } && entry(desktop).text == "Hello there."
+        assert desktop.log.any({ l => l.contains("no text field") })
         let both = play(Play { cfg: with_ai(), plot: says("$WORDY rewrite this concisely"), replies: ["!500"], paste: .Some(.NoTextField) })
         assert both.done.outcome == .Done { card: .Some(core.Card { title: "AI provider unreachable", body: "Pasted your text as dictated." }), copied: true }
         let full = play(Play { cfg: plain(), plot: says("Hello there."), paste: .Some(.ClipboardPreserved) })
@@ -375,6 +381,12 @@ test "a cancel between any two steps" {
             assert s.done == Done { outcome: .Cancelled } && s.pasted.is_empty() && s.clipboard == .Some("mine")
             assert s.asked.len() == asked
         }
+        // Nor does it reach the clipboard where nothing is pasted
+        let copy = Plot { text: "um hello there my friend", cancel_at: "key 2" }
+        c.auto_paste = false
+        let s = play(Play { cfg: c.clone(), plot: copy, replies: ["Hello there, my friend!"] })
+        assert s.done == Done { outcome: .Cancelled } && s.clipboard == .Some("mine")
+        c.auto_paste = true
         // Nor does what the engine says then come out as a failure, or as nothing said
         for f in [api.live_cancelled(), api.no_speech(), api.Fault { code: .Timeout, message: "slow" }] {
             assert play(Play { cfg: c.clone(), plot: Plot { fault: .Some(f.clone()), cancel_at: "speech" } }).done == Done { outcome: .Cancelled }

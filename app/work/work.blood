@@ -72,6 +72,7 @@ pub fn run(move job: Job) -> Done needs { stt.Speech, plat.Board, plat.Apps, pla
     match how {
         .Cancelled => return cancelled()
         .ClipboardPreserved => return refused(move job, vad, text, app)
+        .NoTextField => store.Log.say("paste", "no text field has the focus; the dictation is on the clipboard")
         _ => {}
     }
     let (provider, model) = engine(job.cfg)
@@ -115,7 +116,7 @@ priv fn unheard(move job: Job, vad: mic.VadInfo, f: api.Fault) -> Done needs { p
         .NoSpeech => return Done { outcome: .Nothing, entry: discarded(job, "", vad.speech_ms) }
         _ => {}
     }
-    store.Log.warn("speech", "transcription failed: ${f.code} ${f.message} [${f.detail}]")
+    store.Log.warn("speech", "transcription failed: ${f.code} ${f.message} [${loggable(f)}]")
     let e = hist.Entry { status: .Failed, error: .Some(f.message.clone()), duration_ms: vad.speech_ms, ..entry_of(job.cfg, app_of(job.cfg, job.target)) }
     Done { outcome: failed(failure_title(f.code), f.message, true), entry: .Some(e), keep: .Some(job.audio), vad: .Some(vad) }
 }
