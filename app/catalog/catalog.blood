@@ -32,7 +32,9 @@ pub struct LocalModel {
     pub kind: LocalKind
     pub source: LocalSource
     pub size_mb: u32
-    pub installed_mb: u32
+    /// Space on disk; 0 as long as nobody measured the installed folder. No table has it: archives also hold files
+    /// that are removed after unpacking.
+    pub installed_mb: u32 = 0
     pub languages: str
     pub tags: Vec<str>
     pub recommended: bool
