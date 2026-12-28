@@ -54,6 +54,9 @@ bridge() {
   unset CARGO_TARGET_DIR RUSTFLAGS
 }
 
+# Runs a command and shows what it says only when it fails
+quietly() { "$@" > "$work/last.log" 2>&1 || { tail -n 60 "$work/last.log" >&2; echo "failed: $*" >&2; return 1; }; }
+
 sodium() {
   local name="libsodium-$SODIUM_VERSION" out="$root/$SODIUM_VENDOR" archs=("") a flags; mkdir -p "$out"
   fetch "https://github.com/jedisct1/libsodium/releases/download/$SODIUM_VERSION-RELEASE/$name.tar.gz" "$SODIUM_SHA256" "$work/$name.tar.gz"
@@ -64,7 +67,12 @@ sodium() {
     tar -xzf "$work/$name.tar.gz" -C "$d" --strip-components=1
     flags="-O2 -fPIC"; [ -z "$a" ] || flags="-O2 -arch $a -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
     local host=(); [ -z "$a" ] || host=("--host=${a/arm64/aarch64}-apple-darwin")
-    (cd "$d" && CFLAGS="$flags" ./configure --disable-shared --enable-static --disable-dependency-tracking ${host[@]+"${host[@]}"} >/dev/null && make -j"$jobs" >/dev/null)
+    (cd "$d" && CFLAGS="$flags" ./configure --disable-shared --enable-static --disable-dependency-tracking ${host[@]+"${host[@]}"} >/dev/null)
+    # Without the AVX variants, which libsodium would choose at run time: tools/linux/check.sh can then tell from the
+    # program alone that Blood made no AVX code. A few small secrets do not need the speed.
+    [ $os != linux ] || find "$d" -name Makefile -exec sed -i -E 's/-DHAVE_AVX(2|512F)?INTRIN_H=1//g' {} +
+    quietly make -C "$d" -j"$jobs"
+    [ $os != linux ] || quietly make -C "$d" -j"$jobs" check
     slices+=("$d/src/libsodium/.libs/libsodium.a")
   done
   # Under another name, so that the linker cannot take a shared libsodium of the build machine instead
