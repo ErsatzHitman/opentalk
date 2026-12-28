@@ -90,7 +90,7 @@ priv fn arg(m: dbus.Msg, i: u64) -> dbus.Val { if i < m.args.len() { m.args[i].c
 /// the connection. Older portals do not have it, which is fine.
 pub fn Portal.open(app_id: str) -> Portal needs { dbus.Sys } fails { Problem } {
     let bus = dbus.Bus.session() catch { e => fail .Bus { text: e.message } }
-    let _ = bus.call(DEST, AT, "org.freedesktop.host.portal.Registry", "Register", [.Str(app_id.clone()), dict([])], 3000) catch { _ => [] }
+    let _ = bus.call(DEST, AT, "org.freedesktop.host.portal.Registry", "Register", [.Str(app_id.clone()), dict([])], 3000) ?? []
     let p = Portal {
         bus: move bus, n: 0, asked: [], wanted: [], shortcuts: "", remote: "", token: "", ready: false, clipboard: false,
         seq: 1, read_ns: 0, owned: false, serve: [], mimes: [], queue: [],
@@ -98,6 +98,7 @@ pub fn Portal.open(app_id: str) -> Portal needs { dbus.Sys } fails { Problem } {
     let rules = [
         "type='signal',sender='$DEST',interface='${P}Request',member='Response'", "type='signal',sender='$DEST',interface='${P}Session',member='Closed'",
         "type='signal',sender='$DEST',interface='${P}GlobalShortcuts'", "type='signal',sender='$DEST',interface='${P}Clipboard'",
+        "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='$DEST'",
     ]
     for rule in rules { p.bus.add_match(rule) catch { e => { p.close(); fail .Bus { text: e.message } } } }
     p
@@ -202,7 +203,7 @@ priv fn Portal.go_on(mut p: Portal, step: Step, result: dbus.Val) needs { dbus.S
         .RemoteDevices => {
             let session = p.remote.clone()
             // Before Start, or never.
-            if p.version("Clipboard") > 0 { let _ = p.plain("Clipboard", "RequestClipboard", [.Path(session.clone()), dict([])]) catch { _ => [] } }
+            if p.version("Clipboard") > 0 { let _ = p.plain("Clipboard", "RequestClipboard", [.Path(session.clone()), dict([])]) ?? [] }
             p.ask(.RemoteStart, "RemoteDesktop", "Start", [.Path(session), .Str("")], [])?
         }
         .RemoteStart => {
@@ -242,20 +243,26 @@ priv fn Portal.handle(mut p: Portal, move m: dbus.Msg) needs { dbus.Sys, Fd } {
         "ShortcutsChanged" => if keys { p.queue.push(.Assigned { list: triggers(arg(m, 1)) }) }
         "SelectionOwnerChanged" => if remote { p.new_owner(arg(m, 1)) }
         "SelectionTransfer" => if remote { p.hand_out(session, arg(m, 1).text() ?? "", arg(m, 2)) }
-        "Closed" => {
-            if !p.shortcuts.is_empty() && m.path == p.shortcuts { p.shortcuts = ""; p.queue.push(.ShortcutsClosed) }
-            if !p.remote.is_empty() && m.path == p.remote {
-                p.remote = ""
-                p.ready = false
-                p.clipboard = false
-                p.owned = false
-                p.seq += 1
-                p.queue.push(.RemoteClosed)
-            }
+        "Closed" => p.ended(m.path == p.shortcuts, m.path == p.remote)
+        // The portal itself ended; with it, its sessions and every open question.
+        "NameOwnerChanged" => if (arg(m, 2).text() ?? "").is_empty() {
+            for i in 0..p.asked.len() { p.asked[i].until_ns = 0 }
+            p.ended(true, true)
         }
         _ => ()
     }
     m.drop()
+}
+
+priv fn Portal.ended(mut p: Portal, shortcuts: bool, remote: bool) {
+    if shortcuts && !p.shortcuts.is_empty() { p.shortcuts = ""; p.queue.push(.ShortcutsClosed) }
+    if !remote || p.remote.is_empty() { return }
+    p.remote = ""
+    p.ready = false
+    p.clipboard = false
+    p.owned = false
+    p.seq += 1
+    p.queue.push(.RemoteClosed)
 }
 
 priv fn Portal.new_owner(mut p: Portal, options: dbus.Val) {
@@ -278,14 +285,14 @@ priv fn Portal.hand_out(mut p: Portal, session: str, mime: str, serial: dbus.Val
     let found: Option<u64> = .None
     for i in 0..p.serve.len() { if p.serve[i].0 == mime || p.serve[i].0 == TEXT && mime.starts_with("text/plain") { found = .Some(i); break } }
     let ok = false
-    let r = p.plain("Clipboard", "SelectionWrite", [.Path(session.clone()), serial.clone()]) catch { _ => [] }
+    let r = p.plain("Clipboard", "SelectionWrite", [.Path(session.clone()), serial.clone()]) ?? []
     if r.len() > 0 {
         if r[0] is .Fd(fd) {
             if found is .Some(i) { ok = send_all(fd, p.serve[i].1) }
             let _ = Fd.close(fd)
         }
     }
-    let _ = p.plain("Clipboard", "SelectionWriteDone", [.Path(session.clone()), serial.clone(), .Bool(ok)]) catch { _ => [] }
+    let _ = p.plain("Clipboard", "SelectionWriteDone", [.Path(session.clone()), serial.clone(), .Bool(ok)]) ?? []
     if ok { p.read_ns = std.perf.now_ns() }
 }
 
@@ -300,7 +307,7 @@ pub fn Portal.next(mut p: Portal, ms: i32) -> Option<Event> needs { dbus.Sys, Fd
         let step = p.asked[i].step
         let _ = try p.asked.remove(i)
         let why = Problem.Bus { text: "no answer from the portal" }
-        p.queue.push(if step == .KeysSession { .NoShortcuts { why } } else { .NoRemote { why } })
+        p.queue.push(if step == .KeysSession || step == .KeysBind { .NoShortcuts { why } } else { .NoRemote { why } })
     }
     if p.queue.is_empty() { return .None }
     let e: Event = p.queue.remove(0) catch { _ => return .None }

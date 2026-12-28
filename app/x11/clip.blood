@@ -273,8 +273,6 @@ pub fn Board.restore(mut b: Board, formats: Vec<(str, Vec<u8>)>) -> bool needs {
 
 /// From now on a read by the program of `window` is the one we wait for.
 pub fn Board.await_reader(mut b: Board, window: u32) { b.awaited = window; b.taken_ns = 0; b.seen_ns = 0 }
-/// Is somebody still fetching a large answer?
-pub fn Board.sending(b: Board) -> bool { !b.transfers.is_empty() }
 
 /// Handles what arrives within `ms`, and everything that arrived before.
 pub fn Board.pump(mut b: Board, ms: i32) needs { Xcb } {

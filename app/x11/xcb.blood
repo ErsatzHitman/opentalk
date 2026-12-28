@@ -116,14 +116,13 @@ pub struct Display {
 }
 
 @derive(Copy, Eq, Show)
-pub enum XError { NoDisplay, NoXInput, NoXTest, NoXFixes }
+pub enum XError { NoDisplay, NoXInput, NoXFixes }
 
 /// Words for the user.
 pub fn XError.text(e: XError) -> str {
     match e {
         .NoDisplay => "The X display cannot be reached"
         .NoXInput => "This X display cannot report global keys (XInput 2.2 is missing)"
-        .NoXTest => "This X display cannot press keys (XTEST is missing)"
         .NoXFixes => "This X display cannot report clipboard changes (XFIXES is missing)"
     }
 }

@@ -146,6 +146,11 @@ now; kill $server; expect "says that the connection is gone" '^lost The connecti
 tell paste 12 restore 'x'; expect "a paste ends with words" '^pasted 12 .*CopiedOnly'
 tell copy x; expect "a copy too" '^copied false$'
 quit
+Xvfb "$DISPLAY" -screen 0 640x480x24 -nolisten tcp -extension XTEST >"$tmp/xvfb2" 2>&1 & kids+=($!); sleep 1
+drive; expect "a server without XTEST" '^desktop .*X11$'
+tell paste 14 restore 'by hand'; expect "words" '^pasted 14 .*CopiedOnly.*does not let OpenTalk paste'
+until_ok 3 clip_is 'by hand'; is "the text is there" "$(clip)" 'by hand'
+quit
 unset DISPLAY; drive; expect "no desktop at all" '^desktop .*Bare$'; tell start F9; expect "lives" '^live$'
 tell route; expect "a command for the system settings" '^route command .*--toggle$'
 tell paste 13 restore x; expect "a paste ends with words" '^pasted 13 .*CopiedOnly'

@@ -12,11 +12,14 @@ priv layer Folder: plat.Shell needs { linput.Os } {
 
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Threads } fails { std.sys.IoError } {
     provide { std.tasks.PoolTasks, linput.Os, x11.Xcb, wl.Net, dbus.Sys, portal.Fd } {
-        let d = linput.detect()
+        let d = forced() ?? linput.detect()
         say("desktop ${d}")
         provide { Folder } { provide { linput.LinuxKeys(d), linput.LinuxBoard(d) } { drive() } }
     }
 }
+
+/// `LINPUT_DESKTOP=Portal`: act as on KDE, whose compositor has a clipboard for us but no keyboard.
+priv fn forced() -> Option<linput.Desktop> needs { linput.Os } { if linput.env("LINPUT_DESKTOP") == "Portal" { .Some(.Portal) } else { .None } }
 
 priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
 

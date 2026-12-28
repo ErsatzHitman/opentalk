@@ -1,0 +1,28 @@
+namespace x11
+
+test "the paste chord by window class" {
+    assert paste_key("firefox") == .CtrlV && paste_key("") == .CtrlV
+    assert paste_key("Alacritty") == .CtrlShiftV && paste_key("Gnome-terminal") == .CtrlShiftV
+    assert paste_key("XTerm") == .ShiftInsert && paste_key("URxvt") == .ShiftInsert
+}
+
+test "one spelling of a text and one encoding of a picture are saved" {
+    let names: Vec<str> = ["TIMESTAMP", "TARGETS", "MULTIPLE", "text/html", "UTF8_STRING", "STRING", "TEXT", "COMPOUND_TEXT", "text/plain;charset=utf-16", "text/html", "SAVE_TARGETS"]
+    assert worth_saving(names, "UTF8_STRING") == ["text/html", "UTF8_STRING"]
+    assert worth_saving(["image/bmp", "image/png", "image/tiff", "x-special/gnome-copied-files"], "UTF8_STRING") == ["image/png", "x-special/gnome-copied-files"]
+    assert worth_saving(["image/bmp", "STRING"], "UTF8_STRING") == ["image/bmp", "STRING"]
+    // A cut file must not be deleted by asking for it.
+    assert worth_saving(["DELETE", "text/uri-list"], "UTF8_STRING") == ["text/uri-list"]
+}
+
+test "keys of other layouts" {
+    assert vk_of_sym(0x61) == 0x41 && vk_of_sym(0x41) == 0x41
+    assert vk_of_sym(0xFFC6) == hotkey.VK_F1 + 8
+    assert vk_of_sym(0xFFE3) == hotkey.VK_LCONTROL && vk_of_sym(0xFFEB) == hotkey.VK_LWIN
+    assert vk_of_sym(0x20) == hotkey.VK_SPACE
+}
+
+test "a short message reads as zeros" {
+    let b: Vec<u8> = [1, 2, 3, 4, 5]
+    assert u32_at(b, 0) == 0x04030201 && u16_at(b, 4) == 0 && u32_at(b, 1000) == 0
+}

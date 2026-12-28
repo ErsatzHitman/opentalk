@@ -147,8 +147,10 @@ priv fn KeysJob.watch_x11(j: KeysJob, spec: hotkey.Spec) needs { std.sys.Fs, Os,
         // A release can get lost, e.g. behind the lock screen.
         if l.watching() { l.heal() }
     }
+    // The release would never come.
+    let open = l.watching()
     l.close()
-    j.send(.Key { event: .Interrupted, at_ns: std.perf.now_ns() })
+    if open { j.send(.Key { event: .Interrupted, at_ns: std.perf.now_ns() }) }
     j.lost("The connection to the X server was lost")
 }
 

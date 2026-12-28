@@ -44,9 +44,9 @@ bind() { # HOTKEY: put the lines into sway's configuration
   : >"$tmp/called"
 }
 bind Super+F9
-wtype -M logo -P F9 -s 200; until_ok 3 called_is "--press "; is "pressing starts" "$(tr '\n' ' ' <"$tmp/called")" "--press "
-wtype -M logo -P F9 -s 100 -p F9 -m logo; until_ok 3 called_is "--press --press --release "
-is "releasing stops" "$(tail -n 2 "$tmp/called" | tr '\n' ' ')" "--press --release "
+wtype -M logo -P F9 -s 1500 -p F9 -m logo & hold=$!
+until_ok 1 called_is "--press "; is "pressing starts" "$(tr '\n' ' ' <"$tmp/called")" "--press "
+wait $hold; until_ok 3 called_is "--press --release "; is "releasing stops" "$(tr '\n' ' ' <"$tmp/called")" "--press --release "
 bind Control+Super
 wtype -M ctrl -P Super_L -s 200 -p Super_L -m ctrl; until_ok 3 called_is "--press --release "
 is "two modifiers" "$(tr '\n' ' ' <"$tmp/called")" "--press --release "

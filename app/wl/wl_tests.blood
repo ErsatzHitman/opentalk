@@ -1,0 +1,17 @@
+namespace wl
+
+test "a text on the wire has its length, a NUL and padding" {
+    let v: Vec<u8> = []
+    put_str(mut v, "seat")
+    put(mut v, 7)
+    assert v == [5, 0, 0, 0, 's', 'e', 'a', 't', 0, 0, 0, 0, 7, 0, 0, 0]
+    assert str_at(v, 0) == "seat" && str_size(v, 0) == 12 && u32_at(v, str_size(v, 0)) == 7
+}
+
+test "a message that lies about its length" {
+    let v: Vec<u8> = [255, 255, 255, 255, 'a', 'b']
+    assert str_at(v, 0) == "ab" && u32_at(v, 3) == 0 && u32_at(v, 99) == 0
+    assert str_at([], 0) == ""
+}
+
+test "names of plain text" { assert is_text("UTF8_STRING") && is_text(TEXT) && !is_text("text/html") }

@@ -14,9 +14,9 @@ pub fn keysym(vk: u32) -> str {
     for (code, name) in KEYSYMS { if code == vk { return name.clone() } }
     ""
 }
-priv fn letter(c: u32) -> str { let s = ""; s.push_byte(c.to_u8()); s }
+priv fn letter(c: u32) -> str { let s = ""; s.push_byte(c.to_u8() & 127); s }
 
-priv const KEYSYMS: [(u32, str); 49] = [
+priv const KEYSYMS: [(u32, str); 52] = [
     (hotkey.VK_SPACE, "space"), (hotkey.VK_RETURN, "Return"), (hotkey.VK_TAB, "Tab"), (hotkey.VK_BACK, "BackSpace"), (hotkey.VK_ESCAPE, "Escape"),
     (hotkey.VK_PAUSE, "Pause"), (hotkey.VK_CAPITAL, "Caps_Lock"), (hotkey.VK_PRIOR, "Prior"), (hotkey.VK_NEXT, "Next"), (hotkey.VK_END, "End"),
     (hotkey.VK_HOME, "Home"), (hotkey.VK_LEFT, "Left"), (hotkey.VK_UP, "Up"), (hotkey.VK_RIGHT, "Right"), (hotkey.VK_DOWN, "Down"),
@@ -29,6 +29,7 @@ priv const KEYSYMS: [(u32, str); 49] = [
     (hotkey.VK_OEM_1, "semicolon"), (hotkey.VK_OEM_PLUS, "equal"), (hotkey.VK_OEM_COMMA, "comma"), (hotkey.VK_OEM_MINUS, "minus"),
     (hotkey.VK_OEM_PERIOD, "period"), (hotkey.VK_OEM_2, "slash"), (hotkey.VK_OEM_3, "grave"), (hotkey.VK_OEM_4, "bracketleft"),
     (hotkey.VK_OEM_5, "backslash"), (hotkey.VK_OEM_6, "bracketright"), (hotkey.VK_OEM_7, "apostrophe"), (hotkey.VK_MEDIA_PLAY_PAUSE, "XF86AudioPlay"),
+    (hotkey.VK_MEDIA_NEXT_TRACK, "XF86AudioNext"), (hotkey.VK_MEDIA_PREV_TRACK, "XF86AudioPrev"), (hotkey.VK_MEDIA_STOP, "XF86AudioStop"),
 ]
 
 /// Ctrl+Alt+Space, for desktops that take no hotkey made of modifiers only.
