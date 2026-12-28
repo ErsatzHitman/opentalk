@@ -1,0 +1,179 @@
+/// A page with what stands around it, for the tests: a history file, a clipboard, and the lane that carries out
+/// orders one after the other. `dump` prints items as the tests of the Rust app do.
+namespace datapages
+
+/// 2026-10-09 12:00 UTC.
+priv const NOW: i64 = 1791547200000
+
+priv fn ms(year: i32, month: u32, day: u32, hour: i64, minute: i64) -> i64 {
+    (kit.days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60) * 1000
+}
+
+pub struct World {
+    p: Page
+    c: conf.Config
+    d: page.Data
+    /// Newest first.
+    file: Vec<hist.Entry>
+    clipboard: Option<str> = .None
+    /// Orders for the lane, in the order they came.
+    orders: Vec<page.Effect> = []
+    /// Orders wait for `answer`.
+    slow: bool = false
+    /// Queries searched for in the whole file.
+    searches: Vec<str> = []
+    scans: u64 = 0
+}
+
+priv fn data() -> page.Data {
+    page.Data { os: .Windows, version: "2.0.0", now_ms: NOW, utc_offset: 0, paths: page.Paths { data: "", config: "", history: "", logs: "", models: "" } }
+}
+
+priv fn world(r: nav.Route, c: conf.Config, file: Vec<hist.Entry>, slow: bool = false) -> World {
+    let d = data()
+    let (p, fx) = opened(r, c, d)
+    let w = World { p, c: c.clone(), d, file: file.clone(), slow }
+    let _ = w.sort(fx)
+    w
+}
+
+priv fn opened(r: nav.Route, c: conf.Config, d: page.Data) -> (Page, Vec<page.Effect>) {
+    let out = open(r, c, d)
+    assert out is .Some(_)
+    out ?? (.Dictionary { s: datapages.dictionary.State {} }, [])
+}
+
+/// Another page of the same app.
+pub fn World.go(mut w: World, r: nav.Route) {
+    let (p, fx) = opened(r, w.c, w.d)
+    w.p = p
+    let _ = w.sort(fx)
+}
+
+/// Gives orders to the lane and returns the rest.
+pub fn World.sort(mut w: World, fx: Vec<page.Effect>) -> Vec<page.Effect> {
+    let rest: Vec<page.Effect> = []
+    for e in fx {
+        if e is .Fetch { .. } | .DeleteEntry { .. } | .ClearHistory { w.orders.push(e.clone()) }
+        if !(e is .Fetch { .. }) { rest.push(e.clone()) }
+    }
+    if !w.slow { rest.append_move(w.answer()) }
+    rest
+}
+
+pub fn World.on(mut w: World, id: u32, e: page.Event) -> Vec<page.Effect> { let fx = w.p.on(mut w.c, w.d, id, e); w.sort(fx) }
+pub fn World.press(mut w: World, id: u32) -> Vec<page.Effect> { w.on(id, .Pressed) }
+pub fn World.edit(mut w: World, id: u32, text: str) { assert w.on(id, .Edited { text: text.clone() }) == [] }
+pub fn World.commit(mut w: World, id: u32, text: str) -> Vec<page.Effect> { w.on(id, .Committed { text: text.clone() }) }
+pub fn World.row(mut w: World, i: u32, e: page.Event) -> Vec<page.Effect> { w.on(datapages.build.row_id(i), e) }
+pub fn World.confirm(mut w: World, what: page.Confirm) -> Vec<page.Effect> { let fx = w.p.confirmed(mut w.c, w.d, what); w.sort(fx) }
+pub fn World.fresh(mut w: World) -> Vec<page.Effect> { let fx = w.p.fresh(mut w.c, w.d); w.sort(fx) }
+
+/// The lane carries out all orders; what the page says to the answers.
+pub fn World.answer(mut w: World) -> Vec<page.Effect> {
+    let out: Vec<page.Effect> = []
+    while !w.orders.is_empty() {
+        let order = w.orders[0].clone()
+        let _ = try w.orders.remove(0)
+        match order {
+            .Fetch { need } => {
+                w.carry(need)
+                out.append_move(w.fresh())
+            }
+            .DeleteEntry { id } => w.file = [e.clone() for e in w.file if e.id != id]
+            .ClearHistory => w.file = []
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn World.carry(mut w: World, need: page.Need) {
+    match need {
+        .History { limit, query } => {
+            if !query.is_empty() { w.searches.push(query.clone()) }
+            let all = [e.clone() for e in w.file if query.is_empty() || hist.matches(e, query)]
+            let n = std.num.min(limit.to_u64(), all.len())
+            w.d.history = hist.Recent { entries: all.view_of()[..n].to_vec(), more: all.len() > n }
+            w.d.entry_offsets = [w.d.utc_offset for _ in 0..n]
+            w.d.history_limit = limit
+            w.d.query = query.clone()
+        }
+        .Totals => { w.scans += 1; w.d.totals = .Some(totals(w.file)) }
+        .ClipboardText => { w.d.clipboard = w.clipboard.clone(); w.d.clipboard_count += 1 }
+        _ => {}
+    }
+}
+priv fn totals(entries: Vec<hist.Entry>) -> hist.Totals {
+    let t = hist.Totals {}
+    let latency: u64 = 0
+    for e in entries { if e.status is .Ok { t.count += 1; t.words += kit.words(e.text).len(); latency += e.latency_ms } else if e.status is .Failed { t.failed += 1 } }
+    if t.count > 0 { t.avg_latency_ms = latency / t.count }
+    t
+}
+
+// --- printing
+
+priv fn quoted(s: str) -> str { "\"${s.replace("\n", "\\n")}\"" }
+
+pub fn World.body(w: World) -> page.Body { w.p.body(w.c, w.d) }
+pub fn World.rows(w: World) -> Vec<page.Row> { [w.p.row(i, w.c, w.d) for i in 0..w.body().rows] }
+pub fn World.words(w: World) -> Vec<str> { [r.primary.clone() for r in w.rows()] }
+
+/// Title, items, the first six rows, the items after them.
+pub fn World.dump(w: World) -> str {
+    let b = w.body()
+    let out: Vec<str> = ["# ${w.p.title()}"]
+    for i in b.head { out.push(line(i)) }
+    if b.rows > 0 { out.push("[virtual rows: ${b.rows} x ${b.row_h.to_u32()}px]") }
+    for i in 0..std.num.min(b.rows, 6) { out.push(line(.Line { row: w.p.row(i, w.c, w.d) })) }
+    if b.rows > 6 { out.push("... ${b.rows - 6} more") }
+    for i in b.tail { out.push(line(i)) }
+    std.text.join(out, "\n")
+}
+
+priv fn line(i: page.Item) -> str {
+    match i {
+        .Group { text } => "== $text"
+        .Note { text } => "note: $text"
+        .Text { text } => "text: $text"
+        .Banner { tone, text } => "banner[${tone_name(tone)}]: $text"
+        .Toggle { id, label, desc, on } => "#$id toggle $label [${if on { "on" } else { "off" }}] ($desc)"
+        .Choice { id, label, value } => "#$id choice $label = $value"
+        .Field { id, label, hint, value, rev, kind, error, max } => {
+            let k = match kind { .Text => "text", .Multiline { rows } => "multiline$rows", .Search => "search", .Secret | .Hotkey => "?" }
+            "#$id field $label [$k] value=${quoted(value)} rev=$rev hint=${quoted(hint)} max=$max${if error is .Some(e) { " ERROR=$e" } else { "" }}"
+        }
+        .Press { id, label, enabled, .. } => "#$id button $label${if enabled { "" } else { " (disabled)" }}"
+        .Tools { label, sub, tools } => "tools $label | $sub | ${std.text.join([tool(t) for t in tools], ", ")}"
+        .Line { row } => {
+            let chips = std.text.join(["${c.0}/${tone_name(c.1)}" for c in row.chips], ", ")
+            let end = match row.trailing { .None => "-", .Chevron => ">", .Delete => "x", .Copy => "copy", .Value { .. } | .Badge { .. } => "?" }
+            "#${row.id} row h=${row.height.to_u32()} | ${row.primary} | ${row.secondary} | ${row.meta} | [$chips] | $end"
+        }
+        .Divider => "---"
+        .Space { h } => "space ${h.to_u32()}"
+        .Segmented { .. } | .Radio { .. } | .Result { .. } => "?"
+    }
+}
+priv fn tone_name(t: page.Tone) -> str { match t { .Info => "Info", .Warn => "Warn", .Ok => "Ok", .Err => "Err" } }
+priv fn tool(t: page.Tool) -> str { "#${t.id} ${t.tip}${if t.enabled { "" } else { " (disabled)" }}" }
+
+/// The numbers of everything on the page that takes input.
+pub fn World.ids(w: World) -> Vec<u32> {
+    let b = w.body()
+    let out = [r.id for r in w.rows()]
+    for items in [b.head, b.tail] {
+        for i in items {
+            match i {
+                .Toggle { id, .. } | .Choice { id, .. } | .Field { id, .. } | .Press { id, .. } => out.push(id)
+                .Tools { tools, .. } => for t in tools { out.push(t.id) }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+priv fn unique(ids: Vec<u32>) -> bool { let seen = ids.clone(); seen.sort(); seen.dedup(); seen.len() == ids.len() }
+
+priv fn toast(text: str) -> page.Effect { .Toast { text: text.clone() } }

@@ -1,0 +1,462 @@
+/// The history list and the page of one entry. All of them need the search and the totals line of `hist`.
+namespace datapages
+
+priv fn e(id: i64, ts: i64, text: str) -> hist.Entry {
+    hist.Entry { id, ts, text: text.clone(), raw: text.clone(), provider: "groq", model: "whisper-large-v3-turbo", latency_ms: 840 }
+}
+priv fn failed(id: i64, ts: i64, why: Option<str>) -> hist.Entry { hist.Entry { status: .Failed, error: why.clone(), ..e(id, ts, "") } }
+priv fn discarded(id: i64, ts: i64) -> hist.Entry { hist.Entry { status: .Discarded, duration_ms: 300, ..e(id, ts, "") } }
+
+priv fn sample() -> Vec<hist.Entry> {
+    [
+        hist.Entry { app_name: .Some("Slack"), app_exe: .Some("slack.exe"), app_path: .Some("C:\\slack.exe"), ai_cleaned: true, raw: "uh ship it on friday", ..e(5, ms(2026, 10, 9, 11, 30), "Ship it on Friday.") }
+        failed(4, ms(2026, 10, 9, 9, 5), .Some("Groq rejected the key (401)."))
+        discarded(3, ms(2026, 10, 8, 16, 0))
+        hist.Entry {
+            rewritten: true, original: .Some("send the report tomorrow morning if possible thanks")
+            raw: "send the report tomorrow morning if possible thanks rewrite this concisely", app_name: .Some("Outlook")
+            ..e(2, ms(2026, 10, 2, 8, 0), "Send the report tomorrow.")
+        }
+        e(1, ms(2025, 12, 31, 23, 0), "Happy new year")
+    ]
+}
+/// Entry `i` says "note0001 body", with four digits.
+priv fn many(n: i64) -> Vec<hist.Entry> { [e(n - i, 1000 + n - i, "note${four(n - i)} body") for i in 0..n] }
+priv fn four(i: i64) -> str { let s = ""; s.push_u64_pad_start(i.to_u64(), 4, std.text.Char(0x30)); s }
+
+priv fn history(file: Vec<hist.Entry>, slow: bool = false) -> World { world(.History, conf.Config {}, file, slow) }
+/// The numbers of the entries in the rows.
+pub fn World.entries(w: World) -> Vec<i64> {
+    let .History { s } = w.p else { return [] }
+    [(if s.entry(i.to_u64()) is .Some(entry) { entry.id } else { -1 }) for i in 0..w.body().rows]
+}
+pub fn World.says(w: World, text: str) -> bool { w.dump().contains(text) }
+
+test "the list shows totals, search, toggle, rows and clear" {
+    assert history(sample()).dump() == std.text.join([
+        "# History"
+        "note: 3 dictations · 11 words · avg 840 ms · 1 failed"
+        "#1 field  [search] value=\"\" rev=0 hint=\"Search\" max=200"
+        "#2 toggle Show discarded [off] ()"
+        "[virtual rows: 4 x 58px]"
+        "#100 row h=58 | 11:30 | Ship it on Friday. | 840 ms | [AI/Info] | copy"
+        "#101 row h=58 | 09:05 | Groq rejected the key (401). |  | [Failed/Err] | >"
+        "#102 row h=58 | Oct 2, 08:00 | Send the report tomorrow. | 840 ms | [Rewritten/Info] | copy"
+        "#103 row h=58 | Dec 31, 2025, 23:00 | Happy new year | 840 ms | [] | copy"
+        "space 4"
+        "tools Clear history |  | #4 Clear all"
+    ], "\n")
+}
+
+test "a row carries the app for its icon, and the name for a letter" {
+    let rows = history(sample()).rows()
+    assert rows[0].lead == .App { target: plat.Target { id: 0, exe: "slack.exe", path: "C:\\slack.exe" }, name: "Slack" }
+    assert rows[3].lead == .App { target: plat.Target { id: 0 }, name: "" }
+}
+
+test "each entry has the offset of its own day" {
+    let w = history([e(2, ms(2026, 10, 9, 11, 0), "summer"), e(1, ms(2026, 1, 9, 23, 30), "winter")])
+    w.d.utc_offset = 7200
+    w.d.entry_offsets = [7200, 3600]
+    let _ = w.fresh()
+    assert w.words() == ["13:00", "Jan 10, 00:30"]
+    w.d.entry_offsets = [7200]
+    let _ = w.fresh()
+    assert w.words() == ["13:00", "Jan 10, 01:30"]
+}
+
+test "Show discarded adds the discarded rows" {
+    let w = history(sample())
+    assert w.entries() == [5, 4, 2, 1]
+    assert w.on(datapages.history.DISCARDED, .Toggled { on: true }) == []
+    assert w.entries() == [5, 4, 3, 2, 1]
+    assert w.says("#102 row h=58 | Yesterday 16:00 | (empty) |  | [Discarded/Warn] | >")
+    let _ = w.on(datapages.history.DISCARDED, .Toggled { on: false })
+    assert w.entries() == [5, 4, 2, 1]
+}
+
+test "typing filters the loaded entries" {
+    let w = history(sample())
+    w.edit(datapages.history.SEARCH, "slack")
+    assert w.entries() == [5]
+    w.edit(datapages.history.SEARCH, "report TOMORROW")
+    assert w.entries() == [2]
+    w.edit(datapages.history.SEARCH, "rejected 401")
+    assert w.entries() == [4]
+    w.edit(datapages.history.SEARCH, "zzz")
+    assert w.entries().is_empty() && w.says("note: No dictations match “zzz”.") && !w.says("virtual rows")
+    // Everything is loaded, so Enter needs no search through the file
+    let _ = w.commit(datapages.history.SEARCH, "zzz")
+    assert w.searches.is_empty()
+    let _ = w.commit(datapages.history.SEARCH, "")
+    assert w.entries() == [5, 4, 2, 1]
+}
+
+test "a long history loads a part, then Load older reads further" {
+    let w = history(many(450))
+    assert w.body().rows == 200 && w.says("note: 450 dictations · 900 words · avg 840 ms") && w.says("#3 button Load older")
+    let _ = w.press(datapages.history.MORE)
+    assert w.body().rows == 400 && w.scans == 1
+    let _ = w.press(datapages.history.MORE)
+    assert w.body().rows == 450 && !w.says("Load older")
+    let shown = w.entries()
+    assert shown[0] == 450 && shown[449] == 1
+}
+
+test "a full list stops loading, but a search still reaches the rest of the file" {
+    let w = history(many(2300))
+    for _ in 0..20 { let _ = w.press(datapages.history.MORE) }
+    assert w.body().rows == 2000 && !w.says("Load older") && w.says("note: Showing the newest 2,000. Search to find older dictations.")
+    w.slow = true
+    let _ = w.press(datapages.history.MORE)
+    assert w.orders.is_empty()
+    w.slow = false
+    let _ = w.commit(datapages.history.SEARCH, "note0005")
+    assert w.searches == ["note0005"] && w.entries() == [5]
+}
+
+test "a search with more matches than fit says so" {
+    let w = history(many(2050))
+    let _ = w.commit(datapages.history.SEARCH, "body")
+    assert w.body().rows == 2000 && w.says("note: Showing the newest 2,000 matches. Narrow the search to see older ones.")
+}
+
+test "totals that arrive after Clear all do not bring the numbers back" {
+    let w = history(many(300), true)
+    let (first, totals) = (w.orders[0].clone(), page.Effect.Fetch { need: .Totals })
+    assert w.orders.len() == 1 && first == .Fetch { need: .History { limit: 200, query: "" } }
+    w.carry(.History { limit: 200, query: "" })
+    w.orders = []
+    let _ = w.fresh()
+    assert w.orders == [totals]
+    let _ = w.confirm(.ClearHistory)
+    w.carry(.Totals)
+    let _ = w.fresh()
+    assert !w.says("dictations ·") && w.body().rows == 0
+}
+
+test "a complete list needs no scan for the totals" {
+    let w = history(sample())
+    assert w.scans == 0 && w.says("3 dictations")
+}
+
+test "the totals say Newest until those of the whole file are known" {
+    let w = history(many(300), true)
+    w.carry(.History { limit: 200, query: "" })
+    let _ = w.fresh()
+    assert w.says("note: Newest 200 entries · 200 dictations · 400 words · avg 840 ms")
+}
+
+test "before the first answer the page claims nothing" {
+    let w = history(many(3), true)
+    assert !w.says("note:") && w.says("#4 Clear all (disabled)")
+    let _ = w.answer()
+    assert w.body().rows == 3
+}
+
+test "Enter over a part of the history searches the whole file" {
+    let w = history(many(450))
+    w.slow = true
+    w.edit(datapages.history.SEARCH, "note007")
+    assert w.entries().is_empty()
+    let _ = w.commit(datapages.history.SEARCH, " note007 ")
+    assert w.says("note: Searching all history…") && w.says("note: No matches yet.")
+    let _ = w.answer()
+    assert w.searches == ["note007"] && !w.says("Searching") && w.entries() == [79, 78, 77, 76, 75, 74, 73, 72, 71, 70]
+    // The same query again is not searched twice
+    let _ = w.commit(datapages.history.SEARCH, "note007")
+    assert w.orders.is_empty()
+    // Other text filters the loaded entries; the old text shows the answer again
+    w.edit(datapages.history.SEARCH, "note0070")
+    assert w.entries().is_empty()
+    w.edit(datapages.history.SEARCH, "note007")
+    assert w.body().rows == 10
+    let _ = w.commit(datapages.history.SEARCH, "")
+    assert w.body().rows == 200
+    let _ = w.commit(datapages.history.SEARCH, "note007")
+    assert w.orders.len() == 1
+}
+
+test "the answer to an older search is not shown" {
+    let w = history(many(450))
+    w.slow = true
+    let _ = w.commit(datapages.history.SEARCH, "note001")
+    let _ = w.commit(datapages.history.SEARCH, "note002")
+    w.carry(.History { limit: 2000, query: "note001" })
+    let _ = w.fresh()
+    assert w.entries().is_empty() && w.says("Searching")
+    let _ = w.answer()
+    assert w.entries() == [29, 28, 27, 26, 25, 24, 23, 22, 21, 20] && !w.says("Searching")
+    let _ = w.commit(datapages.history.SEARCH, "note003")
+    w.edit(datapages.history.SEARCH, "something else")
+    let _ = w.answer()
+    assert w.entries().is_empty() && !w.says("Searching")
+}
+
+test "a shorter history that somebody else asked for does not shorten the list" {
+    let w = history(many(450))
+    let _ = w.press(datapages.history.MORE)
+    w.carry(.History { limit: 3, query: "" })
+    w.slow = true
+    let _ = w.fresh()
+    assert w.body().rows == 400 && w.orders == [.Fetch { need: .History { limit: 400, query: "" } }]
+    let _ = w.fresh()
+    assert w.orders.len() == 1
+    w.file = many(451)
+    let _ = w.answer()
+    assert w.body().rows == 400 && w.entries()[0] == 451 && w.says("451 dictations")
+}
+
+test "a search that was cut off by opening an entry is asked for again" {
+    let w = history(many(450))
+    w.slow = true
+    w.edit(datapages.history.SEARCH, "note04")
+    let _ = w.commit(datapages.history.SEARCH, "note04")
+    assert w.row(0, .Pressed) == [.Go { route: .HistoryEntry { id: 450 } }]
+    // The answer went to the page of the entry, which then asked for something else
+    w.orders = []
+    w.carry(.History { limit: 200, query: "" })
+    let _ = w.fresh()
+    assert w.says("Searching") && w.orders == [.Fetch { need: .History { limit: 2000, query: "note04" } }]
+    let _ = w.answer()
+    assert w.body().rows == 51 && !w.says("Searching")
+}
+
+test "a row opens the entry or copies its text" {
+    let w = history(sample())
+    assert w.row(0, .Pressed) == [.Go { route: .HistoryEntry { id: 5 } }]
+    assert w.row(0, .Copy) == [.CopyText { text: "Ship it on Friday." }, toast("Copied to clipboard")]
+    assert w.row(2, .Pressed) == [.Go { route: .HistoryEntry { id: 2 } }]
+    assert w.row(99, .Pressed) == [] && w.row(0, .Deleted) == []
+}
+
+test "Clear all asks first, then empties the page at once" {
+    let w = history(sample())
+    assert w.press(datapages.history.CLEAR) == [.Ask {
+        title: "Clear history?", body: "This permanently deletes all saved dictations. It cannot be undone.", action: "Clear all", destructive: true, then: .ClearHistory
+    }]
+    assert w.body().rows == 4 && w.confirm(.ClearSnippets) == []
+    w.slow = true
+    assert w.confirm(.ClearHistory) == [.ClearHistory, toast("History cleared")]
+    assert w.body().rows == 0 && w.says("note: No dictations yet. They appear here after you dictate.") && w.says("#4 Clear all (disabled)")
+    assert w.press(datapages.history.CLEAR) == []
+    // Data from before the file was cleared shows nothing again
+    let _ = w.fresh()
+    assert w.body().rows == 0
+    let _ = w.answer()
+    assert w.d.history.entries.is_empty()
+    w.file = [e(9, NOW + 1000, "after")]
+    w.carry(.History { limit: 200, query: "" })
+    let _ = w.fresh()
+    assert w.entries() == [9]
+}
+
+test "with history off a banner and the empty list say so" {
+    let w = world(.History, conf.Config { history_enabled: false }, [])
+    assert w.says("banner[Warn]: History is off, so new dictations are not saved. You can turn it on under Settings > Privacy & Data.\n#1 field")
+    assert w.says("note: No saved dictations.") && !w.says("dictations ·")
+}
+
+test "only discarded entries explain the empty list" {
+    assert history([discarded(1, 10)]).says("note: Only discarded dictations so far. Turn on “Show discarded” to see them.")
+}
+
+test "a long text is one line and cut" {
+    let r = history([e(1, NOW - 5000, "first line\nsecond   line ${"word ".repeat(100)}")]).rows()[0]
+    assert r.secondary.starts_with("first line second line word") && r.secondary.ends_with("...") && r.secondary.char_count() == 242
+}
+
+test "a failed entry without a message, and one that only has a transcript" {
+    let rows = history([failed(3, 3, .Some(" \n")), hist.Entry { text: " ", raw: "only\nraw", cleanup_failed: true, latency_ms: 0, ..e(2, 2, "") }]).rows()
+    assert rows[0].secondary == "Transcription failed." && rows[1].secondary == "only raw"
+    assert rows[1].trailing == .Chevron && rows[1].meta == "" && rows[1].chips == [("STT fallback", page.Tone.Warn)]
+}
+
+// --- one entry
+
+priv fn entry(id: i64, file: Vec<hist.Entry>) -> World {
+    let w = history(file)
+    w.d.can_retry = true
+    w.go(.HistoryEntry { id })
+    w
+}
+
+test "a rewritten entry shows its text, the original and the transcript, each to copy" {
+    let w = entry(2, sample())
+    assert w.dump() == std.text.join([
+        "# Dictation"
+        "note: Oct 2, 2026, 08:00 · Outlook"
+        "note: Groq · whisper-large-v3-turbo · 840 ms"
+        "banner[Info]: Rewritten by AI: you ended with the rewrite phrase."
+        "tools Text |  | #1 Copy text"
+        "text: Send the report tomorrow."
+        "tools Before the rewrite |  | #3 Copy text before the rewrite"
+        "text: send the report tomorrow morning if possible thanks"
+        "tools Raw transcript |  | #2 Copy raw transcript"
+        "text: send the report tomorrow morning if possible thanks rewrite this concisely"
+        "---"
+        "tools  |  | #5 Delete"
+    ], "\n")
+    assert w.press(datapages.entry.COPY_ORIGINAL) == [.CopyText { text: "send the report tomorrow morning if possible thanks" }, toast("Copied to clipboard")]
+    assert w.press(datapages.entry.COPY_RAW)[0] == .CopyText { text: "send the report tomorrow morning if possible thanks rewrite this concisely" }
+    assert w.press(datapages.entry.COPY)[0] == .CopyText { text: "Send the report tomorrow." }
+}
+
+test "a rewritten entry without the original says so" {
+    let w = entry(1, [hist.Entry { rewritten: true, ..e(1, NOW - 1000, "Short.") }])
+    assert w.says("== Before the rewrite\ntext: (not saved)") && !w.says("Copy text before")
+}
+
+test "a plain entry shows its text once" {
+    let w = entry(1, sample())
+    assert !w.says("Raw transcript") && !w.says("Before the rewrite") && !w.says("Retry")
+    assert w.says("note: Dec 31, 2025, 23:00\n") && w.says("tools Text |  | #1 Copy text\ntext: Happy new year\n---")
+}
+
+test "an entry cleaned by AI shows the transcript" {
+    let w = entry(5, sample())
+    assert w.says("banner[Info]: Cleaned up by AI.") && w.says("tools Raw transcript |  | #2 Copy raw transcript\ntext: uh ship it on friday")
+    assert w.says("note: Oct 9, 2026, 11:30 · Slack")
+}
+
+test "the line about how it was made" {
+    for provider in ["openai", "OpenAI"] {
+        let w = entry(1, [hist.Entry { provider: provider.clone(), model: "whisper-1", latency_ms: 1500, duration_ms: 12000, ..e(1, 0, "a") }])
+        assert w.says("note: Jan 1, 1970, 00:00\nnote: OpenAI · whisper-1 · 1.5 s · 12 s of speech\n")
+    }
+    assert entry(1, [hist.Entry { provider: "weird", latency_ms: 0, ..e(1, 0, "a") }]).says("note: weird · whisper-large-v3-turbo\n")
+    assert entry(1, [hist.Entry { provider: "", model: "", latency_ms: 0, cleanup_failed: true, ..e(1, 0, "a") }]).says("00:00\nbanner[Warn]: Cleanup failed · STT fallback\n")
+}
+
+test "the newest failure can be sent again while its recording is kept" {
+    let list: Vec<hist.Entry> = [failed(9, NOW - 1000, .Some("timeout")), e(8, NOW - 5000, "older")]
+    let w = entry(9, list)
+    assert w.says("# Dictation\nbanner[Err]: timeout") && w.says("tools  |  | #4 Retry transcription, #5 Delete") && w.says("note: No transcript was recorded.") && !w.says("Copy text")
+    assert w.press(datapages.entry.RETRY) == [.Retry, toast("Retrying the last dictation"), .Back]
+    w.c.keep_failed_audio = false
+    assert !w.says("Retry") && w.press(datapages.entry.RETRY) == []
+    w.c.keep_failed_audio = true
+    w.d.can_retry = false
+    assert !w.says("Retry") && w.press(datapages.entry.RETRY) == []
+    // Not the newest
+    assert !entry(9, [e(10, NOW, "newer"), failed(9, NOW - 1000, .None)]).says("Retry")
+    // One that came while the page was open
+    w.d.can_retry = true
+    assert w.says("Retry")
+    w.file = [e(10, NOW, "newer"), list[0].clone()]
+    w.carry(.History { limit: 200, query: "" })
+    let _ = w.fresh()
+    assert !w.says("Retry") && w.says("timeout")
+}
+
+test "a failure opened from a search learns whether it is the newest" {
+    let file: Vec<hist.Entry> = [failed(451, NOW, .Some("timeout"))]
+    file.append_move(many(450))
+    let w = history(file)
+    w.d.can_retry = true
+    let _ = w.commit(datapages.history.SEARCH, "timeout")
+    assert w.d.query == "timeout" && w.entries() == [451]
+    w.go(.HistoryEntry { id: 451 })
+    assert w.says("Retry transcription")
+}
+
+test "a discarded entry offers to recover the recording" {
+    let w = entry(3, [hist.Entry { duration_ms: 400, ..discarded(3, NOW - 1000) }])
+    assert w.says("banner[Warn]: Discarded: too short or silent to paste.") && w.says("#4 Recover recording") && w.says("400 ms of speech")
+    assert !w.says("No transcript was recorded")
+}
+
+test "Delete asks, then the entry is gone from the page and from the list" {
+    let w = entry(2, sample())
+    assert w.press(datapages.entry.DELETE) == [.Ask {
+        title: "Delete this dictation?", body: "It is removed from your history. This cannot be undone.", action: "Delete", destructive: true, then: .DeleteEntry { id: 2 }
+    }]
+    assert w.confirm(.DeleteEntry { id: 7 }) == []
+    let list = history(sample())
+    assert w.confirm(.DeleteEntry { id: 2 }) == [.DeleteEntry { id: 2 }, toast("Dictation deleted"), .Back]
+    assert w.says("note: This dictation is no longer in your history.") && w.press(datapages.entry.DELETE) == []
+    list.d = w.d
+    let _ = list.fresh()
+    assert list.entries() == [5, 4, 1]
+}
+
+test "after a deletion the search behind the page is answered anew" {
+    let w = history(many(450))
+    let _ = w.commit(datapages.history.SEARCH, "note007")
+    let list = w.p.clone()
+    w.go(.HistoryEntry { id: 75 })
+    let fx = w.p.confirmed(mut w.c, w.d, .DeleteEntry { id: 75 })
+    // Back comes first; the answers reach the list
+    w.p = list
+    let _ = w.sort(fx)
+    assert w.entries() == [79, 78, 77, 76, 74, 73, 72, 71, 70] && w.says("449 dictations")
+    let _ = w.commit(datapages.history.SEARCH, "")
+    assert w.body().rows == 200
+}
+
+test "a deleted entry leaves the answer to a search, also when newer data came in between" {
+    let w = history(many(450))
+    let _ = w.commit(datapages.history.SEARCH, "note007")
+    w.carry(.History { limit: 200, query: "" })
+    let _ = w.fresh()
+    w.slow = true
+    assert w.row(3, .Pressed) == [.Go { route: .HistoryEntry { id: 76 } }]
+    let list = w.p.clone()
+    w.go(.HistoryEntry { id: 76 })
+    let _ = w.answer()
+    let fx = w.p.confirmed(mut w.c, w.d, .DeleteEntry { id: 76 })
+    // The app has news of its own before the page is on top again
+    w.carry(.History { limit: 3, query: "" })
+    let _ = w.sort(fx)
+    w.p = list
+    let _ = w.fresh()
+    let _ = w.answer()
+    assert w.entries() == [79, 78, 77, 75, 74, 73, 72, 71, 70]
+}
+
+test "an old entry found by a search opens, also when newer data came in between" {
+    for limit in [200u32, 2000] {
+        let w = history(many(2300))
+        let _ = w.commit(datapages.history.SEARCH, "note0005")
+        w.carry(.History { limit, query: "" })
+        let _ = w.fresh()
+        w.slow = true
+        assert w.entries() == [5] && w.row(0, .Pressed) == [.Go { route: .HistoryEntry { id: 5 } }]
+        w.go(.HistoryEntry { id: 5 })
+        assert w.dump() == "# Dictation"
+        let _ = w.answer()
+        assert w.says("text: note0005 body")
+        // Old answers do not bring it back once it is deleted
+        let _ = w.p.confirmed(mut w.c, w.d, .DeleteEntry { id: 5 })
+        w.carry(.History { limit: 2000, query: "note0005" })
+        let _ = w.fresh()
+        assert w.says("no longer in your history")
+    }
+}
+
+test "Load older that was cut off by opening an entry is asked for again" {
+    let w = history(many(450))
+    w.slow = true
+    let _ = w.press(datapages.history.MORE)
+    let _ = w.row(0, .Pressed)
+    w.orders = []
+    w.carry(.History { limit: 3, query: "" })
+    let _ = w.fresh()
+    let _ = w.answer()
+    assert w.body().rows == 400
+}
+
+test "an entry that is not in the data is looked for" {
+    let w = world(.HistoryEntry { id: 5 }, conf.Config {}, sample(), true)
+    assert w.dump() == "# Dictation"
+    let _ = w.answer()
+    assert w.says("text: Ship it on Friday.") && w.press(datapages.entry.DELETE).len() == 1
+    let far = world(.HistoryEntry { id: 700 }, conf.Config {}, many(2300))
+    assert far.says("text: note0700 body")
+}
+
+test "a missing entry shows a note and takes no input" {
+    let w = entry(404, sample())
+    assert w.dump() == "# Dictation\nnote: This dictation is no longer in your history." && w.press(datapages.entry.DELETE) == []
+    assert world(.HistoryEntry { id: -1 }, conf.Config {}, []).says("no longer in your history")
+}

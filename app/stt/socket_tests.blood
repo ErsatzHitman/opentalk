@@ -1,0 +1,198 @@
+/// Every kind of provider over real connections to a server on 127.0.0.1, and how soon a cancel ends them.
+namespace stt
+
+priv fn said(body: str) -> Vec<net.Act> { [net.reply(200, body)] }
+
+/// The server of all providers at once. Their paths tell them apart.
+priv fn all_providers(a: net.Asked) -> Vec<net.Act> {
+    if a.what != .Request { return [] }
+    let t = a.target.clone()
+    if t.contains("/token") { return said("{\"access_token\":\"tok\",\"expires_in\":300}") }
+    if t.contains("/interactions/") {
+        if a.method == "DELETE" { return [net.reply(204, "")] }
+        if t.contains("/recordings/") { return said(if a.body == sound().to_wav() { "{\"recordingId\":\"r\"}" } else { "{}" }) }
+        return said(if t.contains("/transcripts/") { "{\"transcripts\":[{\"text\":\"Hello\"},{\"text\":\"Corti.\"}]}" } else { "{\"interactionId\":\"i\"}" })
+    }
+    if t.starts_with("/listen?model=nova-3") && a.header("Authorization") == "Token $KEY" && a.body == sound().to_wav() {
+        return said("{\"results\":{\"channels\":[{\"alternatives\":[{\"transcript\":\"Hello Deepgram.\"}]}]}}")
+    }
+    let body = a.text()
+    if t == "/interactions" && a.header("x-goog-api-key") == KEY && body.contains("\"model\":\"gemini-3.5-transcribe\"") {
+        return said("{\"status\":\"completed\",\"output_text\":\"Hello Gemini.\"}")
+    }
+    if t == "/chat/completions" && body.contains("input_audio") { return said("{\"choices\":[{\"message\":{\"content\":\"Hello OpenRouter.\"}}]}") }
+    if t == "/stt" && body.contains("audio.wav") { return said("{\"text\":\"Hello xAI.\",\"language\":\"en\"}") }
+    if t == "/audio/transcriptions" && a.header("x-api-key") == KEY { return said("{\"text\":\"Hello Mistral.\"}") }
+    if t == "/audio/transcriptions" && body.contains("name=\"stream\"") { return in_events() }
+    if t == "/audio/transcriptions" && a.header("Authorization") == "Bearer $KEY" { return said("{\"text\":\"Hello Whisper.\",\"language\":\"en\"}") }
+    if t == "/v1/audio/transcriptions" && a.header("Authorization") == "" { return said("{\"text\":\"Hello home.\"}") }
+    [net.reply(404, "no such thing: ${a.method} $t")]
+}
+
+/// Chunks that cut an event in two, as real servers send them.
+priv fn in_events() -> Vec<net.Act> {
+    let one = "data: {\"type\":\"transcript.text.delta\",\"delta\":\"Hello \"}\n\ndata: {\"type\":\"transcr"
+    let two = "ipt.text.delta\",\"delta\":\"events.\"}\n\ndata: [DONE]\n\n"
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n"
+    [
+        .Raw { bytes: std.bytes.of_str("$head${hex(one.len())}\r\n$one\r\n") }, .Wait { ms: 20 }
+        .Raw { bytes: std.bytes.of_str("${hex(two.len())}\r\n$two\r\n0\r\n\r\n") },
+    ]
+}
+priv fn hex(n: u64) -> str { let b = std.bytes.Bytes.new(); b.push_hex(n, 1, .Lower); b.to_str() ?? "" }
+
+/// Runs `job` while the engine and the server run.
+priv fn with_server<T>(answer: |net.Asked| -> Vec<net.Act> from { answer }, job: || -> T) -> T
+    needs { net.Curl, net.Http, net.Mock, std.sys.Net, std.tasks.Tasks } {
+    scope {
+        let engine = fork { net.Http.run() }
+        let server = fork { net.serve(answer) }
+        let r = job()
+        net.Http.stop()
+        net.Mock.stop()
+        std.tasks.Task.join_ok(move engine)
+        std.tasks.Task.join_ok(move server)
+        move r
+    }
+}
+
+/// The text of one transcription, or its error. `path` goes behind the address of the server.
+priv fn asked(p: conf.SttProvider, model: str, path: str = "") -> str
+    needs { net.Http, net.Mock, api.Cancels, api.Tokens, std.sys.Random, std.tasks.Tasks } {
+    let l = login_at(p, "${net.Mock.url()}$path")
+    if p is .Custom { l.key = "" }
+    let r = try transcribe(1, sound(), with_provider(p), Options { model: model.clone(), timeout_ms: 5_000 }, l)
+    if p is .Corti && !soon({ a => a.method == "DELETE" && a.target == "/interactions/i" }) { return "not deleted" }
+    match r { .Ok(t) => t.text, .Err(f) => "$f" }
+}
+
+test "openai groq and tinfoil over a socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live(), api.Tokens.Live() } {
+        let texts = with_server(all_providers) { [asked(.Openai, "whisper-1"), asked(.Openai, "gpt-4o-mini-transcribe"), asked(.Groq, ""), asked(.Tinfoil, "")] }
+        assert texts == ["Hello Whisper.", "Hello events.", "Hello Whisper.", "Hello Whisper."]
+    }
+}
+
+test "xai over a socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live(), api.Tokens.Live() } {
+        let texts = with_server(all_providers) { [asked(.Xai, "grok-stt")] }
+        assert texts == ["Hello xAI."]
+    }
+}
+
+test "mistral over a socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live(), api.Tokens.Live() } {
+        let texts = with_server(all_providers) { [asked(.Mistral, "")] }
+        assert texts == ["Hello Mistral."]
+    }
+}
+
+test "deepgram over a socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live(), api.Tokens.Live() } {
+        let texts = with_server(all_providers) { [asked(.Deepgram, "nova-3")] }
+        assert texts == ["Hello Deepgram."]
+    }
+}
+
+test "gemini over a socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live(), api.Tokens.Live() } {
+        let texts = with_server(all_providers) { [asked(.Gemini, "gemini-3.5-transcribe")] }
+        assert texts == ["Hello Gemini."]
+    }
+}
+
+test "openrouter over a socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live(), api.Tokens.Live() } {
+        let texts = with_server(all_providers) { [asked(.Openrouter, "")] }
+        assert texts == ["Hello OpenRouter."]
+    }
+}
+
+test "a custom server over a socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live(), api.Tokens.Live() } {
+        let texts = with_server(all_providers) { [asked(.Custom, "m", "/v1/chat/completions")] }
+        assert texts == ["Hello home."]
+    }
+}
+
+test "corti over a socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live(), api.Tokens.Live() } {
+        let texts = with_server(all_providers) { [asked(.Corti, "")] }
+        assert texts == ["Hello Corti."]
+    }
+}
+
+/// Whether the server gets such a request within two seconds.
+priv fn soon(want: |net.Asked| -> bool) -> bool needs { net.Mock, std.tasks.Tasks } {
+    for _ in 0..1_000u64 {
+        for a in net.Mock.asked() { if want(a) { return true } }
+        std.tasks.sleep(std.time.millis(2)) ?? return false
+    }
+    false
+}
+
+priv fn ms_since(t0: u64) -> u64 { (std.perf.now_ns() - t0) / 1_000_000 }
+
+/// Waits up to ten seconds for a client and for the beginning of its request, and reads nothing more.
+priv fn half_read() -> Option<std.os.Fd> needs { net.Mock, std.sys.Net, std.tasks.Tasks } {
+    let rx = std.bytes.Bytes.new()
+    for _ in 0..5_000u64 {
+        if net.Mock.accept() is .Some(fd) {
+            for _ in 0..5_000u64 {
+                if (std.sys.Net.recv_upto(fd, mut rx, 100) ?? 0) > 0 { break }
+                std.tasks.sleep(std.time.millis(2)) ?? break
+            }
+            if rx.len() > 0 { return .Some(move fd) }
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        }
+        std.tasks.sleep(std.time.millis(2)) ?? break
+    }
+    .None
+}
+
+/// Nobody reads what is sent: the system's buffers fill up and the upload stands still.
+test "a cancel ends an upload" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live(), api.Tokens.Live() } {
+        scope {
+            let engine = fork { net.Http.run() }
+            let running = fork {
+                let long = mic.Audio { samples: Vec.filled<i16>(5 * 60 * 16_000, 1), sample_rate: 16_000 }
+                code_of(try transcribe(7, long, with_provider(.Openai), Options { model: "whisper-1", timeout_ms: 20_000 }, login_at(.Openai, net.Mock.url())))
+            }
+            // The first bytes are here; what follows is more than the buffers between the two hold.
+            let client = half_read()
+            let t0 = std.perf.now_ns()
+            api.Cancels.cancel(7)
+            assert std.tasks.Task.join_ok(move running) == "Cancelled"
+            assert ms_since(t0) < 150
+            // Open until now: a closed connection would end the upload by itself.
+            match move client { .Some(fd) => std.sys.Net.close_quiet(move fd), .None => assert "the upload" == "began" }
+            net.Http.stop()
+            std.tasks.Task.join_ok(move engine)
+        }
+    }
+}
+
+/// Everything but the transcript, which never comes.
+priv fn no_transcript(a: net.Asked) -> Vec<net.Act> { if a.target.contains("/transcripts/") { [] } else { all_providers(a) } }
+
+/// The provider with several calls: a cancel in one of them also keeps the rest from being made, but for the clean-up.
+test "a cancel ends corti's calls and still deletes the recording" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live(), api.Tokens.Live() } {
+        let (code, took, deleted) = with_server(no_transcript) {
+            scope {
+                let running = fork {
+                    code_of(try transcribe(8, sound(), with_provider(.Corti), Options { model: "", timeout_ms: 20_000 }, login_at(.Corti, net.Mock.url())))
+                }
+                let waits = soon({ a => a.target.contains("/transcripts/") })
+                let t0 = std.perf.now_ns()
+                api.Cancels.cancel(8)
+                let code = std.tasks.Task.join_ok(move running)
+                (if waits { code } else { "never asked" }, ms_since(t0), soon({ a => a.method == "DELETE" }))
+            }
+        }
+        assert code == "Cancelled" && deleted
+        assert took < 150
+    }
+}

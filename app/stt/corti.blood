@@ -1,0 +1,102 @@
+/// Corti: a token for the client's id and secret, then an "interaction" that takes the recording and gives its
+/// transcript. The interaction is deleted at the end, however it went, and the recording with it.
+namespace stt
+
+priv const TOKEN_MS: u64 = 12_000
+/// A token is not used in its last half minute, so that it does not end under way.
+priv const TOKEN_MARGIN_S: u64 = 30
+priv const DELETE_MS: u64 = 10_000
+
+/// Which Corti is meant.
+priv struct Target { environment: str, tenant: str, api: str, token_url: str }
+
+priv fn corti_target(l: Login) -> Target fails { api.Fault } {
+    let environment = if field(l, "environment") == "" { "us" } else { field(l, "environment") }
+    let tenant = if field(l, "tenant") == "" { "base" } else { field(l, "tenant") }
+    if environment != "us" && environment != "eu" { fail api.Fault { code: .BadRequest, message: "Invalid Corti environment: $environment" } }
+    for i in 0..tenant.len() {
+        let b = tenant.byte(i)
+        // It becomes part of the address.
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') { fail api.Fault { code: .BadRequest, message: "Invalid Corti tenant name" } }
+    }
+    let own = without_slashes(kit.trim(l.base_url))
+    let (api, login) = if own == "" { ("https://api.$environment.corti.app/v2", "https://auth.$environment.corti.app") } else { (own.clone(), own) }
+    Target { api, token_url: "$login/realms/$tenant/protocol/openid-connect/token", environment, tenant }
+}
+
+priv fn corti(seq: u64, audio: mic.Audio, o: Options, l: Login) -> Transcript
+    needs { net.Http, api.Cancels, api.Tokens, std.sys.Random } fails { api.Fault } {
+    let c = new_caller(seq, .Corti, "", o, l)?
+    if field(l, "client_secret") == "" { fail api.not_configured("Corti") }
+    let t = corti_target(l)?
+    let wav = wav(c, audio, UPLOAD_LIMIT)?
+    let login = "${t.token_url} ${t.environment} ${own_key(l)} ${field(l, "client_secret")}"
+    let token = api.Tokens.find(login) ?? new_token(c, t, l, login)?
+    c.keys.push(token.clone())
+    match move try with_interaction(c, t, token, move wav, short_language(o) ?? "en") {
+        .Ok(heard) => heard
+        .Err(f) => { if f.code is .AuthFailed { api.Tokens.forget(login) }; fail f }
+    }
+}
+
+priv fn with_interaction(c: Caller, t: Target, token: str, move wav: Vec<u8>, language: str) -> Transcript
+    needs { net.Http, api.Cancels, std.sys.Random } fails { api.Fault } {
+    let created = corti_json(c, t, token, "/interactions/", "application/json", new_interaction())?
+    let place = "/interactions/${needed(c, created, "interactionId")?}"
+    let heard = try dictate(c, t, token, place, move wav, language)
+    // Also after a cancel. Nobody waits for it.
+    net.send_off(t.signed(net.Request { method: "DELETE", url: "${t.api}$place", timeout_ms: DELETE_MS }, token))
+    heard?
+}
+
+priv fn dictate(c: Caller, t: Target, token: str, place: str, move wav: Vec<u8>, language: str) -> Transcript
+    needs { net.Http, api.Cancels } fails { api.Fault } {
+    let sent = corti_json(c, t, token, "$place/recordings/", "application/octet-stream", move wav)?
+    let id = std.json.encode(needed(c, sent, "recordingId")?)
+    let question = "{\"isDictation\":true,\"primaryLanguage\":${std.json.encode(language)},\"recordingId\":$id}"
+    let v = corti_json(c, t, token, "$place/transcripts/", "application/json", std.bytes.of_str(question))?
+    let parts: Vec<str> = []
+    for x in items_at(v, "transcripts") { if text_at(x, "text") is .Some(s) { parts.push(s) } }
+    Transcript { text: std.text.join(parts, " ") }
+}
+
+priv fn new_interaction() -> Vec<u8> needs { std.sys.Random } {
+    std.bytes.of_str("{\"encounter\":{\"identifier\":\"opentalk-${random_id()}\",\"status\":\"completed\",\"type\":\"consultation\"}}")
+}
+
+/// In the form of a UUID.
+priv fn random_id() -> str needs { std.sys.Random } {
+    let b = std.bytes.Bytes.new()
+    let raw = std.sys.Random.bytes(16) ?? Vec.filled<u8>(16, 0)
+    for i in 0..raw.len() {
+        if i is 4 | 6 | 8 | 10 { b.push_byte('-') }
+        b.push_hex(raw[i].to_u64(), 2, .Lower)
+    }
+    b.to_str() ?? ""
+}
+
+priv fn Target.signed(t: Target, move r: net.Request, token: str) -> net.Request { r.with("Authorization", "Bearer $token").with("Tenant-Name", t.tenant) }
+
+priv fn corti_json(c: Caller, t: Target, token: str, path: str, kind: str, move body: Vec<u8>) -> std.json.Value
+    needs { net.Http, api.Cancels } fails { api.Fault } {
+    json(c, ask(c, t.signed(net.Request.post("${t.api}$path", kind, move body), token))?.text())?
+}
+
+priv fn needed(c: Caller, v: std.json.Value, name: str) -> str fails { api.Fault } {
+    text_at(v, name) ?? { fail unusable(c, "no `$name`", std.json.encode(v)) }
+}
+
+priv fn new_token(c: Caller, t: Target, l: Login, login: str) -> str needs { net.Http, api.Cancels, api.Tokens } fails { api.Fault } {
+    let id = net.percent_encode_query(own_key(l))
+    let form = "grant_type=client_credentials&client_id=$id&client_secret=${net.percent_encode_query(field(l, "client_secret"))}&scope=openid"
+    let c = Caller { timeout_ms: TOKEN_MS, ..c.clone() }
+    let body = ask(c, net.Request.post(t.token_url, "application/x-www-form-urlencoded", std.bytes.of_str(form)))?.text()
+    // The answer itself is never shown: it may hold a token.
+    let v = match move try std.json.decode<std.json.Value>(body) { .Ok(v) => v, .Err(why) => fail unusable(c, "invalid token JSON (${why_not_json(why, body)})", "") }
+    let token = text_at(v, "access_token") ?? ""
+    if token == "" { fail api.Fault { code: .AuthFailed, message: "Corti authentication failed: no access token in response" } }
+    let given = (if v.get_view("expires_in") is .Some(n) { n.as_u64() } else { Option<u64>.None }) ?? 0
+    let seconds = std.num.min(if given == 0 { 300 } else { given }, 86_400)
+    api.Tokens.keep(login, token, std.u64.saturating_sub(seconds, TOKEN_MARGIN_S) * 1000)
+    token
+}

@@ -1,0 +1,122 @@
+/// The three clouds over a real socket: what arrives is what was signed, and nobody waits longer than asked.
+namespace llm
+
+priv fn as_a_cloud(a: net.Asked) -> Vec<net.Act> {
+    if a.what != .Request { return [] }
+    if a.target == "/token" { return [net.reply(200, "{\"access_token\":\"ya29.wire\",\"expires_in\":3600}")] }
+    if a.target.ends_with("/converse") { return [net.reply(200, BEDROCK_YES)] }
+    if a.target.ends_with(":generateContent") { return [net.reply(200, VERTEX_YES)] }
+    // Behaves like a model that thinks.
+    if a.text().contains("max_tokens") { return [net.reply(400, NO_TEMPERATURE)] }
+    [net.reply(200, AZURE_YES)]
+}
+priv fn no_cloud(a: net.Asked) -> Vec<net.Act> { [] }
+priv fn token_but_no_answer(a: net.Asked) -> Vec<net.Act> { if a.target == "/token" { as_a_cloud(a) } else { [] } }
+
+/// Runs `job` while the engine and the server run.
+priv fn beside_server<T>(answer: |net.Asked| -> Vec<net.Act> from { answer }, job: || -> T) -> T
+    needs { net.Curl, net.Http, net.Mock, std.sys.Net, std.tasks.Tasks } {
+    scope {
+        let engine = fork { net.Http.run() }
+        let server = fork { net.serve(answer) }
+        let r = job()
+        net.Http.stop()
+        net.Mock.stop()
+        std.tasks.Task.join_ok(move engine)
+        std.tasks.Task.join_ok(move server)
+        move r
+    }
+}
+
+priv const CLOUDS: [conf.LlmProvider; 3] = [.AzureOpenai, .Bedrock, .Vertex]
+
+priv fn at_mock(p: conf.LlmProvider, seq: u64, timeout_ms: u64) -> Result<str, api.Fault>
+    needs { net.Http, net.Mock, api.Cancels, api.Tokens, crypt.Crypt, plat.Secrets, std.sys.Clock } {
+    let a = Ask { system: "S\u{e4}tze \u{1f600}", user: "caf\u{e9} \"quoted\"\n", model: "eu.amazon.nova-micro-v1:0", max_tokens: 0, timeout_ms }
+    try ask_enterprise_at(net.Mock.url(), seq, a, cloud_config(p), .Cleanup)
+}
+
+test "the clouds over a socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}), net.Mock.Live(0), crypt.Crypt.Os, crypt.Crypt.Live, fake.Secrets(), api.Cancels.Live(), api.Tokens.Live() } {
+        cloud_keys()?
+        fake.SecretsCtl.has("aws_session_token", PLANTED_SESSION)
+        let answers = beside_server(as_a_cloud) { [at_mock(p, 1, 10_000) for p in CLOUDS] }
+        for r in answers { assert r == .Ok("Hello.") }
+        let asked = [a.clone() for a in net.Mock.asked() if a.what == .Request]
+        assert [a.target.clone() for a in asked] == [
+            "/openai/deployments/cleanup/chat/completions?api-version=2024-10-21", "/openai/deployments/cleanup/chat/completions?api-version=2024-10-21"
+            "/model/eu.amazon.nova-micro-v1%3A0/converse", "/token"
+            "/v1/projects/proj-1/locations/us-central1/publishers/google/models/eu.amazon.nova-micro-v1%3A0:generateContent",
+        ]
+        for a in asked { assert a.method == "POST" }
+        assert asked[1].header("api-key") == "ENVKEY" && asked[4].header("Authorization") == "Bearer ya29.wire"
+        // Signed again from what arrived, as AWS does it
+        let b = asked[2].clone()
+        let signed: Vec<(str, str)> = [(n.clone(), b.header(n)) for n in ["content-type", "host", "x-amz-date", "x-amz-security-token"]]
+        assert b.header("x-amz-security-token") == PLANTED_SESSION
+        let again = crypt.sigv4("POST", b.target, "", signed, b.body, "us-east-1", "bedrock", b.header("x-amz-date"), "AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY")
+        assert b.header("authorization") == again.authorization
+    }
+}
+
+priv fn cloud_ms(t0: u64) -> u64 { (std.perf.now_ns() - t0) / 1_000_000 }
+
+/// What came of 400 ms, and how long it took.
+priv fn impatient(p: conf.LlmProvider) -> (Result<str, api.Fault>, u64)
+    needs { net.Http, net.Mock, api.Cancels, api.Tokens, crypt.Crypt, plat.Secrets, std.sys.Clock } {
+    let t0 = std.perf.now_ns()
+    let r = at_mock(p, 1, 400)
+    (r, cloud_ms(t0))
+}
+
+test "a cloud that does not answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}), net.Mock.Live(0), crypt.Crypt.Os, crypt.Crypt.Live, fake.Secrets(), api.Cancels.Live(), api.Tokens.Live() } {
+        cloud_keys()?
+        let ends = beside_server(token_but_no_answer) { [impatient(p) for p in CLOUDS] }
+        for (r, ms) in ends {
+            assert r is .Err(f) && f.code == .Timeout && f.message == "Rewrite timed out"
+            assert ms >= 390 && ms < 3_000
+        }
+    }
+}
+
+/// Whether the server has got `n` requests within ten seconds.
+priv fn requests_arrive(n: u64) -> bool needs { net.Mock, std.tasks.Tasks } {
+    for _ in 0..5_000u64 {
+        if net.Mock.asked().count({ a => a.what == .Request }) >= n { return true }
+        std.tasks.sleep(std.time.millis(2)) ?? return false
+    }
+    false
+}
+
+/// Cancels a call as soon as the server has `requests`: whether it ended as cancelled, after how many
+/// milliseconds, and how many requests there were in the end, with one more try under the same number.
+priv fn cancel_soon(answer: |net.Asked| -> Vec<net.Act> from { answer }, p: conf.LlmProvider, requests: u64) -> (bool, u64, u64)
+    needs { net.Curl, net.Http, net.Mock, std.sys.Net, std.tasks.Tasks, api.Cancels, api.Tokens, crypt.Crypt, plat.Secrets, std.sys.Clock } {
+    let (cancelled, ms) = beside_server(answer) {
+        scope {
+            let running = fork { at_mock(p, 7, 20_000) }
+            let there = requests_arrive(requests)
+            let t0 = std.perf.now_ns()
+            api.Cancels.cancel(7)
+            let first = std.tasks.Task.join_ok(move running)
+            let ms = cloud_ms(t0)
+            (there && is_cancelled(first) && is_cancelled(at_mock(p, 7, 20_000)), ms)
+        }
+    }
+    (cancelled, ms, net.Mock.asked().count({ a => a.what == .Request }))
+}
+priv fn is_cancelled(r: Result<str, api.Fault>) -> bool { r is .Err(f) && f.code == .Cancelled }
+
+test "a cancel ends the login and the question" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, crypt.Crypt.Os, crypt.Crypt.Live, fake.Secrets() } {
+        cloud_keys()?
+        for (p, n) in [(conf.LlmProvider.Vertex, 1u64), (.Vertex, 2), (.Bedrock, 1)] {
+            provide { net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live(), api.Tokens.Live() } {
+                let (cancelled, ms, requests) = if n == 1 { cancel_soon(no_cloud, p, n) } else { cancel_soon(token_but_no_answer, p, n) }
+                // Without the cancel it would be 20 s; how soon within that is a matter for the tests of `api`.
+                assert cancelled && ms < 2_000 && requests == n
+            }
+        }
+    }
+}

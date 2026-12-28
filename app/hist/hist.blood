@@ -29,14 +29,44 @@ pub struct Entry {
 
 @derive(Eq, Show)
 pub struct Recent { pub entries: Vec<Entry> = [], pub more: bool = false }
-@derive(Copy, Eq, Show)
-pub struct Totals { pub count: u64 = 0, pub words: u64 = 0, pub avg_latency_ms: u64 = 0, pub failed: u64 = 0, pub discarded: u64 = 0 }
 
-pub fn line(e: Entry) -> str { "" } // STUB hist
-pub fn parse_line(line: str) -> Option<Entry> { .None } // STUB hist
+/// One line of the file, without its end.
+pub fn line(e: Entry) -> str {
+    let out = "{\"id\":${e.id},\"ts\":${e.ts}"
+    member(mut out, "text", std.json.encode(e.text))
+    member(mut out, "raw", std.json.encode(e.raw))
+    member(mut out, "status", std.json.encode(e.status))
+    member(mut out, "error", std.json.encode(e.error))
+    member(mut out, "app_name", std.json.encode(e.app_name))
+    member(mut out, "app_exe", std.json.encode(e.app_exe))
+    if e.app_path is .Some(_) { member(mut out, "app_path", std.json.encode(e.app_path)) }
+    member(mut out, "provider", std.json.encode(e.provider))
+    member(mut out, "model", std.json.encode(e.model))
+    member(mut out, "duration_ms", "${e.duration_ms}")
+    member(mut out, "latency_ms", "${e.latency_ms}")
+    member(mut out, "ai_cleaned", "${e.ai_cleaned}")
+    if e.cleanup_failed { member(mut out, "cleanup_failed", "true") }
+    member(mut out, "rewritten", "${e.rewritten}")
+    if e.original is .Some(_) { member(mut out, "original", std.json.encode(e.original)) }
+    out.push("}")
+    out
+}
 
-/// "12 dictations · 1,204 words · avg 1.2 s · 2 failed".
-pub fn totals_line(t: Totals) -> str { "" } // STUB hist
-/// "820 ms", "1.1 s", "12 s".
-pub fn latency_label(ms: u64) -> str { "" } // STUB hist
-pub fn matches(e: Entry, query: str) -> bool { false } // STUB hist
+priv fn member(mut out: str, name: str, json: str) { out.push(",\""); out.push(name); out.push("\":"); out.push(json) }
+
+/// `.None`: blank, torn, or not an entry. Every missing field gets its default. A file edited by hand may
+/// have a byte order mark at its start and `\r` at the ends of its lines.
+pub fn parse_line(line: str) -> Option<Entry> {
+    let body = line.strip_suffix("\r") ?? line
+    body = body.strip_prefix("\u{feff}") ?? body
+    let entry: Option<Entry> = try std.json.decode<Entry>(body)
+    // Rust reads an empty list as an entry without fields
+    if entry is .None && body == "[]" { return .Some(Entry {}) }
+    entry
+}
+
+/// Newest first: by time, then by id. Of two that are equal the later in `entries` comes first.
+pub fn newest_first(mut entries: Vec<Entry>) {
+    entries.reverse()
+    entries.sort_by { a, b => if a.ts != b.ts { b.ts.cmp(a.ts) } else { b.id.cmp(a.id) } }
+}

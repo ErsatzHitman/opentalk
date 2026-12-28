@@ -1,0 +1,299 @@
+/// The history list: totals, search, rows, "Load older" and "Clear all".
+///
+/// The page shows the newest entries it was given. Typing filters them; Enter also asks for a search through the
+/// whole file, whose answer is shown as long as the field holds that query.
+namespace datapages.history
+
+pub const SEARCH: u32 = 1
+pub const DISCARDED: u32 = 2
+pub const MORE: u32 = 3
+pub const CLEAR: u32 = 4
+
+/// Entries asked for when the page opens, and again for each "Load older".
+pub const PAGE: u32 = 200
+/// Older entries than these are only found by searching.
+pub const MAX_LOADED: u32 = 2000
+const ROW_H: f32 = 58.0
+/// The width of a row cuts the text anyway.
+const ROW_TEXT_CHARS: u64 = 240
+
+/// Entries as they came in `Data`, newest first.
+pub struct Shelf {
+    pub entries: Vec<hist.Entry> = []
+    /// Offset east of UTC of each entry, in seconds.
+    offsets: Vec<i64> = []
+    /// There are older ones, or older matches.
+    pub more: bool = false
+}
+
+pub struct State {
+    /// `.None` until the first answer.
+    pub pool: Option<Shelf> = .None
+    /// How many entries the pool should hold.
+    want: u32 = PAGE
+    /// The question for the pool is on its way.
+    asked: bool = false
+    query: str = ""
+    show_discarded: bool = false
+    hits: Option<Hits> = .None
+    /// The query whose search through the whole file is on its way.
+    pub pending: Option<str> = .None
+    /// An entry was opened: answers may have gone to its page, and it may have been deleted there.
+    away: bool = false
+    /// Places in the shown shelf of the entries that pass the filters.
+    pub view: Vec<u64> = []
+    /// Of the pool.
+    totals: hist.Totals = hist.Totals {}
+    /// "Clear all" was confirmed then: older entries that still come are gone.
+    cleared_ms: Option<i64> = .None
+}
+pub struct Hits { query: str, shelf: Shelf }
+
+pub fn open(d: page.Data) -> (State, Vec<page.Effect>) {
+    let s = State { asked: true }
+    let out: Vec<page.Effect> = [datapages.build.fetch_history(PAGE, "")]
+    if d.query.is_empty() && d.history_limit >= PAGE { s.fill(d, mut out) }
+    (s, out)
+}
+
+priv fn State.q(s: State) -> str { kit.trim(s.query).clone() }
+
+/// The answer to the search when it fits the field, else the pool.
+priv fn State.hits_shown(s: State) -> bool { if s.hits is .Some(h) { !s.q().is_empty() && h.query == s.q() } else { false } }
+priv fn State.shown(s: State) -> Option<view Shelf> from { s } {
+    if s.hits_shown() && s.hits is .Some(h) { return .Some(h.shelf) }
+    if s.pool is .Some(pool) { .Some(pool) } else { .None }
+}
+
+/// The entry in row `i`.
+pub fn State.entry(s: State, i: u64) -> Option<view hist.Entry> from { s } {
+    let .Some(shelf) = s.shown() else { return .None }
+    let .Some(at) = s.view.get_view(i) else { return .None }
+    shelf.entries.get_view(at)
+}
+
+/// Whether `State.shelf` would only make the same shelf again: most new data is about something else, and a long
+/// history takes a while to copy, count and filter.
+priv fn Shelf.is_from(shelf: Shelf, d: page.Data, most: u32) -> bool {
+    let n = std.num.min(d.history.entries.len(), most.to_u64())
+    if shelf.entries.len() != n || shelf.more != (d.history.more || d.history.entries.len() > n) { return false }
+    for i in 0..n { if shelf.offsets[i] != (d.entry_offsets.get(i) ?? d.utc_offset) || shelf.entries[i] != d.history.entries[i] { return false } }
+    true
+}
+
+/// The newest `most` entries of the answer in `d`, without those that were cleared.
+priv fn State.shelf(s: State, d: page.Data, most: u32) -> Shelf {
+    let n = std.num.min(d.history.entries.len(), most.to_u64())
+    let shelf = Shelf { more: d.history.more || d.history.entries.len() > n }
+    for i in 0..n {
+        let e = d.history.entries[i]
+        if s.cleared_ms is .Some(t) && e.ts <= t {
+            // The newest come first, so all behind it are gone too
+            shelf.more = false
+            break
+        }
+        shelf.entries.push(e.clone())
+        shelf.offsets.push(d.entry_offsets.get(i) ?? d.utc_offset)
+    }
+    shelf
+}
+
+/// Takes the pool from `d`. With only a part of the file in it, the totals need a scan.
+priv fn State.fill(mut s: State, d: page.Data, mut out: Vec<page.Effect>) {
+    s.asked = false
+    if s.pool is .Some(pool) && pool.is_from(d, s.want) { return }
+    let before = s.newest()
+    let pool = s.shelf(d, s.want)
+    s.totals = hist.totals(pool.entries)
+    let more = pool.more
+    s.pool = .Some(pool)
+    s.refresh()
+    if more && s.newest() != before { out.push(.Fetch { need: .Totals }) }
+}
+priv fn State.newest(s: State) -> Option<i64> { if s.pool is .Some(pool) && pool.entries.get_view(0) is .Some(e) { .Some(e.id) } else { .None } }
+
+priv fn State.refresh(mut s: State) {
+    s.view = if s.shown() is .Some(shelf) { hist.visible(shelf.entries, s.query, s.show_discarded) } else { [] }
+}
+
+/// Older entries exist and there is room for them.
+priv fn State.can_load_more(s: State) -> bool { if s.pool is .Some(pool) { pool.more && pool.entries.len() < MAX_LOADED.to_u64() } else { false } }
+
+/// Asks for a search through the whole file, unless the pool is the whole file or the answer is here or on its way.
+priv fn State.start_search(mut s: State, mut out: Vec<page.Effect>) {
+    let q = s.q()
+    let partial = if s.pool is .Some(pool) { pool.more } else { true }
+    if q.is_empty() || !partial || s.hits_shown() { return }
+    if s.pending is .Some(p) && p == q { return }
+    out.push(datapages.build.fetch_history(MAX_LOADED, q))
+    s.pending = .Some(q)
+}
+
+// --- what the page shows
+
+pub fn State.body(s: State, c: conf.Config, d: page.Data) -> page.Body {
+    let head: Vec<page.Item> = []
+    if !c.history_enabled { head.push(datapages.build.warning("History is off, so new dictations are not saved. You can turn it on under Settings > Privacy & Data.")) }
+    if s.totals_note(d) is .Some(text) { head.push(datapages.build.note(text)) }
+    head.push(datapages.build.search_field(SEARCH, "Search", s.query, 0))
+    head.push(.Toggle { id: DISCARDED, label: "Show discarded", desc: "", on: s.show_discarded })
+    if s.empty_note(c.history_enabled) is .Some(text) { head.push(datapages.build.note(text)) }
+    page.Body { head, rows: s.view.len().to_u32(), row_h: ROW_H, tail: s.tail() }
+}
+
+pub fn State.totals_note(s: State, d: page.Data) -> Option<str> {
+    let .Some(pool) = s.pool else { return .None }
+    if pool.entries.is_empty() && !pool.more { return .None }
+    let of_pool = hist.totals_line(s.totals)
+    if !pool.more { return .Some(of_pool) }
+    match d.totals {
+        .Some(all) => .Some(hist.totals_line(all))
+        .None => .Some("Newest ${hist.thousands(pool.entries.len())} entries · $of_pool")
+    }
+}
+
+priv fn State.empty_note(s: State, history_on: bool) -> Option<str> {
+    let .Some(pool) = s.pool else { return .None }
+    if !s.view.is_empty() { return .None }
+    if !s.q().is_empty() { return .Some(if s.pending is .Some(_) { "No matches yet." } else { "No dictations match “${kit.truncate(s.q(), 40)}”." }) }
+    if !pool.entries.is_empty() { return .Some("Only discarded dictations so far. Turn on “Show discarded” to see them.") }
+    .Some(if history_on { "No dictations yet. They appear here after you dictate." } else { "No saved dictations." })
+}
+
+priv fn State.tail(s: State) -> Vec<page.Item> {
+    let v: Vec<page.Item> = []
+    if s.pending is .Some(_) { v.push(datapages.build.note("Searching all history…")) }
+    if s.hits_shown() && s.hits is .Some(h) && h.shelf.more {
+        v.push(datapages.build.note("Showing the newest ${hist.thousands(h.shelf.entries.len())} matches. Narrow the search to see older ones."))
+    }
+    let (any, more) = if s.pool is .Some(pool) { (!pool.entries.is_empty() || pool.more, pool.more) } else { (false, false) }
+    if s.q().is_empty() && more {
+        v.push(if s.can_load_more() { .Press { id: MORE, label: "Load older", style: .Outline, enabled: true } }
+            else { datapages.build.note("Showing the newest ${hist.thousands(MAX_LOADED.to_u64())}. Search to find older dictations.") })
+    }
+    v.push(.Space { h: 4.0 })
+    v.push(datapages.build.action("Clear history", "", page.Tool { id: CLEAR, icon: .Trash, tip: "Clear all", tone: .Danger, enabled: any }))
+    v
+}
+
+/// Only the latency stands beside the time: provider and model are on the page of the entry.
+pub fn State.row(s: State, i: u32, d: page.Data) -> page.Row {
+    let r = page.Row { id: datapages.build.row_id(i), primary: "", height: ROW_H }
+    let .Some(e) = s.entry(i.to_u64()) else { return r }
+    r.primary = kit.when_label(e.ts, s.offset(i.to_u64(), d), d.now_ms, d.utc_offset)
+    r.secondary = second_line(e)
+    r.lead = .App { target: plat.Target { id: 0, exe: e.app_exe.clone() ?? "", path: e.app_path.clone() ?? "" }, name: kit.trim(e.app_name ?? "").clone() }
+    match e.status {
+        .Failed => r.chips.push(("Failed", .Err))
+        .Discarded => r.chips.push(("Discarded", .Warn))
+        .Ok => if e.latency_ms > 0 { r.meta = hist.latency_label(e.latency_ms) }
+    }
+    if e.rewritten { r.chips.push(("Rewritten", .Info)) }
+    else if e.ai_cleaned { r.chips.push(("AI", .Info)) }
+    else if e.cleanup_failed { r.chips.push(("STT fallback", .Warn)) }
+    r.trailing = if e.status is .Ok && !kit.trim(e.text).is_empty() { .Copy } else { .Chevron }
+    r
+}
+
+priv fn State.offset(s: State, i: u64, d: page.Data) -> i64 {
+    if s.shown() is .Some(shelf) && s.view.get_view(i) is .Some(at) { shelf.offsets.get(at) ?? d.utc_offset } else { d.utc_offset }
+}
+
+priv fn second_line(e: hist.Entry) -> str {
+    if e.status is .Failed {
+        let why = kit.one_line(e.error ?? "")
+        return if why.is_empty() { "Transcription failed." } else { why }
+    }
+    let text = kit.one_line(if kit.trim(e.text).is_empty() { e.raw } else { e.text })
+    if text.is_empty() { "(empty)" } else { kit.truncate(text, ROW_TEXT_CHARS) }
+}
+
+// --- what happens
+
+pub fn State.on(mut s: State, d: page.Data, id: u32, e: page.Event) -> Vec<page.Effect> {
+    if datapages.build.row_at(id) is .Some(i) { return s.on_row(d, i.to_u64(), e) }
+    let out: Vec<page.Effect> = []
+    match e {
+        .Edited { text } => if id == SEARCH { s.query = text.clone(); s.refresh() }
+        .Committed { text } => if id == SEARCH {
+            s.query = text.clone()
+            if s.q().is_empty() { s.hits = .None; s.pending = .None }
+            s.refresh()
+            s.start_search(mut out)
+        }
+        .Toggled { on } => if id == DISCARDED { s.show_discarded = on; s.refresh() }
+        .Pressed => match id {
+            MORE => s.load_more(mut out)
+            CLEAR => if s.pool is .Some(pool) && (pool.more || !pool.entries.is_empty()) { out.push(.Ask {
+                title: "Clear history?", body: "This permanently deletes all saved dictations. It cannot be undone."
+                action: "Clear all", destructive: true, then: .ClearHistory
+            }) }
+            _ => {}
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn State.load_more(mut s: State, mut out: Vec<page.Effect>) {
+    if !s.can_load_more() { return }
+    let loaded: u64 = if s.pool is .Some(pool) { pool.entries.len() } else { 0 }
+    s.want = std.num.min(loaded.to_u32() + PAGE, MAX_LOADED)
+    s.asked = true
+    out.push(datapages.build.fetch_history(s.want, ""))
+}
+
+priv fn State.on_row(mut s: State, d: page.Data, i: u64, e: page.Event) -> Vec<page.Effect> {
+    let .Some(entry) = s.entry(i) else { return [] }
+    match e {
+        .Pressed => {
+            let go = page.Effect.Go { route: .HistoryEntry { id: entry.id } }
+            s.away = true
+            // Its page takes the entry from the data, and a search may have found it far from the newest ones
+            if s.hits_shown() && d.query != s.q() { [datapages.build.fetch_history(MAX_LOADED, s.q()), go] } else { [go] }
+        }
+        .Copy => datapages.build.copy(entry.text)
+        _ => []
+    }
+}
+
+pub fn State.confirmed(mut s: State, d: page.Data, what: page.Confirm) -> Vec<page.Effect> {
+    if !(what is .ClearHistory) { return [] }
+    s.cleared_ms = .Some(d.now_ms)
+    s.pool = .Some(Shelf {})
+    s.want = PAGE
+    s.asked = true
+    s.hits = .None
+    s.pending = .None
+    s.refresh()
+    [.ClearHistory, datapages.build.fetch_history(PAGE, ""), datapages.build.toast("History cleared")]
+}
+
+/// `d.history` answers the pool's question, a search, or somebody else's question.
+pub fn State.fresh(mut s: State, d: page.Data) -> Vec<page.Effect> {
+    let out: Vec<page.Effect> = []
+    if d.query.is_empty() {
+        if d.history_limit >= s.want { s.fill(d, mut out) }
+        else if !s.asked { s.asked = true; out.push(datapages.build.fetch_history(s.want, "")) }
+    } else {
+        if s.pending is .Some(p) && p == d.query { s.pending = .None }
+        let known = if s.hits is .Some(h) { h.query == d.query && h.shelf.is_from(d, MAX_LOADED) } else { false }
+        if d.query == s.q() && !known {
+            s.hits = .Some(Hits { query: d.query.clone(), shelf: s.shelf(d, MAX_LOADED) })
+            s.refresh()
+        }
+    }
+    if s.away { s.back(d, mut out) }
+    out
+}
+
+/// The page is on top again: asks for what went past it.
+priv fn State.back(mut s: State, d: page.Data, mut out: Vec<page.Effect>) {
+    s.away = false
+    let lost = s.asked && !(d.query.is_empty() && d.history_limit >= s.want)
+    if lost { out.push(datapages.build.fetch_history(s.want, "")) }
+    s.pending = .None
+    s.start_search(mut out)
+    // An answer that is not in `d` may still have an entry that was deleted
+    if s.hits_shown() && d.query != s.q() { out.push(datapages.build.fetch_history(MAX_LOADED, s.q())) }
+}

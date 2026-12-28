@@ -1,0 +1,76 @@
+/// A server of the user's own that speaks OpenAI's form, or Azure OpenAI. The address may be given with or without
+/// the path of an API call.
+namespace stt
+
+priv const AZURE_HOSTS: [str; 3] = [".openai.azure.com", ".cognitiveservices.azure.com", ".services.ai.azure.com"]
+priv const AZURE_VERSION: str = "2024-10-21"
+priv const PATH: str = "/audio/transcriptions"
+
+/// Ends that are cut off, one after the other, and what takes their place.
+priv const API_PATHS: [(str, str); 10] = [
+    ("/v1/chat/completions", "/v1"), ("/chat/completions", ""), ("/v1/responses", "/v1"), ("/responses", ""), ("/v1/models", "/v1"),
+    ("/models", ""), ("/v1/audio/transcriptions", "/v1"), (PATH, ""), ("/v1/audio/translations", "/v1"), ("/audio/translations", ""),
+]
+
+priv fn custom(seq: u64, audio: mic.Audio, o: Options, l: Login) -> Transcript needs { net.Http, api.Cancels, std.sys.Random } fails { api.Fault } {
+    let model = model_or(o, "whisper-1")
+    let (url, azure) = endpoint(l.base_url, model)?
+    let c = Caller { seq, peer: api.Peer { name: "Your server", model: .Some(model.clone()), self_hosted: true }, base: url.clone(), keys: secrets(l), timeout_ms: limit_ms(o) }
+    let auth = if own_key(l) == "" { Option<net.Header>.None }
+        else if azure { Option<net.Header>.Some(net.Header { name: "api-key", value: own_key(l) }) }
+        else { bearer(l.key) }
+    upload(c, audio, o, Form { url, auth, model: model.clone(), prompt_chars: clean.prompt_limit(url.contains("api.groq.com"), model) })?
+}
+
+/// Where the recording goes, and whether that is Azure. Azure picks the model by the name of its deployment.
+priv fn endpoint(configured: str, model: str) -> (str, bool) fails { api.Fault } {
+    let given = api.check_base(configured)?
+    let azure = is_azure(given)
+    let own = if azure { azure_url(given, model) } else { Option<str>.None }
+    (own ?? with_path(short_base(given), PATH), azure)
+}
+
+/// An address in three parts: up to the path, `?query`, `#fragment`.
+priv fn url_parts(url: str) -> (str, str, str) {
+    let hash = url.find("#") ?? url.len()
+    let query = std.num.min(url.find("?") ?? hash, hash)
+    (url[..query].clone(), url[query..hash].clone(), url[hash..].clone())
+}
+
+/// The base of an address that names one of the calls.
+priv fn short_base(url: str) -> str {
+    let (path, query, hash) = url_parts(kit.trim(url))
+    path = without_slashes(path)
+    for (end, instead) in API_PATHS {
+        if ends_with(path, end) { path = without_slashes("${path[..path.len() - end.len()]}$instead") }
+    }
+    "$path$query$hash"
+}
+
+priv fn ends_with(s: str, end: str) -> bool {
+    s.len() >= end.len() && s.is_char_boundary(s.len() - end.len()) && net.eq_ignore_case(s[s.len() - end.len()..], end)
+}
+
+priv fn with_path(base: str, path: str) -> str {
+    let (before, query, hash) = url_parts(base)
+    "$before$path$query$hash"
+}
+
+priv fn is_azure(url: str) -> bool {
+    let host = net.host_of(url)
+    for end in AZURE_HOSTS { if host.ends_with(end) { return true } }
+    false
+}
+
+/// The address of a deployment. One that is complete already stays, with its own `api-version`.
+priv fn azure_url(given: str, deployment: str) -> Option<str> {
+    let (whole, query, _) = url_parts(given)
+    let path = without_slashes(whole)
+    if ends_with(path, PATH) || ends_with(path, "/audio/translations") { return .Some("$whole$query") }
+    if kit.trim(deployment) == "" { return .None }
+    let version = ""
+    for pair in query.replace("?", "").split("&") { if version == "" && pair.starts_with("api-version=") { version = pair["api-version=".len()..].clone() } }
+    let scheme = whole[..whole.find("://") ?? 0].clone()
+    let name = net.percent_encode_query(kit.trim(deployment))
+    .Some("$scheme://${net.authority(given)}/openai/deployments/$name$PATH?api-version=${if version == "" { AZURE_VERSION } else { version }}")
+}
