@@ -1,28 +1,32 @@
-/// macOS: event tap, pasteboard, keys, front app.
+/// macOS: event tap, pasteboard, keys, the app in front. `macin.main` is a program that drives the two
+/// layers by hand.
 Package {
     name: "macin"
+    entry: "macin.main.main"
     deps: [
-        Dep { name: "objc", allow_ffi: true }
         Dep { name: "plat" }
         Dep { name: "hotkey" }
         Dep { name: "flow" }
+        Dep { name: "store", caps: [.Clock, .Fs] }
     ]
     ffi: Ffi {
         symbols: [
-            "otk_*", "CG*", "CF*", "TIS*", "UCKeyTranslate", "LMGetKbdType", "IsSecureEventInputEnabled", "AX*",
-            "pthread_set_qos_class_self_np", "dlsym", "memcpy", "usleep", "getpid", "objc_autoreleasePoolPush",
-            "objc_autoreleasePoolPop", "objc_retain", "objc_release", "objc_allocateClassPair",
-            "objc_registerClassPair", "objc_getClass", "sel_registerName", "objc_getProtocol", "class_addMethod",
-            "class_addProtocol", "class_createInstance", "object_getIndexedIvars", "NSObject", "NSString",
-            "NSData", "NSMutableArray", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSRunningApplication",
-            "generalPasteboard", "pasteboardItems", "types", "count", "objectAtIndex:", "dataForType:", "length",
-            "getBytes:length:", "UTF8String", "lengthOfBytesUsingEncoding:", "initWithBytes:length:encoding:",
-            "dataWithBytes:length:", "alloc", "new", "autorelease", "setData:forType:", "setString:forType:",
-            "setDataProvider:forTypes:", "addObject:", "array", "changeCount", "clearContents",
-            "prepareForNewContentsWithOptions:", "writeObjects:", "respondsToSelector:", "accessBehavior",
-            "pasteboard:item:provideDataForType:", "sharedWorkspace", "frontmostApplication", "processIdentifier",
-            "bundleIdentifier", "bundleURL", "path", "runningApplicationWithProcessIdentifier:",
-            "activateWithOptions:", "isTerminated", "isHidden", "unhide",
+            "otk_*", "CG*", "CF*", "TIS*", "AX*", "IsSecureEventInputEnabled", "LMGetKbdType", "UCKeyTranslate", "_dispatch_main_q",
+            "class_addMethod", "class_addProtocol", "class_createInstance", "dispatch_async_f", "dlsym", "getpid", "memcpy", "notify_cancel",
+            "notify_register_mach_port", "objc_allocateClassPair", "objc_autoreleasePoolPop", "objc_autoreleasePoolPush", "objc_getClass",
+            "objc_getProtocol", "objc_registerClassPair", "objc_release", "object_getIndexedIvars", "pthread_main_np",
+            "pthread_set_qos_class_self_np", "sel_registerName", "sysctlbyname", "usleep", "NSApplication", "NSData", "NSDictionary",
+            "NSMutableArray", "NSObject", "NSPasteboard", "NSPasteboardItem", "NSRunningApplication", "NSString", "NSWorkspace",
+            "NSWorkspaceOpenConfiguration", "UTF8String", "accessBehavior", "activateWithOptions:", "addObject:", "addObserver:selector:name:object:",
+            "alloc", "appActivated:", "array", "autorelease", "bundleIdentifier", "bundleURL", "changeCount", "clearContents", "configuration",
+            "count", "dataForType:", "dataWithBytes:length:", "dictionaryWithObject:forKey:", "executableURL", "frontmostApplication",
+            "generalPasteboard", "getBytes:length:", "initWithBytes:length:encoding:", "intValue", "isActive", "isHidden", "isTerminated",
+            "keyWindow", "length", "lengthOfBytesUsingEncoding:", "localizedName", "new", "notificationCenter", "objectAtIndex:", "objectForKey:",
+            "openApplicationAtURL:configuration:completionHandler:", "orderOut:", "pasteboard:item:provideDataForType:", "pasteboardItems", "path",
+            "prepareForNewContentsWithOptions:", "processIdentifier", "removeObserver:", "respondsToSelector:",
+            "runningApplicationWithProcessIdentifier:", "setActivates:", "setAddsToRecentItems:", "setData:forType:", "setDataProvider:forTypes:",
+            "setString:forType:", "sharedApplication", "sharedWorkspace", "stringForType:", "types", "unhide", "userInfo", "writeObjects:",
+            "yieldActivationToApplication:",
         ]
         macos: Link { frameworks: ["AppKit", "ApplicationServices", "Carbon", "CoreFoundation", "Foundation"] }
     }

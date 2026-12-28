@@ -1,36 +1,57 @@
-/// Pausing the "now playing" app on macOS: a script in Apple's own `osascript`, which alone may still ask
-/// MediaRemote (macOS 15.4+). The script file is the Rust app's `media_mac.jxa.js`, unchanged.
+/// Pausing the "now playing" app on macOS. There is no public API for this: since 15.4 only Apple's own programs may
+/// ask MediaRemote what is playing, so a short script in `/usr/bin/osascript` reads the state and sends the command
+/// in one go. A player is ours only if it was seen to change from playing to paused.
 namespace macsys.media
 
-/// What the script saw. A resume is sent only while this same player shows this same title and is still paused.
+/// Who was paused. The script resumes only while this same player shows this same title and is still paused; "play"
+/// without a player would open Music.
+@derive(Eq, Show)
 pub struct Owner { pid: i64, bundle: str, title: str }
-pub enum Reply { Done(Owner), Nothing(str), Failed(str) }
 
 @derive(std.Json) priv struct Now { pid: i64 = 0, bundle: str = "", title: str = "", playing: bool = false }
 @derive(std.Json) priv struct Answer { r: str = "", now: Option<Now> = .None }
 
-/// `action`: `get`, `pause` or `resume`. The owner goes in on stdin: arguments show up in `ps`.
-/// `program` is `/usr/bin/osascript`; a test puts a stand-in there.
-pub fn run(program: str, script: str, action: str, owner: Option<Owner>) -> Reply needs { std.sys.Process, std.sys.Clock } {
+/// The script waits up to 1 s for the player; a cold start of osascript comes on top.
+priv const LIMIT_MS: u64 = 3000
+
+/// Pauses what plays; `Some` only when it was seen to stop. At most 3 s.
+pub fn pause(program: str) -> Option<Owner> needs { macsys.child.Spawn, macsys.os.Libc } { stopped(run(program, "pause", .None)) }
+/// Resumes `o` if it is still the current player and still paused.
+pub fn resume(program: str, o: Owner) needs { macsys.child.Spawn, macsys.os.Libc } { let _ = run(program, "resume", .Some(o.clone())) }
+/// Asks and changes nothing: the next run starts faster.
+pub fn warm(program: str) needs { macsys.child.Spawn, macsys.os.Libc } { let _ = run(program, "get", .None) }
+
+/// The line that the script answers with; empty when there was none in time.
+priv fn run(program: str, action: str, owner: Option<Owner>) -> str needs { macsys.child.Spawn, macsys.os.Libc } {
+    macsys.child.output(program, ["-l", "JavaScript", "-", action.clone()], source(owner), LIMIT_MS)
+}
+/// The owner goes in on stdin with the script: arguments, and so a title, show up in `ps`.
+priv fn source(owner: Option<Owner>) -> str {
     let own = match owner { .None => "null", .Some(o) => "{\"pid\":${o.pid},\"bundle\":${std.json.encode(o.bundle)},\"title\":${std.json.encode(o.title)}}" }
-    let text = "const OWNER = $own;\n$script"
-    let out = std.bytes.Bytes.new()
-    try {
-        let c = std.sys.command(program)
-        for a in ["-l", "JavaScript", "-", action.clone()] { std.sys.arg(mut c, a) }
-        let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
-        errdefer std.sys.IoChild.abort(move child)
-        child.write_all(std.bytes.of_str(text))?
-        child.close_stdin()
-        // The script waits up to 1 s for the player; a cold start of osascript comes on top.
-        let until = std.sys.Clock.now() + 3_000_000_000
-        while std.sys.Clock.now() < until {
-            if child.read_stdout_within(mut out, until - std.sys.Clock.now())? == 0 { break }
-        }
-        std.sys.IoChild.abort(move child)
-    } catch { e => return .Failed("$e") }
-    let line = (std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) catch { _ => "" }).trim().clone()
-    let a = std.json.decode<Answer>(line) catch { _ => return .Failed("no answer") }
-    if a.r == "done" { if a.now is .Some(n) { return .Done(Owner { pid: n.pid, bundle: n.bundle.clone(), title: n.title.clone() }) } }
-    .Nothing(a.r.clone())
+    "const OWNER = $own;\n$SCRIPT"
+}
+/// Of all answers only "done", with the player it was done to, makes that player ours.
+priv fn stopped(line: str) -> Option<Owner> {
+    let a = std.json.decode<Answer>(kit.trim(line)) ?? return .None
+    if a.r != "done" { return .None }
+    let n = a.now ?? return .None
+    if n.pid > 0 { .Some(Owner { pid: n.pid, bundle: n.bundle, title: n.title }) } else { .None }
+}
+
+test "only a confirmed pause is ours" {
+    let now = "{\"pid\": 42, \"bundle\": \"com.apple.Music\", \"title\": \"Song \\\"1\\\"\", \"playing\": true}"
+    assert stopped("{\"r\": \"done\", \"now\": $now}\n") == Option.Some(Owner { pid: 42, bundle: "com.apple.Music", title: "Song \"1\"" })
+    for r in ["unconfirmed", "nothing", "state", "not-ours", "unavailable"] { assert stopped("{\"r\": \"$r\", \"now\": $now}") == Option.None }
+    for line in ["{\"r\": \"none\"}", "{\"r\": \"done\"}", "{\"r\": \"done\", \"now\": {\"pid\": 0}}", "{\"r\": \"done\", \"now\": null}", "7", "", "execution error"] {
+        assert stopped(line) == Option.None
+    }
+}
+test "the owner is one line of the script" {
+    let s = source(.Some(Owner { pid: 7, bundle: "a.b", title: "\"; quit();\n\u{2028}\\" }))
+    let first = s.lines()[0]
+    assert first == "const OWNER = {\"pid\":7,\"bundle\":\"a.b\",\"title\":${std.json.encode("\"; quit();\n\u{2028}\\")}};"
+    assert source(.None).starts_with("const OWNER = null;\n// Runs in `osascript")
+}
+test "the constant is the file" {
+    provide { std.sys.Host } { assert std.sys.Fs.read_text("macsys/nowplaying.js")? == SCRIPT }
 }

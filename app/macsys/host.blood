@@ -1,0 +1,165 @@
+/// The process among others: one instance, orders from a second start, and what the system announces. Between
+/// `claim` and `release` there are two threads: one in a run loop for the message port, one for the news. Both
+/// sleep until something comes; the second also looks every two seconds while a permission is missing.
+namespace macsys
+
+/// `old`: what the signals did before.
+priv struct Live { held: ipc.Held, news_read: i32 = -1, old: Vec<u64> = [], up: bool = false }
+priv fn dead() -> Live { Live { held: ipc.Held {} } }
+
+priv struct Doorman { port: u64, state: std.sync.Shared<std.sync.Atomic<u64>> }
+priv struct Reader { news: i32, out: std.sync.Sink<plat.HostEvent> }
+
+pub layer MacHost(): plat.Host needs { os.Libc, cf.C, oc.O, ipc.M, ipc.Entry, events.N, events.Entry, perms.P, perms.Entry, std.sys.Threads } {
+    let live: std.sync.Mutex<Live> = std.sync.Mutex.new(dead())
+    let crew: std.sync.Channel<std.sys.Thread<()>> = std.sync.Channel.new(0)
+    defer os.disband(move crew)
+    let incoming: std.sync.Channel<plat.HostEvent> = std.sync.Channel.new(0)
+    defer end_incoming(move incoming)
+    // A channel closes with its last sink, and the reader may be started again.
+    let tell: std.sync.Sink<plat.HostEvent> = std.sync.Channel.sink(incoming)
+    defer end_teller(move tell)
+    let door: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0)
+    defer end_door(move door)
+    defer shutdown(live, crew, door)
+    let known: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn claim() -> plat.Claim {
+        live.with { mut l =>
+            if l.up { return .First }
+            let held = ipc.acquire() ?? return .Taken
+            let read = open_pipe()
+            // Somebody holds our number. Nothing in this program does, and without it we would be deaf.
+            if read < 0 { ipc.hang_up_unserved(held); return .Failed }
+            l = Live { held, news_read: read, old: events.catch_signals(), up: true }
+            door.with { a => a.store(0, .Release) }
+            open_door(l, crew, tell, door)
+            // Both last as long as the process.
+            if !known.swap(true, .AcqRel) { events.watch(); stay_awake() }
+            .First
+        }
+    }
+    fn next(wait_ms: u64) -> Option<plat.HostEvent> {
+        match move incoming.recv_timeout(wait_ms * 1_000_000) { .Ok(e) => .Some(e), .Err(_) => .None }
+    }
+    fn set_phase(code: u64) { live.with { mut l => ipc.set_phase(l.held, code) } }
+    fn send(order: nav.Order, wait_ms: u64) -> Option<u64> {
+        let (id, word) = order.encode()
+        ipc.send(id, word, wait_ms)
+    }
+    fn release() { shutdown(live, crew, door) }
+}
+priv fn end_incoming(move c: std.sync.Channel<plat.HostEvent>) { let _ = c.into_vec() }
+priv fn end_teller(move t: std.sync.Sink<plat.HostEvent>) { t.release() }
+priv fn end_door(move d: std.sync.Shared<std.sync.Atomic<u64>>) { d.release_atomic() }
+priv fn Doorman.drop(move d: Doorman) { let Doorman { state, .. } = move d; state.release_atomic() }
+priv fn Reader.drop(move r: Reader) { let Reader { out, .. } = move r; out.release() }
+
+/// The end to read from; the other one is [[news.FD]] from now on. -1: impossible.
+priv fn open_pipe() -> i32 needs { os.Libc } {
+    if os.Libc.fcntl(news.FD, 1, 0) >= 0 { return -1 } // F_GETFD
+    let (r, w) = os.pipe() ?? return -1
+    let ok = os.Libc.dup2(w, news.FD) == news.FD
+    os.shut(w)
+    if !ok { os.shut(r); return -1 }
+    os.keep_to_us(news.FD)
+    r
+}
+
+priv fn open_door(l: Live, crew: std.sync.Channel<std.sys.Thread<()>>, tell: std.sync.Sink<plat.HostEvent>, door: std.sync.Shared<std.sync.Atomic<u64>>)
+    needs { os.Libc, cf.C, oc.O, ipc.M, events.N, events.Entry, perms.P, perms.Entry, std.sys.Threads } {
+    if l.held.port == 0 { door.with { a => a.store(1, .Release) } }
+    else if os.start("ot-door", crew, move Doorman { port: l.held.port, state: door.share() }, { move j => ipc.serve(j.port, j.state); j.drop() }) is .Some(j) {
+        door.with { a => a.store(1, .Release) }
+        j.drop()
+    }
+    if os.start("ot-news", crew, move Reader { news: l.news_read, out: tell.share() }, { move j => read_news(move j) }) is .Some(j) { j.drop() }
+}
+
+/// Gives the name back first, so that another start can have it, then ends the threads.
+priv fn shutdown(live: std.sync.Mutex<Live>, crew: std.sync.Channel<std.sys.Thread<()>>, door: std.sync.Shared<std.sync.Atomic<u64>>) needs { os.Libc, cf.C, ipc.M } {
+    live.with { mut l =>
+        if !l.up { return }
+        if l.held.port != 0 { ipc.hang_up(l.held, door) }
+        news.post(news.STOP, 0)
+        while (move crew.try_recv()) is .Ok(t) { std.sys.Thread.join(move t) }
+        events.restore_signals(l.old)
+        os.shut(news.FD)
+        os.shut(l.news_read)
+        l = dead()
+    }
+}
+
+/// Keeps App Nap away, which slows the timers of an app without a window down to seconds. The machine may still
+/// sleep. For the rest of the process.
+priv fn stay_awake() needs { oc.O, cf.C } {
+    let why = cf.string("Waiting for the dictation hotkey")
+    oc.pooled() { =>
+        // NSActivityUserInitiatedAllowingIdleSystemSleep
+        let _ = oc.O.retain(oc.O.begin(oc.O.process(oc.O.ns_process()), 0x00EFFFFF, why))
+    }
+    cf.C.CFRelease(why)
+}
+
+priv struct Seen { control: plat.Access, mic: plat.Access, at: u64 }
+priv fn Seen.missing(s: Seen) -> bool { !(s.control is .Granted) || !(s.mic is .Granted) }
+
+priv fn read_news(move job: Reader) needs { os.Libc, cf.C, oc.O, events.N, events.Entry, perms.P, perms.Entry } {
+    events.watch_sound()
+    let changes = events.permission_changes()
+    let seen = Seen { control: perms.control(true), mic: perms.microphone(), at: os.now_ms() }
+    // Once by ourselves: what changed between the start of the app and this look must not be missed.
+    let _ = job.out.send(.PermissionsChanged)
+    let (rest, second): (Vec<u8>, u64) = ([], 0)
+    let open = true
+    while open {
+        let up = os.wait([job.news, changes.0], news.next_look(os.now_ms(), second, seen.missing(), seen.at))
+        let told = false
+        if up[0] {
+            for (code, word) in news.take(job.news, mut rest) {
+                match news.meaning(code, word) {
+                    .Tell(e) => { let _ = job.out.send(e.clone()) }
+                    .SoundRestarted => { events.watch_sound(); let _ = job.out.send(.DevicesChanged) }
+                    .Permissions => { told = true }
+                    .Stop => { open = false }
+                    .Nothing => {}
+                }
+            }
+        }
+        if up[1] {
+            let token: Vec<u8> = [0, 0, 0, 0]
+            let _ = os.Libc.read(changes.0, mut token, std.ffi.CSize.from_u64(4))
+            told = true
+        }
+        let now = os.now_ms()
+        if told { second = now + 500 } else if second > 0 && now >= second { second = 0; told = true }
+        if told || (seen.missing() && now >= seen.at + 2000) { compare(mut seen, told, job.out) }
+    }
+    events.unwatch_sound()
+    events.no_more(changes)
+    job.drop()
+}
+/// A look for a missing microphone need not ask the window server about control each time.
+priv fn compare(mut seen: Seen, told: bool, out: std.sync.Sink<plat.HostEvent>) needs { cf.C, oc.O, perms.P, perms.Entry } {
+    let now = Seen { control: perms.control(told || !(seen.control is .Granted)), mic: perms.microphone(), at: os.now_ms() }
+    if now.control != seen.control || now.mic != seen.mic { let _ = out.send(.PermissionsChanged) }
+    seen = now
+}
+
+/// Every service of C and macOS that the layers of this package need, and the two layers below them.
+/// `main` provides these first.
+pub layer Mac = { os.Libc, child.Spawn, cf.C, oc.O, ipc.M, ipc.Entry, events.N, events.Entry, perms.P, perms.Entry, mute.A, keychain.S, autostart.X, apps.G, shell.L, mute.CoreAudio, KeychainLook }
+
+/// `main` contains `if false { macsys.keep_callbacks() }`: a program leaves out the C functions of another package
+/// that nothing calls, and only macOS calls these.
+pub fn keep_callbacks() needs { os.Libc, cf.C, oc.O, events.N, events.Entry, perms.P } {
+    if !(std.os.target() is .MacOs) { return }
+    let _ = ipc.on_message(0, 0, 0, 0)
+    events.on_all(0, 0, 0, 0, 0)
+    events.on_note(0, oc.O.workspace(oc.O.ns_workspace()))
+    let _ = events.on_devices(0, 0, 0, 0)
+    events.on_signal(0)
+    events.on_main(0)
+    let _ = perms.on_tap(0, 0, 0, 0)
+    perms.on_mic(0, 0)
+}
