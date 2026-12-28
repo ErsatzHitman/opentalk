@@ -33,7 +33,7 @@ pub struct Peer {
 priv const SELF_HOSTED: str = "Your server"
 
 pub fn message_for(code: Code, p: Peer) -> str {
-    let model: Option<str> = match p.model { .Some(m) => if kit.trim(m) == "" { .None } else { .Some(kit.trim(m)) }, .None => .None }
+    let model: Option<str> = match p.model { .Some(m) => if kit.trim(m) == "" { .None } else { .Some(kit.trim(m).clone()) }, .None => .None }
     if p.self_hosted { return self_hosted_message(code, model) }
     let who = p.name.clone()
     match code {

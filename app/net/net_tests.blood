@@ -162,7 +162,8 @@ test "readers take anything" (seed: u64) {
             b.push(match x % 7 { 0 => 0xe2, 1 => ' ', 2 => ':', 3 => '\n', 4 => '-', 5 => '%', _ => (x >> 8 & 255).to_u8() })
         }
         let s = std.text.from_utf8_lossy(b)
-        let _ = parse_head(b)
+        for h in parse_head(b).1 { assert !h.name.contains(":") && find_header([h.clone()], h.name) == .Some(h.value.clone()) }
+        assert percent_decode(percent_encode(s)) == s
         let _ = frame_at(b)
         let _ = kde_text("[Proxy Settings]\n$s")
         let _ = windows_text(s, s, s)

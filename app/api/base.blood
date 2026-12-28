@@ -4,7 +4,7 @@ namespace api
 /// A base URL a key may be sent to, without blanks around it and slashes at its end: `https://`, or
 /// `http://` to this computer or a private address. Without a scheme it becomes `https://`.
 pub fn check_base(url: str) -> str fails { Fault } {
-    let u = kit.trim(url)
+    let u = kit.trim(url).clone()
     while u.ends_with("/") && !u.ends_with("://") { u = u[..u.len() - 1].clone() }
     if u == "" { fail Fault { code: .NotConfigured, message: "No server URL is set for the custom endpoint. Add it in Settings." } }
     if !u.contains("://") { u = "https://$u" }
