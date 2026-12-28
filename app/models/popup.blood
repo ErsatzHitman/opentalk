@@ -1,0 +1,280 @@
+/// The popup with its pages, a user at it and a runner that saves what it is told to: open, go back, type, answer,
+/// close at any moment. Every state is drawn and the drawing is read again.
+namespace models
+
+priv const ROUTES: [nav.Route; 17] = [
+    .Home, .History, .HistoryEntry { id: 3 }, .Dictionary, .Snippets, .SnippetEdit { index: .None }, .SnippetEdit { index: .Some(0) }, .SettingsIndex,
+    .Settings { section: .Preferences }, .Settings { section: .Hotkeys }, .Settings { section: .SpeechToText }, .Settings { section: .Cleanup },
+    .Settings { section: .Privacy }, .Pick { picker: .Language }, .Pick { picker: .LlmModel }, .SttCloud, .Setup,
+]
+priv const KEYS: [str; 13] = ["Down", "Up", "Tab", "Shift+Tab", "Enter", " ", "Escape", "Home", "End", "Left", "Right", "Delete", "Backspace"]
+priv const TYPED: [str; 6] = ["", "word", "two words", "https://example.com/v1", "Ünï\u{0301} 語", "0123456789abcdef"]
+priv const COMBOS: [str; 4] = ["", "A", "Control+Alt+F9", "Control+Super"]
+
+/// A page that was open, and where the keys were when another one covered it.
+priv struct Visited { route: nav.Route, at: popup.Spot }
+
+priv struct Tray {
+    p: popup.Popup
+    d: page.Data
+    bug: str
+    now: u64 = 10000
+    /// What the runner has on disk.
+    saved: conf.Config
+    made: bool = false
+    recording: bool = false
+    /// Pages under the one in sight, as they were left.
+    under: Vec<Visited> = []
+    next_id: i64 = 6
+}
+
+priv fn popup_info() -> tearkit.host.Info {
+    tearkit.host.Info {
+        id: "popup", description: "Navigation and editing in the popup", max_steps: 50, bug: "lost-save"
+        cover: [
+            cover("saved", 20), cover("a page back", 20), cover("three pages deep", 3), cover("closed while typing", 3), cover("asked", 5), cover("answered yes", 1)
+            cover("recording a hotkey", 3), cover("news while typing", 2), cover("list", 4), cover("a line of the app", 5)
+        ]
+    }
+}
+
+priv fn entry_of(id: i64) -> hist.Entry { hist.Entry { id, ts: 1791547100000 + id * 1000, text: "Dictation $id", duration_ms: 1000 } }
+
+priv fn empty_data(os: hotkey.Os) -> page.Data {
+    page.Data {
+        os, version: "2.0.0", now_ms: 1791547200000, utc_offset: 0, history_limit: 200, cleanup_prompt: "Built-in"
+        paths: page.Paths { data: "D", config: "", history: "", logs: "L", models: "" }
+    }
+}
+
+priv fn popup_model(o: tearkit.host.Open) needs { tearkit.host.Stage } {
+    let os: hotkey.Os = if o.seed % 3 == 0 { .Windows } else if o.seed % 3 == 1 { .Mac } else { .Linux }
+    let d = empty_data(os)
+    d.history.entries = [entry_of(i) for i in 1i64..6]
+    let c = conf.Config { dictionary: ["OpenTalk", "Blood"], snippets: [conf.Snippet { trigger: "sig", replacement: "Regards" }] }
+    let x = Tray { p: popup.Popup.new(c, d.clone()), d, bug: o.bug.clone(), saved: c }
+    let t = tearkit.host.Turn {}
+    loop {
+        x.rules(mut t.check)
+        x.offer(mut t.choices)
+        t.seen = "{\"route\":\"${x.p.route()}\",\"at\":\"${x.p.spot()}\",\"open\":${x.p.is_open()},\"deep\":${x.p.stack.len()},\"editing\":${x.p.editing()},\"asked\":${x.p.ask is .Some(_)}}"
+        let a = tearkit.host.Stage.turn(move t) ?? return
+        t = tearkit.host.Turn {}
+        x.now += 50
+        x.happens(a, mut t)
+    }
+}
+
+priv fn Tray.offer(x: Tray, mut out: tearkit.host.Choices) {
+    if x.p.win.closing > 0 { out.op(30, "Window is gone") }
+    out.op(if x.made { 1 } else { 10 }, "Tray icon")
+    out.op(1, "Shortcut")
+    out.upto(if x.made { 2 } else { 10 }, "Open", "n", ROUTES.len() - 1)
+    out.op(2, "Time passes")
+    out.upto(2, "News", "n", 5)
+    if !x.made { return }
+    out.op(if x.p.toast is .Some(_) { 0 } else { 1 }, "App says")
+    if x.p.toast is .Some(_) { out.op(6, "Time passes") }
+    out.upto(8, "Key", "n", KEYS.len() - 1)
+    out.upto(3, "Point at", "n", 40)
+    out.op(1, "Another window")
+    if x.p.ask is .Some(_) { out.op(8, "Yes"); out.op(4, "No"); return }
+    if x.p.stack.is_empty() { out.upto(14, "Row", "n", x.p.choices().len() - 1); return }
+    let n = x.p.stops().count()
+    if n > 0 { out.upto(18, "Press", "n", n - 1); out.upto(6, "Go to", "n", n - 1); out.upto(2, "Bin of", "n", n - 1) }
+    out.op(3, "Back")
+    if x.p.editing() { out.upto(20, "Type", "n", TYPED.len() - 1); out.op(4, "Return") }
+    if x.recording { out.upto(12, "Keys", "n", COMBOS.len() * 2 - 1) }
+    if x.p.body().rows > 0 { out.upto(1, "Scroll", "n", 20) }
+}
+
+/// A control's key as the bridge gives it back.
+priv fn token_named(key: str) -> u64 { look.token((key[1..].parse_u64() ?? 0).to_u32(), if key.starts_with("i") { .Main } else { .Frame }) }
+
+priv fn Tray.happens(mut x: Tray, a: tearkit.host.Action, mut t: tearkit.host.Turn) {
+    let n = a.num("n")
+    let page_token = look.token(look.PAGE, .Frame)
+    match a.op() {
+        "Window is gone" => x.ui(.Window { win: 1, state: 0 }, mut t)
+        "Tray icon" => { let e = if x.d.os is .Linux { tree.Event.TrayActivate {} } else { tree.Event.TrayActivate { x: 100, y: 10, w: 20, h: 20 } }; x.ui(e, mut t) }
+        "Shortcut" => x.tell(.Order { order: .ToggleByKeys }, mut t)
+        "Open" => x.tell(.Order { order: .Open { route: ROUTES[n] } }, mut t)
+        "Time passes" => {
+            if x.p.toast is .Some(_) { t.check.label("a line of the app") }
+            x.now += 3000
+            x.tell(.Tick, mut t)
+            t.check.that(x.p.toast is .None, "a-line-goes-again", "")
+        }
+        "App says" => {
+            x.tell(.Say { text: "Could not save settings" }, mut t)
+            t.check.that((x.p.toast is .Some(_)) == !x.p.stack.is_empty(), "a-line-for-the-page", "at ${x.p.route()}")
+        }
+        "News" => x.news(n, mut t)
+        "Key" => x.key(KEYS[n], mut t)
+        "Point at" => x.ui(.Hover { win: 1, token: if n % 2 == 0 { look.token((100 + n / 2).to_u32(), .Main) } else { look.token((n / 2).to_u32(), .Frame) }, on: n % 5 > 0 }, mut t)
+        "Another window" => x.ui(.Window { win: 1, state: 4 }, mut t)
+        "Yes" | "No" => {
+            t.check.label("asked")
+            if a.op() == "Yes" { t.check.label("answered yes") }
+            x.ui(.Press { win: 1, token: look.token(if a.op() == "Yes" { look.CONFIRM } else { look.CANCEL }, .Frame), clicks: 1 }, mut t)
+        }
+        "Row" => { let to = x.p.choices().get(n) ?? return; x.ui(.Press { win: 1, token: token_named(popup.home_key(to)), clicks: 1 }, mut t) }
+        "Press" | "Go to" | "Bin of" => {
+            let id = x.p.stops().at(n) ?? return
+            x.focus(look.token(id, .Main), mut t)
+            if a.op() != "Go to" { x.ui(.Press { win: 1, token: look.token(id, if a.op() == "Press" { .Main } else { .Delete }), clicks: 1 }, mut t) }
+        }
+        "Back" => { x.focus(page_token, mut t); x.goes_back(.Press { win: 1, token: look.token(look.BACK, .Frame), clicks: 1 }, mut t) }
+        "Type" => if x.p.spot() is .Item { id } { x.ui(.Edit { win: 1, token: look.token(id, .Main), text: TYPED[n].clone() }, mut t) }
+        "Return" => if x.p.spot() is .Item { id } {
+            let text = if x.p.stack[x.p.stack.len() - 1].edit is .Some(e) { e.text.clone() } else { "" }
+            x.ui(.Submit { win: 1, token: look.token(id, .Main), text }, mut t)
+        }
+        "Keys" => x.tell(.Captured { accel: COMBOS[n / 2].clone(), done: n % 2 == 1 }, mut t)
+        "Scroll" => { t.check.label("list"); x.ui(.Visible { win: 1, token: look.token(look.ROWS, .Frame), from: n.to_u32(), to: n.to_u32() + 12 }, mut t) }
+        _ => t.check.that(false, "model", "no action ${a.op()}")
+    }
+}
+
+priv fn Tray.ui(mut x: Tray, e: tree.Event, mut t: tearkit.host.Turn) { x.tell(.Ui { event: e.clone() }, mut t) }
+
+/// The keys go from one control to another, as the bridge tells it.
+priv fn Tray.focus(mut x: Tray, to: u64, mut t: tearkit.host.Turn) {
+    let (old, page_token) = (token_named(x.p.keys_at()), look.token(look.PAGE, .Frame))
+    if old == to { return }
+    if old != page_token { x.ui(.Focus { win: 1, token: old, on: false }, mut t) }
+    if to != page_token { x.ui(.Focus { win: 1, token: to, on: true }, mut t) }
+}
+
+/// Every page that covers another one leads back to it, and to the control the user came from.
+priv fn Tray.goes_back(mut x: Tray, e: tree.Event, mut t: tearkit.host.Turn) {
+    let deep = x.p.stack.len()
+    let leaves = deep > 0 && x.p.win.closing == 0 && x.p.capture is .None && !x.p.editing() && x.p.ask is .None
+    x.ui(e, mut t)
+    if x.bug == "back-twice" { x.ui(e, mut t) }
+    if !leaves { return }
+    t.check.that(x.p.stack.len() == deep - 1, "back-is-one-page", "from $deep pages to ${x.p.stack.len()}")
+    t.check.label("a page back")
+    if deep > 1 && x.under.len() >= deep - 1 {
+        let v = x.under[deep - 2]
+        t.check.that(x.p.route() == v.route && (x.p.spot() == v.at || x.p.spot() is .None), "back-is-where-it-was", "${v.route} at ${v.at}, now ${x.p.route()} at ${x.p.spot()}")
+    }
+}
+
+priv fn Tray.key(mut x: Tray, name: str, mut t: tearkit.host.Turn) {
+    let page_token = look.token(look.PAGE, .Frame)
+    let at = token_named(x.p.keys_at())
+    let (key, mods) = if name == "Shift+Tab" { ("Tab", 1u8) } else { (name.clone(), 0u8) }
+    if x.p.ask is .Some(_) { x.ui(.Key { win: 1, token: look.token(look.DISMISS, .Frame), mods, name: key }, mut t); return }
+    if name == "Escape" && (at == page_token || !x.p.stack.is_empty()) { x.goes_back(.Escape { win: 1, token: page_token }, mut t); return }
+    if x.p.stack.is_empty() { x.ui(.Key { win: 1, token: at, mods, name: key }, mut t); return }
+    if x.p.editing() && key != "Tab" { return }
+    let moves = !x.p.astray()
+    if at != page_token { x.ui(.Key { win: 1, token: at, mods, name: key.clone() }, mut t) }
+    x.ui(.Key { win: 1, token: page_token, mods, name: key.clone() }, mut t)
+    if x.p.stack.is_empty() { return }
+    if key == "Tab" && moves { x.tab(mods == 1, mut t) }
+    if key == " " && at != page_token { x.ui(.Press { win: 1, token: at, clicks: 1 }, mut t) }
+}
+/// Rune goes on to the next control by itself, round over the back button.
+priv fn Tray.tab(mut x: Tray, back: bool, mut t: tearkit.host.Turn) {
+    let s = x.p.stops()
+    let n = s.count() + 1
+    let at: u64 = if x.p.spot() is .Item { id } { (s.place(id) ?? 0) + 1 } else { 0 }
+    let to = if back { (at + n - 1) % n } else { (at + 1) % n }
+    x.focus(if to == 0 { look.token(look.BACK, .Frame) } else { look.token(s.at(to - 1) ?? 0, .Main) }, mut t)
+}
+
+/// The runner has something new.
+priv fn Tray.news(mut x: Tray, n: u64, mut t: tearkit.host.Turn) {
+    if x.p.editing() { t.check.label("news while typing") }
+    let old = x.saved.clone()
+    match n {
+        0 => { x.d.history.entries.insert(0, entry_of(x.next_id)) ?? (); x.next_id += 1 }
+        1 => x.d.secrets = if x.d.secrets.is_empty() { ["OPENAI_API_KEY"] } else { [] }
+        2 => x.d.can_retry = !x.d.can_retry
+        3 => x.saved.theme = if x.saved.theme is .Dark { .Light } else { .Dark }
+        _ => ()
+    }
+    if x.bug == "stale-news" { x.tell(.Data { cfg: old, data: x.d.clone(), phase: .Idle, dark: false }, mut t); return }
+    x.data(mut t)
+}
+priv fn Tray.data(mut x: Tray, mut t: tearkit.host.Turn) { x.tell(.Data { cfg: x.saved.clone(), data: x.d.clone(), phase: .Idle, dark: false }, mut t) }
+
+/// Hands an input to the popup and does what it asks for.
+priv fn Tray.tell(mut x: Tray, move i: popup.In, mut t: tearkit.host.Turn) {
+    let idle = i is .Tick | .Data { .. } | .Ui { event: .Hover { .. } }
+    let typing = x.p.editing()
+    let under: Vec<Visited> = [Visited { route: l.route, at: l.at } for l in x.p.stack]
+    let was_open = x.p.is_open()
+    let out = x.p.on(move i, x.now)
+    if x.p.stack.len() > under.len() { x.under = under }
+    if x.p.stack.len() > 2 { t.check.label("three pages deep") }
+    if was_open && !x.p.is_open() && typing { t.check.label("closed while typing") }
+    if idle { t.check.that(!out.any({ o => o is .Effect { effect: .Saved, .. } }) || typing, "nothing-changes-by-itself", "saved") }
+    x.draws(out, mut t.check)
+    let again = false
+    for o in out {
+        match o {
+            .Show { .. } => x.made = true
+            .Hide => { t.check.that(x.made, "closed-once", ""); x.made = false }
+            .Focus { key } => {
+                let token = token_named(key)
+                if token != look.token(look.PAGE, .Frame) && x.p.keys_at() == key { x.ui(.Focus { win: 1, token, on: true }, mut t) }
+            }
+            .Effect { effect, cfg } => again = x.effect(effect, cfg, mut t) || again
+            _ => ()
+        }
+    }
+    if again { x.data(mut t) }
+}
+/// Whether the popup has to hear of it.
+priv fn Tray.effect(mut x: Tray, e: page.Effect, c: Option<conf.Config>, mut t: tearkit.host.Turn) -> bool {
+    match e {
+        .Saved => {
+            t.check.label("saved")
+            if c is .Some(new) && x.bug != "lost-save" { x.saved = new.clone() }
+            false
+        }
+        .BeginCapture { .. } => { t.check.label("recording a hotkey"); x.recording = true; false }
+        .EndCapture => { t.check.that(x.recording, "recorder-ends-once", ""); x.recording = false; false }
+        .Reset => { x.saved = conf.Config {}; true }
+        .ClearHistory => { x.d.history.entries = []; true }
+        .DeleteEntry { id } => { x.d.history.entries.retain() { h => h.id != id }; true }
+        .SetSecret { name, value } => {
+            x.d.secrets.retain() { s => s != name }
+            if value is .Some(_) { x.d.secrets.push(name.clone()) }
+            true
+        }
+        .Fetch { need: .History { limit, query } } => { x.d.query = query.clone(); x.d.history_limit = limit; true }
+        .Fetch { .. } => true
+        _ => false
+    }
+}
+
+/// What goes to the bridge can be read, has no two neighbours of one name, and shows the control that has the keys.
+priv fn Tray.draws(mut x: Tray, out: Vec<popup.Out>, mut c: tearkit.host.Check) {
+    let u = tree.Ui.new()
+    let _ = x.p.send(mut u, 1, out)
+    let r = Reader.new(u.bytes())
+    match try r.batch() {
+        .Err(e) => c.that(false, "tree-is-readable", e.why)
+        .Ok(all) => for x_cmd in all {
+            if x_cmd.op == 2 && x_cmd.root is .Some(root) {
+                let key = x.p.keys_at()
+                let row = x.p.spot() is .Item { id } && x.p.stops().row(id) is .Some(_)
+                c.that(row || root.named(key) == 1, "keys-are-somewhere", "${root.named(key)} nodes are $key")
+            }
+        }
+    }
+}
+
+priv fn Tray.rules(x: Tray, mut c: tearkit.host.Check) {
+    let p = x.p
+    c.that(p.is_open() == x.made, "open-is-seen", "open: ${p.is_open()}, window: ${x.made}")
+    c.that(p.c == x.saved, "shown-is-saved", "the popup shows settings nobody saved")
+    c.that((p.capture is .Some(_)) == x.recording, "recorder-as-shown", "recording: ${x.recording}")
+    if !p.is_open() { c.that(p.stack.is_empty() && p.ask is .None && p.capture is .None && p.toast is .None, "closed-is-empty", "") }
+    if p.ask is .Some(_) { c.that(p.keys_at() == "f2" || p.keys_at() == "f3", "one-has-the-keys", p.keys_at()) }
+    else if p.is_open() && !p.stack.is_empty() && p.spot() is .Item { id } { c.that(p.exists(id), "one-has-the-keys", "$id is gone") }
+}

@@ -1,0 +1,273 @@
+/// What crosses the border to the bridge: trees and commands one way, events the other.
+///
+/// Everything drawn is written with `tree` and, in the words of [[Reader]], into what the reader must find.
+namespace models
+
+priv const LENGTHS: [f32; 8] = [0.0, 1.0, 12.5, -3.25, 0.1, 1000.0, 0.333, 65536.0]
+priv const COLOURS: [u32; 5] = [0, 0xFFFFFFFF, 0x112233FF, 0x80, 0x00FF0000]
+priv const TOKENS: [u64; 5] = [0, 1, 0x2000000000000005, 0x6000000100000007, 0xFFFFFFFFFFFFFFFF]
+priv const PLACES: [tree.At; 5] = [.Start, .Center, .End, .Stretch, .Baseline]
+
+priv fn length(mut d: tearkit.pbt.Draw) -> f32 needs { std.sys.Stdio } fails { tearkit.pbt.Stop } { pick(mut d, LENGTHS)? }
+priv fn colour(mut d: tearkit.pbt.Draw) -> u32 needs { std.sys.Stdio } fails { tearkit.pbt.Stop } { pick(mut d, COLOURS)? }
+priv fn some_curve(mut d: tearkit.pbt.Draw) -> (tree.Curve, str) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let c = tree.Curve { dur: length(mut d)?, delay: length(mut d)?, proportional: d.bool()? }
+    if d.bool()? { c.x1 = length(mut d)?; c.y2 = length(mut d)? }
+    (c, "${c.dur} ${c.delay} ${c.x1} ${c.y1} ${c.x2} ${c.y2} ${bit(c.proportional)}")
+}
+priv fn bit(on: bool) -> u8 { if on { 1 } else { 0 } }
+
+/// Places, sizes and paint.
+priv fn put_look(mut d: tearkit.pbt.Draw, mut u: tree.Ui) -> str needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let (a, b, c) = (length(mut d)?, length(mut d)?, colour(mut d)?)
+    let at = d.index(5)?
+    match d.index(28)? {
+        0 => { u.w(a); "16 $a" }
+        1 => { u.h(a); "17 $a" }
+        2 => { u.fill_w(); "18 " }
+        3 => { u.grow(); "20 1.0" }
+        4 => { u.min_w(a); "22 $a" }
+        5 => { u.max_h(a); "25 $a" }
+        6 => { u.pad(a, b); "26 $a $b $a $b" }
+        7 => { u.margin(a, b, 1.0, 2.0); "27 $a $b 1.0 2.0" }
+        8 => { u.gap(a); "28 $a" }
+        9 => { u.items(PLACES[at]); "29 $at" }
+        10 => { u.justify(PLACES[at]); "30 $at" }
+        11 => { u.pin(.Some(a), .None, .None, .Some(b)); "32 9 $a 0.0 0.0 $b" }
+        12 => { u.pin(.None, .Some(a), .Some(b), .None); "32 6 0.0 $a $b 0.0" }
+        13 => { u.w_part(a); "34 $a" }
+        14 => { u.bg(c); "40 $c" }
+        15 => { u.border(a, c); "41 $a $c" }
+        16 => { u.radius(a); "42 $a" }
+        17 => { u.shadow(a, b, c); "44 0.0 $a $b 0.0 $c" }
+        18 => { u.shadow_at(a, b, 1.0, 2.0, c); "44 $a $b 1.0 2.0 $c" }
+        19 => { u.gradient(c, 7); "45 $c 7" }
+        20 => { u.opacity(a); "46 $a" }
+        21 => { u.conic(a, [(0.0, c), (1.0, 9)]); "51 $a 2 0.0 $c 1.0 9" }
+        22 => { u.radial(a, b, 1.0, 2.0, []); "56 $a $b 1.0 2.0 0" }
+        23 => { u.inner_shadow(a, b, 1.0, 2.0, c); "57 $a $b 1.0 2.0 $c" }
+        24 => { u.offset(a, b); "59 $a $b" }
+        25 => { u.font(a, b); "60 $a $b 0.0 0.0 0" }
+        26 => { let on = d.bool()?; u.font_with(tree.Font { size: a, line: b, mono: on, italic: !on }); "60 $a 400.0 $b 0.0 ${if on { 1u8 } else { 2 }}" }
+        _ => { u.fg(c); "61 $c" }
+    }
+}
+
+/// What a node does, is called and tells.
+priv fn put_part(mut d: tearkit.pbt.Draw, mut u: tree.Ui) -> str needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let t = pick(mut d, TOKENS)?
+    let s = d.text(0, 3)?
+    let on = d.bool()?
+    let said = std.json.encode(s)
+    match d.index(24)? {
+        0 => { u.on_press(t); "90 $t" }
+        1 => { u.on_drag(t); "93 $t" }
+        2 => { u.on_key(t, on); "98 $t ${bit(on)}" }
+        3 => { u.on_visible(t); "101 $t" }
+        4 => { u.on_edit(t); "95 $t" }
+        5 => { u.modal(t); "115 $t" }
+        6 => { u.role(s); "81 $said" }
+        7 => { u.label(s); "82 $said" }
+        8 => { u.help(s); "83 $said" }
+        9 => { u.checked(on); "84 ${bit(on)}" }
+        10 => { u.range(0.5, 0.0, 1.0); "86 0.5 0.0 1.0" }
+        11 => { u.disabled(on); "110 ${bit(on)}" }
+        12 => { u.scroll(); "112 " }
+        13 => { u.beside(s, if on { .Left } else { .Bottom }, .End, 4.0); "116 $said ${if on { 2u8 } else { 1 }} 2 4.0" }
+        14 => { u.pointer(if on { .NotAllowed } else { .Hand }); "75 ${if on { 5u8 } else { 1 }}" }
+        15 => { u.max_lines(3); "64 3" }
+        16 => { u.material(2); "48 2" }
+        17 => { u.focus_ring(1.0, 2.0, 5); "74 1.0 2.0 5" }
+        18 => { u.placeholder(s, 5); "150 $said 5" }
+        19 => { u.max_len(80); "155 80" }
+        20 => { u.motion(0.25, 0.5); "130 0.25 0.5" }
+        21 => { let (c, words) = some_curve(mut d)?; u.curve(c); "133 $words" }
+        22 => { u.comes(tree.Away { fade: on, pop: !on, x: 3.0 }, (0.25, 0.0), (0.5, 1.0)); "131 ${if on { 1u8 } else { 2 }} 3.0 0.0 1.0 0.25 0.0 0.5 1.0" }
+        _ => put_motion(mut d, mut u)?
+    }
+}
+priv fn put_motion(mut d: tearkit.pbt.Draw, mut u: tree.Ui) -> str needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let (c, words) = some_curve(mut d)?
+    match d.index(5)? {
+        0 => { u.bind(.Text, 7, .None); "140 20 7 0" }
+        1 => { u.bind(.Offset, 8, .Some((0.25, 0.5))); "140 5 8 1 0.25 0.5" }
+        2 => { u.bind_on(.Range, 9, c); "140 10 9 2 $words" }
+        3 => { let e = tree.Curve { dur: 0.5 }; u.comes_on(tree.Away { y: 4.0 }, e, c); "134 1 0.0 4.0 1.0 0.5 0.0 0.25 0.1 0.25 1.0 0 $words" }
+        _ => {
+            u.swing(tree.Curve { dur: 0.5, delay: 0.25 }, tree.Seen { opacity: 0.5 }, tree.Seen { x: 9.0 })
+            "135 1.0 0.25 0.25 0.1 0.25 1.0 0.5 1.0 0.0 0.0 1.0 1.0 9.0 0.0"
+        }
+    }
+}
+
+/// One node and all in it. `names` counts the keys, which must differ.
+priv fn put_node(mut d: tearkit.pbt.Draw, mut u: tree.Ui, deep: u64, mut names: u64) -> Node needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let s = d.text(0, 3)?
+    let (id, size) = (d.index(5)?.to_u32(), length(mut d)?)
+    names += 1
+    let key = "k$names"
+    let kind = d.index(9)?.to_u32() + 1
+    let n = Node { kind, payload: match kind { 4 | 7 => std.json.encode(s), 5 | 8 => "$id $size", 6 | 9 => "$id", _ => "" } }
+    let went: Option<tearkit.pbt.Stop> = .None
+    put_kind(mut u, kind, key, s, id, size, { mut u =>
+        try { n = fill_node(mut d, mut u, n, key, deep, mut names)? } catch { e => { went = .Some(e.clone()) } }
+    })
+    if went is .Some(e) { fail e.clone() }
+    if kind == 7 {
+        n.key = key
+        let all: Vec<str> = ["154 $id"]
+        for p in n.props { all.push(p.clone()) }
+        n.props = all
+    }
+    n
+}
+priv fn put_kind(mut u: tree.Ui, kind: u32, key: str, s: str, id: u32, size: f32, inside: |mut tree.Ui| -> ()) {
+    match kind {
+        1 => u.row(inside), 2 => u.col(inside), 3 => u.box(inside), 4 => u.text(s, inside), 5 => u.icon(id, size, inside), 6 => u.image(id, inside)
+        7 => u.input(key, s, id, inside), 8 => u.list(id, size, inside), _ => u.shape(id, inside)
+    }
+}
+priv fn fill_node(mut d: tearkit.pbt.Draw, mut u: tree.Ui, empty: Node, key: str, deep: u64, mut names: u64) -> Node needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let n = empty.clone()
+    if n.kind != 7 && d.bool()? { u.key(key); n.key = key.clone() }
+    let props = d.items(0, 5)
+    while d.more(mut props)? { n.props.push(if d.bool()? { put_look(mut d, mut u)? } else { put_part(mut d, mut u)? }) }
+    if n.kind > 3 || deep == 0 { return n }
+    let kids = d.items(0, 3)
+    while d.more(mut kids)? { n.kids.push(put_node(mut d, mut u, deep - 1, mut names)?) }
+    n
+}
+
+/// A root for a command that takes one.
+priv fn put_root(mut d: tearkit.pbt.Draw, mut u: tree.Ui) -> Node needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let names: u64 = 0
+    let n = put_node(mut d, mut u, 3, mut names)?
+    if !n.kids.is_empty() { d.label("children") }
+    n
+}
+
+priv fn some_place(mut d: tearkit.pbt.Draw) -> (tree.Place, str) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let (a, b) = (length(mut d)?, length(mut d)?)
+    match d.index(6)? {
+        0 => (tree.Place.Center, "3 0.0 0.0 0.0 0.0")
+        1 => (.Point { x: a, y: b }, "1 $a $b 0.0 0.0")
+        2 => (.Tray { gap: a }, "2 $a 0.0 0.0 0.0")
+        3 => (.Pointer { dx: a, dy: b }, "4 $a $b 0.0 0.0")
+        4 => (.Edge { bottom: true, margin: a, align: .End, inset: b }, "0 1.0 $a 2.0 $b")
+        _ => (.Edge { bottom: false, margin: a, align: .Center, inset: b }, "0 0.0 $a 0.0 $b")
+    }
+}
+
+priv fn put_command(mut d: tearkit.pbt.Draw, mut u: tree.Ui) -> Command needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let w = d.index(4)?.to_u32()
+    let (a, b) = (length(mut d)?, length(mut d)?)
+    let s = d.text(0, 3)?
+    let said = std.json.encode(s)
+    let on = d.bool()?
+    match d.index(30)? {
+        1 => {
+            let root: Option<Node> = .None
+            let went: Option<tearkit.pbt.Stop> = .None
+            u.row_put(w, 9, s, { mut u => try { root = .Some(put_root(mut d, mut u)?) } catch { e => { went = .Some(e.clone()) } } })
+            if went is .Some(e) { fail e.clone() }
+            Command { op: 21, payload: "$w 9 $said", root }
+        }
+        2 => {
+            let (p, words) = some_place(mut d)?
+            u.open(tree.Open { win: w, overlay: on, title: s, w: a, h: b, min_w: 3.0, flags: 129, place: p, display: .Nth { n: 3 } })
+            Command { op: 1, payload: "$w ${bit(on)} $said $a $b 3.0 0.0 129 $words 5" }
+        }
+        3 => { let (p, words) = some_place(mut d)?; u.move_to(w, p); Command { op: 6, payload: "$w $words 0" } }
+        4 => { u.show(w, on); Command { op: 3, payload: "$w ${bit(on)}" } }
+        5 => { u.hide(w); Command { op: 4, payload: "$w" } }
+        6 => { u.close(w); Command { op: 5, payload: "$w" } }
+        7 => { u.resize(w, a, b); Command { op: 7, payload: "$w $a $b" } }
+        8 => { u.input_mode(w, 2); Command { op: 8, payload: "$w 2" } }
+        9 => { u.focus(w, s); Command { op: 9, payload: "$w $said" } }
+        10 => { u.title(w, s); Command { op: 11, payload: "$w $said" } }
+        11 => { u.rows_reset(w, 1000); Command { op: 20, payload: "$w 1000" } }
+        12 => { u.picture(w, 1, 2, [1, 2, 3, 4, 5, 6, 7, 8]); Command { op: 31, payload: "$w 1 2 8 bytes" } }
+        13 => { u.live_text(w, s); Command { op: 32, payload: "$w $said" } }
+        14 => { u.tray_with(1, 1, [0, 0, 0, 0], on, s, [tree.Item { id: w, label: s.clone(), check: true, checked: on }, tree.line()], !on); tray_words(w, said, on) }
+        15 => { u.menu(w, a, b, [(1, s), (2, "")]); Command { op: 55, payload: "$w $a $b 2 1 $said 0 2 \"\" 0" } }
+        16 => { u.hold_shortcut(w, s, "id", "why"); Command { op: 42, payload: "$w $said \"id\" \"why\"" } }
+        17 => { if on { u.clip_set_secret(s) } else { u.clip_set(s) }; Command { op: 50, payload: "$said ${bit(on)}" } }
+        18 => { u.notify("id", s, "body", on); Command { op: 54, payload: "\"id\" $said \"body\" ${bit(on)}" } }
+        19 => { u.announce(w, s); Command { op: 58, payload: "$w $said" } }
+        0 => { u.quit(); Command { op: 57, payload: "" } }
+        _ => {
+            let root: Option<Node> = .None
+            let went: Option<tearkit.pbt.Stop> = .None
+            u.tree(w, 5, { mut u => try { root = .Some(put_root(mut d, mut u)?) } catch { e => { went = .Some(e.clone()) } } })
+            if went is .Some(e) { fail e.clone() }
+            Command { op: 2, payload: "$w 5 0", root }
+        }
+    }
+}
+/// An item with a check mark has the flag 4, and 2 when it is on (PROTOCOL.md).
+priv fn tray_words(id: u32, said: str, on: bool) -> Command {
+    Command { op: 40, payload: "1 1 4 bytes ${bit(on)} $said 2 $id $said ${if on { 6u8 } else { 4 }} 0 \"\" 0 ${bit(!on)}" }
+}
+
+priv fn tree_round(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let u = tree.Ui.new()
+    let want: Vec<Command> = []
+    let items = d.items(0, 4)
+    while d.more(mut items)? { want.push(put_command(mut d, mut u)?) }
+    let bytes = u.bytes()
+    if bug && bytes.len() > 20 { bytes[17] = bytes[17] ^ 1 }
+    d.note("written", "$want")
+    let r = Reader.new(bytes)
+    let got = r.batch() catch { e => fail .Fail { name: "readable", message: e.why } }
+    d.expect(got.len() == want.len(), "as many commands", "${got.len()}, not ${want.len()}")?
+    for i in 0..want.len() { d.same("the same command", "${want[i]}", "${got[i]}")? }
+}
+
+// ---- Events -----------------------------------------------------------------------------------
+
+priv struct Wire { b: std.bytes.Bytes }
+priv fn Wire.f(mut w: Wire, v: f32) { w.b.push_u32_le(v.to_bits()) }
+priv fn Wire.s(mut w: Wire, v: str) { w.b.push_u32_le(v.len().to_u32()); w.b.push_str(v) }
+
+/// Events as PROTOCOL.md has them, one of each payload; whatever else comes must not end the app.
+priv fn bridge_events(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let win = d.index(5)?.to_u32()
+    let token = pick(mut d, TOKENS)?
+    let s = d.text(0, 4)?
+    let on = d.bool()?
+    let (a, b) = (length(mut d)?, length(mut d)?)
+    let n = d.int(-2147483648, 2147483647)?.to_i32()
+    let w = Wire { b: std.bytes.Bytes.new() }
+    let (kind, want): (u8, tree.Event) = match d.index(19)? {
+        0 => { w.b.push_u32_le(2); (1, .Press { win, token, clicks: 2 }) }
+        1 => { w.f(a); w.f(b); (2, .Secondary { win, token, x: a, y: b }) }
+        2 => { w.b.push_byte(bit(on)); (3, .Hover { win, token, on }) }
+        3 => { w.b.push_byte(1); for v in [a, b, 1.0, 2.0, 3.0, 4.0] { w.f(v) }; (4, .Drag { win, token, phase: 1, x: a, y: b, dx: 1.0, dy: 2.0, w: 3.0, h: 4.0 }) }
+        4 => { w.s(s); (5, .Submit { win, token, text: s }) }
+        5 => { w.s(s); (6, .Edit { win, token, text: s }) }
+        6 => { w.b.push_byte(5); w.s(s); (9, .Key { win, token, mods: 5, name: s }) }
+        7 => { w.b.push_u32_le(n.to_u32()); (10, .Step { win, token, by: n }) }
+        8 => { w.b.push_u32_le(3); w.b.push_u32_le(9); (11, .Visible { win, token, from: 3, to: 9 }) }
+        9 => { w.b.push_byte(4); w.s(s); (20, .Window { win, state: 4, note: s }) }
+        10 => { w.f(a); w.f(b); w.f(1.5); w.b.push_u32_le(n.to_u32()); w.b.push_u32_le(7); (21, .Geometry { win, w: a, h: b, scale: 1.5, x: n, y: 7 }) }
+        11 => { for v in [1u8, 0, 2, 1] { w.b.push_byte(v) }; (22, .Able { win, tray: .Yes, overlay: .No, position: .Unknown, blur: .Yes }) }
+        12 => { w.b.push_u32_le(1); w.f(a); w.f(b); w.b.push_byte(bit(on)); (24, .Placed { win, display: 1, x: a, y: b, dragged: on }) }
+        13 => { w.b.push_u32_le(n.to_u32()); for v in [1u32, 2, 3] { w.b.push_u32_le(v) }; (30, .TrayActivate { x: n, y: 1, w: 2, h: 3 }) }
+        14 => { w.b.push_byte(bit(on)); (34, .Shortcut { id: win, down: on }) }
+        15 => { w.b.push_byte(bit(on)); w.s(s); token = 77; (40, .Clipboard { req: 77, text: s, some: on }) }
+        16 => { w.b.push_byte(bit(on)); w.b.push_byte(1); (42, .Theme { dark: on, reduced: true }) }
+        17 => { w.s(s); (91, .Refused { why: s, at: win }) }
+        _ => { w.b.push_byte(bit(on)); (45, .QuitRequested { session: on }) }
+    }
+    let all = std.bytes.Bytes.new()
+    all.push_byte(kind); all.push_u32_le(win); all.push_u64_le(token)
+    all.push_bytes(w.b.view_of())
+    let record = std.bytes.Bytes.into_vec(move all)
+    if bug && kind == 5 { record[0] = 6 }
+    d.same("the event that was sent", "$want", "${tree.read_event(record)}")?
+    // Cut or wrong ones give some event
+    record.truncate(d.index(record.len() + 1)?)
+    if !record.is_empty() { let at = d.index(record.len())?; record[at] = d.int(0, 255)?.to_u8() }
+    d.note("broken event", "$record")
+    let _ = tree.read_event(record)
+}

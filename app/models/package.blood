@@ -3,19 +3,35 @@ Package {
     name: "models"
     entry: "models.main"
     deps: [
+        Dep { name: "api", allow_ffi: true }
+        Dep { name: "catalog" }
         Dep { name: "clean" }
         Dep { name: "conf" }
         Dep { name: "core" }
+        Dep { name: "crypt", allow_ffi: true }
+        Dep { name: "dbus", allow_ffi: true }
+        Dep { name: "fake", caps: [.Clock, .Fs] }
         Dep { name: "flow" }
         Dep { name: "hist" }
         Dep { name: "hotkey" }
         Dep { name: "kit" }
         Dep { name: "live", allow_ffi: true }
+        Dep { name: "local", allow_ffi: true }
+        Dep { name: "look" }
+        Dep { name: "mic", allow_ffi: true }
         Dep { name: "nav" }
+        Dep { name: "net", allow_ffi: true }
         Dep { name: "page" }
         Dep { name: "plat" }
         Dep { name: "popup" }
+        Dep { name: "room", allow_ffi: true }
+        Dep { name: "runner", caps: [.Clock, .Fs], allow_ffi: true }
+        Dep { name: "store", caps: [.Clock, .Fs] }
+        Dep { name: "stt", allow_ffi: true }
         Dep { name: "tearkit", allow_ffi: true }
         Dep { name: "tree" }
+        Dep { name: "work", caps: [.Clock, .Fs], allow_ffi: true }
     ]
+    // It has no C of its own: this lets its properties use curl and libdbus through `net` and `dbus`
+    ffi: Ffi { symbols: [] }
 }

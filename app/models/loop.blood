@@ -1,0 +1,444 @@
+/// The whole app loop, `runner.App`, between a user, a microphone, workers and a system that do the next thing at any
+/// moment, or take their time. Its state is its own; the model sees what it orders.
+///
+/// Everything runs in one task: when the loop waits for its next note, tear says what happens.
+namespace models
+
+/// A job, a test or a look before a recording that a worker has taken.
+priv struct Running { order: runner.Order, seq: u64 }
+
+priv struct Outside {
+    bug: str
+    now: u64 = 1_000_000_000
+    inbox: Vec<runner.Note> = []
+    jobs: Vec<runner.Order> = []
+    files: Vec<runner.Order> = []
+    running: Vec<Running> = []
+    /// The recording the microphone runs for, 0 for none, and whether it has said so.
+    mic: u64 = 0
+    live: bool = false
+    last_mic: u64 = 0
+    /// The recording whose sound had to be taken from a recorder that hangs.
+    salvaged: u64 = 0
+    /// The newest recording that was stopped or cancelled, also before its microphone ran.
+    dropped: u64 = 0
+    /// Recordings that were stopped and whose sound is still to come.
+    owed: Vec<u64> = []
+    /// Recordings that a worker said yes to.
+    allowed: Vec<u64> = []
+    sessions: Vec<u64> = []
+    room: Option<u64> = .None
+    /// The clipboard is kept for a paste to come.
+    kept: bool = false
+    esc: bool = false
+    cancelled: Vec<u64> = []
+    done: Vec<u64> = []
+    /// The sound of the newest failed job that can be sent again.
+    again: i16 = 0
+    key: u64 = 0
+    typed: u64 = 0
+    wanted: u64 = 0
+    disk: Option<conf.Config> = .None
+    /// What a page asks for, and a provider that was chosen.
+    page: Vec<popup.Out> = []
+    provider: Option<u64> = .None
+    /// As `QueryPhase` answers.
+    phase: u64 = 1
+    /// When the newest recording was asked for.
+    asked_at: u64 = 0
+    /// Since when nothing is on its way.
+    quiet: u64 = 0
+    leaving: Option<u64> = .None
+    room_closed: bool = false
+    mic_quit: bool = false
+    code: Option<i32> = .None
+    ended: Vec<runner.Lane> = []
+    over: bool = false
+    broken: Vec<(str, str)> = []
+    labels: Vec<str> = []
+}
+
+priv fn outside<T>(h: u64, f: |mut Outside| -> T from { f }) -> T { std.hot.with_box_mut<Outside, T>(h, f) }
+priv fn Outside.wants(mut w: Outside, ok: bool, name: str, why: str) { if !ok { w.broken.push((name.clone(), why.clone())) } }
+/// Nothing is on its way that could change anything, but time.
+priv fn Outside.still(w: Outside) -> bool { w.inbox.is_empty() && w.jobs.is_empty() && w.files.is_empty() && w.running.is_empty() && w.owed.is_empty() && (w.mic == 0 || w.live) }
+
+// ---- What the loop reaches --------------------------------------------------------------------
+
+priv layer Around(h: u64): runner.Queues, std.sys.Clock needs { tearkit.host.Stage } {
+    fn post(move n: runner.Note) { outside(h) { mut w => w.inbox.push(n.clone()) } }
+    fn next(wait_ms: u64) -> Option<runner.Note> { until_note(h, wait_ms) }
+    fn give(move o: runner.Order) { outside(h) { mut w => w.takes(o) } }
+    fn take(_lane: runner.Lane) -> runner.Order { .Stop }
+    fn end(lane: runner.Lane) { outside(h) { mut w => w.ended.push(lane) } }
+    fn left(_lane: runner.Lane) {}
+    fn wait_left(lane: runner.Lane, ms: u64) -> bool {
+        let end = outside(h, { mut w => w.now }) + ms * MILLI
+        loop {
+            if outside(h, { mut w => w.lane_left(lane) }) { return true }
+            if outside(h, { mut w => w.over || w.now >= end }) { return false }
+            let _ = one_event(h, end)
+        }
+    }
+    fn wave(_on: bool) {}
+    fn next_wave(_wait_ms: u64) -> Option<bool> { .None }
+    fn stop() {}
+    fn stopped() -> bool { false }
+    fn finish(code: i32) { outside(h) { mut w => w.code = .Some(code) } }
+    fn wait_finish(_ms: u64) -> Option<i32> { outside(h, { mut w => w.code }) }
+
+    fn now() -> u64 { outside(h, { mut w => w.now }) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_700_000_000_000_000_000 + outside(h, { mut w => w.now }).to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { outside(h) { mut w => w.now += d.ns.to_u64() } }
+}
+priv fn Outside.lane_left(w: Outside, lane: runner.Lane) -> bool {
+    match lane { .Files => w.files.is_empty(), .Jobs => w.jobs.is_empty() && w.running.is_empty(), _ => true } && w.ended.contains(lane)
+}
+
+priv layer Keyboard(h: u64): plat.Keys {
+    fn start(_spec: hotkey.Spec, _allow_injected: bool) {}
+    fn tell(c: plat.KeyCommand) { if c is .EscCapture { on } { outside(h) { mut w => w.esc = on } } }
+    fn next(_wait_ms: u64) -> Option<plat.KeyEvent> { .None }
+    fn front() -> Option<plat.Target> { .None }
+    fn route() -> plat.KeyRoute { .Direct }
+    fn stop() {}
+}
+priv layer Clip(h: u64): plat.Board {
+    fn prepare() { outside(h) { mut w => w.kept = true } }
+    fn discard() { outside(h) { mut w => w.kept = false } }
+    fn paste(_job: plat.PasteJob) -> flow.Outcome { .Pasted }
+    fn cancel(_seq: u64) {}
+    fn copy(_text: str) -> bool { true }
+    fn read() -> Option<str> { .None }
+    fn finish() {}
+}
+priv layer Computer(h: u64): plat.Host {
+    fn claim() -> plat.Claim { .First }
+    fn next(_wait_ms: u64) -> Option<plat.HostEvent> { .None }
+    fn set_phase(code: u64) { outside(h) { mut w => if code == 3 && w.phase != 3 { w.asked_at = w.now }; w.phase = code } }
+    fn send(_order: nav.Order, _wait_ms: u64) -> Option<u64> { .None }
+    fn release() {}
+}
+priv layer Stops(h: u64): api.Cancels {
+    fn cancel(seq: u64) { outside(h) { mut w => w.cancelled.push(seq) } }
+    fn is_cancelled(seq: u64) -> bool { outside(h, { mut w => w.cancelled.contains(seq) }) }
+    fn forget(seq: u64) { outside(h) { mut w => w.cancelled.retain() { s => s != seq } } }
+}
+priv layer Blank: runner.Screen {
+    fn send(mut u: tree.Ui) { u.clear() }
+    fn live(_values: [(u32, f32, f32)]) {}
+}
+priv layer NoServers: work.Servers {
+    fn live() -> str { "" }
+    fn speech() -> str { "" }
+    fn ai() -> str { "" }
+}
+priv layer LogBook(h: u64): store.Log {
+    fn say(_area: str, _text: str) {}
+    /// The loop says nowhere else that it gave up by itself.
+    fn warn(_area: str, text: str) {
+        if !text.contains("whether it may begin") { return }
+        outside(h) { mut w => w.labels.push("nobody answers"); w.wants(w.now >= w.asked_at + 4900 * MILLI, "patient-with-the-keyring", "gave up after ${(w.now - w.asked_at) / MILLI} ms") }
+    }
+    fn flush() {}
+}
+
+priv fn sound(seq: u64) -> mic.Audio { mic.Audio { samples: [seq.to_i16()], sample_rate: 16_000 } }
+priv layer Microphone(h: u64): mic.Mic {
+    fn start(move req: mic.Start) {
+        outside(h) { mut w =>
+            w.wants(w.mic == 0, "one-microphone", "${req.seq} begins while ${w.mic} runs")
+            w.wants(w.allowed.contains(req.seq), "looked-before-recording", "nobody allowed ${req.seq}")
+            w.mic = req.seq
+            w.live = false
+            w.last_mic = req.seq
+        }
+    }
+    fn stop(seq: u64) { outside(h) { mut w => w.dropped = std.num.max(w.dropped, seq); if w.mic == seq && w.bug != "microphone-left-on" { w.mic = 0; w.owed.push(seq) } } }
+    fn quit() { outside(h) { mut w => w.mic = 0; w.mic_quit = true } }
+    fn salvage() -> mic.Audio { outside(h) { mut w => w.labels.push("a recorder that hangs"); w.salvaged = w.last_mic; sound(w.last_mic) } }
+    fn event(_wait_ms: u64) -> Option<mic.Event> { .None }
+    fn packet(_wait_ms: u64) -> Option<(u64, Vec<i16>)> { .None }
+    fn command(_wait_ns: u64) -> Option<mic.Cmd> { .None }
+    fn stopped(_seq: u64) -> bool { false }
+    fn kept() -> mic.Audio { mic.Audio.empty() }
+    fn keep(_pcm: [i16]) -> u64 { 0 }
+    fn level() -> f32 { 0.0 }
+    fn take_peak() -> f32 { 0.0 }
+    fn prepare(_device: Option<str>, _hold_secs: u32) {}
+    fn revalidate() {}
+    fn hold(_secs: u32) {}
+    fn arm_wake(_lo: f32, _hi: f32) {}
+    fn disarm_wake() {}
+    fn emit(move _e: mic.Event) {}
+    fn send_packet(_seq: u64, move _pcm: Vec<i16>) {}
+    fn publish(_value: f32) {}
+    fn hush() {}
+    fn forget() {}
+}
+priv layer Speakers(h: u64): room.Room {
+    fn tell(t: room.Task) {
+        outside(h) { mut w =>
+            match t {
+                .Begin { seq, .. } => w.room = .Some(seq)
+                .End { seq, .. } => if w.room == .Some(seq) && w.bug != "room-forgotten" { w.room = .None }
+                .Close => { w.room = .None; w.room_closed = true }
+                _ => ()
+            }
+        }
+    }
+    fn next() -> room.Task { .Close }
+    fn finished() {}
+    fn closed(_ms: u64) -> bool { true }
+    fn next_within(_ns: u64) -> Option<room.Task> { .None }
+    fn ask_players(_m: room.Media) {}
+    fn next_media() -> room.Media { .Stop }
+    fn media_done() {}
+    fn media_busy() -> bool { false }
+}
+priv layer Ears(h: u64): stt.Speech {
+    fn begin(seq: u64, _c: conf.Config) -> bool { outside(h) { mut w => w.sessions.push(seq) }; true }
+    fn feed(_seq: u64, move _pcm: Vec<i16>) {}
+    fn finish(_seq: u64, _c: conf.Config, _audio: mic.Audio) -> (stt.Transcript, bool) fails { api.Fault } { (stt.Transcript { text: "" }, false) }
+    fn drop(seq: u64) { outside(h) { mut w => if w.bug != "session-kept" { w.sessions.retain() { s => s != seq } } } }
+    fn warm(_c: conf.Config) {}
+    fn run() {}
+    fn stop() { outside(h) { mut w => w.sessions = [] } }
+}
+priv layer NoEngine: local.Engine {
+    fn installed() -> Vec<str> { [] }
+    fn progress() -> Vec<catalog.Progress> { [] }
+    fn install(_model: str) {}
+    fn cancel_install(_model: str) {}
+    fn remove(_model: str) {}
+    fn changed(_wait_ms: u64) -> bool { false }
+    fn warm(_model: str) {}
+    fn transcribe(_seq: u64, _audio: mic.Audio, _o: stt.Options) -> stt.Transcript fails { api.Fault } { fail api.Fault { code: .Other, message: "" } }
+    fn stream(_seq: u64, _o: stt.Options, _next: || -> Vec<i16>) -> stt.Transcript fails { api.Fault } { fail api.Fault { code: .Other, message: "" } }
+    fn run() {}
+    fn shutdown() {}
+}
+
+/// The loop gives an order.
+priv fn Outside.takes(mut w: Outside, o: runner.Order) {
+    if o is .Job { job } {
+        let heard = if job.audio.samples.is_empty() { 0i16 } else { job.audio.samples[0] }
+        w.wants(!w.done.contains(job.seq), "job-given-once", "${job.seq}")
+        w.wants(heard == if job.again { w.again } else { job.seq.to_i16() }, "job-with-its-own-sound", "job ${job.seq} has the sound of $heard")
+        w.wants(job.again || job.seq != w.salvaged || !w.sessions.contains(job.seq), "session-heard-all", "that of ${job.seq} lacks the end of the sound")
+        if job.again { w.labels.push("sent again") }
+        w.done.push(job.seq)
+    }
+    if o is .Check { seq, .. } { w.wants(seq > w.dropped, "looks-only-for-a-recording", "$seq was cancelled") }
+    match o.lane() { .Jobs => w.jobs.push(o.clone()), .Files => w.files.push(o.clone()), _ => () }
+}
+
+// ---- What happens ---------------------------------------------------------------------------------
+
+/// Waits for a note as the loop does.
+priv fn until_note(h: u64, wait_ms: u64) -> Option<runner.Note> needs { tearkit.host.Stage } {
+    let end = outside(h, { mut w => w.now }) + wait_ms * MILLI
+    loop {
+        if outside(h, { mut w => w.over }) { outside(h) { mut w => w.now = std.num.max(w.now, end) }; return .None }
+        if one_event(h, end) is .Some(n) { return .Some(move n) }
+        // A page asked for something, which the loop does before it waits again
+        if outside(h, { mut w => w.now >= end || !w.page.is_empty() }) { return .None }
+    }
+}
+
+priv fn one_event(h: u64, end: u64) -> Option<runner.Note> needs { tearkit.host.Stage } {
+    let t = tearkit.host.Turn {}
+    outside(h) { mut w => w.rules(mut t.check); w.offer(mut t) }
+    let .Some(a) = tearkit.host.Stage.turn(move t) else { outside(h) { mut w => w.over = true }; return .None }
+    outside(h) { mut w =>
+        if a.op() == "Time" { w.now = std.num.max(w.now, end); return .None }
+        w.now += MILLI
+        w.quiet = w.now
+        // A job that the user has cancelled since leaves the sound that was kept before
+        if a.op() == "Loop" && !w.inbox.is_empty() && w.inbox[0] is .Job { seq, done, .. } && done.keep is .Some(audio) && !w.cancelled.contains(seq) { w.again = audio.samples[0] }
+        if a.op() == "Loop" { return if w.inbox.is_empty() { .None } else { .Some(w.inbox.remove(0) ?? { return .None }) } }
+        w.happens(a)
+        .None
+    }
+}
+
+priv fn Outside.offer(w: Outside, mut t: tearkit.host.Turn) {
+    t.seen = "{\"phase\":${w.phase},\"mic\":${w.mic},\"inbox\":${w.inbox.len()},\"jobs\":${w.jobs.len()},\"files\":${w.files.len()},\"running\":${w.running.len()},\"owed\":${w.owed},\"sessions\":${w.sessions}}"
+    let out = t.choices
+    // What is on its way mostly arrives before the user does the next thing
+    // but now and then a keyring takes longer than the loop waits
+    out.op(if w.phase == 3 && w.mic == 0 { 60 } else { 8 }, "Time")
+    if !w.inbox.is_empty() { out.op(100, "Loop") }
+    if !w.jobs.is_empty() && w.running.len() < runner.Lane.Jobs.workers().to_u64() { out.op(60, "Worker") }
+    if !w.running.is_empty() { out.upto(50, "Answer", "n", w.running.len() - 1); out.upto(4, "Refusal", "n", w.running.len() - 1); out.upto(8, "Failure", "n", w.running.len() - 1) }
+    if !w.files.is_empty() { out.op(50, "File worker") }
+    if w.mic != 0 { if w.live { out.op(3, "Device lost") } else { out.op(60, "Live"); out.op(5, "Microphone fails") } }
+    if !w.owed.is_empty() { out.op(40, "Sound") }
+    if w.leaving is .Some(_) { t.choices = out; return }
+    out.op(if w.phase == 4 { 2 } else { 16 }, "Key down")
+    out.op(3, "Key up")
+    if w.esc { out.op(2, "Escape") }
+    out.op(1, "Cancel")
+    out.op(if w.again != 0 { 12 } else { 0 }, "Retry")
+    out.op(1, "Sleeping")
+    out.op(1, "Test")
+    out.op(2, "Type a key")
+    out.upto(2, "Provider", "n", 2)
+    out.op(1, "Reset")
+    out.op(1, "Reload")
+    out.op(1, "Quit")
+    t.choices = out
+}
+
+priv fn Outside.happens(mut w: Outside, a: tearkit.host.Action) {
+    let n = a.num("n")
+    match a.op() {
+        "Worker" => { let o = w.jobs.remove(0) ?? return; w.begins(move o) }
+        "Answer" | "Refusal" | "Failure" => if n < w.running.len() { let r = w.running.remove(n) ?? return; w.answers(move r, a.op()) }
+        "File worker" => { let o = w.files.remove(0) ?? return; w.writes(move o) }
+        "Live" => { w.live = true; w.inbox.push(.Mic { event: .Live { seq: w.mic, activation_ms: 1.0 } }) }
+        "Microphone fails" => { w.inbox.push(.Mic { event: .Failed { seq: w.mic, error: .NoDevice } }); w.mic = 0; w.labels.push("microphone fails") }
+        "Device lost" => { w.inbox.push(.Mic { event: .Done { seq: w.mic, audio: sound(w.mic), stats: mic.Stats {} } }); w.mic = 0; w.labels.push("device lost") }
+        "Sound" => { let seq = w.owed.remove(0) ?? return; w.inbox.push(.Mic { event: .Done { seq, audio: sound(seq), stats: mic.Stats {} } }) }
+        "Key down" => w.inbox.push(.Key { event: .Key { event: .Down, at_ns: w.now } })
+        "Key up" => w.inbox.push(.Key { event: .Key { event: .Up, at_ns: w.now } })
+        "Escape" => w.inbox.push(.Key { event: .Key { event: .Escape, at_ns: w.now } })
+        "Cancel" => w.inbox.push(.Host { event: .Order { order: .Cancel } })
+        "Retry" => w.inbox.push(.Host { event: .Order { order: .Retry } })
+        "Reload" => w.inbox.push(.Host { event: .Order { order: .Reload } })
+        "Sleeping" => w.inbox.push(.Host { event: .Sleeping })
+        "Quit" => w.inbox.push(.Host { event: .Order { order: .Quit } })
+        "Test" => w.page.push(.Effect { effect: .Test { kind: .Speech }, cfg: .None })
+        "Type a key" => { w.typed += 1; w.wanted = w.typed; w.page.push(.Effect { effect: .SetSecret { name: "openai", value: .Some("${w.typed}") }, cfg: .None }) }
+        "Reset" => { w.wanted = 0; w.page.push(.Effect { effect: .Reset, cfg: .None }) }
+        _ => w.provider = .Some(n)
+    }
+}
+
+/// A worker has taken an order. More than one job and one test at work would leave none for the next recording.
+priv fn Outside.begins(mut w: Outside, move o: runner.Order) {
+    let seq: u64 = match o { .Job { job } => job.seq, .Check { seq, .. } => seq, .Probe { .. } => work.TEST_SEQ, _ => 0 }
+    w.running.push(Running { order: move o, seq })
+    let busy = w.running.count({ r => r.order is .Job { .. } | .Probe { .. } && !w.cancelled.contains(r.seq) })
+    w.wants(busy <= 2, "a-worker-is-left", "$busy workers have jobs and tests")
+}
+
+priv fn Outside.answers(mut w: Outside, move r: Running, how: str) {
+    let seq = r.seq
+    match r.order {
+        .Check { .. } => {
+            let no: Option<core.Card> = if how == "Answer" { w.allowed.push(seq); .None } else { w.labels.push("refused"); .Some(core.Card { title: "no", body: "" }) }
+            w.inbox.push(.Checked { seq, refused: no, setup: false })
+        }
+        .Job { job } => {
+            let cancelled = w.cancelled.contains(seq)
+            w.cancelled.retain() { s => s != seq }
+            w.sessions.retain() { s => s != seq }
+            let entry = hist.Entry { ts: seq.to_i64(), text: "text" }
+            let done = if cancelled { w.labels.push("cancelled at work"); work.Done { outcome: .Cancelled } }
+                else if how == "Answer" { w.kept = false; w.labels.push("dictated"); work.Done { outcome: .Done { card: .None, copied: false }, entry: .Some(entry) } }
+                else {
+                    let keep = how == "Failure"
+                    work.Done { outcome: .Failed { card: core.Card { title: "no", body: "" }, kept: keep }, entry: .Some(hist.Entry { status: .Failed, ..entry }), keep: if keep { .Some(job.audio.clone()) } else { .None } }
+                }
+            w.inbox.push(.Job { seq, ticket: job.ticket, done })
+        }
+        .Probe { token, kind, .. } => { w.labels.push("tested"); w.inbox.push(.Core { msg: .TestDone { token, result: core.TestResult { kind, ok: true, badge: "", text: "" } } }) }
+        .Finish { part } => w.inbox.push(.Finished { part })
+        _ => ()
+    }
+}
+
+/// `lane_files`.
+priv fn Outside.writes(mut w: Outside, move o: runner.Order) {
+    match move o {
+        .SaveConfig { cfg } => { w.disk = .Some(cfg.clone()); w.labels.push("settings saved") }
+        .Reload { saves } => w.inbox.push(.Reloaded { cfg: w.disk.clone() ?? first_settings(), notes: [], saves })
+        .SetSecret { name, value } => { w.key = std.num.parse_u64(value ?? "0") ?? 0; w.inbox.push(.SecretSaved { name, why: .None }) }
+        .Reset => { w.disk = .None; w.key = 0; w.labels.push("reset"); w.inbox.push(.Core { msg: .WasReset }) }
+        _ => ()
+    }
+}
+priv fn first_settings() -> conf.Config { conf.Config {} }
+
+/// What holds whenever the loop waits: it has done all that the last note asked for.
+priv fn Outside.rules(mut w: Outside, mut c: tearkit.host.Check) {
+    for (name, why) in w.broken { c.that(false, name, why) }
+    for l in w.labels { c.label(l) }
+    w.labels = []
+    if w.leaving is .Some(_) { return }
+    if w.phase == 1 {
+        c.that(w.mic == 0, "microphone-off-when-idle", "it runs for ${w.mic}")
+        c.that(w.sessions.is_empty(), "no-session-when-idle", "${w.sessions}")
+        c.that(w.room is .None, "speakers-back-when-idle", "")
+        c.that(!w.esc, "Esc-free-when-idle", "")
+        c.that(!w.kept, "clipboard-let-go-when-idle", "")
+    }
+    let waited = w.now.saturating_sub(w.quiet) / MILLI
+    if w.still() && w.page.is_empty() {
+        c.that(w.phase != 3 || w.mic != 0, "recording-records", "no microphone runs")
+        c.that(w.phase != 4 || waited < 12_000, "dictation-ends", "nothing happens any more, for $waited ms")
+    }
+}
+
+priv fn loop_info() -> tearkit.host.Info {
+    tearkit.host.Info {
+        id: "loop", description: "The app loop between a user, a microphone, workers and a system", max_steps: 100, bug: "room-forgotten"
+        cover: [
+            cover("dictated", 20), cover("cancelled at work", 3), cover("refused", 10), cover("sent again", 2), cover("a recorder that hangs", 1), cover("microphone fails", 5)
+            cover("device lost", 5), cover("tested", 10), cover("settings saved", 10), cover("reset", 5), cover("nobody answers", 1), cover("quit", 10), cover("quit in the middle", 5)
+        ]
+    }
+}
+
+/// One start of the app after the other, on the same disk.
+priv fn loop_model(o: tearkit.host.Open) needs { tearkit.host.Stage } {
+    let h = std.hot.box_new_shared<Outside>(Outside { bug: o.bug.clone() })
+    while !outside(h, { mut w => w.over }) {
+        provide { Around(h), Keyboard(h), Clip(h), Computer(h), Stops(h), Blank, NoServers, LogBook(h), Microphone(h), Speakers(h), Ears(h), NoEngine, mic.Cues.Live(), fake.Secrets, fake.Login, fake.Apps, fake.Consent, fake.Shell } { one_life(h) }
+        outside(h) { mut w => let _ = std.mem.replace(mut w, Outside { bug: w.bug.clone(), now: w.now, quiet: w.now, key: w.key, typed: w.typed, wanted: w.key, disk: w.disk.clone(), over: w.over, broken: w.broken.clone(), labels: w.labels.clone() }) }
+    }
+    std.hot.box_drop<Outside>(h)
+}
+
+priv fn one_life(h: u64) needs { runner.System, runner.Inside, tearkit.host.Stage } {
+    let a = runner.App.new(outside(h, { mut w => w.disk.clone() ?? first_settings() }), .Linux, empty_data(.Linux))
+    a.launch.hidden = true
+    a.begin()
+    while !a.core.quitting && !outside(h, { mut w => w.over }) {
+        a.turn(1000)
+        for o in outside(h, { mut w => std.mem.take(mut w.page) }) { a.asked(o) }
+        if outside(h, { mut w => std.mem.take(mut w.provider) }) is .Some(n) {
+            let c = a.core.cfg.clone()
+            c.stt.provider = conf.STT_PROVIDERS[n % 3]
+            a.asked(.Effect { effect: .Saved, cfg: .Some(c) })
+        }
+        a.tell_news()
+        a.send()
+        outside(h) { mut w => w.at_rest(a.core.cfg) }
+    }
+    if outside(h, { mut w => w.over }) { return }
+    let from = outside(h) { mut w =>
+        w.labels.push("quit")
+        if w.phase > 1 || !w.files.is_empty() { w.labels.push("quit in the middle") }
+        w.leaving = .Some(w.now)
+        w.now
+    }
+    a.go()
+    outside(h) { mut w =>
+        if w.over { return }
+        let ms = (w.now - from) / MILLI
+        w.wants(ms <= runner.LEAVE_MS + 100, "leaves-in-time", "after $ms ms")
+        w.wants(w.code == .Some(0) && w.room_closed && w.mic_quit && w.mic == 0, "leaves-in-order", "code ${w.code}")
+        w.wants(w.files.is_empty() || ms >= 2_400, "writes-before-it-leaves", "${w.files.len()} orders")
+    }
+}
+
+/// What the user set is what a next start finds, once nothing is on its way.
+priv fn Outside.at_rest(mut w: Outside, now: conf.Config) {
+    if !w.still() || !w.page.is_empty() || w.provider is .Some(_) { return }
+    w.wants(w.key == w.wanted, "last-key-stays", "on disk ${w.key}, typed ${w.wanted}")
+    let there = w.disk.clone() ?? first_settings()
+    w.wants(there == now, "after-a-restart-the-same", "on disk ${there.stt.provider}, in use ${now.stt.provider}")
+}

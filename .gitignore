@@ -19,3 +19,6 @@
 /build/
 /dist/
 /bridge/target/
+
+# Failing cases of properties (tools/tear/run.sh)
+.tear-failures/

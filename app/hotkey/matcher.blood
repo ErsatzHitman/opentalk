@@ -343,9 +343,23 @@ priv fn Matcher.decide(mut m: Matcher, vk: u32, down: bool, injected: bool, held
     // The repeats and the release of a key whose press capture swallowed are eaten too: it starts nothing. After
     // another key it does not repeat any more, so then it is a new press and its release was missed.
     if m.cap.held.has(norm(vk)) && !(down && injected && !m.allow_injected) {
-        let kept = !down || m.repeats(vk)
-        if !down || !kept { m.cap.held.put(norm(vk), false) }
-        if kept { out.swallow = true; return out }
+        if down && m.repeats(vk) {
+            // Kept from the apps, so an Alt or Win held with it looks like a lone tap.
+            if mod_bit(vk) == 0 {
+                if held.mods & WIN_MASK != 0 { m.win_used = true }
+                if held.mods & ALT_MASK != 0 { m.alt_used = true }
+            }
+            out.swallow = true
+            return out
+        }
+        m.cap.held.put(norm(vk), false)
+        if !down {
+            // Its release still ends a press that began since, and an Alt or Win that the apps know may owe the mask.
+            if !injected || m.allow_injected { out = m.decide(vk, down, injected, held, now_ms) }
+            out.swallow = true
+            out.mask = out.mask && m.passed.has(vk)
+            return out
+        }
     }
     if injected && !m.allow_injected { return out }
     let main = m.spec.vk

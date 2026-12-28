@@ -17,28 +17,6 @@ priv fn test_model() -> catalog.LocalModel {
 }
 priv fn trial_shop(dir: str) -> Shop needs { Os, std.sys.Process } { let s = real_shop(dir); s.models.push(test_model()); s }
 
-/// [[EngineLive]] that knows [[test_model]] too.
-priv layer Trial(dir: str): Engine needs { Os, net.Http, crypt.Crypt, api.Cancels, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let shop: Shop = trial_shop(dir)
-    let news: std.sync.Channel<u8> = open_bell()
-    defer close_bell(move news)
-    let orders: std.sync.Channel<u8> = open_bell()
-    defer close_bell(move orders)
-    let d: Shared<Mutex<State>> = open_desk(news, orders)
-    defer close_desk(move d)
-    fn installed() -> Vec<str> { installed_in(shop.root, shop.models) }
-    fn progress() -> Vec<catalog.Progress> { d.with_mutex() { mut s => s.notes.clone() } }
-    fn install(model: str) { ask_install(d, model) }
-    fn cancel_install(model: str) { cancel_model(d, shop, model) }
-    fn remove(model: str) { remove_model(d, shop, model) }
-    fn changed(wait_ms: u64) -> bool { await_news(d, news, wait_ms) }
-    fn warm(model: str) { wish(d, model, "") }
-    fn transcribe(seq: u64, audio: mic.Audio, o: stt.Options) -> stt.Transcript fails { api.Fault } { hear_all(d, shop, seq, audio, o)? }
-    fn stream(seq: u64, o: stt.Options, next: || -> Vec<i16>) -> stt.Transcript fails { api.Fault } { hear_live(d, shop, seq, o, next)? }
-    fn run() { run_lane(d, orders, shop) }
-    fn shutdown() { close_shop(d) }
-}
-
 priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
 
 pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
@@ -51,7 +29,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env, std.sys.Fs, std.s
     provide { std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } {
         provide { net.Http.Live(net.Config {}), crypt.Crypt.Live, api.Cancels.Live() } {
             if orders[0].starts_with("engine ") { foreign(dir, orders[0][7..].clone()); return }
-            if extra { provide { Trial(dir) } { with_lanes(orders) } } else { provide { EngineLive(dir) } { with_lanes(orders) } }
+            if extra { provide { EngineOf(trial_shop(dir)) } { with_lanes(orders) } } else { provide { EngineLive(dir) } { with_lanes(orders) } }
         }
     }
 }

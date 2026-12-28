@@ -1,0 +1,251 @@
+/// The servers of the four providers, after their documents and the recorded answers in `testdata`. A server reads what
+/// the session sent when tear lets it, so that messages cross on the way.
+namespace models
+
+@derive(Copy, Eq, Show)
+priv enum Mail { Setup, Sound { upto: u64 }, Finalize, Goodbye }
+
+/// Words `from..to` of what was said: a turn whose formatted copy is still to come, or an item.
+@derive(Copy, Eq, Show)
+priv struct Span { id: u64, from: u64, to: u64, shown: u64 = 0 }
+
+priv struct Server {
+    /// Sent by the session and not read yet.
+    wire: Vec<Mail> = []
+    created: bool = false
+    setup: bool = false
+    /// Samples it has read, and those of the last commit.
+    read: u64 = 0
+    committed: u64 = 0
+    /// Words it has said for good.
+    told: u64 = 0
+    /// Turns or items so far, and those of which something is still to come.
+    count: u64 = 0
+    spans: Vec<Span> = []
+    /// Gemini: the turns so far as they were told, without a blank between them.
+    before: str = ""
+    /// The end of the sound was read, and answered.
+    stop: bool = false
+    answered: bool = false
+}
+
+/// No word begins with another.
+priv fn words_of(from: u64, to: u64) -> str { std.text.join(["w${i}x" for i in from..to], " ") }
+/// The second copy some providers send.
+priv fn pretty(from: u64, to: u64) -> str { if from == to { "" } else { "${std.text.replace(words_of(from, to), "w", "W")}." } }
+/// Back to the plain words, for comparing.
+priv fn bare(text: str) -> str { std.text.replace(std.text.replace(text, "W", "w"), ".", "") }
+
+/// The words the server has heard.
+pub fn Line.known(w: Line) -> u64 { w.words_in(w.server.read) }
+/// The words in the first `samples` samples.
+pub fn Line.words_in(w: Line, samples: u64) -> u64 { let n: u64 = 0; for at in w.words { if at <= samples { n += 1 } }; n }
+
+pub fn Line.offer_server(w: Line, mut out: tearkit.host.Choices) {
+    if w.token_call { out.op(12, "Token"); if !w.calm { out.op(1, "Token refused"); out.op(1, "No token"); out.op(1, "Request fails") }; return }
+    if !w.open { out.op(12, "Opens"); if !w.calm { out.op(1, "Refuses"); out.op(1, "Fails") }; return }
+    let s = w.server
+    if !s.wire.is_empty() { out.op(16, "Reads all"); if s.wire.len() > 1 { out.op(4, "Reads one") } }
+    out.op(1, "Nonsense")
+    if !w.calm {
+        for code in [1000u64, 1006, 1011] { out.with(1, "Closes", "code", code) }
+        // Gemini closes instead
+        if !(w.who is .Gemini) { out.op(1, "Reports an error") }
+    }
+    let new = w.known() - s.told
+    match w.who {
+        .Deepgram => {
+            if new > 0 { out.upto(3, "Partial", "n", new - 1); out.upto(5, "Final", "n", new - 1) }
+            if s.stop && !s.answered { out.op(20, "Flushed") }
+        }
+        .Assembly => {
+            if !w.ready { out.op(16, "Begins"); return }
+            if new > 0 { out.upto(3, "Partial", "n", new - 1); out.op(6, "Turn ends") }
+            if !s.spans.is_empty() { out.op(12, "Formatted") }
+        }
+        .Openai => {
+            if !s.created { out.op(16, "Session created"); return }
+            if !w.ready { out.op(if s.setup { 16 } else { 0 }, "Session updated"); return }
+            if new > 0 { out.op(6, "Commits") }
+            for x in s.spans {
+                if x.shown < x.to { out.with(2, "Delta", "item", x.id) }
+                out.with(8, "Completed", "item", x.id)
+                if !w.calm { out.with(1, "Item fails", "item", x.id) }
+            }
+            if s.stop && !s.answered { out.op(16, "Answers the commit") }
+        }
+        .Gemini => {
+            if !w.ready { out.op(if s.setup { 16 } else { 0 }, "Setup complete"); return }
+            if new > 0 { out.upto(3, "Partial", "n", new - 1); out.op(2, "Partial with the turns before"); out.op(6, "Final") }
+            else if (s.count < s.told || s.stop) && !s.answered { out.op(16, "Generation complete") }
+        }
+    }
+}
+
+priv fn heard(text: str) -> Step { .Got { e: .Text { text: text.clone() } } }
+
+/// The session cannot have all of the text any more, and is told so.
+pub fn Line.loses(mut w: Line, why: str, e: net.Event) -> Step { w.lost = why.clone(); .Got { e: e.clone() } }
+
+pub fn Line.serves(mut w: Line, a: tearkit.host.Action) -> Step {
+    let unread = w.words_in(w.got) > w.server.told
+    if a.op() is "Generation complete" && unread { w.crossed = true }
+    if a.op() is "Formatted" | "Commits" && w.finalized && (unread || !w.server.stop) { w.crossed = true }
+    match a.op() {
+        "Token" => { w.has_token = true; w.token("200", r#"{"token":"TOKEN"}"#) }
+        "Token refused" => { w.lost = "token refused"; w.token("401", "{\"error\":\"Bad key $KEY\"}") }
+        "No token" => { w.lost = "no token"; w.token("200", "{}") }
+        "Request fails" => {
+            // A question that nobody answered is asked once more
+            if w.calls == 1 { w.again = true; w.labels.push("asked for a token again") } else { w.lost = "no token" }
+            .Got { e: .Failed { why: .Network { msg: "gone" } } }
+        }
+        "Opens" => { w.open = true; w.ready = w.who == .Deepgram; .Got { e: .Open { headers: [] } } }
+        "Refuses" => w.loses("refused", .Refused { status: 401, body: "{\"error\":\"Bad key $KEY\"}" })
+        "Fails" => w.loses("the line broke", .Failed { why: .Network { msg: "gone" } })
+        "Closes" => { w.polite = w.server.stop && a.num("code") == 1000; w.loses("closed", .Closed { code: a.num("code").to_u16(), reason: "Bad key $KEY" }) }
+        "Reports an error" => w.loses("an error", .Text { text: "{\"type\":\"${if w.who is .Openai { "error" } else { "Error" }}\",\"error\":{\"message\":\"Bad key $KEY\"},\"description\":\"Bad key $KEY\"}" })
+        "Nonsense" => heard("{\"type\":\"Metadata\",\"n\":[{}")
+        "Reads all" => { while w.reads() {}; .Again }
+        "Reads one" => { let _ = w.reads(); .Again }
+        _ => match w.who { .Deepgram => w.deepgram(a), .Assembly => w.assembly(a), .Openai => w.openai(a), .Gemini => w.gemini(a) }
+    }
+}
+
+pub fn Line.token(mut w: Line, status: str, body: str) -> Step {
+    w.down = [.Data { bytes: std.bytes.of_str(body) }, .Done]
+    .Got { e: .Head { status: if status == "200" { 200 } else { 401 }, headers: [] } }
+}
+
+pub fn Line.reads(mut w: Line) -> bool {
+    match w.server.wire.remove(0) ?? return false {
+        .Setup => w.server.setup = true
+        .Sound { upto } => w.server.read = upto
+        .Finalize => w.server.stop = true
+        .Goodbye => {}
+    }
+    true
+}
+
+pub fn Line.sent_text(mut w: Line, text: str) {
+    let v = std.json.Value.parse(text) ?? { w.wants(false, "sends-json", ""); return }
+    let kind = text_at(v, ["type"])
+    let what = match w.who {
+        .Deepgram => match kind { "Finalize" => Mail.Finalize, "CloseStream" => Mail.Goodbye, "KeepAlive" => { w.labels.push("kept alive"); return }, _ => { w.wants(false, "speaks-the-protocol", kind); return } }
+        .Assembly => match kind { "ForceEndpoint" => Mail.Finalize, "Terminate" => Mail.Goodbye, _ => { w.wants(false, "speaks-the-protocol", kind); return } }
+        .Openai => match kind {
+            "session.update" => { w.wants(w.server.created && !w.server.setup, "one-setup", ""); Mail.Setup }
+            "input_audio_buffer.append" => { w.sent_24k(sound_in(text_at(v, ["audio"]))); return }
+            "input_audio_buffer.commit" => Mail.Finalize
+            _ => { w.wants(false, "speaks-the-protocol", kind); return }
+        }
+        .Gemini => {
+            if v.get_view("setup") is .Some { Mail.Setup }
+            else if text_at(v, ["realtimeInput", "audio", "data"]) != "" { w.sent_sound(sound_in(text_at(v, ["realtimeInput", "audio", "data"]))); return }
+            else { Mail.Finalize }
+        }
+    }
+    if what is .Finalize {
+        w.wants(w.ended_at != 0 && w.got == w.sound.len() && !w.finalized, "one-end-after-the-sound", "${w.got} of ${w.sound.len()} samples sent")
+        w.finalized = true
+    }
+    w.server.wire.push(what)
+}
+priv fn text_at(v: std.json.Value, path: [str]) -> str {
+    if path.len == 0 { return v.as_str() ?? "" }
+    match v.get_view(path[0]) { .Some(x) => text_at(x, path[1..]), .None => "" }
+}
+priv fn sound_in(base64: str) -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(base64), .Standard) ?? [] }
+
+priv fn dg(text: str, final: bool, flushed: bool) -> Step { heard("{\"type\":\"Results\",\"is_final\":$final,\"from_finalize\":$flushed,\"channel\":{\"alternatives\":[{\"transcript\":\"$text\"}]}}") }
+
+pub fn Line.deepgram(mut w: Line, a: tearkit.host.Action) -> Step {
+    let from = w.server.told
+    match a.op() {
+        "Partial" => dg(words_of(from, from + a.num("n") + 1), false, false)
+        "Final" => { w.server.told = from + a.num("n") + 1; dg(words_of(from, w.server.told), true, false) }
+        _ => {
+            w.server.answered = true
+            w.server.told = w.known()
+            dg(words_of(if w.bug == "hasty-server" { w.server.told } else { from }, w.server.told), true, true)
+        }
+    }
+}
+
+priv fn turn(id: u64, text: str, end: bool, formatted: bool) -> Step { heard("{\"type\":\"Turn\",\"turn_order\":$id,\"turn_is_formatted\":$formatted,\"end_of_turn\":$end,\"transcript\":\"$text\"}") }
+
+pub fn Line.assembly(mut w: Line, a: tearkit.host.Action) -> Step {
+    let s = w.server
+    match a.op() {
+        "Begins" => { w.ready = true; heard(r#"{"type":"Begin","id":"1"}"#) }
+        "Partial" => turn(s.count, words_of(s.told, s.told + a.num("n") + 1), false, false)
+        "Turn ends" => {
+            let x = Span { id: s.count, from: s.told, to: w.known() }
+            w.server.spans.push(x)
+            w.server.count += 1
+            w.server.told = x.to
+            turn(x.id, words_of(x.from, x.to), true, false)
+        }
+        _ => {
+            let x = w.server.spans.remove(0) ?? return .Again
+            turn(x.id, pretty(x.from, x.to), true, true)
+        }
+    }
+}
+
+priv fn item(id: u64, what: str, rest: str) -> Step { heard("{\"type\":\"$TRANSCRIPTION$what\",\"item_id\":\"i$id\",$rest}") }
+priv const TRANSCRIPTION: str = "conversation.item.input_audio_transcription."
+
+/// A new item of all that it has heard since the last.
+pub fn Line.commits(mut w: Line) -> Step {
+    let id = w.server.count
+    w.server.spans.push(Span { id, from: w.server.told, to: w.known(), shown: w.server.told })
+    w.server.count += 1
+    w.server.told = w.known()
+    w.server.committed = w.server.read
+    heard("{\"type\":\"input_audio_buffer.committed\",\"item_id\":\"i$id\"}")
+}
+
+pub fn Line.openai(mut w: Line, a: tearkit.host.Action) -> Step {
+    let at: u64 = 0
+    while at < w.server.spans.len() && w.server.spans[at].id != a.num("item") { at += 1 }
+    match a.op() {
+        "Session created" => { w.server.created = true; heard(r#"{"type":"session.created"}"#) }
+        "Session updated" => { w.ready = true; heard(r#"{"type":"session.updated"}"#) }
+        "Commits" => w.commits()
+        "Answers the commit" => {
+            w.server.answered = true
+            if w.server.read > w.server.committed { w.commits() } else { heard(r#"{"type":"error","error":{"code":"input_audio_buffer_commit_empty","message":"buffer too small"}}"#) }
+        }
+        "Delta" => {
+            let x = w.server.spans[at]
+            w.server.spans[at].shown += 1
+            item(x.id, "delta", "\"delta\":\"${words_of(x.shown, x.shown + 1)} \"")
+        }
+        "Completed" => { let x = w.server.spans.remove(at) ?? return .Again; item(x.id, "completed", "\"transcript\":\"${pretty(x.from, x.to)}\"") }
+        _ => { w.lost = "an item failed"; item(a.num("item"), "failed", "\"error\":{\"message\":\"Bad key $KEY\"}") }
+    }
+}
+
+priv fn gemini_says(what: str, text: str) -> Step { heard("{\"serverContent\":{\"$what\":{\"text\":\"$text\"}}}") }
+
+/// `count` is what was told when the last turn ended.
+pub fn Line.gemini(mut w: Line, a: tearkit.host.Action) -> Step {
+    let s = w.server
+    match a.op() {
+        "Setup complete" => { w.ready = true; heard(r#"{"setupComplete":{}}"#) }
+        "Partial" => gemini_says("interimInputTranscription", words_of(s.told, s.told + a.num("n") + 1))
+        "Partial with the turns before" => gemini_says("interimInputTranscription", "${w.server.before}${words_of(s.told, w.known())}")
+        "Final" => {
+            let text = pretty(s.told, w.known())
+            w.server.told = w.known()
+            w.server.before.push(text)
+            gemini_says("inputTranscription", text)
+        }
+        _ => {
+            w.server.answered = w.server.stop
+            w.server.count = w.server.told
+            heard(r#"{"serverContent":{"generationComplete":true}}"#)
+        }
+    }
+}

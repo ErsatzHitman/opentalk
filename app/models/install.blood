@@ -1,0 +1,407 @@
+/// The lane that installs local models, with a page that asks, cancels and removes, a server that breaks off or sends the
+/// wrong bytes, and an app that is closed or dies in the middle and starts again on the same disk.
+///
+/// The lane is a task of its own. It asks for each event of the network, and after each step the model waits until the
+/// lane asks or has nothing to do.
+namespace models
+
+/// Names of files as the engine looks for them, and their lengths.
+priv const WARES: [(str, [(str, u64); 3]); 3] = [
+    ("alpha", [("a-encoder.onnx", 90), ("a-decoder.onnx", 41), ("a-tokens.txt", 7)]),
+    ("beta", [("b-tokens.txt", 5), ("b-encoder.int8.onnx", 64), ("b-decoder.int8.onnx", 33)]),
+    ("gamma", [("sub/c-encoder.onnx", 20), ("sub/c-decoder.onnx", 21), ("sub/c-tokens.txt", 22)]),
+]
+priv fn content(m: u64, i: u64) -> Vec<u8> { [((m * 31 + i * 7 + k * 13) % 251).to_u8() for k in 0..WARES[m].1[i].1] }
+priv fn ware(id: str) -> u64 { let m: u64 = 0; while m < 2 && WARES[m].0 != id { m += 1 }; m }
+
+/// What is known of the download of one model.
+priv struct Shelf {
+    /// Bytes of each file that are there.
+    have: [u64; 3] = [0, 0, 0]
+    /// The app died since, and `have` of that file is a guess.
+    unsure: [bool; 3] = [false, false, false]
+    /// A wrong byte is among them, at `bad_at` of its file.
+    bad: bool = false
+    bad_at: u64 = 0
+    /// Wrong bytes were thrown away since the app started; and: perhaps not before it died.
+    was_bad: bool = false
+    doubt: bool = false
+    /// Why it may fail.
+    trouble: str = ""
+    installed: bool = false
+    /// Nothing may be left of a download.
+    clean: bool = true
+}
+
+priv struct Yard {
+    bug: str
+    now: u64 = 1_000_000_000
+    shelves: Vec<Shelf> = [Shelf {}, Shelf {}, Shelf {}]
+    /// Models that wait, the first is at work; and all that the page shows.
+    queue: Vec<u64> = []
+    listed: Vec<u64> = []
+    /// The request at hand: its model and file, where it began and whether it was answered.
+    m: u64 = 0
+    i: u64 = 0
+    headed: bool = false
+    /// Its address and first byte, until they were looked at.
+    request: Option<(str, u64)> = .None
+    down: Vec<net.Event> = []
+    /// The lane must hear that this one is not wanted any more.
+    ending: Option<u64> = .None
+    /// The page is inside a call that waits for the lane.
+    in_call: bool = false
+    /// Changes to the disk until the app dies.
+    dies_in: Option<u64> = .None
+    dead: bool = false
+    closing: bool = false
+    over: bool = false
+    broken: Vec<(str, str)> = []
+    labels: Vec<str> = []
+}
+
+priv fn Shelf.throws_away(mut s: Shelf) { s.was_bad = s.was_bad || s.bad; s.bad = false }
+
+/// Two tasks look at it, one at a time.
+priv fn in_yard<T>(h: u64, f: |mut Yard| -> T from { f }) -> T { loop { if std.hot.try_with_box_mut<Yard, T>(h, f) is .Some(x) { return x } } }
+priv fn Yard.wants(mut y: Yard, ok: bool, name: str, why: str) { if !ok { y.broken.push((name.clone(), why.clone())) } }
+priv fn Yard.lives(mut y: Yard) -> bool {
+    if y.dead { return false }
+    if y.dies_in is .Some(n) { if n == 0 { y.dead = true; y.labels.push("died in the middle"); return false }; y.dies_in = .Some(n - 1) }
+    true
+}
+
+priv shareable service Wicket {
+    /// The lane waits for an event.
+    fn ask() -> Option<net.Event>
+    /// Whether it does; waits up to `ms`.
+    fn asked(ms: u64) -> bool
+    fn answer(e: Option<net.Event>)
+}
+priv fn drop_events(move c: std.sync.Channel<Option<net.Event>>) { std.sync.Channel.release(move c) }
+priv layer Wickets(): Wicket {
+    let asks: std.sync.Channel<bool> = std.sync.Channel.new(0)
+    defer drop_marks(move asks)
+    let answers: std.sync.Channel<Option<net.Event>> = std.sync.Channel.new(0)
+    defer drop_events(move answers)
+    let open: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn ask() -> Option<net.Event> { let _ = asks.send(true); answers.recv() ?? .None }
+    fn asked(ms: u64) -> bool {
+        if !open.load(.Acquire) && asks.recv_timeout(ms * MILLI + 1) is .Ok(_) { open.store(true, .Release) }
+        open.load(.Acquire)
+    }
+    fn answer(e: Option<net.Event>) { open.store(false, .Release); let _ = answers.send(e.clone()) }
+}
+/// Lets the lane look whether it shall go on. A download looks ten times in a second of the real clock.
+priv fn nudge() needs { Wicket } {
+    if Wicket.asked(5) { Wicket.answer(.None) }
+    let quiet: std.sync.Channel<bool> = std.sync.Channel.new(0)
+    let _ = quiet.recv_timeout(4 * MILLI)
+    std.sync.Channel.release(move quiet)
+}
+
+priv layer Wires(h: u64): net.Http, std.sys.Clock needs { net.Http, Wicket } {
+    fn start(move req: net.Request) -> net.Call {
+        in_yard(h) { mut y => y.request = .Some((req.url.clone(), req.resume_from)) }
+        net.Http.start(move req)
+    }
+    fn connect(move req: net.Request) -> net.Call { net.Http.connect(move req) }
+    fn prewarm(_url: str) {}
+    fn next(_c: net.Call, _timeout_ms: u64) -> Option<net.Event> {
+        let ready: Option<net.Event> = in_yard(h, { mut y => y.follows() })
+        if ready is .Some(e) { .Some(e.clone()) } else { Wicket.ask() }
+    }
+    fn say(_c: net.Call, move _m: net.Message) {}
+    fn bye(_c: net.Call, _code: u16, _reason: str) {}
+    fn close(move c: net.Call) { in_yard(h) { mut y => y.down = [] }; net.Http.close(move c) }
+    fn run() {}
+    fn stop() {}
+
+    fn now() -> u64 { in_yard(h, { mut y => y.now }) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { if in_yard(h, { mut y => y.now += d.ns.to_u64(); y.in_call }) { nudge() } }
+}
+
+/// The disk of an app that can die: afterwards nothing reaches it.
+priv layer Disk(h: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { alive(h, path)?; std.sys.Fs.write(path, bytes)? }
+    fn remove(path: str) fails { std.sys.IoError } { alive(h, path)?; std.sys.Fs.remove(path)? }
+    /// File by file, as a disk does it: the app may die in between.
+    fn remove_tree(path: str) fails { std.sys.IoError } { empty(h, path)?; alive(h, path)?; std.sys.Fs.remove_tree(path)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { alive(h, from)?; std.sys.Fs.rename(from, to)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { alive(h, path)?; std.sys.Fs.make_dir_all(path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { if !(how is .Read) { alive(h, path)? }; std.sys.Fs.open(path, how)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { alive(h, "")?; std.sys.Fs.write_all(fd, bytes)? }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        alive(h, "")?
+        if in_yard(h, { mut y => y.bug != "part-forgotten" }) { std.sys.Fs.link_os(from, to)? }
+    }
+    ..
+}
+priv fn empty(h: u64, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let path = std.path.join(dir, e.name)
+        if e.kind is .Dir { empty(h, path)? } else { alive(h, path)?; std.sys.Fs.remove(path)? }
+    }
+}
+priv fn alive(h: u64, path: str) fails { std.sys.IoError } { if !in_yard(h, { mut y => y.lives() }) { fail std.sys.IoError { kind: .Denied, path: path.clone() } } }
+
+/// A request may only be for the next missing byte of the model whose turn it is.
+priv fn Yard.look_at_request(mut y: Yard) {
+    let .Some((url, from)) = std.mem.take(mut y.request) else { return }
+    y.headed = false
+    for m in 0..WARES.len { for i in 0..3u64 { if url.ends_with("/${WARES[m].0}/resolve/v1/${WARES[m].1[i].0}") { y.m = m; y.i = i } } }
+    let (m, i) = (y.m, y.i)
+    y.wants(!y.queue.is_empty() && y.queue[0] == m, "in-the-order-of-asking", "$url, but the queue is ${y.queue}")
+    let s = y.shelves[m].clone()
+    let due: u64 = 0
+    while due < 2 && (s.have[due] == WARES[m].1[due].1 || (s.unsure[due] && due < i)) { due += 1 }
+    if !(s.unsure[i] && i <= due) { y.wants(i == due && from == s.have[i], "goes-on-where-it-was", "file $i from byte $from, not file $due from ${s.have[due]}") }
+    // The app may have died before the wrong byte was on the disk
+    if s.unsure[i] && from <= s.bad_at { y.shelves[m].throws_away() }
+    for k in 0..i { y.shelves[m].have[k] = WARES[m].1[k].1; y.shelves[m].unsure[k] = false }
+    y.shelves[m].have[i] = from
+    y.shelves[m].unsure[i] = false
+    if from > 0 { y.labels.push("resumed") }
+}
+
+priv fn Yard.follows(mut y: Yard) -> Option<net.Event> { if y.down.is_empty() { .None } else { .Some(y.down.remove(0) ?? .Done) } }
+
+priv fn head(status: u32, from: u64, size: u64) -> net.Event {
+    let headers: Vec<net.Header> = [net.Header { name: "ETag", value: "\"v1\"" }, net.Header { name: "Content-Length", value: "${size - from}" }]
+    if status == 206 { headers.push(net.Header { name: "Content-Range", value: "bytes $from-${size - 1}/$size" }) }
+    .Head { status, headers }
+}
+
+/// The file at hand is whole now, and its check follows: an earlier break is no reason any more.
+priv fn Yard.fills(mut y: Yard) {
+    y.shelves[y.m].have[y.i] = WARES[y.m].1[y.i].1
+    y.shelves[y.m].trouble = if y.shelves[y.m].bad { "wrong bytes" } else { "" }
+}
+
+/// What the server does. `.None`: nothing for a while.
+priv fn Yard.serves(mut y: Yard, a: tearkit.host.Action) -> Option<net.Event> {
+    let (m, i) = (y.m, y.i)
+    let size = WARES[m].1[i].1
+    let from = y.shelves[m].have[i]
+    let status: u32 = if from > 0 { 206 } else { 200 }
+    let all = content(m, i)
+    match a.op() {
+        "All" => {
+            y.headed = true
+            y.fills()
+            y.down = [.Data { bytes: std.slice.to_vec(all[from..]) }, .Done]
+            .Some(head(status, from, size))
+        }
+        "Answers" => { y.headed = true; .Some(head(status, from, size)) }
+        "Answers from the start" => { y.headed = true; y.shelves[m].have[i] = 0; y.shelves[m].throws_away(); .Some(head(200, 0, size)) }
+        "Half" => { let to = from + (size - from + 1) / 2; y.shelves[m].have[i] = to; .Some(.Data { bytes: std.slice.to_vec(all[from..to]) }) }
+        "Rest" => { y.fills(); y.down = [.Done]; .Some(.Data { bytes: std.slice.to_vec(all[from..]) }) }
+        "Wrong byte" => { y.shelves[m].have[i] = from + 1; if !y.shelves[m].bad { y.shelves[m].bad = true; y.shelves[m].bad_at = from }; .Some(.Data { bytes: [all[from] ^ 1] }) }
+        "Breaks" => { y.shelves[m].trouble = if from == size && (y.shelves[m].bad || y.shelves[m].doubt) { "perhaps wrong bytes" } else { "network" }; if from == size { y.shelves[m].have[i] = size }; .Some(.Failed { why: .Network { msg: "gone" } }) }
+        "Cut short" => { y.shelves[m].trouble = "cut short"; .Some(.Done) }
+        "Not found" => { y.shelves[m].trouble = "not found"; y.shelves[m].throws_away(); y.shelves[m].have[i] = 0; .Some(.Head { status: 404, headers: [] }) }
+        _ => .None
+    }
+}
+
+priv fn Yard.offer(y: Yard, asking: bool, mut out: tearkit.host.Choices) {
+    // Few ends of a running download: it looks only ten times in a second of the real clock whether it shall go on
+    for m in 0..WARES.len {
+        out.with(if y.shelves[m].installed || y.queue.contains(m) { 2 } else { 10 }, "Install", "m", m)
+        out.with(if y.listed.contains(m) { 1 } else { 0 }, "Cancel", "m", m)
+        out.with(if y.shelves[m].installed || y.listed.contains(m) { 1 } else { 0 }, "Remove", "m", m)
+    }
+    out.op(2, "App ends")
+    if y.dies_in is .None { out.upto(2, "Dies", "n", 12) }
+    if !asking { return }
+    let left = WARES[y.m].1[y.i].1 - y.shelves[y.m].have[y.i]
+    if !y.headed {
+        out.op(20, "All")
+        out.op(13, "Answers")
+        if y.shelves[y.m].have[y.i] > 0 { out.op(5, "Answers from the start") }
+        out.op(3, "Not found")
+    } else {
+        out.op(15, "Rest")
+        if left > 0 { out.op(20, "Half"); out.op(3, "Wrong byte"); out.op(3, "Cut short") }
+    }
+    out.op(8, "Breaks")
+    out.op(2, "Silence")
+}
+
+/// Waits until the lane asks for an event or has nothing to do; true: it asks.
+priv fn settle(h: u64) -> bool needs { Wicket, local.Engine } {
+    for _ in 0..1000u64 {
+        if Wicket.asked(0) || (lane_busy() && Wicket.asked(5)) {
+            if in_yard(h, { mut y => y.ending == .Some(y.m) && y.request is .None }) { nudge(); continue }
+            return true
+        }
+        if !lane_busy() { return false }
+    }
+    in_yard(h) { mut y => y.wants(false, "lane-goes-on", "it neither asks nor ends") }
+    false
+}
+priv fn lane_busy() -> bool needs { local.Engine } { local.Engine.progress().any({ p => !(p.stage is .Done | .Failed) }) }
+
+/// Compares the page, the disk and the oracle once the lane rests.
+priv fn compare(h: u64) needs { local.Engine, std.sys.Fs } {
+    let notes = local.Engine.progress()
+    let here = local.Engine.installed()
+    let told = local.Engine.changed(0)
+    in_yard(h) { mut y =>
+        if y.dead { return }
+        let before = (y.listed.clone(), [s.installed for s in y.shelves])
+        y.follow(notes)
+        y.ending = .None
+        y.look_at_request()
+        let shown = [ware(p.model) for p in notes]
+        y.wants(shown == y.listed, "page-lists-what-was-asked", "it shows $shown, not ${y.listed}")
+        for m in 0..WARES.len {
+            y.wants(here.contains(WARES[m].0) == y.shelves[m].installed, "installed-or-not", "${WARES[m].0}: page and disk say ${here.contains(WARES[m].0)}")
+        }
+        y.wants(told || before == (y.listed.clone(), [s.installed for s in y.shelves]), "page-is-told", "nobody rang")
+    }
+    for m in 0..WARES.len {
+        let (id, files) = WARES[m]
+        if here.contains(id) {
+            for i in 0..3u64 { in_yard(h, { mut y => y.wants((std.sys.Fs.read("/data/local/models/$id/${files[i].0}") ?? []) == content(m, i), "installed-is-complete", "$id: ${files[i].0}") }) }
+        }
+        if in_yard(h, { mut y => y.shelves[m].clean && !y.queue.contains(m) && !y.dead }) {
+            let left = std.sys.Fs.exists("/data/local/work/$id") ?? false
+            in_yard(h) { mut y => y.wants(!left, "nothing-is-left", "of the download of $id") }
+        }
+    }
+}
+
+/// The models that the lane is through with, from what the page shows.
+priv fn Yard.follow(mut y: Yard, notes: Vec<catalog.Progress>) {
+    while !y.queue.is_empty() {
+        let m = y.queue[0]
+        let .Some(p) = notes.find({ p => p.model == WARES[m].0 }) else { return }
+        if p.stage is .Done {
+            y.wants(!y.shelves[m].bad, "only-what-was-checked", "${p.model} had a wrong byte")
+            y.shelves[m] = Shelf { installed: true }
+            y.labels.push("installed")
+        } else if p.stage is .Failed {
+            let s = y.shelves[m].clone()
+            y.wants(s.trouble != "" || s.bad || s.doubt, "fails-for-a-reason", p.why)
+            y.labels.push("failed")
+            // What failed its check is thrown away, also when the wrong byte is one from before the app died and only the
+            // check told of it; after a break nobody has looked at the bytes yet
+            y.shelves[m] = if s.trouble == "perhaps wrong bytes" {
+                // The next try checks a file that is whole; after the last one it stays as it is
+                Shelf { clean: false, unsure: [true, true, true], ..s }
+            } else if s.bad && s.trouble != "network" || s.trouble == "cut short" || s.trouble == "" { Shelf { installed: s.installed, was_bad: true } } else { Shelf { clean: false, ..s } }
+        } else { return }
+        let _ = y.queue.remove(0) ?? 0
+    }
+}
+
+priv fn Yard.drops(mut y: Yard, m: u64) {
+    if !y.queue.is_empty() && y.queue[0] == m { y.ending = .Some(m); y.labels.push("cancelled at work") }
+    y.queue.retain { x => x != m }
+    y.listed.retain { x => x != m }
+    y.shelves[m] = Shelf { installed: y.shelves[m].installed, was_bad: y.shelves[m].was_bad || y.shelves[m].bad, doubt: y.shelves[m].doubt }
+}
+
+/// The app from its start to its end, or until it dies.
+priv fn day(h: u64) needs { tearkit.host.Stage, Wicket, local.Engine, std.sys.Fs } {
+    loop {
+        let asking = settle(h)
+        compare(h)
+        if in_yard(h, { mut y => y.dead }) { return }
+        let t = tearkit.host.Turn {}
+        in_yard(h) { mut y =>
+            for (name, why) in y.broken { t.check.that(false, name, why) }
+            for l in y.labels { t.check.label(l) }
+            y.labels = []
+            let out = t.choices
+            y.offer(asking, mut out)
+            t.choices = out
+            t.seen = "{\"queue\":${y.queue},\"shown\":${y.listed},\"installed\":${[s.installed for s in y.shelves]},\"at\":${if asking { "[${y.m},${y.i}]" } else { "null" }}}"
+        }
+        let .Some(a) = tearkit.host.Stage.turn(move t) else { in_yard(h) { mut y => y.over = true }; return }
+        let m = std.num.min(a.num("m"), 2)
+        let id = WARES[m].0
+        match a.op() {
+            "Install" => {
+                in_yard(h) { mut y => if !y.queue.contains(m) { y.queue.push(m); y.listed.retain { x => x != m }; y.listed.push(m); y.shelves[m].trouble = ""; y.shelves[m].clean = false } }
+                local.Engine.install(id)
+            }
+            "Cancel" => {
+                let deaf = in_yard(h) { mut y => y.drops(m); y.bug == "cancel-ignored" }
+                if !deaf { local.Engine.cancel_install(id) }
+            }
+            "Remove" => {
+                in_yard(h) { mut y => y.drops(m); y.shelves[m].installed = false; y.in_call = true }
+                local.Engine.remove(id)
+                in_yard(h) { mut y => y.in_call = false }
+            }
+            "App ends" => { in_yard(h) { mut y => y.labels.push("closed and started again") }; return }
+            "Dies" => in_yard(h) { mut y => y.dies_in = .Some(a.num("n")) }
+            _ => { let e = in_yard(h, { mut y => y.serves(a) }); Wicket.answer(e) }
+        }
+    }
+}
+
+/// The next start of the app finds the disk as it is.
+priv fn Yard.starts(mut y: Yard, here: Vec<str>) {
+    for m in 0..WARES.len {
+        let s = y.shelves[m].clone()
+        let now = here.contains(WARES[m].0)
+        // It may have died between the last step of an installation or a removal and our knowledge of it
+        if y.dead && (s.unsure[0] || !s.clean || y.ending == .Some(m) || s.installed != now) { y.shelves[m].installed = now }
+        y.shelves[m].doubt = s.doubt || y.dead && s.was_bad
+        y.shelves[m].was_bad = false
+        if y.dead { y.shelves[m].unsure = [true, true, true] }
+        if y.dead { y.shelves[m].clean = false }
+    }
+    y.queue = []; y.listed = []; y.ending = .None; y.dead = false; y.dies_in = .None; y.closing = false; y.in_call = false; y.down = []; y.request = .None
+}
+
+priv fn install_info() -> tearkit.host.Info {
+    tearkit.host.Info {
+        id: "install", description: "Installing local models over a bad line, in an app that may die", max_steps: 40, bug: "part-forgotten"
+        cover: [cover("installed", 40), cover("resumed", 10), cover("failed", 20), cover("cancelled at work", 20), cover("closed and started again", 20), cover("died in the middle", 20)]
+    }
+}
+
+priv fn small_shop() -> local.Shop needs { crypt.Crypt } {
+    let models: Vec<catalog.LocalModel> = []
+    for m in 0..WARES.len {
+        let (id, files) = WARES[m]
+        let all = [catalog.LocalFile { path: files[i].0.clone(), sha256: crypt.hex(crypt.Crypt.sha256(content(m, i))), size: files[i].1 } for i in 0..3u64]
+        models.push(catalog.LocalModel {
+            id: id.clone(), name: id.clone(), kind: .Whisper, size_mb: 1, languages: "English", tags: [], recommended: false, community: false
+            source: .HuggingFace { repo: "test/$id", revision: "v1", files: all }
+        })
+    }
+    let runtime = local.Runtime { dir: "runtime", packages: [], note: "{\"loopback\":1}", lib: "net.so", exe: "", size: 1, system: .Linux }
+    local.Shop { root: "/data/local", models, runtime, lib: "/app/net.so", room: .Some(1_000_000_000_000), pauses: [100, 100] }
+}
+
+/// A new house with a disk of its own, for `main`: only that may provide the engine.
+priv fn yard_new(o: tearkit.host.Open) -> u64 { std.hot.box_new_shared<Yard>(Yard { bug: o.bug.clone() }) }
+priv fn yard_open(h: u64) -> bool { in_yard(h, { mut y => !y.over }) }
+
+/// The engine's programs are there already.
+priv fn stock(shop: local.Shop) needs { std.sys.Fs } {
+    for file in ["/app/net.so", "/data/local/runtime/net.so"] {
+        std.sys.Fs.make_dir_all(std.path.parent(file) ?? "/") ?? ()
+        std.sys.Fs.write(file, [1u8]) ?? ()
+    }
+    std.sys.Fs.write("/data/local/runtime/runtime.json", std.bytes.of_str(shop.runtime.note)) ?? ()
+}
+
+priv fn install_model(h: u64) needs { tearkit.host.Stage, Wicket, std.tasks.Tasks, std.sys.Fs, local.Engine } {
+    let here = local.Engine.installed()
+    in_yard(h) { mut y => y.starts(here) }
+    scope {
+        let lane = fork { local.Engine.run() }
+        day(h)
+        in_yard(h) { mut y => y.closing = true; y.in_call = true }
+        local.Engine.shutdown()
+        std.tasks.Task.join_ok(move lane)
+    }
+}

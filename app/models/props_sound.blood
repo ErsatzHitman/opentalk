@@ -1,0 +1,151 @@
+/// Sound: files, rates, pieces.
+namespace models
+
+priv fn draw_samples(mut d: tearkit.pbt.Draw, max: u64) -> Vec<i16> needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let out: Vec<i16> = []
+    let items = d.items(0, max)
+    while d.more(mut items)? { out.push(d.int(-32768, 32767)?.to_i16()) }
+    out
+}
+/// Many samples from few draws: a noise that begins anywhere.
+priv fn draw_sound(mut d: tearkit.pbt.Draw, max: u64) -> Vec<i16> needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let n = d.index(max + 1)?
+    let state = d.int(0, 65535)?.to_u64() * 2 + 1
+    let loud = pick(mut d, [0i64, 40, 3000, 32767])?
+    let out: Vec<i16> = Vec.with_capacity(n)
+    for _ in 0..n {
+        state = (state * 1103515245 + 12345) % 2147483648
+        out.push((((state / 65536 % 2001).to_i64() - 1000) * loud / 1000).to_i16())
+    }
+    out
+}
+priv fn first_other(a: Vec<i16>, b: Vec<i16>) -> str {
+    let i: u64 = 0
+    while i < a.len() && i < b.len() && a[i] == b[i] { i += 1 }
+    "${a.len()} and ${b.len()} samples, other from $i on"
+}
+
+/// 16 bit PCM as other programs write it, with chunks nobody asked for.
+priv fn odd_wav(samples: Vec<i16>, channels: u64, rate: u32, extra: u64) -> Vec<u8> {
+    let plain = mic.wav_bytes(samples, rate)
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(plain[..12])
+    b.push_str("LIST"); b.push_u32_le(extra.to_u32())
+    for _ in 0..extra + (extra & 1) { b.push_byte('d') }
+    b.push_bytes(plain[12..22])
+    b.push_u16_le(channels.to_u16())
+    b.push_bytes(plain[24..])
+    b.push_str("tail")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn wav_round(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let samples = draw_samples(mut d, 60)?
+    let rate = pick(mut d, [16000u32, 8000, 44100, 48000, 1, 4294967])?
+    d.note("samples, rate", "$samples, $rate")
+    let a = mic.Audio { samples: samples.clone(), sample_rate: rate }
+    let .Some(back) = mic.Audio.from_wav(a.to_wav()) else { fail .Fail { name: "its own file", message: "not read" } }
+    d.expect(back == a, "the same sound", first_other(a.samples, back.samples))?
+    let channels = d.int(1, 3)?.to_u64()
+    if channels == 2 { d.label("two channels") }
+    let extra = d.index(4)?
+    let .Some(other) = mic.Audio.from_wav(odd_wav(samples, channels, rate, extra)) else { fail .Fail { name: "a file of another program", message: "not read" } }
+    let want: Vec<i16> = []
+    for f in 0..samples.len() / channels {
+        let sum: i64 = 0
+        for c in 0..channels { sum += samples[f * channels + c].to_i64() }
+        want.push(if bug { samples[f * channels] } else { (sum / channels.to_i64()).to_i16() })
+    }
+    d.expect(other.samples == want && other.sample_rate == rate, "the mean of the channels", first_other(want, other.samples))?
+}
+
+/// Files with a wrong byte, a wrong length or an end in the middle, and no files at all.
+priv fn wav_noise(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let b = mic.wav_bytes(draw_samples(mut d, 6)?, 16000)
+    let steps = d.items(0, 4)
+    while d.more(mut steps)? {
+        if b.is_empty() || d.index(4)? == 3 { b.truncate(d.index(b.len() + 1)?) } else { let at = d.index(b.len())?; b[at] = pick(mut d, [0u8, 1, 2, 255, 128, 'f', 'd'])? }
+    }
+    if d.index(5)? == 4 { b = d.bytes(0, 50)? }
+    d.note("file", "$b")
+    if bug && b.len() < 12 { let _ = b[11] }
+    if mic.Audio.from_wav(b) is .Some(a) {
+        d.expect(a.samples.len() * 2 + 12 <= b.len(), "no more than the file has", "${a.samples.len()} samples in ${b.len()} bytes")?
+        let _ = a.duration_ms()
+        let _ = mic.analyze(a)
+    }
+}
+
+priv fn resample_pieces(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let rate = pick(mut d, [16000u32, 48000, 44100, 8000, 11025, 22050, 32000, 96000, 192000, 500])?
+    if rate != 16000 { d.label("another rate") }
+    let sound = draw_sound(mut d, 900)?
+    d.note("rate, samples", "$rate, ${sound.len()}")
+    let loud = [s.to_f32() / 32768.0 for s in sound]
+    let whole: Vec<i16> = []
+    let once = mic.Converter.new(.F32, 1, rate)
+    once.push_mono(loud, mut whole)
+    once.finish(mut whole)
+    let pieces: Vec<i16> = []
+    let c = mic.Converter.new(.F32, 1, rate)
+    if d.bool()? { let lost: Vec<i16> = []; c.push_mono(loud, mut lost); c.reset() }
+    let at: u64 = 0
+    while at < loud.len() {
+        let n = std.num.min(d.index(400)? + 1, loud.len() - at)
+        if bug && at > 0 { c.reset() }
+        c.push_mono(loud[at..at + n], mut pieces)
+        at += n
+    }
+    c.finish(mut pieces)
+    d.expect(whole == pieces, "pieces make the same sound", first_other(whole, pieces))?
+    d.expect(from_device(mut d, sound, rate)? == whole, "a device makes the same sound", "other samples")?
+    let due = sound.len() * 16000 / rate.to_u64()
+    d.expect(rate < 1000 || (whole.len() + 40 >= due && whole.len() <= due + 40), "as long as it was", "${whole.len()} samples, not about $due")?
+}
+
+/// The sound as packets of a device with several channels, whole numbers in 16, 24 or 32 bits.
+priv fn from_device(mut d: tearkit.pbt.Draw, sound: Vec<i16>, rate: u32) -> Vec<i16> needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let fmt = pick(mut d, [mic.SampleFmt.I16, .I24, .I32])?
+    let channels: u64 = if d.bool()? { 2 } else { 1 }
+    d.note("device", "$fmt, $channels channels")
+    let c = mic.Converter.new(fmt, channels, rate)
+    let out: Vec<i16> = []
+    let at: u64 = 0
+    while at < sound.len() {
+        let n = std.num.min(d.index(400)? + 1, sound.len() - at)
+        let packet: Vec<u8> = []
+        for s in sound[at..at + n] {
+            for _ in 0..channels {
+                for _ in 0..fmt.bytes() - 2 { packet.push(0) }
+                packet.push(s.to_u16().to_u8())
+                packet.push((s.to_u16() >> 8).to_u8())
+            }
+        }
+        c.push(packet, n, false, mut out)
+        at += n
+    }
+    // A packet that is shorter than it says counts as nothing said, and one without sound as nothing at all
+    c.push([], 0, false, mut out)
+    c.finish(mut out)
+    out
+}
+
+priv fn trim_part(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let quiet = d.index(9000)?
+    let samples: Vec<i16> = Vec.filled(quiet, 0i16)
+    for s in draw_sound(mut d, 9000)? { samples.push(s) }
+    for _ in 0..d.index(9000)? { samples.push(3) }
+    let a = mic.Audio { samples: samples.clone(), sample_rate: 16000 }
+    let i = mic.analyze(a)
+    let pad = d.index(400)?
+    d.note("quiet, all, speech", "$quiet, ${samples.len()}, ${i.speech_ms} from ${i.first_speech_ms}")
+    d.expect(i.speech_ms <= a.duration_ms() + 100, "no more speech than sound", "${i.speech_ms} ms")?
+    let part = mic.trim(a, pad) // ascii
+    if bug && part.samples.len() > 9000 { part.samples[5] = 7 }
+    d.expect(part.sample_rate == 16000 && part.samples.len() <= samples.len(), "not longer", "${part.samples.len()}")?
+    let fits = false
+    for from in 0..samples.len() - part.samples.len() + 1 {
+        if samples[from..from + part.samples.len()] == part.samples { fits = true; break }
+    }
+    d.expect(fits, "a part of the sound", "${part.samples.len()} of ${samples.len()} samples are nowhere in it")?
+}

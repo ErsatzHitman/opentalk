@@ -1,0 +1,352 @@
+/// A live session with each of the four providers, over a line that is slow, breaks or never opens, with a microphone that
+/// goes on meanwhile and a user who may cancel at any moment. The servers are in `live_servers.blood`.
+///
+/// The session's own two tasks are real. The one that holds the socket asks here for each event, and that is where tear
+/// decides; what the user says goes to the other one, and the model waits until it is passed on.
+namespace models
+
+@derive(Copy, Eq, Show)
+priv enum Who { Deepgram, Assembly, Openai, Gemini }
+priv const EVERY: [Who; 4] = [.Deepgram, .Assembly, .Openai, .Gemini]
+
+/// Sizes of packets, in samples; a frame has 800, and more than 48,000 are not kept.
+priv const PACKETS: [u64; 5] = [800, 1, 1700, 7000, 23_000]
+priv const KEY: str = "SECRET-KEY"
+
+pub struct Line {
+    bug: str
+    who: Who = .Deepgram
+    /// Nothing breaks and nobody cancels.
+    calm: bool = false
+    now: u64 = 1_000_000_000
+    // The user
+    sound: Vec<i16> = []
+    /// Where in the sound each word is over.
+    words: Vec<u64> = []
+    ended_at: u64 = 0
+    /// No packet comes any more; the recording may have ended before.
+    hung: bool = false
+    cancelled: bool = false
+    // What the session said
+    got: u64 = 0
+    finalized: bool = false
+    left: bool = false
+    // The way to the server
+    /// Token requests so far, when the first call of any kind was made, and the one at hand.
+    calls: u64 = 0
+    first_at: u64 = 0
+    asked_at: u64 = 0
+    token_call: bool = false
+    has_token: bool = false
+    /// The request at hand failed and is made once more.
+    again: bool = false
+    open: bool = false
+    /// The session knows that the server takes sound.
+    ready: bool = false
+    server: Server = Server {}
+    /// Events that follow without a question.
+    down: Vec<net.Event> = []
+    /// Why the session cannot have all of the text; it was told.
+    lost: str = ""
+    /// The server finished an earlier part when words it had not read were on their way, or the question for the last.
+    crossed: bool = false
+    /// The server hung up in good order after it had read the end of the sound.
+    polite: bool = false
+    /// Something was slow, so that giving up is right.
+    excused: bool = false
+    /// So often the session has looked for the server with more sound than it may keep.
+    full: u64 = 0
+    /// The session was told that the connection is over.
+    gone: bool = false
+    /// So many times nothing happens.
+    idle: u64 = 0
+    /// The session should have ended by now, and gets nothing more.
+    ending: bool = false
+    over: bool = false
+    broken: Vec<(str, str)> = []
+    labels: Vec<str> = []
+}
+
+priv enum Step { Again, Nothing, Got { e: net.Event } }
+
+priv fn on_line<T>(h: u64, f: |mut Line| -> T from { f }) -> T { std.hot.with_box_mut<Line, T>(h, f) }
+pub fn Line.wants(mut w: Line, ok: bool, name: str, why: str) { if !ok { w.broken.push((name.clone(), why.clone())) } }
+priv fn Line.speaking(w: Line) -> bool { w.ready && w.ended_at == 0 }
+
+/// Between the task that asks and the one that listens.
+priv shareable service Mouth {
+    fn packet() -> Vec<i16>
+    /// Waits until the listening task has passed it on.
+    fn speak(pcm: Vec<i16>)
+    /// The last packet.
+    fn fall_silent()
+}
+priv fn drop_sound(move c: std.sync.Channel<Vec<i16>>) { std.sync.Channel.release(move c) }
+priv layer Lips(): Mouth {
+    let packets: std.sync.Channel<Vec<i16>> = std.sync.Channel.new(0)
+    defer drop_sound(move packets)
+    let asked: std.sync.Channel<bool> = std.sync.Channel.new(0)
+    defer drop_marks(move asked)
+    fn packet() -> Vec<i16> { let _ = asked.send(true); packets.recv() ?? [] }
+    fn speak(pcm: Vec<i16>) {
+        let _ = asked.recv() ?? false
+        let _ = packets.send(pcm.clone())
+        // Asking for the next one shows that this one is through
+        let _ = asked.recv() ?? false
+        let _ = asked.send(true)
+    }
+    fn fall_silent() {
+        let _ = packets.send([])
+        // Nobody can see when the last one is through
+        let quiet: std.sync.Channel<bool> = std.sync.Channel.new(0)
+        let _ = quiet.recv_timeout(2_000_000)
+        std.sync.Channel.release(move quiet)
+    }
+}
+
+priv layer LineClock(h: u64): std.sys.Clock {
+    fn now() -> u64 { on_line(h, { mut w => w.now }) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { on_line(h) { mut w => w.now += d.ns.to_u64() } }
+}
+
+/// The socket: each event is a question to tear.
+priv layer Socket(h: u64): net.Http needs { net.Http, tearkit.host.Stage, Mouth, api.Cancels } {
+    fn start(move req: net.Request) -> net.Call {
+        on_line(h) { mut w => w.calls(true); w.wants(req.headers.any({ x => x.value == KEY }), "token-with-the-key", "") }
+        net.Http.start(move req)
+    }
+    fn connect(move req: net.Request) -> net.Call {
+        on_line(h) { mut w => w.calls(false); w.wants(w.who != .Assembly || (w.has_token && req.url.contains("TOKEN")), "token-first", "") }
+        net.Http.connect(move req)
+    }
+    fn prewarm(_url: str) {}
+    fn next(_c: net.Call, timeout_ms: u64) -> Option<net.Event> {
+        if event(h) is .Some(e) {
+            if e is .Closed { .. } | .Failed { .. } | .Refused { .. } { on_line(h) { mut w => w.gone = !w.token_call } }
+            return .Some(e.clone())
+        }
+        on_line(h) { mut w =>
+            w.now += timeout_ms * MILLI
+            if !w.token_call && !w.ready && w.sound.len() > 48_000 { w.full += 1 }
+        }
+        .None
+    }
+    fn say(_c: net.Call, move m: net.Message) { on_line(h) { mut w => w.said(m) } }
+    fn bye(_c: net.Call, _code: u16, _reason: str) { on_line(h) { mut w => w.left = true; w.wants(!w.gone, "no-goodbye-to-nobody", "the connection is over") } }
+    fn close(move c: net.Call) {
+        net.Http.close(move c)
+        // After the last call the listener still waits for a packet, and nobody else would give it one
+        if !on_line(h, { mut w => w.token_call && !w.over && !w.cancelled && (w.has_token || w.again) }) { hang_up(h) }
+    }
+    fn run() {}
+    fn stop() {}
+}
+
+priv fn Line.calls(mut w: Line, token: bool) {
+    w.token_call = token
+    w.again = false
+    w.calls += 1
+    if w.first_at == 0 { w.first_at = w.now }
+    // The second request for a token has what is left of the time for the first
+    w.asked_at = if token { w.first_at } else { w.now }
+}
+
+priv fn hang_up(h: u64) needs { Mouth } { if on_line(h, { mut w => { let was = w.hung; w.hung = true; !was } }) { Mouth.fall_silent() } }
+
+/// The next event; none when a look passes without one.
+priv fn event(h: u64) -> Option<net.Event> needs { tearkit.host.Stage, Mouth, api.Cancels } {
+    if on_line(h, { mut w => w.left }) { return .None }
+    on_line(h) { mut w =>
+        // An answer in pieces
+        if !w.down.is_empty() { return }
+        w.wants(!w.cancelled, "cancel-is-heard", "the session goes on")
+        w.wants(w.lost == "", "gives-up-at-once", "after: ${w.lost}")
+        // The first look may be the one that the sound came in
+        w.wants(w.full < 2 || w.ready, "keeps-no-endless-sound", "${w.sound.len()} samples wait")
+        w.ending = w.cancelled || w.lost != ""
+    }
+    loop {
+        match on_line(h, { mut w => w.by_itself() }) { .Got { e } => return .Some(e.clone()), .Nothing => return .None, .Again => {} }
+        let t = tearkit.host.Turn {}
+        on_line(h) { mut w =>
+            w.report(mut t)
+            let out = t.choices
+            w.offer_user(mut out)
+            w.offer_server(mut out)
+            t.choices = out
+        }
+        let .Some(a) = tearkit.host.Stage.turn(move t) else { on_line(h) { mut w => w.over = true }; continue }
+        let step = match a.op() {
+            "Speaks" => { speak(h, std.num.max(400, PACKETS[a.num("n")]), true); Step.Nothing }
+            "Is quiet" => { speak(h, PACKETS[a.num("n")], false); Step.Nothing }
+            "Ends" => { on_line(h) { mut w => w.ended_at = w.now }; hang_up(h); Step.Nothing }
+            "Cancels" => {
+                let deaf = on_line(h) { mut w => w.cancelled = true; w.labels.push("cancelled"); w.bug == "deaf-to-cancel" }
+                if !deaf { api.Cancels.cancel(1) }
+                // The session waits a while for the next packet otherwise
+                if on_line(h, { mut w => w.speaking() }) { speak(h, 1, false) }
+                Step.Nothing
+            }
+            _ => on_line(h) { mut w => w.happens(a) }
+        }
+        match step { .Got { e } => return .Some(e.clone()), .Nothing => return .None, .Again => {} }
+    }
+}
+
+/// What happens without a choice.
+priv fn Line.by_itself(mut w: Line) -> Step {
+    if w.over || w.ending { return .Got { e: .Failed { why: .Cancelled } } }
+    if !w.down.is_empty() { return .Got { e: w.down.remove(0) ?? .Done } }
+    let limit: u64 = if w.token_call { 7_500 } else { 12_000 }
+    if !w.open && w.now >= w.asked_at + limit * MILLI { w.lost = "no answer in time"; return .Got { e: .Failed { why: .Timeout } } }
+    if w.idle > 0 { w.idle -= 1; return .Nothing }
+    .Again
+}
+
+priv fn speak(h: u64, n: u64, loud: bool) needs { Mouth } {
+    let (pcm, deaf) = on_line(h) { mut w =>
+        let from = w.sound.len()
+        // The sound of a word is loud, the rest is the noise of a room
+        let pcm = [(if !loud { (i * 37 % 401).to_i64() - 200 } else if i % 2 == 0 { 6000 + (i % 3001).to_i64() } else { -6000 - (i % 3001).to_i64() }).to_i16() for i in from..from + n]
+        for x in pcm { w.sound.push(x) }
+        if loud { w.words.push(w.sound.len()) }
+        if !w.ready && w.sound.len() > 48_000 { w.excused = true; w.labels.push("opened too slowly") }
+        (pcm, w.bug == "packet-lost" && w.words.len() == 3 && loud)
+    }
+    if !deaf { Mouth.speak(pcm) }
+}
+
+priv fn Line.offer_user(w: Line, mut out: tearkit.host.Choices) {
+    if !w.hung {
+        out.upto(6, "Speaks", "n", PACKETS.len - 1)
+        out.upto(1, "Is quiet", "n", PACKETS.len - 1)
+        if !w.speaking() { out.op(1, "Ends") } else { out.op(3, "Ends"); if !w.calm { out.op(1, "Microphone hangs") } }
+    }
+    if !w.speaking() { out.upto(1, "Time", "n", 160) }
+    if !w.calm { out.op(1, "Cancels") }
+}
+
+priv fn Line.happens(mut w: Line, a: tearkit.host.Action) -> Step {
+    match a.op() {
+        "Time" => { w.idle = a.num("n"); .Nothing }
+        // Long enough for a sign of life
+        "Microphone hangs" => { w.now += 3100 * MILLI; .Nothing }
+        _ => w.serves(a)
+    }
+}
+
+/// What the session sends, checked against what was said.
+priv fn Line.said(mut w: Line, m: net.Message) {
+    match m {
+        .Binary { bytes } => w.sent_sound(bytes)
+        .Text { text } => w.sent_text(text)
+    }
+}
+
+/// The next samples, 16 bit; the last frame may be shorter, or is filled up for AssemblyAI.
+pub fn Line.sent_sound(mut w: Line, bytes: [u8]) {
+    let n = bytes.len / 2
+    let left = w.sound.len() - w.got
+    w.wants(w.ready, "sound-when-it-is-taken", "$n samples before the server was ready")
+    w.wants(!w.finalized, "sound-before-the-end", "$n samples after it")
+    w.wants(n == 800 || (n == left && w.ended_at != 0), "frames-of-50-ms", "$n samples of $left")
+    for i in 0..n {
+        let x = (bytes[2 * i].to_u16() | bytes[2 * i + 1].to_u16() << 8).to_i16()
+        let y = if i < left { w.sound[w.got + i] } else { 0 }
+        if x != y || (i >= left && w.who != .Assembly) { w.wants(false, "all-of-the-sound-in-order", "sample ${w.got + i} of ${w.sound.len()}"); break }
+    }
+    w.sends(std.num.min(n, left))
+}
+
+/// OpenAI takes 24 kHz: three samples for every two, of which one is the same.
+pub fn Line.sent_24k(mut w: Line, bytes: [u8]) {
+    let n = bytes.len / 2
+    let left = w.sound.len() - w.got
+    let here = if n == 1200 { 800 } else { left }
+    w.wants(w.ready, "sound-when-it-is-taken", "$n samples before the server was ready")
+    w.wants(!w.finalized, "sound-before-the-end", "$n samples after it")
+    w.wants(here <= left && n == here * 3 / 2, "frames-of-50-ms", "$n samples of $left")
+    for i in 0..n {
+        if i % 3 != 0 || i / 3 * 2 >= left { continue }
+        let x = (bytes[2 * i].to_u16() | bytes[2 * i + 1].to_u16() << 8).to_i16()
+        if x != w.sound[w.got + i / 3 * 2] { w.wants(false, "all-of-the-sound-in-order", "sample ${w.got + i / 3 * 2} of ${w.sound.len()}"); break }
+    }
+    w.sends(std.num.min(here, left))
+}
+
+priv fn Line.sends(mut w: Line, n: u64) {
+    w.got += n
+    w.server.wire.push(.Sound { upto: w.got })
+}
+
+/// What must hold before the next question; `t` takes the rest of the news along.
+priv fn Line.report(mut w: Line, mut t: tearkit.host.Turn) {
+    for (name, why) in w.broken { t.check.that(false, name, why) }
+    for l in w.labels { t.check.label(l) }
+    w.labels = []
+    t.seen = "{\"provider\":\"${w.who}\",\"open\":${w.open},\"ready\":${w.ready},\"samples\":${w.sound.len()},\"sent\":${w.got},\"words\":${w.words.len()},\"told\":${w.server.told},\"ended\":${w.ended_at != 0},\"ms\":${(w.now - w.first_at) / MILLI}}"
+}
+
+/// All of the text or a failure for a reason, never a part.
+priv fn Line.result(mut w: Line, r: Result<stt.Transcript, api.Fault>) {
+    if w.over { return }
+    if w.ended_at != 0 {
+        let took = (w.now - w.ended_at) / MILLI
+        // AssemblyAI has its 8 s from the token, if that came later than the end of the sound
+        let late = if w.who is .Assembly && w.asked_at > w.ended_at && !w.token_call { (w.asked_at - w.ended_at) / MILLI } else { 0 }
+        w.wants(took <= 8_300 + late, "ends-in-time", "$took ms after the end")
+        if took >= 1_800 { w.excused = true }
+    }
+    if !w.ready && w.now - w.first_at >= 5_000 * MILLI { w.excused = true }
+    match r {
+        .Ok(t) => {
+            w.wants(w.ended_at != 0 && w.got == w.sound.len() && (w.finalized || w.got == 0), "waits-for-the-end", "${w.got} of ${w.sound.len()} samples sent")
+            let all = words_of(0, w.words.len())
+            // An answer about earlier sound that crosses the question for the last of the text is taken for the answer to it,
+            // if there was no pause between or the last words take longer than the session waits for them.
+            let whole = bare(t.text) == all
+            // A session that has its text and only waits whether more comes keeps it when the server has nothing more
+            w.wants((w.lost == "" || (w.polite && (whole || w.crossed))) && !w.cancelled, "no-text-after-a-failure", "after: ${w.lost}")
+            if !whole && w.crossed { w.labels.push("known: crossing answer taken for the last") }
+            w.wants(whole || (w.crossed && all.starts_with(bare(t.text))), "all-of-the-text", "${std.json.encode(t.text)} instead of ${std.json.encode(all)}")
+            w.labels.push(if w.sound.is_empty() { "nothing recorded" } else { "text: ${w.who}" })
+        }
+        .Err(f) => {
+            w.wants((f.code == .Cancelled) == w.cancelled, "cancelled-when-cancelled", "${f.code}")
+            w.wants(w.cancelled || w.excused || w.lost != "", "gives-up-for-a-reason", f.message)
+            w.wants(!f.message.contains(KEY) && !f.detail.contains(KEY) && !f.message.contains("TOKEN") && !f.detail.contains("TOKEN"), "key-stays-secret", "")
+            if w.lost != "" { w.labels.push("failed: ${w.who}") }
+        }
+    }
+}
+
+priv fn live_info() -> tearkit.host.Info {
+    let goals: Vec<tearkit.host.Cover> = [cover("cancelled", 10), cover("nothing recorded", 2), cover("opened too slowly", 3), cover("kept alive", 1), cover("asked for a token again", 1)]
+    for who in EVERY { goals.push(cover("text: $who", 4)); goals.push(cover("failed: $who", 4)) }
+    tearkit.host.Info { id: "live", description: "Live sessions with four providers over a bad line", max_steps: 60, bug: "packet-lost", cover: goals }
+}
+
+/// One session after the other, each with a provider of its choice.
+priv fn live_model(o: tearkit.host.Open) needs { tearkit.host.Stage, std.tasks.Tasks } {
+    let h = std.hot.box_new_shared<Line>(Line { bug: o.bug.clone() })
+    loop {
+        let t = tearkit.host.Turn {}
+        on_line(h) { mut w => w.report(mut t) }
+        for i in 0..EVERY.len { t.choices.with(2, "Calm session", "with", i); t.choices.with(1, "Session", "with", i) }
+        let .Some(a) = tearkit.host.Stage.turn(move t) else { break }
+        let (who, calm) = (EVERY[a.num("with")], a.op() == "Calm session")
+        on_line(h) { mut w => w = Line { bug: w.bug.clone(), who, calm } }
+        let c = conf.Config {}
+        c.stt.provider = match who { .Deepgram => .Deepgram, .Assembly => .Assemblyai, .Openai => .Openai, .Gemini => .Gemini }
+        provide { net.Http.Scripted([]), Lips(), api.Cancels.Live(), LineClock(h) } {
+            provide { Socket(h) } {
+                let r = try live.session(1, c, stt.Options { model: "" }, stt.Login { key: KEY }, || Mouth.packet())
+                on_line(h) { mut w => w.result(r) }
+            }
+        }
+        if on_line(h, { mut w => w.over }) { break }
+    }
+    std.hot.box_drop<Line>(h)
+}

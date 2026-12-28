@@ -311,3 +311,45 @@ test "a key that the apps saw go down comes up for them" {
         assert s.play("+A -A") == "us d"
     }
 }
+
+test "a modifier that the recorder kept still ends a press and still owes the mask" {
+    for os in [Os.Windows, Os.Mac, Os.Linux] {
+        let r = rig("Control+Super", os)?
+        // Win went down before the recorder came, which kept only a repeat of it.
+        assert r.play("+LW") == "."
+        let _ = r.m.begin_capture(Held { mods: M_LWIN }, 0.0)
+        assert r.play("+LW") == "us"
+        // The system still has it as down.
+        if !r.down.contains(VK_LWIN) { r.down.push(VK_LWIN) }
+        let _ = r.m.end_capture(Held { mods: M_LWIN })
+        assert r.play("+LC") == "D"
+        let last = r.play("-LW")
+        assert last.starts_with("U") && !last.contains("s") && !r.m.is_active()
+        // The apps saw Alt go down, the recorder kept only a repeat of it.
+        let s = rig("F1", os)?
+        assert s.play("+LA") == "."
+        let _ = s.m.begin_capture(Held { mods: M_LALT }, 0.0)
+        assert s.play("+LA") == "us"
+        if !s.down.contains(VK_LMENU) { s.down.push(VK_LMENU) }
+        let _ = s.m.end_capture(Held { mods: M_LALT })
+        assert s.play("+F1 -F1 -LA") == "Ds Us m"
+    }
+    // Linux reports a key as down although the recorder kept it.
+    let t = rig("Control+Super", .Linux)?
+    let _ = t.m.begin_capture(Held {}, 0.0)
+    assert t.play("+LW") == "us"
+    let _ = t.m.end_capture(Held { mods: M_LWIN })
+    assert t.play("+LC") == "D" && t.play("-LW") == "Us" && !t.m.is_active()
+}
+
+test "a key that the recorder kept and that repeats under Win or Alt opens no menu" {
+    for os in [Os.Windows, Os.Mac, Os.Linux] {
+        for (press, release) in [("+LW", "-LW"), ("+LA", "-LA")] {
+            let r = rig("F1", os)?
+            let _ = r.m.begin_capture(Held {}, 0.0)
+            assert r.play("+Q") == "us"
+            let _ = r.m.end_capture(Held {})
+            assert r.play("$press +Q $release") == ". s m"
+        }
+    }
+}
