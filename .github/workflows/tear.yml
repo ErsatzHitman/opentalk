@@ -1,6 +1,6 @@
 # The app in every order of events, and its pure parts on any input: tools/tear/run.sh.
 #   quick   500 runs of each model and property and the search for the planted bugs, for each pull request
-#   long    100,000 runs of each at night, one job for each model and one for the properties
+#   long    100,000 new runs of each at night, one job for each model and one for the properties
 # A failure prints its smallest case and the command that plays it again. The whole output and the failing cases of
 # properties are kept as an artifact: put its .tear-failures into the repo, and the next run tries those cases first.
 name: tear

@@ -190,7 +190,7 @@ priv fn Yard.serves(mut y: Yard, a: tearkit.host.Action) -> Option<net.Event> {
         "Rest" => { y.fills(); y.down = [.Done]; .Some(.Data { bytes: std.slice.to_vec(all[from..]) }) }
         "Wrong byte" => { y.shelves[m].have[i] = from + 1; if !y.shelves[m].bad { y.shelves[m].bad = true; y.shelves[m].bad_at = from }; .Some(.Data { bytes: [all[from] ^ 1] }) }
         "Breaks" => { y.shelves[m].trouble = if from == size && y.shelves[m].bad { "perhaps wrong bytes" } else { "network" }; if from == size { y.shelves[m].have[i] = size }; .Some(.Failed { why: .Network { msg: "gone" } }) }
-        "Cut short" => { y.shelves[m].trouble = "cut short"; y.shelves[m].bad = true; .Some(.Done) }
+        "Cut short" => { y.shelves[m].trouble = "cut short"; .Some(.Done) }
         "Not found" => { y.shelves[m].trouble = "not found"; y.shelves[m].bad = false; y.shelves[m].have[i] = 0; .Some(.Head { status: 404, headers: [] }) }
         _ => .None
     }
@@ -281,7 +281,7 @@ priv fn Yard.follow(mut y: Yard, notes: Vec<catalog.Progress>) {
             y.shelves[m] = if s.trouble == "perhaps wrong bytes" {
                 // The next try checks a file that is whole; after the last one it stays as it is
                 Shelf { clean: false, unsure: [true, true, true], ..s }
-            } else if s.bad && s.trouble != "network" { Shelf { installed: s.installed } } else { Shelf { clean: false, ..s } }
+            } else if s.bad && s.trouble != "network" || s.trouble == "cut short" { Shelf { installed: s.installed } } else { Shelf { clean: false, ..s } }
         } else { return }
         let _ = y.queue.remove(0) ?? 0
     }

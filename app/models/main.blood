@@ -12,7 +12,7 @@ priv const MODELS: [str; 10] = [
     "popup lost-save stale-news back-twice",
     "queues wrong-lane",
     "sessions answer-of-another drop-forgotten",
-    "settings no-gate reset-overtakes old-test",
+    "settings no-gate reset-overtakes reset-outlived old-test",
     "room mute-before-note resume-lost late-begin",
     "live packet-lost deaf-to-cancel hasty-server",
     "install part-forgotten cancel-ignored",

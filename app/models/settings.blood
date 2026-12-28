@@ -29,8 +29,10 @@ priv struct Shop {
     opened: Option<u64> = .None
     recording: Option<u64> = .None
     resetting: u32 = 0
-    /// The user changed something while a reset was on its way.
-    crossed: bool = false
+    /// Settings were written after the order for the last reset.
+    behind: bool = false
+    /// For each recording: `ordered` when it was asked for.
+    begun: Vec<(u64, u64)> = []
 }
 
 priv fn settings_info() -> tearkit.host.Info {
@@ -56,11 +58,10 @@ priv fn settings(o: tearkit.host.Open) needs { tearkit.host.Stage } {
             "Provider" => {
                 let c = w.app.core.cfg.clone()
                 c.stt.provider = conf.STT_PROVIDERS[a.num("n")]
-                w.crossed = w.resetting > 0
                 w.tell(.Settings { cfg: c, save: true }, mut t.check)
             }
             "Test" => w.tell(.RunTest { kind: .Speech }, mut t.check)
-            "Reset" => { w.resetting += 1; if w.bug == "reset-overtakes" { w.files.insert(0, .Reset) ?? () } else { w.give(.Reset, mut t.check) } }
+            "Reset" => { w.resetting += 1; w.behind = false; if w.bug == "reset-overtakes" { w.files.insert(0, .Reset) ?? () } else { w.give(.Reset, mut t.check) } }
             "Start" => w.tell(.Start, mut t.check)
             "Cancel" => w.tell(.Cancel, mut t.check)
             "Loop" => { let n = w.inbox.remove(0) ?? return; w.hears(move n, mut t.check) }
@@ -100,7 +101,7 @@ priv fn Shop.saves_key(mut w: Shop, key: u64, mut c: tearkit.host.Check) {
     w.give(.SetSecret { name: "k", value: if key == 0 { .None } else { .Some("$key") } }, mut c)
 }
 priv fn Shop.give(mut w: Shop, move o: runner.Order, mut c: tearkit.host.Check) {
-    match o.lane() { .Files => w.files.push(move o), .Jobs => w.jobs.push(move o), .System => c.that(false, "lane-of-the-order", "") }
+    match o.lane() { .Files => w.files.push(move o), .Jobs => w.jobs.push(move o), .System | .Clicks => c.that(false, "lane-of-the-order", "") }
 }
 priv fn Shop.passes(mut w: Shop, move o: runner.Order, mut c: tearkit.host.Check) {
     if w.bug == "no-gate" { w.give(move o, mut c); return }
@@ -111,7 +112,7 @@ priv fn Shop.tell(mut w: Shop, move m: core.Msg, mut c: tearkit.host.Check) {
     let out = core.step(mut w.app.core, move m)
     for x in out {
         match x {
-            .SaveConfig => w.give(.SaveConfig { cfg: w.app.core.cfg.clone() }, mut c)
+            .SaveConfig => { w.behind = true; w.give(.SaveConfig { cfg: w.app.core.cfg.clone() }, mut c) }
             .StartTest { token, kind } => { w.asked.push((token, w.ordered)); w.passes(.Probe { token, kind, cfg: w.app.core.cfg.clone() }, mut c) }
             .ShowTest { result } => {
                 c.label("answer shown")
@@ -119,7 +120,8 @@ priv fn Shop.tell(mut w: Shop, move m: core.Msg, mut c: tearkit.host.Check) {
             }
             .OpenMic { seq } => {
                 w.recording = .Some(seq)
-                if w.app.gate.may_open(seq) || w.bug == "no-gate" { w.opens(seq, mut c) } else { c.label("microphone waits for a key") }
+                w.begun.push((seq, w.ordered))
+                if w.app.gate.may_open(seq) || w.bug == "no-gate" { w.give(.Check { seq, cfg: w.app.core.cfg.clone() }, mut c) } else { c.label("microphone waits for a key") }
             }
             .DropMic { seq } => { w.app.gate.forget(seq); w.recording = .None; w.opened = .None }
             _ => ()
@@ -128,7 +130,6 @@ priv fn Shop.tell(mut w: Shop, move m: core.Msg, mut c: tearkit.host.Check) {
 }
 priv fn Shop.opens(mut w: Shop, seq: u64, mut c: tearkit.host.Check) {
     c.that(w.recording == .Some(seq), "cancelled-never-opens", "the microphone opens for $seq")
-    c.that(w.key == w.wanted || w.resetting > 0, "microphone-with-the-new-key", "key ${w.key}, not ${w.wanted}")
     c.that(w.opened is .None, "microphone-opened-once", "")
     w.opened = .Some(seq)
 }
@@ -136,13 +137,18 @@ priv fn Shop.opens(mut w: Shop, seq: u64, mut c: tearkit.host.Check) {
 priv fn Shop.hears(mut w: Shop, move n: runner.Note, mut c: tearkit.host.Check) {
     match move n {
         .Core { msg } => {
-            if msg is .WasReset { w.resetting -= 1; c.label("reset") }
+            let reset = msg is .WasReset
+            if reset { w.resetting -= 1; c.label("reset") }
             if msg is .TestDone { token, .. } && token != w.newest_test() { c.label("old answer") }
             w.tell(move msg, mut c)
+            // `App.was_reset`: what was written behind the reset must not outlive it
+            if reset && w.behind && w.bug != "reset-outlived" { w.give(.SaveConfig { cfg: w.app.core.cfg.clone() }, mut c) }
         }
+        // `App.checked`: the recording may be over by now
+        .Checked { seq, .. } => if w.recording == .Some(seq) { w.opens(seq, mut c) }
         .SecretSaved { .. } => {
             let (mic, orders) = w.app.gate.saved()
-            if mic is .Some(seq) { w.opens(seq, mut c) }
+            if mic is .Some(seq) { w.give(.Check { seq, cfg: w.app.core.cfg.clone() }, mut c) }
             for o in orders { if o is .Probe { token, kind, cfg } { w.give(.Probe { token, kind, cfg: cfg.clone() }, mut c) } }
         }
         _ => ()
@@ -164,11 +170,15 @@ priv fn Shop.files_does(mut w: Shop, move o: runner.Order) {
         _ => ()
     }
 }
-/// A worker begins with a test: it reads the key now.
+/// A worker begins with a test, or with the question whether a recording may begin: it reads the key now.
 priv fn Shop.job_reads(mut w: Shop, move o: runner.Order, mut c: tearkit.host.Check) {
     if o is .Probe { token, cfg, .. } {
         for (t, before) in w.asked { if t == token { c.that(w.carried >= before, "test-with-the-new-key", "test $token read the key after ${w.carried} changes, of $before before it") } }
         w.trying.push(Trying { token, key: w.key, provider: cfg.stt.provider })
+    }
+    if o is .Check { seq, .. } {
+        for (s, before) in w.begun { if s == seq { c.that(w.carried >= before, "microphone-with-the-new-key", "recording $seq read the key after ${w.carried} changes, of $before before it") } }
+        w.inbox.push(.Checked { seq, refused: .None, setup: false })
     }
 }
 
@@ -177,8 +187,5 @@ priv fn Shop.rules(w: Shop, mut c: tearkit.host.Check) {
     c.label("all at rest")
     c.that(w.key == w.wanted, "last-key-stays", "on disk ${w.key}, typed ${w.wanted}")
     let after = w.disk.clone() ?? conf.Config {}
-    // Known defect: a change between "Reset" and its end is undone in the app but stays on disk, so it comes back with the
-    // next start. Drop the condition, and `crossed`, with the fix.
-    if w.crossed { c.label("known: change during a reset"); return }
     c.that(after == w.app.core.cfg, "after-a-restart-the-same", "on disk ${after.stt.provider}, in use ${w.app.core.cfg.stt.provider}")
 }

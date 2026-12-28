@@ -3,13 +3,14 @@
 #
 #   tools/tear/run.sh [quick|long|bugs] [NAME ...]
 #
-#   quick   500 runs of each model and property (the default)
-#   long    100,000 runs of each: hours, so give it names
+#   quick   500 runs of each model and property (the default), the same each time: a pull request fails only for what
+#           it changed
+#   long    100,000 runs of each that nobody has seen before: hours, so give it names
 #   bugs    plants every bug that the models and properties know, and wants each found within 1,000 runs
 #
-# NAME is a model of `models list`, or `props` for all properties. RUNS sets another number of runs, SEED makes them the
-# same each time, JOBS says how many tests run at once, TIME=5h starts no new run of a model after that time, and
-# MODELS names a program that is built already.
+# NAME is a model of `models list`, or `props` for all properties. RUNS sets another number of runs and SEED another
+# start of the random numbers, JOBS says how many tests run at once, TIME=5h starts no new run of a model after that
+# time, and MODELS names a program that is built already.
 #
 # A failure prints its smallest case and the command that plays it again. The output of each test is kept in
 # build/tear/out, and failing cases of properties in .tear-failures, from where the next run tries them first.
@@ -19,7 +20,7 @@ repo=$PWD
 mode=quick
 case "${1:-}" in quick|long|bugs) mode=$1; shift ;; esac
 case "$mode" in quick) runs=${RUNS:-500} ;; long) runs=${RUNS:-100000} ;; bugs) runs=${RUNS:-1000} ;; esac
-seed=${SEED:-}
+if [ "$mode" = long ]; then seed=${SEED:-$(od -An -N6 -tu8 /dev/urandom | tr -d ' ')}; else seed=${SEED:-1}; fi
 jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}
 command -v blood >/dev/null || PATH="$HOME/.blood/bin:$PATH"
 export PATH
@@ -41,19 +42,17 @@ if [ ${#names[@]} = 0 ]; then for line in "${known[@]}"; do names+=("${line%% *}
 
 # Plays model $1; with $2, that bug is planted in it.
 play() {
-  local args=(test --host "\"$models\" $1" --runs "$runs")
-  [ -z "$seed" ] || args+=(--seed "$seed")
+  local args=(test --host "\"$models\" $1" --runs "$runs" --seed "$seed")
   [ -z "${TIME:-}" ] || args+=(--time "$TIME")
   [ -z "${2:-}" ] || args+=(--bug-name "$2")
   "$tear" "${args[@]}"
 }
 # Tests the properties. One of them needs a D-Bus of its own.
 props() {
-  local bus=() env=(PBT_PROFILE=nightly PBT_MAX_RUNS="$runs" PBT_FAILURE_DIR="$repo/.tear-failures")
+  local bus=() env=(PBT_PROFILE=nightly PBT_MAX_RUNS="$runs" PBT_SEED="$seed" PBT_FAILURE_DIR="$repo/.tear-failures")
   if [ "$(uname -s)" = Linux ]; then
     if command -v dbus-run-session >/dev/null; then bus=(dbus-run-session --); else echo "NOT RUN: values cross the bus (there is no dbus-run-session)"; fi
   fi
-  [ -z "$seed" ] || env+=(PBT_SEED="$seed")
   # A planted bug is no failure to remember
   [ -z "${1:-}" ] || env+=(PLANT_BUG=1 PBT_FAILURE_DIR="$out/planted")
   env "${env[@]}" "${bus[@]}" "$models" props
@@ -82,7 +81,7 @@ for name in "${names[@]}"; do
   if [ "$mode" = bugs ]; then for bug in ${line#* }; do tests+=("$name $bug"); done; else tests+=("$name"); fi
 done
 
-echo "$mode: ${#tests[@]} tests, $runs runs each"
+echo "$mode: ${#tests[@]} tests, $runs runs each, seed $seed"
 state=$(mktemp -d); trap 'rm -rf "$state"' EXIT
 for t in "${tests[@]}"; do
   while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do wait -n; done

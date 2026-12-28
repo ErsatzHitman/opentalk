@@ -8,16 +8,15 @@ priv struct Lanes {
     /// Numbers of the notes that wait.
     notes: Vec<u64> = []
     /// Numbers of the orders that wait, by lane; 0 is a `Stop`.
-    waiting: Vec<Vec<u64>> = [[], [], []]
-    ended: Vec<bool> = [false, false, false]
+    waiting: Vec<Vec<u64>> = [[], [], [], []]
+    ended: Vec<bool> = [false, false, false, false]
     /// Workers that got their `Stop`, and those that said good-bye.
-    stopped: Vec<u64> = [0, 0, 0]
-    left: Vec<u64> = [0, 0, 0]
-    asked: Vec<bool> = [false, false, false]
+    stopped: Vec<u64> = [0, 0, 0, 0]
+    left: Vec<u64> = [0, 0, 0, 0]
+    asked: Vec<bool> = [false, false, false, false]
     code: Option<i32> = .None
     over: bool = false
 }
-priv const LANES: [runner.Lane; 3] = [.Jobs, .Files, .System]
 
 priv fn queues_info() -> tearkit.host.Info {
     tearkit.host.Info {
@@ -42,13 +41,13 @@ priv fn queues(o: tearkit.host.Open) needs { tearkit.host.Stage } {
                 "Hear" => q.hears(mut t.check)
                 "Give" => q.gives(i)
                 "Take" => q.takes(i, mut t.check)
-                "End" => { q.ended[i] = true; for _ in 0..LANES[i].workers() { q.waiting[i].push(0) }; runner.Queues.end(LANES[i]) }
-                "Left" => { q.left[i] += 1; runner.Queues.left(LANES[i]) }
+                "End" => { q.ended[i] = true; for _ in 0..runner.LANES[i].workers() { q.waiting[i].push(0) }; runner.Queues.end(runner.LANES[i]) }
+                "Left" => { q.left[i] += 1; runner.Queues.left(runner.LANES[i]) }
                 "Wait" => {
                     q.asked[i] = true
-                    let all = q.left[i] >= LANES[i].workers().to_u64()
-                    let said = runner.Queues.wait_left(LANES[i], if all { 1000 } else { 1 })
-                    t.check.that(said == all, "leaving-is-waited-for", "${q.left[i]} left the lane ${LANES[i]}, told: $said")
+                    let all = q.left[i] >= runner.LANES[i].workers().to_u64()
+                    let said = runner.Queues.wait_left(runner.LANES[i], if all { 1000 } else { 1 })
+                    t.check.that(said == all, "leaving-is-waited-for", "${q.left[i]} left the lane ${runner.LANES[i]}, told: $said")
                     if all { t.check.label("all workers left") }
                 }
                 "Finish" => { q.code = .Some(1); runner.Queues.finish(1) }
@@ -62,7 +61,7 @@ priv fn queues(o: tearkit.host.Open) needs { tearkit.host.Stage } {
 priv fn Lanes.offer(q: Lanes, mut out: tearkit.host.Choices) {
     out.op(3, "Post")
     out.op(3, "Hear")
-    for i in 0u64..3 {
+    for i in 0..runner.LANES.len {
         if !q.ended[i] { out.with(5, "Give", "lane", i); out.with(if q.n > 5 { 2 } else { 0 }, "End", "lane", i) }
         if !q.waiting[i].is_empty() { out.with(5, "Take", "lane", i) }
         if q.stopped[i] > q.left[i] { out.with(4, "Left", "lane", i) }
@@ -84,21 +83,23 @@ priv fn Lanes.hears(mut q: Lanes, mut c: tearkit.host.Check) needs { runner.Queu
 priv fn Lanes.gives(mut q: Lanes, i: u64) needs { runner.Queues } {
     q.n += 1
     q.waiting[i].push(q.n)
-    let to = if q.bug == "wrong-lane" && q.n % 7 == 0 { (i + 1) % 3 } else { i }
+    let to = if q.bug == "wrong-lane" && q.n % 7 == 0 { (i + 1) % runner.LANES.len } else { i }
     runner.Queues.give(match to {
         0 => .Probe { token: q.n, kind: .Ai, cfg: conf.Config {} }
         1 => if q.n % 2 == 0 { .DeleteEntry { id: q.n.to_i64() } } else { .Prune { days: q.n.to_u32() } }
-        _ => .AppIcon { seq: q.n, target: plat.Target { id: 1, pid: 1, path: "" } }
+        2 => .AppIcon { target: plat.Target { id: 1, pid: 1, path: "" }, size: q.n.to_u32() }
+        _ => .Install { model: "${q.n}" }
     })
 }
 priv fn Lanes.takes(mut q: Lanes, i: u64, mut c: tearkit.host.Check) needs { runner.Queues } {
     if q.waiting[i].len() > 1 { c.label("order after another") }
     let want = q.waiting[i].remove(0) ?? 0
     // An order that went astray would block for ever: the lane is ended, so that the worker gets its `Stop`
-    if q.bug == "wrong-lane" { runner.Queues.end(LANES[i]) }
-    let got: u64 = match runner.Queues.take(LANES[i]) {
-        .Probe { token, .. } => token, .DeleteEntry { id } => id.to_u64(), .Prune { days } => days.to_u64(), .AppIcon { seq, .. } => seq, .Stop => 0, _ => 999999
+    if q.bug == "wrong-lane" { runner.Queues.end(runner.LANES[i]) }
+    let got: u64 = match runner.Queues.take(runner.LANES[i]) {
+        .Probe { token, .. } => token, .DeleteEntry { id } => id.to_u64(), .Prune { days } => days.to_u64()
+        .AppIcon { size, .. } => size.to_u64(), .Install { model } => std.num.parse_u64(model) ?? 0, .Stop => 0, _ => 999999
     }
-    c.that(got == want, "orders-in-order", "lane ${LANES[i]} got $got, not $want")
+    c.that(got == want, "orders-in-order", "lane ${runner.LANES[i]} got $got, not $want")
     if want == 0 { q.stopped[i] += 1; c.label("worker stopped") } else if q.ended[i] { c.label("work before the end") }
 }

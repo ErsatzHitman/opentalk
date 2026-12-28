@@ -174,12 +174,14 @@ priv fn frame(mut out: std.bytes.Bytes, op: u8, last: bool, body: [u8]) {
     out.push_bytes(body)
 }
 
-/// Sends `pieces` on a socket and returns what the client makes of them, until the end.
-priv fn through_socket(pieces: Vec<Vec<u8>>) -> Vec<str> needs { net.Curl, std.sys.Random, std.sys.Net, std.tasks.Tasks } {
+/// Sends `pieces` on a socket and returns what the client makes of them, until the end. `cut`: the server hangs up at
+/// once. If the client has just sent something, that resets the connection, and what it has not read yet is lost. Without
+/// it the server waits for the client's goodbye.
+priv fn through_socket(pieces: Vec<Vec<u8>>, cut: bool) -> Vec<str> needs { net.Curl, std.sys.Random, std.sys.Net, std.tasks.Tasks } {
     let acts: Vec<net.Act> = [.Accept { headers: [] }]
     // Without a pause the system may put two pieces together
     for p in pieces { acts.push(.Raw { bytes: p.clone() }); if acts.len() < 12 { acts.push(.Wait { ms: 1 }) } }
-    acts.push(.Cut)
+    if cut { acts.push(.Cut) }
     let out: Vec<str> = []
     provide { net.Mock.Live(0), net.Http.Live(net.Config { proxy: .Some("") }) } {
         scope {
@@ -232,7 +234,7 @@ priv fn socket_split(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio, 
     if pieces.len() > 1 { d.label("several reads") }
     d.note("messages", "${[w[..std.num.min(w.len(), 40)].clone() for w in want if w.is_char_boundary(std.num.min(w.len(), 40))]}")
     d.note("reads", "${[p.len() for p in pieces]}")
-    d.same("the messages that were sent", std.json.encode(want), std.json.encode(through_socket(pieces)))?
+    d.same("the messages that were sent", std.json.encode(want), std.json.encode(through_socket(pieces, false)))?
 }
 
 /// Bytes that are no frames end the connection and nothing else.
@@ -244,7 +246,7 @@ priv fn socket_noise(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio, 
         out
     }
     d.note("bytes", "$bytes")
-    let got = through_socket([bytes])
+    let got = through_socket([bytes], true)
     let last = got[got.len() - 1]
     d.expect((last.starts_with("closed ") || last.starts_with("failed ")) && !(bug && last.contains("protocol")), "it ends", last)?
 }
