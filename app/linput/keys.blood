@@ -18,7 +18,7 @@ priv linear struct KeysJob {
     bell: Bell
 }
 
-/// Takes the hotkey in the way `d` offers. Nothing is opened before `start`.
+/// Takes the hotkey in the way `d` offers, from `start` on.
 pub layer LinuxKeys(d: Desktop): plat.Keys needs { std.sys.Threads, std.sys.Fs, Os, x11.Xcb, wl.Net, dbus.Sys, portal.Fd } {
     let bell: Bell = Bell.new()
     defer Bell.close(bell)
@@ -33,7 +33,7 @@ pub layer LinuxKeys(d: Desktop): plat.Keys needs { std.sys.Threads, std.sys.Fs, 
     fn start(spec: hotkey.Spec, _allow_injected: bool) { let _ = orders.send(.Start { spec }); bell.ring() }
     fn tell(c: plat.KeyCommand) { let _ = orders.send(.Tell { c: c.clone() }); bell.ring() }
     fn next(wait_ms: u64) -> Option<plat.KeyEvent> {
-        match move events.recv_timeout(wait_ms * 1000000) {
+        match move events.recv_timeout(std.num.min(wait_ms, 86400000) * 1000000) {
             .Ok(e) => .Some(e)
             .Err(e) => {
                 // After the end the answer comes at once; the caller's loop must not spin meanwhile.
@@ -90,16 +90,24 @@ priv fn program() -> str needs { std.sys.Fs, Os } {
 
 priv fn run_keys(move j: KeysJob) needs { std.sys.Fs, Os, x11.Xcb, wl.Net, dbus.Sys, portal.Fd } {
     block_sigpipe()
+    // Now and not at `start`: windows have no names but their order, and [[LinuxBoard]] connects now too.
+    let windows: Vec<wl.Session> = []
+    if !(j.d is .X11) { if wl.Session.open(wayland_path(), .Windows) is .Some(w) { windows.push(w) } }
+    j.work(mut windows)
+    if windows.len() > 0 { windows[0].close() }
+    j.close()
+}
+
+priv fn KeysJob.work(j: KeysJob, mut windows: Vec<wl.Session>) needs { std.sys.Fs, Os, x11.Xcb, wl.Net, dbus.Sys, portal.Fd } {
     let first: Option<hotkey.Spec> = .None
     while first is .None {
         match move try j.orders.recv() {
-            .Ok(o) => match move o { .Start { spec } => first = .Some(spec), .Tell { .. } => (), .Stop => { j.close(); return } }
-            .Err(_) => { j.close(); return }
+            .Ok(o) => match move o { .Start { spec } => first = .Some(spec), .Tell { .. } => (), .Stop => return }
+            .Err(_) => return
         }
     }
     let spec = first ?? hotkey.Spec {}
-    if j.d is .X11 { j.watch_x11(spec) } else { j.watch_wayland(spec) }
-    j.close()
+    if j.d is .X11 { j.watch_x11(spec) } else { j.watch_wayland(spec, mut windows) }
 }
 
 priv fn KeysJob.send(j: KeysJob, e: plat.KeyEvent) { let _ = j.events.send(e.clone()) }
@@ -111,7 +119,13 @@ priv fn KeysJob.lost(j: KeysJob, why: str) needs { std.sys.Fs, Os } {
     j.send(.Lost { why: why.clone() })
     loop {
         match move try j.orders.recv() {
-            .Ok(o) => match move o { .Stop => return, .Tell { c } => if c is .BeginCapture { j.send(.CaptureCancelled) }, .Start { .. } => () }
+            .Ok(o) => match move o {
+                .Stop => return
+                .Tell { c: .BeginCapture } => j.send(.CaptureCancelled)
+                // Another hotkey does not help either, and the user waits to hear about it.
+                .Tell { c: .SetHotkey { .. } } | .Start { .. } => j.send(.Lost { why: why.clone() })
+                .Tell { .. } => ()
+            }
             .Err(_) => return
         }
     }
@@ -140,7 +154,12 @@ priv fn KeysJob.watch_x11(j: KeysJob, spec: hotkey.Spec) needs { std.sys.Fs, Os,
     let alive = true
     while alive {
         match j.obey_x11(mut l) { .Stop => { l.close(); return }, .GoOn => () }
-        for i in l.pump() { j.report(l.d, i, pid) }
+        // To report asks the server, and what comes in meanwhile would no longer wake us.
+        loop {
+            let news = l.pump()
+            if news.is_empty() { break }
+            for i in news { j.report(l.d, i, pid) }
+        }
         alive = l.d.alive()
         if !alive { break }
         sleep([j.bell.ear, l.fd()], if l.watching() { 500 } else { -1 })
@@ -200,17 +219,21 @@ priv const SHORTCUT: str = "dictate"
 priv enum Bound { Asking, Given, No }
 
 priv struct Wayland {
+    /// The connection that tells about windows; at most one.
     windows: Vec<wl.Session>
     spec: hotkey.Spec
     c: Compositor
     bound: Bound
     /// The shortcut is held.
     down: bool
+    /// The desktop gave us a key once; it gets another chance when its portal starts again.
+    given_before: bool
+    /// The user was told that there is no hotkey.
+    lost: bool
 }
 
-priv fn KeysJob.watch_wayland(j: KeysJob, spec: hotkey.Spec) needs { std.sys.Fs, Os, wl.Net, dbus.Sys, portal.Fd } {
-    let s = Wayland { windows: [], spec, c: compositor(), bound: .No, down: false }
-    if wl.Session.open(wayland_path(), .Windows) is .Some(w) { s.windows.push(w) }
+priv fn KeysJob.watch_wayland(j: KeysJob, spec: hotkey.Spec, mut windows: Vec<wl.Session>) needs { std.sys.Fs, Os, wl.Net, dbus.Sys, portal.Fd } {
+    let s = Wayland { windows: std.mem.replace(mut windows, []), spec, c: compositor(), bound: .No, down: false, given_before: false, lost: false }
     j.look(mut s)
     // Elsewhere the lines work, whatever the portal says later.
     if !(j.d is .Portal) { j.show_lines(s); j.send(.Live) }
@@ -218,7 +241,7 @@ priv fn KeysJob.watch_wayland(j: KeysJob, spec: hotkey.Spec) needs { std.sys.Fs,
         .Ok(p) => { s.ask(mut p); j.wayland_loop(mut s, mut p); p.close() }
         .Err(_) => { if j.d is .Portal { j.show_lines(s); j.send(.Live) }; j.wayland_alone(mut s) }
     }
-    if s.windows.len() > 0 { s.windows[0].close() }
+    windows = std.mem.replace(mut s.windows, [])
 }
 
 priv fn KeysJob.show_lines(j: KeysJob, s: Wayland) needs { std.sys.Fs, Os } { j.set_route(.Command { lines: command_lines(s.c, s.spec, program()) }) }
@@ -240,8 +263,9 @@ priv fn Wayland.fd(s: Wayland) -> i32 { if s.windows.is_empty() || !s.windows[0]
 /// Without a session bus.
 priv fn KeysJob.wayland_alone(j: KeysJob, mut s: Wayland) needs { std.sys.Fs, Os, wl.Net } {
     loop {
-        let (next, _) = j.obey_wayland(mut s)
+        let (next, again) = j.obey_wayland(mut s)
         if next is .Stop { return }
+        if again && s.lost { j.no_portal(mut s, "The connection to the desktop was lost") }
         j.look(mut s)
         sleep([j.bell.ear, s.fd()], -1)
     }
@@ -253,11 +277,14 @@ priv fn KeysJob.wayland_loop(j: KeysJob, mut s: Wayland, mut p: portal.Portal) n
         if next is .Stop { return }
         if again && s.bound is .No { s.ask(mut p) }
         j.look(mut s)
-        while p.next(0) is .Some(e) { j.portal_event(mut s, e) }
+        while p.next(0) is .Some(e) {
+            j.portal_event(mut s, e)
+            if e is .Back && s.given_before && s.bound is .No { s.ask(mut p) }
+        }
         if !p.alive() { break }
         sleep([j.bell.ear, s.fd(), p.fd()], if p.waiting() { 1000 } else { -1 })
     }
-    if j.d is .Portal { j.no_portal(mut s, "The connection to the desktop was lost") }
+    if j.d is .Portal || s.bound is .Given { j.no_portal(mut s, "The connection to the desktop was lost") }
     j.wayland_alone(mut s)
 }
 
@@ -291,10 +318,11 @@ priv fn KeysJob.portal_event(j: KeysJob, mut s: Wayland, e: portal.Event) needs 
             for (id, keys) in list { if id == SHORTCUT { label = keys.clone() } }
             if !label.is_empty() {
                 s.bound = .Given
+                s.given_before = true
                 j.set_route(.Desktop { label: label.clone() })
                 j.send(.Assigned { label })
-                if j.d is .Portal { j.send(.Live) }
-            } else if j.d is .Portal { s.bound = .No; j.no_portal(mut s, "The desktop gave OpenTalk no hotkey") }
+                if j.d is .Portal || s.lost { s.lost = false; j.send(.Live) }
+            } else if j.d is .Portal { j.no_portal(mut s, "The desktop gave OpenTalk no hotkey") }
             // Hyprland gives none and waits for a line in its configuration.
             else { s.bound = .No; j.show_lines(s) }
         }
@@ -305,13 +333,14 @@ priv fn KeysJob.portal_event(j: KeysJob, mut s: Wayland, e: portal.Event) needs 
             if why is .Missing { j.show_lines(s); j.send(.Live) }
             else { j.no_portal(mut s, if why is .Denied { "The desktop was not allowed to give OpenTalk a hotkey" } else { "The desktop gave OpenTalk no hotkey" }) }
         }
-        .ShortcutsClosed => { s.bound = .No; if j.d is .Portal { j.no_portal(mut s, "The desktop took the hotkey back") } }
-        .Ready { .. } | .NoRemote { .. } | .RemoteClosed => ()
+        .ShortcutsClosed => if j.d is .Portal || s.bound is .Given { j.no_portal(mut s, "The desktop took the hotkey back") } else { s.bound = .No }
+        .Back | .Ready { .. } | .NoRemote { .. } | .RemoteClosed => ()
     }
 }
 
 priv fn KeysJob.no_portal(j: KeysJob, mut s: Wayland, why: str) needs { std.sys.Fs, Os } {
     s.bound = .No
+    s.lost = true
     if s.down { s.down = false; j.send(.Key { event: .Interrupted, at_ns: std.perf.now_ns() }) }
     j.show_lines(s)
     j.send(.Lost { why: why.clone() })

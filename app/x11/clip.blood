@@ -28,7 +28,7 @@ priv const STALLED_NS: u64 = 10000000000
 priv enum Got { Bytes(Vec<u8>), Refused, TooBig, Silent }
 /// No progress for this long: the owner does not answer.
 priv const SILENT_MS: u64 = 1000
-/// A backup takes at most this long; some programs convert each format for seconds.
+/// A backup, or a text to read, takes at most this long; some programs convert each format for seconds.
 priv const BACKUP_NS: u64 = 5000000000
 
 /// For `x-kde-passwordManagerHint`: clipboard histories leave the entry out.
@@ -113,14 +113,14 @@ pub fn worth_saving(names: Vec<str>, text: str) -> Vec<str> {
     out
 }
 
-/// Asks the owner of `sel` for one format, and serves our own requests meanwhile.
-priv fn Board.fetch(mut b: Board, sel: u32, target: u32, cap: u64) -> Got needs { Xcb } {
+/// Asks the owner of `sel` for one format, until `until` at most, and serves our own requests meanwhile.
+priv fn Board.fetch(mut b: Board, sel: u32, target: u32, cap: u64, until: u64) -> Got needs { Xcb } {
     let _ = Xcb.delete_property(b.d.c, b.win, b.a_slot)
     let _ = Xcb.convert(b.d.c, b.win, sel, target, b.a_slot, 0)
     let deadline = std.perf.now_ns() + SILENT_MS * 1000000
     let got: Vec<u8> = []
     let incr = false
-    while std.perf.now_ns() < deadline && b.d.alive() {
+    while std.perf.now_ns() < std.num.min(deadline, until) && b.d.alive() {
         let .Some(e) = b.d.next(50) else { continue }
         let ty = e[0] & 127
         if ty == 31 && u32_at(e, 8) == b.win && u32_at(e, 16) == target {
@@ -163,15 +163,15 @@ pub fn Board.snapshot(mut b: Board, cap: u64) -> ClipRead needs { Xcb } {
     let sel = b.clipboard.atom
     if b.owner(sel) == 0 { return if b.d.alive() { .Data { formats: move out } } else { .Failed } }
     let ask = b.a_targets
-    let atoms = match move b.fetch(sel, ask, 65536) { .Bytes(v) => v, _ => return .Failed }
+    let until = std.perf.now_ns() + BACKUP_NS
+    let atoms = match move b.fetch(sel, ask, 65536, until) { .Bytes(v) => v, _ => return .Failed }
     let names: Vec<str> = []
     for i in 0..atoms.len() / 4 { names.push(b.d.atom_name(u32_at(atoms, i * 4))) }
-    let until = std.perf.now_ns() + BACKUP_NS
     let total: u64 = 0
     for name in worth_saving(names, "UTF8_STRING") {
         if std.perf.now_ns() > until { return .Failed }
         let atom = b.d.atom(name)
-        match move b.fetch(sel, atom, cap - total) {
+        match move b.fetch(sel, atom, cap - total, until) {
             .Bytes(data) => { total += data.len(); out.push((name.clone(), move data)) }
             .Refused => ()
             .TooBig => return .TooBig
@@ -191,7 +191,7 @@ pub fn Board.read_text(mut b: Board, cap: u64) -> Option<str> needs { Xcb } {
     }
     let sel = b.clipboard.atom
     if b.owner(sel) == 0 { return .None }
-    match move b.fetch(sel, utf8, cap) { .Bytes(v) => .Some(std.text.from_utf8_lossy(v)), _ => .None }
+    match move b.fetch(sel, utf8, cap, std.perf.now_ns() + BACKUP_NS) { .Bytes(v) => .Some(std.text.from_utf8_lossy(v)), _ => .None }
 }
 
 priv fn Board.items(b: Board, formats: Vec<(str, Vec<u8>)>) -> Vec<Item> needs { Xcb } {
@@ -249,7 +249,7 @@ pub fn Board.selected(mut b: Board) -> str needs { Xcb } {
     let utf8 = b.a_utf8
     if b.primary.owned { return match b.primary.find(utf8) { .Some(i) => std.text.from_utf8_lossy(i.data), .None => "" } }
     if b.owner(sel) == 0 { return "" }
-    match move b.fetch(sel, utf8, 1000000) { .Bytes(v) => std.text.from_utf8(v) ?? "", _ => "" }
+    match move b.fetch(sel, utf8, 1000000, std.perf.now_ns() + SILENT_MS * 1000000) { .Bytes(v) => std.text.from_utf8(v) ?? "", _ => "" }
 }
 /// Serves `text` as the selected text again, or gives the selection up.
 pub fn Board.reselect(mut b: Board, text: str) needs { Xcb } {

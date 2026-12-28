@@ -93,6 +93,17 @@ now; swaymsg '[title="target"] focus' >/dev/null; expect "tells about the change
 tell finish; expect "finishes" '^finished$'
 quit
 
+echo "== two windows of one program"
+drive
+foot -T twin sh -c "stty raw -echo; cat >> $tmp/twin" >/dev/null 2>&1 & kids+=($!)
+until_ok 10 tree '"twin"'; sleep .5; tell start F9; expect "starts" '^live$'
+swaymsg '[title="target"] focus' >/dev/null; sleep .3; : >"$tmp/typed"
+tell paste 10 restore 'here '; expect "pastes" '^pasted 10 .*Pasted'; until_ok 3 typed_is 'here '; is "into the one in front" "$(typed)" 'here '
+tell aim; swaymsg '[title="twin"] focus' >/dev/null; sleep .3; : >"$tmp/typed"
+tell paste 11 restore 'back '; expect "after the user went to the other" '^pasted 11 .*Pasted'; until_ok 3 typed_is 'back '
+is "the text goes where the dictation began" "$(typed)" 'back '; is "and nothing to the other" "$(cat "$tmp/twin")" ""
+quit
+
 echo "== the compositor ends"
 drive; tell start F9; expect "starts" '^live$'
 swaymsg exit >/dev/null 2>&1; sleep .5

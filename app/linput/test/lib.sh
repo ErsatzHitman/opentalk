@@ -53,6 +53,13 @@ tell() { mark=$(wc -l <"$tmp/out"); echo "$*" >&3; }
 now() { mark=$(wc -l <"$tmp/out"); }
 since() { tail -n +$((mark + 1)) "$tmp/out"; }
 said() { since | grep -Eq -- "$1"; }
+# xserver [ARGS...]: an X server of our own under a free number; sets DISPLAY and `server`
+xserver() {
+  rm -f "$tmp/number"; Xvfb -displayfd 4 -screen 0 1000x700x24 -nolisten tcp "$@" >"$tmp/xvfb" 2>&1 4>"$tmp/number" & server=$!; kids+=($server)
+  until_ok 10 grep -q . "$tmp/number" || { echo "no X server"; cat "$tmp/xvfb"; exit 1; }
+  export DISPLAY=:$(cat "$tmp/number")
+}
+ms() { date +%s%3N; }
 # expect TITLE PATTERN [SECONDS]: a line like this comes, counted from the last `tell` or `now`
 expect() { if until_ok "${3:-4}" said "$2"; then ok "$1"; else bad "$1" "no line '$2' in: $(since | tr '\n' ';')"; fi; }
 # silent TITLE PATTERN: no such line within a quarter of a second

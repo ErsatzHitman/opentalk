@@ -13,6 +13,14 @@ priv enum Way { None, X, W, P }
 @derive(Copy, Eq)
 priv enum Leave { Waiting, Given, Refused, Missing }
 
+/// What the callers of the clipboard thread may say while it is at work.
+priv struct Notes {
+    /// Texts taken back.
+    seqs: Vec<u64> = []
+    /// The app quits: no text any more.
+    leaving: bool = false
+}
+
 pub linear struct Hands {
     /// Each at most one; a list because its content can be changed in place.
     x: Vec<x11.Board>
@@ -23,8 +31,7 @@ pub linear struct Hands {
     leave: Leave
     /// Where the portal's token lies between two starts; empty: nowhere.
     token_file: str
-    /// Texts taken back while they wait.
-    taken_back: Shared<Mutex<Vec<u64>>>
+    notes: Shared<Mutex<Notes>>
     /// The paste under way.
     seq: u64 = 0
     target: Option<plat.Target> = .None
@@ -43,16 +50,16 @@ pub linear struct Hands {
 }
 
 pub fn Hands.close(move h: Hands) needs { x11.Xcb, wl.Net, dbus.Sys } {
-    let Hands { x, w, p, taken_back, .. } = move h
+    let Hands { x, w, p, notes, .. } = move h
     for b in x { b.close() }
     if w.len() > 0 { w[0].close() }
     if p != 0 { portal.Portal.close(std.hot.box_into_inner<portal.Portal>(p)) }
-    Shared.release_mutex(move taken_back)
+    Shared.release_mutex(move notes)
 }
 
 /// Connects to what `d` needs, and to nothing else.
-pub fn Hands.open(d: Desktop, token_file: str, move taken_back: Shared<Mutex<Vec<u64>>>) -> Hands needs { std.sys.Fs, Os, x11.Xcb, wl.Net, dbus.Sys } {
-    let h = Hands { x: [], w: [], p: 0, keys: .None, leave: .Missing, token_file: token_file.clone(), taken_back: move taken_back }
+pub fn Hands.open(d: Desktop, token_file: str, move notes: Shared<Mutex<Notes>>) -> Hands needs { std.sys.Fs, Os, x11.Xcb, wl.Net, dbus.Sys } {
+    let h = Hands { x: [], w: [], p: 0, keys: .None, leave: .Missing, token_file: token_file.clone(), notes: move notes }
     h.pid = std.sys.Fs.read_link("/proc/self") ?? "0"
     if !(d is .X11) { if wl.Session.open(wayland_path(), .Pasting) is .Some(s) { h.w.push(s) } }
     // On GNOME the clipboard and the selected text of X11 programs are shared with all others.
@@ -181,10 +188,18 @@ pub fn Hands.offered(mut h: Hands) -> Vec<str> needs { x11.Xcb, wl.Net, dbus.Sys
     std.hot.box_put(h.p, move p)
     names
 }
-pub fn Hands.fetch(mut h: Hands, name: str, cap: u64) -> Got needs { x11.Xcb, wl.Net, dbus.Sys, portal.Fd } {
-    if h.clip() is .W { return match move h.w[0].read(name, cap) { .Bytes(v) => .Bytes(v), .TooBig => .TooBig, .Failed => .Failed } }
+/// Do we know what is on the clipboard?
+priv fn Hands.told(h: Hands) -> bool needs { x11.Xcb } {
+    if !(h.clip() is .P) { return true }
     let p = std.hot.box_take<portal.Portal>(h.p)
-    let got = p.read(name, cap)
+    let known = p.known
+    std.hot.box_put(h.p, move p)
+    known
+}
+pub fn Hands.fetch(mut h: Hands, name: str, cap: u64, until: u64) -> Got needs { x11.Xcb, wl.Net, dbus.Sys, portal.Fd } {
+    if h.clip() is .W { return match move h.w[0].read(name, cap, until) { .Bytes(v) => .Bytes(v), .TooBig => .TooBig, .Failed => .Failed } }
+    let p = std.hot.box_take<portal.Portal>(h.p)
+    let got = p.read(name, cap, until)
     std.hot.box_put(h.p, move p)
     match move got { .Bytes(v) => .Bytes(v), .TooBig => .TooBig, .Failed => .Failed }
 }
@@ -201,14 +216,16 @@ pub fn Hands.save(mut h: Hands, cap: u64) -> flow.Saved needs { x11.Xcb, wl.Net,
     }
     let end = std.perf.now_ns() + BACKUP_NS
     let names = h.offered()
+    let known = h.told()
     let out: Vec<(str, Vec<u8>)> = []
     let size: u64 = 0
     for name in x11.worth_saving(names, wl.TEXT) {
         if std.perf.now_ns() > end { return .Failed }
-        match move h.fetch(name, cap - size) {
+        match move h.fetch(name, cap - size, end) {
             .Bytes(data) => { size += data.len(); out.push((name.clone(), move data)) }
             .TooBig => return .TooBig
-            .Failed => return .Failed
+            // Without a word from the desktop there may be nothing to save.
+            .Failed => if known { return .Failed }
         }
     }
     h.saved = move out
@@ -217,10 +234,13 @@ pub fn Hands.save(mut h: Hands, cap: u64) -> flow.Saved needs { x11.Xcb, wl.Net,
 
 pub fn Hands.restore(mut h: Hands) -> bool needs { x11.Xcb, wl.Net, dbus.Sys } {
     let formats = std.mem.replace(mut h.saved, [])
-    if h.x.len() > 0 { let s = h.selected.clone(); h.x[0].reselect(s); h.swapped = false }
+    let selected = h.selected.clone()
+    if h.x.len() > 0 { h.x[0].reselect(selected) }
+    if h.w.len() > 0 { h.w[0].reselect(selected) }
+    h.swapped = false
     match h.clip() {
         .X => h.x[0].restore(formats)
-        .W => { h.w[0].drop_primary(); h.w[0].offer(move formats, false) }
+        .W => h.w[0].offer(move formats)
         .P => {
             let p = std.hot.box_take<portal.Portal>(h.p)
             let ok = p.offer(move formats)
@@ -235,7 +255,7 @@ pub fn Hands.restore(mut h: Hands) -> bool needs { x11.Xcb, wl.Net, dbus.Sys } {
 pub fn Hands.put(mut h: Hands, text: str, passing: bool) -> bool needs { std.sys.Fs, x11.Xcb, wl.Net, dbus.Sys, portal.Fd } {
     let ok = match h.clip() {
         .X => h.x[0].put_text(text, passing)
-        .W => h.w[0].offer_text(text, passing, passing && h.takes_selection())
+        .W => h.w[0].offer_text(text, passing)
         .P => {
             let p = std.hot.box_take<portal.Portal>(h.p)
             let all: Vec<(str, Vec<u8>)> = [(wl.TEXT, std.bytes.of_str(text))]
@@ -246,9 +266,15 @@ pub fn Hands.put(mut h: Hands, text: str, passing: bool) -> bool needs { std.sys
         }
         .None => false
     }
-    if ok && passing && h.x.len() > 0 && h.takes_selection() {
-        if !h.swapped || !h.x[0].has_selected() { h.selected = h.x[0].selected() }
-        h.x[0].put_selected(text)
+    if ok && passing && h.takes_selection() {
+        // Between two pastes the selection is our own text, unless the user selected something since.
+        if h.x.len() > 0 {
+            if !h.swapped || !h.x[0].has_selected() { h.selected = h.x[0].selected() }
+            h.x[0].put_selected(text)
+        } else if h.w.len() > 0 {
+            if !h.swapped || !h.w[0].has_selected() { h.selected = h.w[0].selected_text() }
+            h.w[0].put_selected(text)
+        }
         h.swapped = true
     }
     h.text = text.clone()
@@ -269,7 +295,7 @@ pub fn Hands.read_text(mut h: Hands) -> Option<str> needs { x11.Xcb, wl.Net, dbu
     }
     for name in h.offered() {
         if !wl.is_text(name) { continue }
-        return match move h.fetch(name, flow.CAP) { .Bytes(v) => .Some(std.text.from_utf8_lossy(v)), _ => .None }
+        return match move h.fetch(name, flow.CAP, std.perf.now_ns() + BACKUP_NS) { .Bytes(v) => .Some(std.text.from_utf8_lossy(v)), _ => .None }
     }
     .None
 }
@@ -343,17 +369,20 @@ pub fn Hands.send_paste(mut h: Hands) -> bool needs { std.sys.Fs, x11.Xcb, wl.Ne
 
 /// An app that is busy may read this much later.
 priv const PATIENCE_NS: u64 = 2000000000
+/// The same when the app quits.
+priv const LEAVING_NS: u64 = 400000000
 /// Some apps ask twice, for the names of the formats and then for one of them, or for a second one.
 priv const AGAIN_NS: u64 = 250000000
 
 pub fn Hands.delivered(mut h: Hands) -> flow.Delivery needs { std.sys.Fs, Os, x11.Xcb, wl.Net, dbus.Sys, portal.Fd } {
-    while std.perf.now_ns() < h.chord_ns + PATIENCE_NS {
+    while std.perf.now_ns() < h.chord_ns + if h.leaving() { LEAVING_NS } else { PATIENCE_NS } {
         if h.read_at() is .Some(ns) { return .At { ns: ns + AGAIN_NS } }
         h.wait(5)
     }
     // Under Wine another program than the window's reads the clipboard.
     if h.x.len() > 0 && h.x[0].seen_ns != 0 { .At { ns: std.perf.now_ns() } } else { .Nowhere }
 }
+priv fn Hands.leaving(h: Hands) -> bool { h.notes.with_mutex() { mut n => n.leaving } }
 /// When the app took the text.
 pub fn Hands.read_at(h: Hands) -> Option<u64> needs { x11.Xcb } {
     let at: u64 = 0
@@ -394,7 +423,7 @@ pub fn Hands.type_text(h: Hands, text: str) -> bool needs { dbus.Sys } {
 priv layer Fingers(h: u64): flow.Desk needs { std.sys.Fs, Os, x11.Xcb, wl.Net, dbus.Sys, portal.Fd } {
     fn wait(ms: u32) { let a = std.hot.box_take<Hands>(h); a.wait(ms); std.hot.box_put(h, move a) }
     fn now_ns() -> u64 { if (std.hot.with_box<Hands, bool>(h, { a => a.hurry })) { std.u64.MAX } else { std.perf.now_ns() } }
-    fn cancelled() -> bool { std.hot.with_box<Hands, bool>(h, { a => let seq = a.seq; a.taken_back.with_mutex() { mut list => list.contains(seq) } }) }
+    fn cancelled() -> bool { std.hot.with_box<Hands, bool>(h, { a => let seq = a.seq; a.notes.with_mutex() { mut n => n.leaving || n.seqs.contains(seq) } }) }
     fn blocked() -> Option<str> { let a = std.hot.box_take<Hands>(h); let r = a.blocked(); std.hot.box_put(h, move a); r }
     fn types_instead(_text: str, _restore: bool) -> bool {
         // A portal without a clipboard, and no other way to it either.

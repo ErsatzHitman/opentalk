@@ -64,8 +64,7 @@ mark_portal; tell paste 4 keep 'stays'; expect "without restoring" '^pasted 4 .*
 quit
 echo "== the desktop ends the session, as it does when the screen is locked"
 # In place of XWayland, which shares its clipboard with everybody else on GNOME.
-Xvfb ":${TEST_DISPLAY:-88}" -screen 0 640x480x24 -nolisten tcp >"$tmp/xvfb" 2>&1 & kids+=($!)
-export DISPLAY=:${TEST_DISPLAY:-88}; until_ok 10 xclip -selection clipboard -i /dev/null
+xserver; until_ok 10 xclip -selection clipboard -i /dev/null
 xclip_is() { [ "$(timeout 5 xclip -selection clipboard -o)" = "$1" ]; }
 desktop; drive; asks "is allowed" '^started$'; until_ok 3 test -s "$token"; first=$(cat "$token"); sleep .1
 mark_portal; user close; sleep .2
@@ -97,16 +96,25 @@ desktop ask; drive; tell start F9; expect "a hotkey" '^live$'
 tell paste 21 restore 'x'; expect "the question is open" '^pasted 21 .*CopiedOnly.*answer your desktop'
 now; kill "$portal"; expect "the hotkey is gone" '^lost The desktop took the hotkey back$'
 tell paste 22 restore 'x'; expect "nothing to answer any more" '^pasted 22 .*CopiedOnly.*does not let OpenTalk paste'
+now; desktop; expect "the portal starts again: so does the hotkey" '^assigned Press Ctrl\+Alt\+Space$'; expect "and it works" '^live$'
+now; user press; expect "held" 'key .*Down'; user release; expect "released" 'key .*Up'
+quit
+
+echo "== a desktop that says nothing about what was copied before"
+desktop quiet; drive; asks "is allowed" '^started$'; sleep .1
+tell prepare; tell paste 23 restore 'first '; expect "pastes" '^pasted 23 .*Pasted'
+sleep .5; mark_portal; user "ask text/plain;charset=utf-8"; asks "the clipboard is back" '^received USER clipboard$'
 quit
 
 echo "== a portal without a clipboard, and no other"
 unset DISPLAY; desktop noclipboard; drive; asks "is allowed" '^started$'; sleep .1
-tell paste 10 restore 'Aé日'; expect "types" '^pasted 10 .*Pasted'; is "every character" "$(user typed)" 'Aé日'
+tell paste 10 restore $'Aé\t日'; expect "types" '^pasted 10 .*Pasted'; is "every character" "$(user typed)" $'Aé\t日'
 quit
 
 echo "== no shortcut from the desktop"
 desktop noshortcut; drive; tell start F9; expect "says so" '^lost The desktop gave OpenTalk no hotkey$'
 tell route; expect "and how else" '^route command .*--toggle$'
+mark_portal; tell hotkey F10; asks "another wish: the old session is given back" '^closed$'; asks "and the desktop is asked again" '^bind dictate .*F10$'; sleep .1
 now; user "keys Press F9"; expect "until the user sets one" '^assigned Press F9$'; expect "then it works" '^live$'
 quit
 desktop oldshortcuts; drive; asks "is allowed" '^started$'; tell start F9; expect "a desktop that has none" '^live$'
@@ -123,10 +131,18 @@ if command -v sway foot wtype wl-copy >/dev/null; then
   sock() { ls "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null | grep -v lock | head -n 1; }
   until_ok 10 eval '[ -n "$(sock)" ]'; WAYLAND_DISPLAY=$(basename "$(sock)"); sleep .5
   foot -T target sh -c "stty raw -echo; cat >> $tmp/typed" >"$tmp/foot" 2>&1 & kids+=($!); sleep 1.5
-  printf 'USER Ω' | wl-copy; sleep .2
+  printf 'USER Ω' | wl-copy; printf 'by mouse' | wl-copy -p; sleep .2
   desktop noclipboard wtype; LINPUT_DESKTOP=Portal drive; asks "is allowed" '^started$'; sleep .1
   tell paste 12 restore 'für KDE '; expect "pastes" '^pasted 12 .*Pasted'
   until_ok 3 eval '[ "$(cat "$tmp/typed")" = "für KDE " ]'; is "the app got it" "$(cat "$tmp/typed")" 'für KDE '
   sleep .4; is "the clipboard is back" "$(timeout 5 wl-paste -n)" 'USER Ω'
+  is "the selected text is back" "$(timeout 5 wl-paste -n -p)" 'by mouse'
+  quit
+  echo "== wlroots with a portal that gives a key"
+  drive; expect "finds the desktop" '^desktop .*Wlroots$'; tell start F9; expect "gets a key" '^assigned Press Ctrl\+Alt\+Space$'
+  tell route; expect "knows it" '^route desktop Press Ctrl\+Alt\+Space$'
+  now; user press; expect "held" 'key .*Down'
+  now; kill "$portal"; expect "the portal ends: so does the dictation" 'key .*Interrupted'; expect "says so" '^lost The desktop took the hotkey back$'
+  tell route; expect "and how else" '^route command .*--toggle$'
   quit
 fi

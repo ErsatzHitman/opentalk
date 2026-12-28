@@ -1,7 +1,7 @@
 """A stand-in for xdg-desktop-portal, after its published interfaces: GlobalShortcuts, RemoteDesktop,
 Clipboard, and the Registry of host programs. For portal.sh.
 
-    mockportal.py [deny] [noclipboard] [noshortcut] [oldshortcuts] [ask] [wtype]
+    mockportal.py [deny] [noclipboard] [noshortcut] [oldshortcuts] [quiet] [ask] [wtype]
 
 Every call is logged on standard output. The test plays the user through `org.test.User.Do`:
 press, release, keys TEXT, allow, close, copy TEXT, copybig FILE, ask MIME, typed.
@@ -31,6 +31,9 @@ class Request(dbus.service.Object):
 class Session(dbus.service.Object):
     @dbus.service.signal(B + "Session", signature="a{sv}")
     def Closed(self, details): pass
+
+    @dbus.service.method(B + "Session")
+    def Close(self): log("closed"); self.remove_from_connection()
 
 
 class Remote(dbus.service.Object):
@@ -75,6 +78,7 @@ class Portal(dbus.service.Object):
     @dbus.service.method(B + "GlobalShortcuts", in_signature="a{sv}", out_signature="o", sender_keyword="who")
     def CreateSession(self, o, who=None):
         self.keys = self.session(who, o)
+        Session(bus, self.keys)
         return self.answer(who, o, {"session_handle": self.keys})
 
     def shortcuts(self, label): return dbus.Array([dbus.Struct(("dictate", table({"description": "x", "trigger_description": label})), signature="sa{sv}")], signature="(sa{sv})")
@@ -104,7 +108,7 @@ class Portal(dbus.service.Object):
         def then():
             self.started = True
             log("started")
-            if self.wanted: self.announce()
+            if self.wanted and "quiet" not in how: self.announce()
         clipboard = self.wanted and "noclipboard" not in how
         results = {"devices": dbus.UInt32(1), "clipboard_enabled": clipboard, "restore_token": f"{os.getpid()}-{self.token}"}
         return self.answer(who, o, results, then=then, when=None if "ask" in how else 20)
@@ -129,7 +133,7 @@ class Portal(dbus.service.Object):
     @dbus.service.method(B + "RemoteDesktop", in_signature="oa{sv}iu")
     def NotifyKeyboardKeysym(self, session, o, sym, state):
         self.key(int(sym), state)
-        if state: self.typed += chr(sym - 0x1000000 if sym > 0x1000000 else sym)
+        if state: self.typed += "\t" if sym == 0xFF09 else chr(sym - 0x1000000 if sym > 0x1000000 else sym)
 
     # --- clipboard
     def announce(self):

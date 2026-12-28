@@ -4,10 +4,8 @@
 . "$(dirname "$0")/lib.sh"
 need Xvfb openbox xterm zenity xdotool xclip setxkbmap python3 mkfifo
 unset WAYLAND_DISPLAY XDG_SESSION_TYPE DBUS_SESSION_BUS_ADDRESS
-export DISPLAY=:${TEST_DISPLAY:-87}
 build
-Xvfb "$DISPLAY" -screen 0 1000x700x24 -nolisten tcp >"$tmp/xvfb" 2>&1 & server=$!; kids+=($server)
-until_ok 10 xdotool getmouselocation || { echo "no X server"; exit 1; }
+xserver
 openbox >"$tmp/openbox" 2>&1 & kids+=($!)
 sleep .5
 xterm -T target -e "stty raw -echo; cat >> $tmp/typed" 2>/dev/null & kids+=($!)
@@ -43,6 +41,20 @@ tell hotkey F9; sleep .2
 xdotool key Num_Lock; xdotool keydown F9; expect "F9 with NumLock on" 'key .*Down'
 xdotool keyup F9; expect "and released" 'key .*Up'; xdotool key Num_Lock
 xdotool type c; until_ok 3 typed_is c; is "F9 was kept from the app" "$(typed)" c
+: >"$tmp/typed"; xdotool keydown F9; tell esc on; sleep .7; tell esc off; sleep .3; xdotool keyup F9
+is "also while Esc comes and goes during a hold" "$(typed)" ""
+# The release may come while the listener asks for the window in front.
+lag=$(python3 "$here/xtool.py" taps F9 80 "$tmp/out")
+if [ "$lag" -lt 200 ]; then ok "every release is heard at once"; else bad "every release is heard at once" "one took $lag ms"; fi
+
+echo "== the desktop's menu"
+tell hotkey Control+Super; python3 "$here/xtool.py" menu >"$tmp/menu" & menu=$!; kids+=($menu); sleep .5
+menus() { grep -c menu "$tmp/menu"; }
+combo() { xdotool keydown ctrl keydown super; sleep .1; xdotool keyup super; sleep .1; xdotool keyup ctrl; sleep .3; }
+xdotool key super; sleep .3; is "Super alone opens it" "$(menus)" 1
+combo; is "the hotkey does not" "$(menus)" 1
+tell mask off; combo; is "unless the user wants that" "$(menus)" 2
+tell mask on; kill $menu; wait $menu 2>/dev/null; tell hotkey F9; sleep .2
 
 echo "== another program holds the key"
 python3 "$here/xtool.py" grab F8 & holder=$!; kids+=($holder); sleep .5
@@ -75,7 +87,12 @@ echo "== another keyboard layout"
 tell hotkey Control+Alt+Z; sleep .2
 setxkbmap de; sleep .5
 now; xdotool keydown ctrl keydown alt keydown z; expect "Z is found where it is now" 'key .*Down'; xdotool keyup z keyup alt keyup ctrl
-setxkbmap us; sleep .5; : >"$tmp/typed"
+setxkbmap fr; sleep .5; tell hotkey Control+6; sleep .2
+now; xdotool keydown ctrl keydown 15; expect "a digit that needs Shift is found" 'key .*Down'; xdotool keyup 15 keyup ctrl
+setxkbmap us,ru; sleep .5; python3 "$here/xtool.py" group 1; tell hotkey Control+Alt+Z; sleep .3; : >"$tmp/typed"
+now; xdotool keydown 37 keydown 64 keydown 52; expect "Z while another alphabet is on" 'key .*Down'; xdotool keyup 52 keyup 64 keyup 37
+sleep .2; is "and it is kept from the app" "$(typed)" ""
+python3 "$here/xtool.py" group 0; setxkbmap us; sleep .5; : >"$tmp/typed"
 
 echo "== windows"
 now
@@ -101,6 +118,11 @@ tell paste 4 restore 'into GTK é'; expect "a GTK entry" '^pasted 4 .*Pasted'
 until_ok 3 clip_is 'USER Ωmega'; is "the clipboard is back" "$(clip)" 'USER Ωmega'
 xdotool key Return; until_ok 3 test -s "$tmp/entry"; is "the entry got it" "$(cat "$tmp/entry")" 'into GTK é'
 front target; sleep .2; : >"$tmp/typed"
+tell aim; zenity --entry --title=between --text=x >"$tmp/between" 2>/dev/null & kids+=($!)
+until_ok 10 xdotool search --name '^between$'; front between; sleep .2
+tell paste 15 restore 'home '; expect "after the user went to another window" '^pasted 15 .*Pasted'
+until_ok 3 typed_is 'home '; is "the text goes where the dictation began" "$(typed)" 'home '; tell "aim off"
+front between; xdotool key Escape; front target; sleep .2; : >"$tmp/typed"
 now; silent "our own keys are not the hotkey" 'key'
 tell hotkey Control+Shift; sleep .2; now; zenity --entry --title=entry2 --text=x >"$tmp/entry2" 2>/dev/null & kids+=($!)
 until_ok 10 xdotool search --name '^entry2$'; front entry2; sleep .2
@@ -131,10 +153,15 @@ tell paste 11 restore 'nobody '; expect "an app that takes no text" '^pasted 11 
 is "leaves the text" "$(clip)" 'nobody '
 tell copy 'by the button'; expect "copy" '^copied true'; is "arrives" "$(clip)" 'by the button'
 printf 'read me ü' | xclip -selection clipboard -i; sleep .2; tell read; expect "read" '^read read me ü$'
-front target; sleep .2
+python3 "$here/xtool.py" drip & drip=$!; kids+=($drip); sleep .4
+tell paste 16 restore 'x'; expect "a program that never gets to the end of its data" '^pasted 16 .*ClipboardPreserved' 7
+kill $drip; wait $drip 2>/dev/null
 
 echo "== quitting"
 python3 "$here/xtool.py" manager & kids+=($!); sleep .5
+tell paste 17 restore 'under way '; sleep .2; from=$(ms); tell finish; expect "while an app is slow to take a text" '^finished$'
+if [ $(($(ms) - from)) -lt 1000 ]; then ok "it does not wait long"; else bad "it does not wait long" "$(($(ms) - from)) ms"; fi
+tell paste 18 restore 'too late'; expect "nothing is pasted any more" '^pasted 18 .*Cancelled'
 tell copy 'survives'; expect "copy" '^copied true'
 tell finish; expect "hands the clipboard over" '^finished$'
 quit
@@ -143,10 +170,11 @@ until_ok 3 clip_is survives; is "the clipboard survives us" "$(clip)" survives
 echo "== without an X server"
 drive; expect "starts again" '^desktop .*X11$'; tell start F9; expect "listens" '^live$'
 now; kill $server; expect "says that the connection is gone" '^lost The connection to the X server was lost$'
+tell hotkey F8; expect "another hotkey does not help" '^lost The connection to the X server was lost$'
 tell paste 12 restore 'x'; expect "a paste ends with words" '^pasted 12 .*CopiedOnly'
 tell copy x; expect "a copy too" '^copied false$'
 quit
-Xvfb "$DISPLAY" -screen 0 640x480x24 -nolisten tcp -extension XTEST >"$tmp/xvfb2" 2>&1 & kids+=($!); sleep 1
+xserver -extension XTEST
 drive; expect "a server without XTEST" '^desktop .*X11$'
 tell paste 14 restore 'by hand'; expect "words" '^pasted 14 .*CopiedOnly.*does not let OpenTalk paste'
 until_ok 3 clip_is 'by hand'; is "the text is there" "$(clip)" 'by hand'

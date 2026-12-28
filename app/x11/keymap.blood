@@ -11,6 +11,20 @@ pub fn vk_of_sym(s: u32) -> u32 {
     0
 }
 
+/// The virtual key of a key that gives `syms`: two levels per layout. A letter or digit counts first, as
+/// on Windows: French digits need Shift, and Hebrew has `/` where its second level has Q.
+pub fn vk_of_key(syms: [u32]) -> u32 {
+    for level in 0..2 {
+        if level < syms.len() {
+            let vk = vk_of_sym(syms[level])
+            if vk >= 0x41 && vk <= 0x5A || vk >= 0x30 && vk <= 0x39 { return vk }
+        }
+    }
+    // Unshifted next; a layout without Latin letters gives them in a later group.
+    for s in syms { let vk = vk_of_sym(s); if vk != 0 { return vk } }
+    0
+}
+
 priv const SYMS: [(u32, u32); 67] = [
     (0x20, 0x20), (0xFF1B, 0x1B), (0xFF0D, 0x0D), (0xFF8D, 0x0D), (0xFF09, 0x09), (0xFF08, 0x08), (0xFF13, 0x13), (0xFFE5, 0x14),
     (0xFF55, 0x21), (0xFF56, 0x22), (0xFF57, 0x23), (0xFF50, 0x24), (0xFF51, 0x25), (0xFF52, 0x26), (0xFF53, 0x27), (0xFF54, 0x28),
@@ -43,13 +57,7 @@ pub fn Keymap.load(d: Display) -> Keymap needs { Xcb } {
     if d.reply(Xcb.mapping(d.c, d.min_key.to_u8(), count.to_u8())) is .Some(r) {
         km.per = r[1].to_u64()
         for i in 0..(count.to_u64() * km.per) { km.syms.push(u32_at(r, 32 + 4 * i)) }
-        for k in 0..count.to_u64() {
-            // Unshifted first; a layout without Latin letters gives them in a later group.
-            for col in 0..km.per {
-                let vk = vk_of_sym(km.syms[k * km.per + col])
-                if vk != 0 && km.vk[k + d.min_key.to_u64()] == 0 { km.vk[k + d.min_key.to_u64()] = vk }
-            }
-        }
+        for k in 0..count.to_u64() { km.vk[k + d.min_key.to_u64()] = vk_of_key(km.syms.slice(k * km.per, (k + 1) * km.per)) }
     }
     if d.reply(Xcb.modifiers(d.c)) is .Some(r) {
         let n = r[1].to_u64()

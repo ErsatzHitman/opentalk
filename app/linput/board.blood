@@ -10,7 +10,7 @@ priv linear struct Letter { what: BoardOrder, to: std.sync.Sink<Answer> }
 priv linear struct BoardJob {
     d: Desktop
     letters: std.sync.Channel<Letter>
-    taken_back: Shared<Mutex<Vec<u64>>>
+    notes: Shared<Mutex<Notes>>
     bell: Bell
     token_file: str
 }
@@ -20,11 +20,11 @@ priv linear struct BoardJob {
 pub layer LinuxBoard(d: Desktop): plat.Board needs { std.sys.Threads, std.sys.Fs, plat.Shell, Os, x11.Xcb, wl.Net, dbus.Sys, portal.Fd } {
     let bell: Bell = Bell.new()
     defer Bell.close(bell)
-    let taken_back: Shared<Mutex<Vec<u64>>> = no_seqs()
-    defer drop_seqs(move taken_back)
+    let notes: Shared<Mutex<Notes>> = no_notes()
+    defer drop_notes(move notes)
     let crew: std.sync.Channel<std.sys.Thread<()>> = std.sync.Channel.new(1)
     defer join_all(move crew)
-    let letters: std.sync.Sink<Letter> = start_board(d, bell, taken_back, crew)
+    let letters: std.sync.Sink<Letter> = start_board(d, bell, notes, crew)
     defer end_board(move letters, bell)
     fn prepare() { tell(letters, bell, .Prepare) }
     fn discard() { tell(letters, bell, .Discard) }
@@ -33,29 +33,36 @@ pub layer LinuxBoard(d: Desktop): plat.Board needs { std.sys.Threads, std.sys.Fs
     }
     fn cancel(seq: u64) {
         // Remembered for a paste that is not under way yet; the last ones will do.
-        taken_back.with_mutex() { mut list => list.push(seq); if list.len() > 32 { let _ = try list.remove(0) } }
+        notes.with_mutex() { mut n => n.seqs.push(seq); if n.seqs.len() > 32 { let _ = try n.seqs.remove(0) } }
     }
     fn copy(text: str) -> bool { match move ask(letters, bell, .Copy { text: text.clone() }) { .Copied { ok } => ok, _ => false } }
     fn read() -> Option<str> { match move ask(letters, bell, .Read) { .Text { t } => t, _ => .None } }
-    fn finish() { let _ = ask(letters, bell, .Finish) }
+    fn finish() {
+        // A paste under way ends soon after this, and those that wait come to nothing.
+        notes.with_mutex() { mut n => n.leaving = true }
+        let _ = ask(letters, bell, .Finish, FINISH_MS)
+    }
 }
 
-priv fn no_seqs() -> Shared<Mutex<Vec<u64>>> { let none: Vec<u64> = []; Shared.new_mutex(move none) }
-priv fn drop_seqs(move s: Shared<Mutex<Vec<u64>>>) { Shared.release_mutex(move s) }
+/// Quitting waits this long for the clipboard.
+priv const FINISH_MS: u64 = 1000
 
-priv fn start_board(d: Desktop, bell: Bell, taken_back: Shared<Mutex<Vec<u64>>>, crew: std.sync.Channel<std.sys.Thread<()>>) -> std.sync.Sink<Letter>
+priv fn no_notes() -> Shared<Mutex<Notes>> { Shared.new_mutex(Notes {}) }
+priv fn drop_notes(move n: Shared<Mutex<Notes>>) { Shared.release_mutex(move n) }
+
+priv fn start_board(d: Desktop, bell: Bell, notes: Shared<Mutex<Notes>>, crew: std.sync.Channel<std.sys.Thread<()>>) -> std.sync.Sink<Letter>
     needs { std.sys.Threads, std.sys.Fs, plat.Shell, Os, x11.Xcb, wl.Net, dbus.Sys, portal.Fd }
 {
     let letters: std.sync.Channel<Letter> = std.sync.Channel.unbounded()
     let to = letters.sink()
     let dir = if d is .Portal { plat.Shell.data_dir() ?? "" } else { "" }
     let token_file = if dir.is_empty() { "" } else { std.path.join(dir, "remote-desktop.token") }
-    let job = BoardJob { d, letters: move letters, taken_back: taken_back.share(), bell, token_file }
+    let job = BoardJob { d, letters: move letters, notes: notes.share(), bell, token_file }
     // Without a thread every letter comes back unanswered: "could not be placed on the clipboard".
     if move start_thread("clipboard", crew, move job, { move j => run_board(move j) }) is .Some(j) {
-        let BoardJob { letters, taken_back, .. } = move j
+        let BoardJob { letters, notes, .. } = move j
         burn(move letters)
-        Shared.release_mutex(move taken_back)
+        Shared.release_mutex(move notes)
     }
     to
 }
@@ -68,13 +75,14 @@ priv fn end_board(move letters: std.sync.Sink<Letter>, bell: Bell) needs { Os } 
 priv fn burn(move letters: std.sync.Channel<Letter>) { std.sync.Channel.close_drain(move letters) { move l => l.burn() } }
 priv fn Letter.burn(move l: Letter) { let Letter { to, .. } = move l; std.sync.Sink.release(move to) }
 
-priv fn ask(letters: std.sync.Sink<Letter>, bell: Bell, move what: BoardOrder) -> Answer needs { Os } {
+/// Waits for the answer, `most_ms` at most (0: as long as it takes).
+priv fn ask(letters: std.sync.Sink<Letter>, bell: Bell, move what: BoardOrder, most_ms: u64 = 0) -> Answer needs { Os } {
     let back: std.sync.Channel<Answer> = std.sync.Channel.new(1)
     match move letters.send(Letter { what: move what, to: back.sink() }) {
         .Ok(_) => bell.ring()
         .Err(e) => match move e { .Full { item } | .Closed { item } => item.burn() }
     }
-    let answer = back.recv() ?? Answer.Done
+    let answer = if most_ms == 0 { back.recv() ?? Answer.Done } else { match move back.recv_timeout(most_ms * 1000000) { .Ok(a) => a, .Err(_) => .Done } }
     std.sync.Channel.release(move back)
     answer
 }
@@ -90,8 +98,8 @@ priv fn tell(letters: std.sync.Sink<Letter>, bell: Bell, move what: BoardOrder) 
 
 priv fn run_board(move j: BoardJob) needs { std.sys.Fs, Os, x11.Xcb, wl.Net, dbus.Sys, portal.Fd } {
     block_sigpipe()
-    let BoardJob { d, letters, taken_back, bell, token_file } = move j
-    match move std.hot.try_box_new<Hands>(Hands.open(d, token_file, move taken_back)) {
+    let BoardJob { d, letters, notes, bell, token_file } = move j
+    match move std.hot.try_box_new<Hands>(Hands.open(d, token_file, move notes)) {
         .Ok(h) => {
             provide { Fingers(h) } { serve(letters, bell, h) }
             Hands.close(std.hot.box_into_inner<Hands>(h))
@@ -151,6 +159,6 @@ priv fn finish(mut p: flow.Paster, h: u64) needs { flow.Desk, std.sys.Fs, x11.Xc
     p.tick()
     let a = std.hot.box_take<Hands>(h)
     a.hurry = false
-    if a.x.len() > 0 && a.x[0].d.alive() { let _ = a.x[0].hand_over(1000) }
+    if a.x.len() > 0 && a.x[0].d.alive() { let _ = a.x[0].hand_over(700) }
     std.hot.box_put(h, move a)
 }

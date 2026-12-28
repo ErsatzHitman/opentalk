@@ -12,7 +12,7 @@ pub enum Command {
     BeginCapture
     EndCapture
     RearmCapture
-    /// Keep a used Super key from opening the desktop's menu.
+    /// Keep the Super key of our hotkey from opening the desktop's menu.
     MaskMenu { on: bool }
     /// The session was locked or resumed.
     Reset
@@ -238,8 +238,10 @@ priv fn Listener.key(mut l: Listener, code32: u32, down: bool, injected: bool) n
     let o = l.m.step(vk, down, injected, held, now_ms())
     l.emit(hotkey.Event.from_code(o.first))
     l.emit(hotkey.Event.from_code(o.second))
-    if o.mask {
-        // A desktop that opens its menu on a lone Super must see another key in between.
+    // A desktop opens its menu, and many apps their menu bar, when Super or Alt goes down and up alone:
+    // they must see another key in between. Now, because we hear of the release when they do.
+    let opens = held.mods & hotkey.ALT_MASK != 0 || l.m.mask_enabled && held.mods & hotkey.WIN_MASK != 0
+    if opens && o.events().contains(hotkey.Event.Down) {
         let k = l.km.spare()
         if k != 0 && l.d.xtest != 0 { l.d.tap([k]) }
     }

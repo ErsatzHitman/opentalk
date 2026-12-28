@@ -15,3 +15,16 @@ test "a message that lies about its length" {
 }
 
 test "names of plain text" { assert is_text("UTF8_STRING") && is_text(TEXT) && !is_text("text/html") }
+
+test "a program that never ends its data is given up" {
+    provide { Net } {
+        let p: [i32; 2] = [-1i32, -1i32]
+        assert Net.pipe(mut p, 0x80000) == 0
+        assert Net.write(p[1], [1u8, 2, 3], 3) == 3
+        let from = std.perf.now_ns()
+        assert read_all(p[0], 100, from + 100000000) is .Failed
+        assert std.perf.now_ns() - from < 900000000
+        let _ = Net.close(p[1])
+        let _ = Net.close(p[0])
+    }
+}
