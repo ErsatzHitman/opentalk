@@ -1,0 +1,316 @@
+/// `plat.Keys` for Linux: one thread that sleeps until the user or the app wants something.
+namespace linput
+
+/// Our desktop entry, and so our name for the desktop and our window's class.
+pub const APP_ID: str = "com.opentalk.OpenTalk"
+
+priv enum KeysOrder { Start { spec: hotkey.Spec }, Tell { c: plat.KeyCommand }, Stop }
+
+/// What the app may ask for at any moment.
+priv struct Seen { front: Option<plat.Target> = .None, route: plat.KeyRoute = .Direct }
+
+/// The thread's part.
+priv linear struct KeysJob {
+    d: Desktop
+    orders: std.sync.Channel<KeysOrder>
+    events: std.sync.Sink<plat.KeyEvent>
+    seen: Shared<Mutex<Seen>>
+    bell: Bell
+}
+
+/// Takes the hotkey in the way `d` offers. Nothing is opened before `start`.
+pub layer LinuxKeys(d: Desktop): plat.Keys needs { std.sys.Threads, std.sys.Fs, Os, x11.Xcb, wl.Net, dbus.Sys, portal.Fd } {
+    let bell: Bell = Bell.new()
+    defer Bell.close(bell)
+    let seen: Shared<Mutex<Seen>> = first_seen(d)
+    defer drop_seen(move seen)
+    let events: std.sync.Channel<plat.KeyEvent> = std.sync.Channel.unbounded()
+    defer drop_events(move events)
+    let crew: std.sync.Channel<std.sys.Thread<()>> = std.sync.Channel.new(1)
+    defer join_all(move crew)
+    let orders: std.sync.Sink<KeysOrder> = start_keys(d, bell, seen, events, crew)
+    defer end_keys(move orders, bell)
+    fn start(spec: hotkey.Spec, _allow_injected: bool) { let _ = orders.send(.Start { spec }); bell.ring() }
+    fn tell(c: plat.KeyCommand) { let _ = orders.send(.Tell { c: c.clone() }); bell.ring() }
+    fn next(wait_ms: u64) -> Option<plat.KeyEvent> {
+        match move events.recv_timeout(wait_ms * 1000000) {
+            .Ok(e) => .Some(e)
+            .Err(e) => {
+                // After the end the answer comes at once; the caller's loop must not spin meanwhile.
+                if !(e is .Timeout) { sleep([], std.num.min(wait_ms, 50).to_i32()) }
+                .None
+            }
+        }
+    }
+    fn front() -> Option<plat.Target> { seen.with_mutex() { mut s => s.front.clone() } }
+    fn route() -> plat.KeyRoute { seen.with_mutex() { mut s => s.route.clone() } }
+    fn stop() { let _ = orders.send(.Stop); bell.ring() }
+}
+
+priv fn first_seen(d: Desktop) -> Shared<Mutex<Seen>> needs { std.sys.Fs, Os } { Shared.new_mutex(Seen { route: first_route(d) }) }
+
+priv fn drop_seen(move s: Shared<Mutex<Seen>>) { Shared.release_mutex(move s) }
+priv fn drop_events(move c: std.sync.Channel<plat.KeyEvent>) { std.sync.Channel.release(move c) }
+
+priv fn start_keys(d: Desktop, bell: Bell, seen: Shared<Mutex<Seen>>, events: std.sync.Channel<plat.KeyEvent>, crew: std.sync.Channel<std.sys.Thread<()>>) -> std.sync.Sink<KeysOrder>
+    needs { std.sys.Threads, std.sys.Fs, Os, x11.Xcb, wl.Net, dbus.Sys, portal.Fd }
+{
+    let orders: std.sync.Channel<KeysOrder> = std.sync.Channel.unbounded()
+    let to = orders.sink()
+    let job = KeysJob { d, orders: move orders, events: events.sink(), seen: seen.share(), bell }
+    if move start_thread("keys", crew, move job, { move j => run_keys(move j) }) is .Some(j) {
+        j.send(.Lost { why: "The system gave no thread for the hotkey" })
+        j.close()
+    }
+    to
+}
+priv fn end_keys(move orders: std.sync.Sink<KeysOrder>, bell: Bell) needs { Os } {
+    let _ = orders.send(.Stop)
+    bell.ring()
+    std.sync.Sink.release(move orders)
+}
+
+priv fn KeysJob.close(move j: KeysJob) {
+    let KeysJob { orders, events, seen, .. } = move j
+    std.sync.Channel.release(move orders)
+    std.sync.Sink.release(move events)
+    Shared.release_mutex(move seen)
+}
+
+/// Where the compositor calls us the lines are known before the thread runs.
+priv fn first_route(d: Desktop) -> plat.KeyRoute needs { std.sys.Fs, Os } {
+    match d { .X11 => .Direct, .Portal => .Desktop { label: "" }, _ => .Command { lines: command_lines(compositor(), hotkey.Spec {}, program()) } }
+}
+
+/// Our own program as a compositor can start it: an AppImage's content is gone when we are.
+priv fn program() -> str needs { std.sys.Fs, Os } {
+    let image = env("APPIMAGE")
+    if image.is_empty() { std.sys.Fs.read_link("/proc/self/exe") ?? "opentalk" } else { image }
+}
+
+priv fn run_keys(move j: KeysJob) needs { std.sys.Fs, Os, x11.Xcb, wl.Net, dbus.Sys, portal.Fd } {
+    block_sigpipe()
+    let first: Option<hotkey.Spec> = .None
+    while first is .None {
+        match move try j.orders.recv() {
+            .Ok(o) => match move o { .Start { spec } => first = .Some(spec), .Tell { .. } => (), .Stop => { j.close(); return } }
+            .Err(_) => { j.close(); return }
+        }
+    }
+    let spec = first ?? hotkey.Spec {}
+    if j.d is .X11 { j.watch_x11(spec) } else { j.watch_wayland(spec) }
+    j.close()
+}
+
+priv fn KeysJob.send(j: KeysJob, e: plat.KeyEvent) { let _ = j.events.send(e.clone()) }
+priv fn KeysJob.set_route(j: KeysJob, route: plat.KeyRoute) { j.seen.with_mutex() { mut s => s.route = route.clone() } }
+
+/// Nothing works any more: say why, and wait for the end.
+priv fn KeysJob.lost(j: KeysJob, why: str) needs { std.sys.Fs, Os } {
+    j.set_route(.Command { lines: command_lines(compositor(), hotkey.Spec {}, program()) })
+    j.send(.Lost { why: why.clone() })
+    loop {
+        match move try j.orders.recv() {
+            .Ok(o) => match move o { .Stop => return, .Tell { c } => if c is .BeginCapture { j.send(.CaptureCancelled) }, .Start { .. } => () }
+            .Err(_) => return
+        }
+    }
+}
+
+/// Remembers the window in front and tells the app when it is another one. `.None`: the desktop, or
+/// nothing; the last real window stays.
+priv fn KeysJob.set_front(j: KeysJob, target: Option<plat.Target>) {
+    let .Some(t) = target else { return }
+    let news = j.seen.with_mutex() { mut s =>
+        let other = match s.front { .Some(old) => old.id != t.id || old.class_name != t.class_name, .None => true }
+        s.front = .Some(t.clone())
+        other
+    }
+    if news { j.send(.Front { target: t.clone() }) }
+}
+
+// --- X11
+
+priv fn KeysJob.watch_x11(j: KeysJob, spec: hotkey.Spec) needs { std.sys.Fs, Os, x11.Xcb } {
+    let pid = std.sys.Fs.read_link("/proc/self") ?? "0"
+    // The setting for synthetic keys has no meaning here, see [[x11.Listener.open]].
+    let l = x11.Listener.open(spec, true, pid) catch { e => { j.lost(e.text()); return } }
+    j.set_front(front_x11(l.d, pid))
+    j.send(.Live)
+    let alive = true
+    while alive {
+        match j.obey_x11(mut l) { .Stop => { l.close(); return }, .GoOn => () }
+        for i in l.pump() { j.report(l.d, i, pid) }
+        alive = l.d.alive()
+        if !alive { break }
+        sleep([j.bell.ear, l.fd()], if l.watching() { 500 } else { -1 })
+        // A release can get lost, e.g. behind the lock screen.
+        if l.watching() { l.heal() }
+    }
+    l.close()
+    j.send(.Key { event: .Interrupted, at_ns: std.perf.now_ns() })
+    j.lost("The connection to the X server was lost")
+}
+
+@derive(Copy) priv enum Next { GoOn, Stop }
+
+priv fn KeysJob.obey_x11(j: KeysJob, mut l: x11.Listener) -> Next needs { Os, x11.Xcb } {
+    j.bell.quiet()
+    while j.orders.try_recv() is .Ok(o) {
+        match o {
+            .Stop => return .Stop
+            .Start { spec } => l.obey(.SetHotkey { spec })
+            .Tell { c } => l.obey(match c {
+                .SetHotkey { spec } => .SetHotkey { spec }, .EscCapture { on } => .EscCapture { on }, .MaskStartMenu { on } => .MaskMenu { on },
+                .BeginCapture => .BeginCapture, .EndCapture => .EndCapture, .RearmCapture => .RearmCapture, .Reset => .Reset,
+            })
+        }
+    }
+    .GoOn
+}
+
+priv fn KeysJob.report(j: KeysJob, d: x11.Display, i: x11.Input, pid: str) needs { std.sys.Fs, x11.Xcb } {
+    match i {
+        .Front => j.set_front(front_x11(d, pid))
+        .NotSwallowed => j.send(.NotSwallowed)
+        .Captured { accel, done } => j.send(.Captured { accel: accel.clone(), done })
+        .Key { event, at_ns } => {
+            // The app picks its target now, and some window managers announce it late.
+            if event is .Down { j.set_front(front_x11(d, pid)) }
+            j.send(if event is .CaptureCancel { .CaptureCancelled } else { .Key { event, at_ns } })
+        }
+    }
+}
+
+priv fn front_x11(d: x11.Display, pid: str) -> Option<plat.Target> needs { std.sys.Fs, x11.Xcb } {
+    let .Some(w) = d.describe(d.active()) else { return .None }
+    if w.shell || "${w.pid}" == pid { return .None }
+    let exe = (std.path.file_name(w.path) ?? "").ascii_lower_str()
+    .Some(plat.Target { id: w.id.to_u64(), pid: w.pid, exe, path: w.path.clone(), class_name: w.class_name.clone() })
+}
+
+// --- Wayland: the desktop tells us, or the compositor starts our program
+
+priv const SHORTCUT: str = "dictate"
+
+/// What has become of the portal's shortcut.
+@derive(Copy, Eq)
+priv enum Bound { Asking, Given, No }
+
+priv struct Wayland {
+    windows: Vec<wl.Session>
+    spec: hotkey.Spec
+    c: Compositor
+    bound: Bound
+    /// The shortcut is held.
+    down: bool
+}
+
+priv fn KeysJob.watch_wayland(j: KeysJob, spec: hotkey.Spec) needs { std.sys.Fs, Os, wl.Net, dbus.Sys, portal.Fd } {
+    let s = Wayland { windows: [], spec, c: compositor(), bound: .No, down: false }
+    if wl.Session.open(wayland_path(), .Windows) is .Some(w) { s.windows.push(w) }
+    j.look(mut s)
+    // Elsewhere the lines work, whatever the portal says later.
+    if !(j.d is .Portal) { j.show_lines(s); j.send(.Live) }
+    match move try portal.Portal.open(APP_ID) {
+        .Ok(p) => { s.ask(mut p); j.wayland_loop(mut s, mut p); p.close() }
+        .Err(_) => { if j.d is .Portal { j.show_lines(s); j.send(.Live) }; j.wayland_alone(mut s) }
+    }
+    if s.windows.len() > 0 { s.windows[0].close() }
+}
+
+priv fn KeysJob.show_lines(j: KeysJob, s: Wayland) needs { std.sys.Fs, Os } { j.set_route(.Command { lines: command_lines(s.c, s.spec, program()) }) }
+
+priv fn Wayland.ask(mut s: Wayland, mut p: portal.Portal) needs { dbus.Sys } {
+    s.bound = .Asking
+    p.bind([portal.Shortcut { id: SHORTCUT, description: "Dictate: hold, or press to start and stop", trigger: portal_trigger(s.spec) }])
+}
+
+/// Which window is in front now?
+priv fn KeysJob.look(j: KeysJob, mut s: Wayland) needs { wl.Net } {
+    if s.windows.is_empty() { return }
+    s.windows[0].pump(0)
+    let .Some(w) = s.windows[0].front() else { return }
+    if w.app_id != APP_ID { j.set_front(.Some(plat.Target { id: w.number, class_name: w.app_id.clone() })) }
+}
+priv fn Wayland.fd(s: Wayland) -> i32 { if s.windows.is_empty() || !s.windows[0].alive() { -1 } else { s.windows[0].fd() } }
+
+/// Without a session bus.
+priv fn KeysJob.wayland_alone(j: KeysJob, mut s: Wayland) needs { std.sys.Fs, Os, wl.Net } {
+    loop {
+        let (next, _) = j.obey_wayland(mut s)
+        if next is .Stop { return }
+        j.look(mut s)
+        sleep([j.bell.ear, s.fd()], -1)
+    }
+}
+
+priv fn KeysJob.wayland_loop(j: KeysJob, mut s: Wayland, mut p: portal.Portal) needs { std.sys.Fs, Os, wl.Net, dbus.Sys, portal.Fd } {
+    loop {
+        let (next, again) = j.obey_wayland(mut s)
+        if next is .Stop { return }
+        if again && s.bound is .No { s.ask(mut p) }
+        j.look(mut s)
+        while p.next(0) is .Some(e) { j.portal_event(mut s, e) }
+        if !p.alive() { break }
+        sleep([j.bell.ear, s.fd(), p.fd()], if p.waiting() { 1000 } else { -1 })
+    }
+    if j.d is .Portal { j.no_portal(mut s, "The connection to the desktop was lost") }
+    j.wayland_alone(mut s)
+}
+
+/// Also says whether the user chose another hotkey.
+priv fn KeysJob.obey_wayland(j: KeysJob, mut s: Wayland) -> (Next, bool) needs { std.sys.Fs, Os } {
+    j.bell.quiet()
+    let again = false
+    while j.orders.try_recv() is .Ok(o) {
+        match o {
+            .Stop => return (.Stop, false)
+            .Tell { c: .SetHotkey { spec } } | .Start { spec } => {
+                // A key the desktop gave us is changed in its own settings.
+                s.spec = spec
+                if !(s.bound is .Given) && !(j.d is .Portal) { j.show_lines(s) }
+                again = true
+            }
+            // We cannot see the keys, so there is nothing to record.
+            .Tell { c: .BeginCapture } => j.send(.CaptureCancelled)
+            .Tell { .. } => ()
+        }
+    }
+    (.GoOn, again)
+}
+
+priv fn KeysJob.portal_event(j: KeysJob, mut s: Wayland, e: portal.Event) needs { std.sys.Fs, Os, wl.Net } {
+    match e {
+        .Down { id } => if id == SHORTCUT && !s.down { s.down = true; j.look(mut s); j.send(.Key { event: .Down, at_ns: std.perf.now_ns() }) }
+        .Up { id } => if id == SHORTCUT && s.down { s.down = false; j.send(.Key { event: .Up, at_ns: std.perf.now_ns() }) }
+        .Assigned { list } => {
+            let label = ""
+            for (id, keys) in list { if id == SHORTCUT { label = keys.clone() } }
+            if !label.is_empty() {
+                s.bound = .Given
+                j.set_route(.Desktop { label: label.clone() })
+                j.send(.Assigned { label })
+                if j.d is .Portal { j.send(.Live) }
+            } else if j.d is .Portal { s.bound = .No; j.no_portal(mut s, "The desktop gave OpenTalk no hotkey") }
+            // Hyprland gives none and waits for a line in its configuration.
+            else { s.bound = .No; j.show_lines(s) }
+        }
+        .NoShortcuts { why } => {
+            s.bound = .No
+            if !(j.d is .Portal) { return }
+            // A GNOME before 48: a shortcut in the system settings can call us.
+            if why is .Missing { j.show_lines(s); j.send(.Live) }
+            else { j.no_portal(mut s, if why is .Denied { "The desktop was not allowed to give OpenTalk a hotkey" } else { "The desktop gave OpenTalk no hotkey" }) }
+        }
+        .ShortcutsClosed => { s.bound = .No; if j.d is .Portal { j.no_portal(mut s, "The desktop took the hotkey back") } }
+        .Ready { .. } | .NoRemote { .. } | .RemoteClosed => ()
+    }
+}
+
+priv fn KeysJob.no_portal(j: KeysJob, mut s: Wayland, why: str) needs { std.sys.Fs, Os } {
+    s.bound = .No
+    if s.down { s.down = false; j.send(.Key { event: .Interrupted, at_ns: std.perf.now_ns() }) }
+    j.show_lines(s)
+    j.send(.Lost { why: why.clone() })
+}

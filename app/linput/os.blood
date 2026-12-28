@@ -13,7 +13,7 @@ pub shareable extern service Os {
     @target(os: "linux") priv fn sigmask(how: i32, @ptr set: [u8], old: Option<std.ffi.MutPtr<u8>>) -> i32 = "pthread_sigmask"
 }
 
-priv fn env(name: str) -> str needs { Os } {
+pub fn env(name: str) -> str needs { Os } {
     provide { std.mem.Arena } {
         match Os.getenv(std.ffi.CStr.from_str(name) ?? c"") { .Some(v) => v.to_str() ?? "", .None => "" }
     }
@@ -28,15 +28,16 @@ priv fn block_sigpipe() needs { Os } {
 
 /// Wakes a thread that sleeps in [[sleep]].
 @derive(Copy)
-priv struct Bell { ear: i32, hand: i32 }
-priv fn Bell.new() -> Bell needs { Os } {
+pub struct Bell { pub ear: i32, priv hand: i32 }
+pub fn Bell.new() -> Bell needs { Os } {
     let fds: [i32; 2] = [-1i32, -1i32]
     let _ = Os.pipe(mut fds, 0x80800) // O_CLOEXEC | O_NONBLOCK
     Bell { ear: fds[0], hand: fds[1] }
 }
-priv fn Bell.ring(b: Bell) needs { Os } { let _ = Os.write(b.hand, [1u8], 1) }
-priv fn Bell.quiet(b: Bell) needs { Os } { let trash: [u8; 64] = [0u8; 64]; while Os.read(b.ear, mut trash, 64) == 64 {} }
-priv fn Bell.close(b: Bell) needs { Os } { let _ = Os.close(b.ear); let _ = Os.close(b.hand) }
+pub fn Bell.ring(b: Bell) needs { Os } { let _ = Os.write(b.hand, [1u8], 1) }
+/// Before looking at the orders, or one that comes in between would be slept over.
+pub fn Bell.quiet(b: Bell) needs { Os } { let trash: [u8; 64] = [0u8; 64]; while Os.read(b.ear, mut trash, 64) == 64 {} }
+pub fn Bell.close(b: Bell) needs { Os } { let _ = Os.close(b.ear); let _ = Os.close(b.hand) }
 
 /// Sleeps until one of `fds` is readable, `ms` at most (negative: until then). Negative descriptors
 /// are left out.
@@ -44,4 +45,33 @@ priv fn sleep(fds: Vec<i32>, ms: i32) needs { Os } {
     let set = fds.map() { fd => PollFd { fd, events: 1, revents: 0 } }
     let n = set.len()
     let _ = Os.poll(mut set, n, ms)
+}
+
+/// A thread of ours with its orders. The handle lies in a channel because a layer's state must be
+/// something that several threads may look at.
+priv fn start_thread<A: ?Discard + std.Portable>(name: str, crew: std.sync.Channel<std.sys.Thread<()>>, move job: A, entry: (move A) -> ()) -> Option<A> needs { std.sys.Threads } {
+    match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some(name.clone()) }, entry) {
+        .Ok(t) => {
+            // The channel has room for it and is open.
+            match move crew.send(move t) { .Ok(_) => (), .Err(e) => match move e { .Full { item } | .Closed { item } => std.sys.Thread.join(move item) } }
+            .None
+        }
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; .Some(move arg) }
+    }
+}
+priv fn join_all(move crew: std.sync.Channel<std.sys.Thread<()>>) { std.sync.Channel.close_drain(move crew) { move t => std.sys.Thread.join(move t) } }
+
+/// The next line of standard input; `rest` keeps what was read behind it.
+pub fn read_line(mut rest: str) -> Option<str> needs { Os } {
+    loop {
+        if (try rest.find("\n")) is .Ok(at) {
+            let line = rest[..at].clone()
+            rest = rest[at + 1..].clone()
+            return .Some(line)
+        }
+        let part = Vec.filled<u8>(4096, 0)
+        let n = Os.read(0, mut part, 4096)
+        if n <= 0 { return .None }
+        rest.push(std.text.from_utf8_lossy(part.slice(0, n.to_u64())))
+    }
 }

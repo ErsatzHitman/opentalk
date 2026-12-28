@@ -1,0 +1,156 @@
+/// `plat.Board` for Linux: one thread that has the clipboard, pastes, and hands our text to the apps
+/// that ask for it.
+namespace linput
+
+priv enum BoardOrder { Prepare, Discard, Paste { job: plat.PasteJob }, Copy { text: str }, Read, Finish, Quit }
+priv enum Answer { Done, Outcome { o: flow.Outcome }, Copied { ok: bool }, Text { t: Option<str> } }
+/// `to`: whoever waits for the answer.
+priv linear struct Letter { what: BoardOrder, to: std.sync.Sink<Answer> }
+
+priv linear struct BoardJob {
+    d: Desktop
+    letters: std.sync.Channel<Letter>
+    taken_back: Shared<Mutex<Vec<u64>>>
+    bell: Bell
+    token_file: str
+}
+
+/// Has the clipboard and pastes in the way `d` offers. On GNOME and KDE the desktop asks the user once,
+/// when this starts, whether we may press keys.
+pub layer LinuxBoard(d: Desktop): plat.Board needs { std.sys.Threads, std.sys.Fs, plat.Shell, Os, x11.Xcb, wl.Net, dbus.Sys, portal.Fd } {
+    let bell: Bell = Bell.new()
+    defer Bell.close(bell)
+    let taken_back: Shared<Mutex<Vec<u64>>> = no_seqs()
+    defer drop_seqs(move taken_back)
+    let crew: std.sync.Channel<std.sys.Thread<()>> = std.sync.Channel.new(1)
+    defer join_all(move crew)
+    let letters: std.sync.Sink<Letter> = start_board(d, bell, taken_back, crew)
+    defer end_board(move letters, bell)
+    fn prepare() { tell(letters, bell, .Prepare) }
+    fn discard() { tell(letters, bell, .Discard) }
+    fn paste(job: plat.PasteJob) -> flow.Outcome {
+        match move ask(letters, bell, .Paste { job: job.clone() }) { .Outcome { o } => o, _ => .CopiedOnly { reason: flow.BUSY } }
+    }
+    fn cancel(seq: u64) {
+        // Remembered for a paste that is not under way yet; the last ones will do.
+        taken_back.with_mutex() { mut list => list.push(seq); if list.len() > 32 { let _ = try list.remove(0) } }
+    }
+    fn copy(text: str) -> bool { match move ask(letters, bell, .Copy { text: text.clone() }) { .Copied { ok } => ok, _ => false } }
+    fn read() -> Option<str> { match move ask(letters, bell, .Read) { .Text { t } => t, _ => .None } }
+    fn finish() { let _ = ask(letters, bell, .Finish) }
+}
+
+priv fn no_seqs() -> Shared<Mutex<Vec<u64>>> { let none: Vec<u64> = []; Shared.new_mutex(move none) }
+priv fn drop_seqs(move s: Shared<Mutex<Vec<u64>>>) { Shared.release_mutex(move s) }
+
+priv fn start_board(d: Desktop, bell: Bell, taken_back: Shared<Mutex<Vec<u64>>>, crew: std.sync.Channel<std.sys.Thread<()>>) -> std.sync.Sink<Letter>
+    needs { std.sys.Threads, std.sys.Fs, plat.Shell, Os, x11.Xcb, wl.Net, dbus.Sys, portal.Fd }
+{
+    let letters: std.sync.Channel<Letter> = std.sync.Channel.unbounded()
+    let to = letters.sink()
+    let dir = if d is .Portal { plat.Shell.data_dir() ?? "" } else { "" }
+    let token_file = if dir.is_empty() { "" } else { std.path.join(dir, "remote-desktop.token") }
+    let job = BoardJob { d, letters: move letters, taken_back: taken_back.share(), bell, token_file }
+    // Without a thread every letter comes back unanswered: "could not be placed on the clipboard".
+    if move start_thread("clipboard", crew, move job, { move j => run_board(move j) }) is .Some(j) {
+        let BoardJob { letters, taken_back, .. } = move j
+        burn(move letters)
+        Shared.release_mutex(move taken_back)
+    }
+    to
+}
+priv fn end_board(move letters: std.sync.Sink<Letter>, bell: Bell) needs { Os } {
+    tell(letters, bell, .Quit)
+    std.sync.Sink.release(move letters)
+}
+
+/// Letters nobody read: who waits for one learns that there is no answer.
+priv fn burn(move letters: std.sync.Channel<Letter>) { std.sync.Channel.close_drain(move letters) { move l => l.burn() } }
+priv fn Letter.burn(move l: Letter) { let Letter { to, .. } = move l; std.sync.Sink.release(move to) }
+
+priv fn ask(letters: std.sync.Sink<Letter>, bell: Bell, move what: BoardOrder) -> Answer needs { Os } {
+    let back: std.sync.Channel<Answer> = std.sync.Channel.new(1)
+    match move letters.send(Letter { what: move what, to: back.sink() }) {
+        .Ok(_) => bell.ring()
+        .Err(e) => match move e { .Full { item } | .Closed { item } => item.burn() }
+    }
+    let answer = back.recv() ?? Answer.Done
+    std.sync.Channel.release(move back)
+    answer
+}
+/// Without waiting.
+priv fn tell(letters: std.sync.Sink<Letter>, bell: Bell, move what: BoardOrder) needs { Os } {
+    let back: std.sync.Channel<Answer> = std.sync.Channel.new(1)
+    match move letters.send(Letter { what: move what, to: back.sink() }) {
+        .Ok(_) => bell.ring()
+        .Err(e) => match move e { .Full { item } | .Closed { item } => item.burn() }
+    }
+    std.sync.Channel.release(move back)
+}
+
+priv fn run_board(move j: BoardJob) needs { std.sys.Fs, Os, x11.Xcb, wl.Net, dbus.Sys, portal.Fd } {
+    block_sigpipe()
+    let BoardJob { d, letters, taken_back, bell, token_file } = move j
+    match move std.hot.try_box_new<Hands>(Hands.open(d, token_file, move taken_back)) {
+        .Ok(h) => {
+            provide { Fingers(h) } { serve(letters, bell, h) }
+            Hands.close(std.hot.box_into_inner<Hands>(h))
+        }
+        .Err(h) => h.close()
+    }
+    burn(move letters)
+}
+
+priv fn serve(letters: std.sync.Channel<Letter>, bell: Bell, h: u64) needs { flow.Desk, std.sys.Fs, Os, x11.Xcb, wl.Net, dbus.Sys, portal.Fd } {
+    let p = flow.Paster {}
+    loop {
+        bell.quiet()
+        while move letters.try_recv() is .Ok(l) {
+            let Letter { what, to } = move l
+            let quit = what is .Quit
+            let _ = to.send(obey(mut p, h, move what))
+            std.sync.Sink.release(move to)
+            if quit { return }
+        }
+        p.tick()
+        let a = std.hot.box_take<Hands>(h)
+        a.pump()
+        let due = p.due()
+        let now = std.perf.now_ns()
+        a.sleep(bell.ear, if due == 0 { -1 } else if due <= now { 0 } else { std.num.min((due - now) / 1000000 + 1, 60000).to_i32() })
+        std.hot.box_put(h, move a)
+    }
+}
+
+priv fn obey(mut p: flow.Paster, h: u64, move what: BoardOrder) -> Answer needs { flow.Desk, std.sys.Fs, Os, x11.Xcb, wl.Net, dbus.Sys, portal.Fd } {
+    match move what {
+        .Prepare => { renew(h); p.prepare(); .Done }
+        .Discard => { p.discard(); .Done }
+        .Paste { job } => {
+            std.hot.with_box_mut<Hands, ()>(h, { mut a => a.seq = job.seq; a.target = job.target.clone() })
+            .Outcome { o: p.paste(job.text, job.spacing, job.restore) }
+        }
+        .Copy { text } => { let a = std.hot.box_take<Hands>(h); let ok = a.put(text, false); std.hot.box_put(h, move a); .Copied { ok } }
+        .Read => { let a = std.hot.box_take<Hands>(h); a.pump(); let t = a.read_text(); std.hot.box_put(h, move a); .Text { t } }
+        .Finish => { finish(mut p, h); .Done }
+        .Quit => .Done
+    }
+}
+
+priv fn renew(h: u64) needs { std.sys.Fs, x11.Xcb, wl.Net, dbus.Sys, portal.Fd } {
+    let a = std.hot.box_take<Hands>(h)
+    a.pump()
+    a.renew()
+    std.hot.box_put(h, move a)
+}
+
+/// The app quits: the user's clipboard goes back now, and on X11 into the clipboard manager, because
+/// what a program offers ends with it.
+priv fn finish(mut p: flow.Paster, h: u64) needs { flow.Desk, std.sys.Fs, x11.Xcb } {
+    std.hot.with_box_mut<Hands, ()>(h, { mut a => a.hurry = true })
+    p.tick()
+    let a = std.hot.box_take<Hands>(h)
+    a.hurry = false
+    if a.x.len() > 0 && a.x[0].d.alive() { let _ = a.x[0].hand_over(1000) }
+    std.hot.box_put(h, move a)
+}

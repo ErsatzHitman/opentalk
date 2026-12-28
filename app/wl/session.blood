@@ -10,7 +10,6 @@ pub struct Window {
     pub app_id: str
     pub active: bool
 }
-pub struct Rep { pub mime: str, pub data: Vec<u8> }
 priv struct Offer { id: u32, mimes: Vec<str> }
 
 pub enum Read {
@@ -31,8 +30,6 @@ pub struct Session {
     priv seat: u32
     priv keyboards: u32
     priv keyboard: u32
-    /// The keymap our keyboard has.
-    priv keymap: str
     priv manager: u32
     priv device: u32
     priv has_primary: bool
@@ -48,7 +45,7 @@ pub struct Session {
     priv sources: Vec<u32>
     priv ours: u32
     priv ours_primary: u32
-    priv serve: Vec<Rep>
+    priv serve: Vec<(str, Vec<u8>)>
     /// Changes whenever the clipboard does.
     pub seq: u64
     /// When a program last took our text.
@@ -84,7 +81,7 @@ priv struct Global { name: u32, iface: str, version: u32 }
 pub fn Session.open(path: str, use_for: Use) -> Option<Session> needs { Net } {
     let .Some(w) = Wire.open(path) else { return .None }
     let s = Session {
-        w: move w, seat: 0, keyboards: 0, keyboard: 0, keymap: "", manager: 0, device: 0, has_primary: false, toplevels: 0,
+        w: move w, seat: 0, keyboards: 0, keyboard: 0, manager: 0, device: 0, has_primary: false, toplevels: 0,
         windows: [], named: 0, offers: [], selection: 0, selected: 0, sources: [], ours: 0, ours_primary: 0, serve: [], seq: 1, read_ns: 0,
     }
     let registry = s.w.id()
@@ -177,7 +174,7 @@ priv fn Session.on_source(mut s: Session, m: Msg) needs { Net } {
         if fd < 0 { return }
         if m.obj == s.ours || m.obj == s.ours_primary {
             let mime = str_at(m.body, 0)
-            for r in s.serve { if r.mime == mime || r.mime == TEXT && is_text(mime) { write_all(fd, r.data); break } }
+            for r in s.serve { if r.0 == mime || r.0 == TEXT && is_text(mime) { write_all(fd, r.1); break } }
             s.read_ns = std.perf.now_ns()
         }
         let _ = Net.close(fd)
@@ -228,7 +225,7 @@ priv fn write_all(fd: i32, data: [u8]) needs { Net } {
 /// The formats now on the clipboard.
 pub fn Session.offered(mut s: Session) -> Vec<str> needs { Net } {
     s.sync()
-    if s.ours != 0 { return s.serve.map() { r => r.mime.clone() } }
+    if s.ours != 0 { return s.serve.map() { r => r.0.clone() } }
     for o in s.offers { if o.id == s.selection { return o.mimes.clone() } }
     []
 }
@@ -237,7 +234,7 @@ pub fn Session.offered(mut s: Session) -> Vec<str> needs { Net } {
 pub fn Session.read(mut s: Session, mime: str, cap: u64) -> Read needs { Net } {
     if s.ours != 0 {
         // Asking the compositor would have us wait for ourselves.
-        for r in s.serve { if r.mime == mime { return if r.data.len() > cap { .TooBig } else { .Bytes(r.data.clone()) } } }
+        for r in s.serve { if r.0 == mime { return if r.1.len() > cap { .TooBig } else { .Bytes(r.1.clone()) } } }
         return .Failed
     }
     if s.selection == 0 { return .Failed }
@@ -272,7 +269,7 @@ priv fn Session.source(mut s: Session, op: u32) -> u32 needs { Net } {
     s.w.send(s.manager, 0, words([id]))
     s.sources.push(id)
     let mimes: Vec<str> = []
-    for r in s.serve { if r.mime == TEXT { for t in TEXTS { mimes.push(t.clone()) } } else { mimes.push(r.mime.clone()) } }
+    for r in s.serve { if r.0 == TEXT { for t in TEXTS { mimes.push(t.clone()) } } else { mimes.push(r.0.clone()) } }
     for m in mimes { let b: Vec<u8> = []; put_str(mut b, m); s.w.send(id, 0, b) }
     s.w.send(s.device, op, words([id]))
     id
@@ -280,7 +277,7 @@ priv fn Session.source(mut s: Session, op: u32) -> u32 needs { Net } {
 
 /// Serves `reps` as the clipboard from now on; no reps empty it. `primary`: also as the primary
 /// selection. False when the compositor did not take it.
-pub fn Session.offer(mut s: Session, move reps: Vec<Rep>, primary: bool) -> bool needs { Net } {
+pub fn Session.offer(mut s: Session, move reps: Vec<(str, Vec<u8>)>, primary: bool) -> bool needs { Net } {
     if s.device == 0 || s.w.dead { return false }
     s.serve = move reps
     s.ours = 0
@@ -294,10 +291,13 @@ pub fn Session.offer(mut s: Session, move reps: Vec<Rep>, primary: bool) -> bool
     !s.w.dead
 }
 
+/// Gives the primary selection up, if it is ours.
+pub fn Session.drop_primary(mut s: Session) needs { Net } { if s.ours_primary != 0 { s.w.send(s.device, 2, words([0])); s.sync() } }
+
 /// `private`: clipboard histories are asked to skip it.
 pub fn Session.offer_text(mut s: Session, text: str, private: bool, primary: bool) -> bool needs { Net } {
-    let reps: Vec<Rep> = [Rep { mime: TEXT, data: std.bytes.of_str(text) }]
-    if private { reps.push(Rep { mime: HISTORY_HINT, data: std.bytes.of_str("secret") }) }
+    let reps: Vec<(str, Vec<u8>)> = [(TEXT, std.bytes.of_str(text))]
+    if private { reps.push((HISTORY_HINT, std.bytes.of_str("secret"))) }
     s.offer(move reps, primary)
 }
 
@@ -317,22 +317,19 @@ pub fn Session.bring(mut s: Session, number: u64, app_id: str) -> bool needs { N
 }
 priv fn Session.is_front(s: Session, handle: u32) -> bool { for x in s.windows { if x.handle == handle { return x.active } }; false }
 
-/// Makes our virtual keyboard, or gives it other keys. The first keys after that are dropped by the
-/// app until it has heard of the keymap, hence the pause.
-priv fn Session.load_keymap(mut s: Session, keymap: str) needs { Net } {
-    if s.keymap == keymap && s.keyboard != 0 { return }
-    if s.keyboard == 0 {
-        s.keyboard = s.w.id()
-        s.w.send(s.keyboards, 0, words([s.seat, s.keyboard]))
-    }
+/// Makes our virtual keyboard. The first keys after that are dropped by the app until it has heard of
+/// the keymap, hence the pause: do this early, or the first paste takes 60 ms longer.
+pub fn Session.warm(mut s: Session) needs { Net } {
+    if s.keyboard != 0 || !s.has_keyboard() || s.seat == 0 { return }
     let fd = Net.memfd(c"keymap", 1)
     if fd < 0 { return }
-    let text = std.bytes.of_str(keymap)
+    s.keyboard = s.w.id()
+    s.w.send(s.keyboards, 0, words([s.seat, s.keyboard]))
+    let text = std.bytes.of_str(US)
     text.push(0)
     let _ = Net.write(fd, text, text.len())
     s.w.send(s.keyboard, 0, words([1, text.len().to_u32()]), fd)
     let _ = Net.close(fd)
-    s.keymap = keymap.clone()
     s.sync()
     let _ = Net.usleep(60000)
 }
@@ -345,15 +342,12 @@ priv fn Session.mods(mut s: Session, bits: u32) needs { Net } { s.w.send(s.keybo
 /// The usual key codes, because Chromium and Electron look at them and not only at the symbols.
 priv const US: str = "xkb_keymap { xkb_keycodes { include \"evdev+aliases(qwerty)\" }; xkb_types { include \"complete\" }; xkb_compat { include \"complete\" }; xkb_symbols { include \"pc+us+inet(evdev)\" }; };"
 
-/// Do this early, or the first paste takes 60 ms longer.
-pub fn Session.warm(mut s: Session) needs { Net } { if s.has_keyboard() && s.seat != 0 { s.load_keymap(US) } }
-
 @derive(Copy, Eq, Show) pub enum Chord { CtrlV, CtrlShiftV, ShiftInsert }
 
-/// False when there is no virtual keyboard. Call [[Session.warm]] first.
+/// False when there is no virtual keyboard.
 pub fn Session.send_paste(mut s: Session, key: Chord) -> bool needs { Net } {
-    if !s.has_keyboard() || s.seat == 0 { return false }
     s.warm()
+    if s.keyboard == 0 { return false }
     // evdev codes: 29 left Ctrl, 42 left Shift, 47 V, 110 Insert; the bits of the modifiers are Shift 1, Ctrl 4
     let (mods, bits, main) = match key {
         .CtrlV => ([29u32, 0], 4u32, 47u32), .CtrlShiftV => ([29u32, 42], 5u32, 47u32), .ShiftInsert => ([42u32, 0], 1u32, 110u32),
@@ -366,48 +360,4 @@ pub fn Session.send_paste(mut s: Session, key: Chord) -> bool needs { Net } {
     s.mods(0)
     s.sync()
     !s.w.dead
-}
-
-priv fn hex(x: u32) -> str {
-    let b = std.bytes.Bytes.new()
-    for i in 0u32..8u32 { let d = (x >> (28 - 4 * i)) & 15; b.push_byte((if d < 10 { 48 + d } else { 55 + d }).to_u8()) }
-    b.to_str() ?? ""
-}
-
-/// Types any characters: a keymap is made in which each different one has a key of its own, a new one
-/// after every 200 different characters. False when there is no virtual keyboard.
-pub fn Session.type_text(mut s: Session, text: str) -> bool needs { Net } {
-    if !s.has_keyboard() || s.seat == 0 { return false }
-    let run: Vec<u32> = []
-    let set: Vec<u32> = []
-    for c: u32 in text.chars() {
-        if !set.contains(c) {
-            if set.len() == 200 { s.type_run(run, set); run = []; set = [] }
-            set.push(c)
-        }
-        run.push(c)
-    }
-    if run.len() > 0 { s.type_run(run, set) }
-    !s.w.dead
-}
-
-priv fn keymap_of(set: Vec<u32>) -> str {
-    let k = "xkb_keymap { xkb_keycodes { minimum = 8; maximum = 255; "
-    for i in 0..set.len() { k.push("<K$i> = ${i + 9}; ") }
-    k.push("}; xkb_types { include \"complete\" }; xkb_compat { include \"complete\" }; xkb_symbols { ")
-    for i in 0..set.len() {
-        let name = if set[i] == 10 { "Return" } else if set[i] == 9 { "Tab" } else { "U${hex(set[i])}" }
-        k.push("key <K$i> { [$name] }; ")
-    }
-    k.push("}; };")
-    k
-}
-
-priv fn Session.type_run(mut s: Session, run: Vec<u32>, set: Vec<u32>) needs { Net } {
-    s.load_keymap(keymap_of(set))
-    for c in run {
-        for i in 0..set.len() { if set[i] == c { s.key(i.to_u32() + 1, true); s.key(i.to_u32() + 1, false) } }
-        let _ = Net.usleep(2000)
-    }
-    s.sync()
 }

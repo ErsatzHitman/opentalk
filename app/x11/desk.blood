@@ -121,24 +121,3 @@ pub fn Display.send_paste(d: Display, km: Keymap, key: PasteKey) -> bool needs {
     d.flush()
     d.alive()
 }
-
-/// Type text as keys. A character is bound to an unused key for a moment, so any character works on
-/// any layout; the pauses let the app read the new keymap. About 60 characters a second.
-pub fn Display.type_text(d: Display, km: Keymap, text: str) -> bool needs { Xcb } {
-    let spare = km.spare()
-    if d.xtest == 0 || spare == 0 || km.per == 0 { return false }
-    d.ours(true)
-    for ch: u32 in text.chars() {
-        let sym = if ch == 10 { 0xFF0Du32 } else if ch == 9 { 0xFF09u32 } else if ch >= 32 && ch < 256 { ch } else { 0x1000000 + ch }
-        let syms = Vec.filled<u32>(km.per, sym)
-        let _ = Xcb.change_mapping(d.c, 1, spare.to_u8(), km.per.to_u8(), syms)
-        let _ = Xcb.flush(d.c)
-        let _ = Xcb.usleep(8000)
-        d.tap([spare])
-        let _ = Xcb.usleep(8000)
-    }
-    let _ = Xcb.change_mapping(d.c, 1, spare.to_u8(), km.per.to_u8(), Vec.filled<u32>(km.per, 0))
-    d.ours(false)
-    d.flush()
-    d.alive()
-}

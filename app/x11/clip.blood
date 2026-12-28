@@ -4,13 +4,9 @@
 /// connection of its own; [[Board.pump]] must keep running while we own a selection.
 namespace x11
 
-/// One format of what lies on a clipboard.
-pub struct Rep { pub target: str, pub data: Vec<u8> }
-
-pub struct Snapshot { pub reps: Vec<Rep> }
-
 pub enum ClipRead {
-    Data { snap: Snapshot }
+    /// Bytes by format.
+    Data { formats: Vec<(str, Vec<u8>)> }
     /// More than the cap: it cannot be put back.
     TooBig
     /// The owner did not answer.
@@ -153,19 +149,19 @@ priv fn Board.owner(b: Board, sel: u32) -> u32 needs { Xcb } {
 /// Copies everything on the clipboard that can be put back; at most `cap` bytes.
 pub fn Board.snapshot(mut b: Board, cap: u64) -> ClipRead needs { Xcb } {
     b.pump(0)
-    let snap = Snapshot { reps: [] }
+    let out: Vec<(str, Vec<u8>)> = []
     if b.clipboard.owned {
         // Our own data: the user's from the last restore, or a text of ours that was to stay
         let total: u64 = 0
         for i in b.clipboard.items {
             let name = b.d.atom_name(i.target)
             total += i.data.len()
-            if name == "UTF8_STRING" || !is_text(name) { snap.reps.push(Rep { target: name, data: i.data.clone() }) }
+            if name == "UTF8_STRING" || !is_text(name) { out.push((name, i.data.clone())) }
         }
-        return if total > cap { .TooBig } else { .Data { snap: move snap } }
+        return if total > cap { .TooBig } else { .Data { formats: move out } }
     }
     let sel = b.clipboard.atom
-    if b.owner(sel) == 0 { return if b.d.alive() { .Data { snap: move snap } } else { .Failed } }
+    if b.owner(sel) == 0 { return if b.d.alive() { .Data { formats: move out } } else { .Failed } }
     let ask = b.a_targets
     let atoms = match move b.fetch(sel, ask, 65536) { .Bytes(v) => v, _ => return .Failed }
     let names: Vec<str> = []
@@ -176,13 +172,13 @@ pub fn Board.snapshot(mut b: Board, cap: u64) -> ClipRead needs { Xcb } {
         if std.perf.now_ns() > until { return .Failed }
         let atom = b.d.atom(name)
         match move b.fetch(sel, atom, cap - total) {
-            .Bytes(data) => { total += data.len(); snap.reps.push(Rep { target: name.clone(), data: move data }) }
+            .Bytes(data) => { total += data.len(); out.push((name.clone(), move data)) }
             .Refused => ()
             .TooBig => return .TooBig
             .Silent => return .Failed
         }
     }
-    if snap.reps.is_empty() { .Failed } else { .Data { snap: move snap } }
+    if out.is_empty() { .Failed } else { .Data { formats: move out } }
 }
 
 /// The text on the clipboard.
@@ -198,17 +194,17 @@ pub fn Board.read_text(mut b: Board, cap: u64) -> Option<str> needs { Xcb } {
     match move b.fetch(sel, utf8, cap) { .Bytes(v) => .Some(std.text.from_utf8_lossy(v)), _ => .None }
 }
 
-priv fn Board.items(b: Board, reps: Vec<Rep>) -> Vec<Item> needs { Xcb } {
+priv fn Board.items(b: Board, formats: Vec<(str, Vec<u8>)>) -> Vec<Item> needs { Xcb } {
     let out: Vec<Item> = []
-    for r in reps {
-        if r.target == "UTF8_STRING" {
+    for r in formats {
+        if r.0 == "UTF8_STRING" {
             for name in TEXTS {
                 let atom = b.d.atom(name)
-                out.push(Item { target: atom, ty: if name == "TEXT" { b.a_utf8 } else { atom }, data: r.data.clone() })
+                out.push(Item { target: atom, ty: if name == "TEXT" { b.a_utf8 } else { atom }, data: r.1.clone() })
             }
         } else {
-            let atom = b.d.atom(r.target)
-            out.push(Item { target: atom, ty: atom, data: r.data.clone() })
+            let atom = b.d.atom(r.0)
+            out.push(Item { target: atom, ty: atom, data: r.1.clone() })
         }
     }
     out
@@ -222,9 +218,9 @@ priv fn Board.settle(mut b: Board, before: u64) -> bool needs { Xcb } {
     b.seq != before
 }
 
-priv fn Board.own(mut b: Board, reps: Vec<Rep>) -> bool needs { Xcb } {
+priv fn Board.own(mut b: Board, formats: Vec<(str, Vec<u8>)>) -> bool needs { Xcb } {
     let before = b.seq
-    b.clipboard.items = b.items(reps)
+    b.clipboard.items = b.items(formats)
     b.clipboard.owned = true
     let _ = Xcb.set_owner(b.d.c, b.win, b.clipboard.atom, 0)
     b.settle(before) && b.clipboard.owned
@@ -233,29 +229,32 @@ priv fn Board.own(mut b: Board, reps: Vec<Rep>) -> bool needs { Xcb } {
 /// Offers `text`. `private`: clipboard histories are asked to skip it. False when another program
 /// has the clipboard afterwards.
 pub fn Board.put_text(mut b: Board, text: str, private: bool) -> bool needs { Xcb } {
-    let reps: Vec<Rep> = [Rep { target: "UTF8_STRING", data: std.bytes.of_str(text) }]
-    if private { reps.push(Rep { target: HISTORY_HINT, data: std.bytes.of_str("secret") }) }
-    b.own(reps)
+    let all: Vec<(str, Vec<u8>)> = [("UTF8_STRING", std.bytes.of_str(text))]
+    if private { all.push((HISTORY_HINT, std.bytes.of_str("secret"))) }
+    b.own(all)
 }
 
 /// Offers `text` as the PRIMARY selection, which is what Shift+Insert pastes in xterm, urxvt and st.
 pub fn Board.put_selected(mut b: Board, text: str) needs { Xcb } {
-    b.primary.items = b.items([Rep { target: "UTF8_STRING", data: std.bytes.of_str(text) }])
+    b.primary.items = b.items([("UTF8_STRING", std.bytes.of_str(text))])
     b.primary.owned = true
     let _ = Xcb.set_owner(b.d.c, b.win, b.primary.atom, 0)
     b.d.flush()
 }
+/// Is the PRIMARY selection ours?
+pub fn Board.has_selected(b: Board) -> bool { b.primary.owned }
 /// The text selected with the mouse; empty when there is none, or its owner does not answer.
 pub fn Board.selected(mut b: Board) -> str needs { Xcb } {
     let sel = b.primary.atom
-    if b.primary.owned || b.owner(sel) == 0 { return "" }
     let utf8 = b.a_utf8
+    if b.primary.owned { return match b.primary.find(utf8) { .Some(i) => std.text.from_utf8_lossy(i.data), .None => "" } }
+    if b.owner(sel) == 0 { return "" }
     match move b.fetch(sel, utf8, 1000000) { .Bytes(v) => std.text.from_utf8(v) ?? "", _ => "" }
 }
 /// Serves `text` as the selected text again, or gives the selection up.
 pub fn Board.reselect(mut b: Board, text: str) needs { Xcb } {
     if !b.primary.owned { return }
-    if !text.is_empty() { b.primary.items = b.items([Rep { target: "UTF8_STRING", data: std.bytes.of_str(text) }]); return }
+    if !text.is_empty() { b.primary.items = b.items([("UTF8_STRING", std.bytes.of_str(text))]); return }
     b.primary.items = []
     b.primary.owned = false
     let _ = Xcb.set_owner(b.d.c, 0, PRIMARY, 0)
@@ -263,8 +262,8 @@ pub fn Board.reselect(mut b: Board, text: str) needs { Xcb } {
 }
 
 /// Serves the user's data again.
-pub fn Board.restore(mut b: Board, snap: Snapshot) -> bool needs { Xcb } {
-    if !snap.reps.is_empty() { return b.own(snap.reps) }
+pub fn Board.restore(mut b: Board, formats: Vec<(str, Vec<u8>)>) -> bool needs { Xcb } {
+    if !formats.is_empty() { return b.own(formats) }
     let before = b.seq
     b.clipboard.items = []
     b.clipboard.owned = false

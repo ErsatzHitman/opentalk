@@ -2,7 +2,7 @@
 /// `plat.Board` for it. `linput.main` is the program the scripts in `test/` drive.
 Package {
     name: "linput"
-    entry: "linput.main"
+    entry: "linput.main.main"
     deps: [
         Dep { name: "dbus", allow_ffi: true }
         Dep { name: "flow" }

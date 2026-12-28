@@ -108,7 +108,7 @@ pub fn Portal.close(move p: Portal) needs { dbus.Sys } {
 }
 pub fn Portal.alive(p: Portal) -> bool needs { dbus.Sys } { p.bus.connected() }
 /// Readable when something arrived; [[Portal.next]] may still hold what came before.
-pub fn Portal.fd(p: Portal) -> i32 needs { dbus.Sys } { p.bus.fd() ?? -1 }
+pub fn Portal.fd(p: Portal) -> i32 needs { dbus.Sys } { p.bus.fd() }
 
 /// Version of a portal interface, 0 = absent.
 priv fn Portal.version(p: Portal, iface: str) -> u32 needs { dbus.Sys } {

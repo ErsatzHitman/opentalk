@@ -50,8 +50,6 @@ pub struct Listener {
     priv capturing: bool
     /// XTEST keys are our own just now.
     priv ours: bool
-    /// The keymap changed meanwhile.
-    priv stale: bool
     priv a_active: u32
     priv a_ours: u32
     /// Something for the next [[Listener.pump]] that was not caused by an event.
@@ -83,7 +81,7 @@ pub fn Listener.open(spec: hotkey.Spec, allow_injected: bool, pid: str) -> Liste
     let g = Display.open() catch { e => { d.close(); fail e } }
     let l = Listener {
         d, g, km: Keymap.load(d), m: hotkey.Matcher.new(.Linux, spec), down: Vec.filled<bool>(256, false), fake: [], grabs: [],
-        capturing: false, ours: false, stale: false, a_active: d.atom("_NET_ACTIVE_WINDOW"), a_ours: d.atom("_OPENTALK_OURS"), early: [],
+        capturing: false, ours: false, a_active: d.atom("_NET_ACTIVE_WINDOW"), a_ours: d.atom("_OPENTALK_OURS"), early: [],
     }
     l.m.allow_injected = allow_injected
     let window = d.hidden_window(0)
@@ -264,12 +262,6 @@ pub fn Listener.heal(mut l: Listener) needs { Xcb } {
     }
 }
 
-priv fn Listener.new_layout(mut l: Listener) needs { Xcb } {
-    l.stale = false
-    l.km = Keymap.load(l.d)
-    l.regrab()
-}
-
 /// Handles everything that arrived, without waiting.
 pub fn Listener.pump(mut l: Listener) -> Vec<Input> needs { Xcb } {
     while l.d.next(0) is .Some(e) { l.handle(e) }
@@ -288,10 +280,10 @@ priv fn Listener.handle(mut l: Listener, e: [u8; 32]) needs { Xcb } {
         if kind == 13 || kind == 14 { l.key(u32_at(e, 16), kind == 13, l.fake.contains(u16_at(e, 20))) }
     } else if ty == 28 && u32_at(e, 8) == l.a_active { l.early.push(.Front) }
     else if ty == 34 {
-        // MappingNotify: another keyboard layout, or our own typing borrowed a key.
-        if l.ours { l.stale = true } else { l.new_layout() }
+        // MappingNotify: another keyboard layout
+        l.km = Keymap.load(l.d)
+        l.regrab()
     } else if ty == 33 && u32_at(e, 8) == l.a_ours {
         l.ours = u32_at(e, 12) == OURS_BEGIN
-        if !l.ours && l.stale { l.new_layout() }
     }
 }

@@ -41,7 +41,6 @@ pub shareable extern service Xcb {
     @target(os: "linux") priv fn query_tree(c: Conn, win: u32) -> u32 = "xcb_query_tree"
 
     @target(os: "linux") priv fn mapping(c: Conn, first: u8, count: u8) -> u32 = "xcb_get_keyboard_mapping"
-    @target(os: "linux") priv fn change_mapping(c: Conn, count: u8, first: u8, per: u8, @ptr syms: [u32]) -> u32 = "xcb_change_keyboard_mapping"
     @target(os: "linux") priv fn modifiers(c: Conn) -> u32 = "xcb_get_modifier_mapping"
     @target(os: "linux") priv fn query_keymap(c: Conn) -> u32 = "xcb_query_keymap"
     @target(os: "linux") priv fn grab_key(c: Conn, owner_events: u8, win: u32, mods: u16, key: u8, pointer_mode: u8, keyboard_mode: u8) -> u32 = "xcb_grab_key_checked"
