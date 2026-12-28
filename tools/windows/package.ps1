@@ -6,7 +6,7 @@ param([string]$Out = "dist")
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $true
 Set-Location "$PSScriptRoot\..\.."
-. tools\windows\dev_shell.ps1
+. "$PSScriptRoot\dev_shell.ps1"
 
 $dir = "build\windows\OpenTalk"
 if (Test-Path build\windows) { Remove-Item -Recurse -Force build\windows }

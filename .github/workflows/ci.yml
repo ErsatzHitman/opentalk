@@ -86,7 +86,11 @@ jobs:
         env: { NEED_IPV6: "1" }
       - name: Blood tests
         if: ${{ !cancelled() }}
-        run: cd app && blood test
+        run: |
+          packages=$(python3 tools/ci/test_packages.py macos)
+          cd app
+          # shellcheck disable=SC2086 # a list
+          blood test $packages
         env:
           # Tests run with an emptied environment, so the folder of the bridge goes into each test program
           BLOOD_CC: ${{ github.workspace }}/tools/dev/cc/clang
@@ -98,6 +102,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: tools/ci/install_rust.sh
+      - run: rustup component add clippy
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: bridge }
       - run: cargo clippy --locked --all-targets -- -D warnings

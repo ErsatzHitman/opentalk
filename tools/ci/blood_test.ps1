@@ -1,9 +1,9 @@
 # Runs the Blood tests on Windows with the Visual Studio environment and the vendored DLLs.
-#   tools\ci\blood_test.ps1 [PACKAGES ...]
+#   tools\ci\blood_test.ps1 [PACKAGES ...]     default: all whose tests Windows can run
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $true
 Set-Location "$PSScriptRoot\..\.."
-. tools\windows\dev_shell.ps1
+. "$PSScriptRoot\..\windows\dev_shell.ps1"
 $folders = "$PWD\app\ui\vendor\win", "$PWD\app\net\vendor\win-x64"
 $env:PATH = ($folders -join ";") + ";$env:PATH"
 # Blood starts most tests with only the system folders in PATH, and without the DLLs they end with 0xC0000135. The test
@@ -16,5 +16,6 @@ if ($env:RUNNER_ENVIRONMENT -eq "github-hosted") {
         Copy-Item $dll.FullName $to
     }
 } else { Write-Warning "Tests that need runebridge.dll or libcurl.dll fail here unless both are in System32" }
+$packages = if ($args) { $args } else { (python tools\ci\test_packages.py windows) -split " " }
 Set-Location app
-blood test @args
+blood test @packages
