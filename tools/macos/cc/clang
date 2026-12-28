@@ -1,0 +1,5 @@
+#!/bin/sh
+# The C compiler for release links on macOS (BLOOD_CC; the file must be named clang): makes the program look for its
+# library in the bundle's Frameworks folder.
+for a in "$@"; do case "$a" in -c|-E|-S|--version|-dumpmachine|-print*) exec "${OPENTALK_CLANG:-/usr/bin/clang}" "$@" ;; esac; done
+exec "${OPENTALK_CLANG:-/usr/bin/clang}" "$@" '-Wl,-rpath,@executable_path/../Frameworks'
