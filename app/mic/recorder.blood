@@ -317,7 +317,8 @@ pub fn patience_ms(has_audio: bool, slow: bool) -> u64 {
 pub fn run_recorder() needs { Mic, Capture } {
     Capture.enter_thread()
     let parked: Option<Stream> = .None
-    // What the user last asked to be kept ready, for how long, and when that ends.
+    // What the user last asked to be kept ready, for how long, and when that ends. Until then a change
+    // of the devices opens it again, also when there was no microphone for a while.
     let wanted: Option<str> = .None
     let hold_secs: u32 = 0
     let release_at: Option<u64> = .None
@@ -334,23 +335,23 @@ pub fn run_recorder() needs { Mic, Capture } {
                 wanted = move device
                 hold_secs = secs
                 if secs == 0 { drop_parked(mut parked) } else { refresh(mut parked, wanted) }
-                release_at = deadline(parked, secs)
+                release_at = deadline(secs)
             }
-            .Some(.Revalidate) => if parked is .Some(_) {
+            .Some(.Revalidate) => if release_at is .Some(_) {
                 refresh(mut parked, wanted)
-                release_at = deadline(parked, hold_secs)
+                release_at = deadline(hold_secs)
             }
             .Some(.Hold { secs }) => {
                 hold_secs = secs
                 if secs == 0 { drop_parked(mut parked) }
-                release_at = deadline(parked, secs)
+                release_at = deadline(secs)
             }
             .Some(.Begin { req, at_ns }) => {
                 wanted = req.device.clone()
                 record(mut parked, move req, at_ns)
                 // Worth keeping only while it is used.
                 if hold_secs == 0 { drop_parked(mut parked) }
-                release_at = deadline(parked, hold_secs)
+                release_at = deadline(hold_secs)
                 forget_at = .Some(std.perf.now_ns() + KEEP_NS)
             }
             .Some(.Quit) => break
@@ -366,9 +367,9 @@ pub fn run_recorder() needs { Mic, Capture } {
     Mic.forget()
 }
 
-/// When a parked stream has been idle long enough.
-priv fn deadline(parked: Option<Stream>, secs: u32) -> Option<u64> {
-    if parked is .None || secs == 0 { .None } else { .Some(std.perf.now_ns() + secs.to_u64() * 1_000_000_000) }
+/// When a stream parked now has been idle long enough.
+priv fn deadline(secs: u32) -> Option<u64> {
+    if secs == 0 { .None } else { .Some(std.perf.now_ns() + secs.to_u64() * 1_000_000_000) }
 }
 
 priv fn drop_parked(mut parked: Option<Stream>) needs { Capture } {
@@ -542,8 +543,7 @@ priv fn record(mut parked: Option<Stream>, move req: Start, t0: u64) needs { Mic
         s.conv.finish(mut chunk)
         deliver(mut meter, chunk, req)
         if silent && Mic.keep([]) >= DEAD_SILENCE_SAMPLES { stats.silence = Capture.silence_reason(id) }
-        // A device that sent pure silence may be stuck: open it anew next time.
-        if Capture.park(mut s) && stats.silence.is_empty() { parked = .Some(move s) } else { Capture.close(move s) }
+        current = .Some(move s)
     } else {
         stats.device_lost = true
     }
@@ -558,5 +558,10 @@ priv fn record(mut parked: Option<Stream>, move req: Start, t0: u64) needs { Mic
     stats.floor_dbfs = meter.floor_db
     let audio = Mic.kept()
     Mic.hush()
+    // A device that sent pure silence may be stuck: open it anew next time.
+    let reuse = stats.silence.is_empty()
     Mic.emit(.Done { seq, audio, stats })
+    // Only now, because the app waits for the sound and a headset takes long to stop.
+    let held = std.mem.take(mut current)
+    if move held is .Some(s) { if Capture.park(mut s) && reuse { parked = .Some(move s) } else { Capture.close(move s) } }
 }

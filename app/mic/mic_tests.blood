@@ -57,6 +57,14 @@ test "an injected WAV comes back bit by bit, streamed and whole" {
     }
 }
 
+test "a silent WAV is a silent recording, not a fault to explain; a WAV without a rate is refused" {
+    provide { Capture.Inject(Vec.filled(100, 0), 0), Mic.Live(), std.tasks.PoolTasks } {
+        assert Capture.silence_reason("inject") == ""
+    }
+    assert inject_samples((Audio { samples: [1, 2], sample_rate: 0 }).to_wav()) is .None
+    assert inject_samples((Audio { samples: Vec.filled(4410, 0), sample_rate: 44_100 }).to_wav()) is .Some(v) && v.len() >= 1600
+}
+
 test "every error has the words of its card" {
     assert MicError.NotAllowed.card() == ("Microphone not allowed", "OpenTalk is not allowed to use the microphone. Turn it on in System Settings > Privacy & Security > Microphone.")
     assert MicError.NotAsked.card() == ("Allow the microphone", "Allow the microphone in the message macOS shows, then try again.")

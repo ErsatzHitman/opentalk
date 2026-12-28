@@ -195,6 +195,29 @@ test "a begin after its end does nothing, an end alone plays its cue, the next r
     } }
 }
 
+test "muting that was switched off before the recording was live stays off, the rest goes on" {
+    provide { std.sys.MemFs, Stage(), Room.Live() } { provide { Disk } {
+        let lane = new_lane(false)
+        lane.carry_out(.Unmute { seq: 5 }, 0)
+        lane.carry_out(.Begin { seq: 5, cue: true, pause: true, mute: true }, 0)
+        collect()
+        assert World.log() == ["cue start", "ask pause"] && lane.speakers.next_mute() == .None
+        lane.carry_out(.End { seq: 5, cue: false }, 0)
+        lane.carry_out(.Begin { seq: 6, cue: false, pause: false, mute: true }, 0)
+        lane.speakers.mute_if_due(0)
+        // Also on the first start of all, when the folder is not there yet.
+        assert World.is_muted("spk") && file() == "spk\n"
+    } }
+}
+
+test "the output is warmed up once, so a change of the settings cuts off no cue" {
+    provide { std.sys.MemFs, Stage(), Room.Live() } { provide { Disk } {
+        let lane = new_lane(false)
+        for cues in [false, true, true] { lane.carry_out(.Open { cues, media: false }, 0) }
+        assert World.log() == ["cue warm"]
+    } }
+}
+
 test "the user's own mute and unmute are left alone" {
     provide { std.sys.MemFs, Stage(), Room.Live() } { provide { Disk } {
         std.sys.Fs.make_dir_all("/data")?
@@ -360,8 +383,9 @@ test "every order of tasks, and a crash after each step of it, ends with the spe
             }
             }
         }
-        // Not an empty test: write, mute, unmute and remove happen in many of the 2,880 orders.
-        assert crashes > 1000
+        // Not an empty test: write, mute, unmute and remove happen in 192 of the 2,880 orders. An
+        // `Unmute` before its `Begin`, or no pause between a `Begin` and its end, leaves nothing to undo.
+        assert crashes == 192 * 4
     } }
 }
 

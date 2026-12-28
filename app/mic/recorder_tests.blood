@@ -18,6 +18,8 @@ priv struct Script {
     /// The first recording blocks once, `read_hangs_ms` long, when it is this old.
     hangs_at: u64 = 1_000_000
     read_hangs_ms: u64 = 0
+    /// How long the system takes to stop the microphone.
+    park_ms: u64 = 0
 }
 
 priv struct Desk { present: Vec<str>, standard: str, log: Vec<str> = [] }
@@ -80,7 +82,11 @@ priv layer Capture.Scripted(p: Script): Capture, Bench {
         s.h[1] = to
         Got { packets: 1, faint: p.faint }
     }
-    fn park(mut s: Stream) -> bool { state.with { mut d => d.log.push("park ${s.id}") }; true }
+    fn park(mut s: Stream) -> bool {
+        nap(p.park_ms)
+        state.with { mut d => d.log.push("park ${s.id}") }
+        true
+    }
     fn close(move s: Stream) { state.with { mut d => d.log.push("close ${s.id}") } }
     fn silence_reason(_id: str) -> str { "silent" }
 }
@@ -332,6 +338,24 @@ test "a salvage that crosses the Done event still has the sound" {
     }
 }
 
+test "the sound does not wait until the system has stopped the microphone" {
+    provide { Capture.Scripted(Script { park_ms: 900 }), Mic.Live(), std.tasks.PoolTasks } {
+        scope {
+            let t = fork { run_recorder() }
+            Mic.start(Start { seq: 1, device: .None, stream: true })
+            assert Mic.event(1000) is .Some(.Live { .. })
+            nap(100)
+            let t0 = std.perf.now_ns()
+            Mic.stop(1)
+            assert Mic.event(2000) is .Some(.Done { .. })
+            assert since(t0) < 0.6
+            assert !Bench.log().contains("park script")
+            Mic.quit()
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
 test "a stop that overtakes its start yields an empty recording" {
     provide { Capture.Scripted(Script {}), Mic.Live(), std.tasks.PoolTasks } {
         scope {
@@ -450,6 +474,11 @@ test "a parked stream follows the default microphone, told or not, and a chosen 
             assert log_becomes(want, 500)
             Mic.start(Start { seq: 3, device: .None })
             assert Mic.event(1000) == .Some(.Failed { seq: 3, error: .NoDevice })
+            // Plugged in again within the hold: made ready before anybody asks.
+            Bench.plug("script", true)
+            Mic.revalidate()
+            want.push("open script")
+            assert log_becomes(want, 500)
             Mic.quit()
             std.tasks.Task.join_ok(move t)
         }

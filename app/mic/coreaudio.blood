@@ -274,6 +274,8 @@ pub layer Capture.CoreAudio: Capture needs { MacSys } {
     }
 
     fn resolve(requested: Option<str>) -> str fails { MicError } {
+        // Before the question which microphone: a Mac without one still has to be allowed first.
+        mic_allowed()?
         if requested is .Some(id) {
             let d = hal_by_uid(id)
             if d != 0 && hal_alive(d) && !hal_streams(d, "inpt").is_empty() { return id.clone() }

@@ -76,6 +76,6 @@ pub shareable service Capture {
     /// Stop and keep the stream parked. False when it cannot be reused.
     fn park(mut s: Stream) -> bool
     fn close(move s: Stream)
-    /// Why a recording holds nothing but digital silence, for the user.
+    /// Why a recording holds nothing but digital silence, for the user; empty when that is no fault.
     fn silence_reason(id: str) -> str
 }

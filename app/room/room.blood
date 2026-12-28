@@ -86,6 +86,10 @@ pub struct Lane {
     ended: u64 = 0
     /// The players were asked to pause and not yet to go on.
     paused: bool = false
+    /// The newest recording whose mute was switched off.
+    unmuted: u64 = 0
+    /// The warm-up of the output was asked for; again it would cut off a cue that sounds.
+    warmed: bool = false
     /// macOS: a pause takes most of a second, so the mute does not wait for it.
     mute_first: bool
 }
@@ -131,14 +135,14 @@ pub fn Lane.carry_out(mut lane: Lane, task: Task, now: u64) needs { Room, mic.Cu
     match task {
         .Open { cues, media } => {
             lane.speakers.retry()
-            if cues { mic.Cues.play(.Warm) }
+            if cues && !lane.warmed { mic.Cues.play(.Warm); lane.warmed = true }
             if media { Room.ask_players(.Warm) }
         }
         .Begin { seq, cue, pause, mute } => {
             // Stopped or cancelled while the microphone was starting.
             if seq <= lane.ended { return }
             if cue { mic.Cues.play(.Start) }
-            if mute { lane.speakers.mute_at(if cue { now + (mic.start_cue_ms() + plat.Output.margin_ms()) * MS } else { now }) } else { lane.speakers.give_back() }
+            if mute && seq > lane.unmuted { lane.speakers.mute_at(if cue { now + (mic.start_cue_ms() + plat.Output.margin_ms()) * MS } else { now }) } else { lane.speakers.give_back() }
             if lane.mute_first { lane.speakers.mute_if_due(now) }
             if pause { lane.paused = true; Room.ask_players(.Pause) }
         }
@@ -149,7 +153,10 @@ pub fn Lane.carry_out(mut lane: Lane, task: Task, now: u64) needs { Room, mic.Cu
             lane.ended = std.num.max(lane.ended, seq)
             lane.resume()
         }
-        .Unmute { .. } => lane.speakers.give_back()
+        .Unmute { seq } => {
+            lane.unmuted = std.num.max(lane.unmuted, seq)
+            lane.speakers.give_back()
+        }
         .DevicesChanged => lane.speakers.retry()
         .Close => {
             lane.speakers.give_back()

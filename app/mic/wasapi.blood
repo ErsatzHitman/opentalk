@@ -173,6 +173,7 @@ priv fn mix_format(client: u64) -> Option<Mix> needs { WinSys } {
         (1, 32) => SampleFmt.I32
         _ => { return .None }
     }
+    if u16_at(b, 2) == 0 || u32_at(b, 4) == 0 { return .None }
     .Some(Mix { fmt, channels: u16_at(b, 2).to_u64(), rate: u32_at(b, 4), bytes: b })
 }
 
@@ -219,6 +220,7 @@ pub layer Capture.Wasapi: Capture needs { WinSys } {
                 let id = device_id(dev)
                 let name = device_name(dev)
                 release(dev)
+                if id.is_empty() { continue }
                 out.push(Device { is_default: id == standard, name: if name.is_empty() { id.clone() } else { name }, id })
             }
             release(list)

@@ -121,6 +121,8 @@ priv fn hears_and_follows() needs { Shell, TestEnv, std.sys.Random, Capture, Mic
         assert hum(audio.samples.view_of()) == 400
         assert !stats.device_lost && stats.gaps == 0 && stats.silence == ""
         assert packets_of(1, 50) == (audio.samples.len(), 1)
+        // The sound comes first, then the stream is closed.
+        nap(200)
         assert !recording(dir)
 
         // Another default while parked, then in the middle of a recording.

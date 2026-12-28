@@ -1,0 +1,73 @@
+/// The way without a sound server, through the real libasound. Its configuration here holds one device,
+/// which hums a tone from a file and, unlike a sound card, hands it out as fast as it is read.
+namespace mic
+
+priv const HUM: u64 = 400
+
+/// Points this process at a sound server that is not there, and at ALSA devices of our own: `device`
+/// is the definition of the default one.
+priv fn alsa_only(dir: str, device: str) needs { std.sys.Fs, TestEnv } fails { std.sys.IoError } {
+    let tone: Vec<u8> = []
+    for i in 0..ALSA_RATE.to_u64() * 20 {
+        let v = std.f64.round(std.f64.sin(2.0 * std.f64.PI * (HUM * i % ALSA_RATE.to_u64()).to_f64() / ALSA_RATE.to_f64()) * 8000.0).to_i16().to_u16()
+        tone.push((v & 0xff).to_u8())
+        tone.push((v >> 8).to_u8())
+    }
+    std.sys.Fs.write("$dir/tone", tone)?
+    std.sys.Fs.write("$dir/asound.conf", std.bytes.of_str(device))?
+    provide { std.mem.Arena } {
+        for (k, v) in [("PULSE_SERVER", "unix:$dir/nobody"), ("ALSA_CONFIG_PATH", "$dir/asound.conf")] {
+            let _ = TestEnv.setenv(try { std.ffi.CStr.from_str(k)? } catch { std.Malformed { .. } => c"X" }, try { std.ffi.CStr.from_str(v)? } catch { std.Malformed { .. } => c"" }, 1)
+        }
+    }
+}
+
+test "ALSA: found, recorded and given back when there is no sound server" {
+    let ran = if std.os.target() is .Linux { provide { std.sys.Host, TestEnv, PulseSys, Alsa } { provide { Capture.Pulse, Capture.OrAlsa, Mic.Live(), std.tasks.PoolTasks } { records_alsa()? } }; true } else { false }
+    assert ran == (std.os.target() is .Linux)
+}
+priv fn records_alsa() needs { std.sys.Fs, std.sys.Env, std.sys.Random, TestEnv, Capture, Mic, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+    alsa_only(dir, "pcm.default { type file slave.pcm { type null } file /dev/null infile $dir/tone format raw hint { show on description \"Test card\" } }\n")?
+    assert Capture.devices() == [Device { id: "alsa:default", name: "Test card", is_default: true }]
+    // Also for a microphone of the sound server that was chosen once.
+    assert (Capture.resolve(.Some("alsa_input.pci")) catch { _ => "" }) == "alsa:default"
+    scope {
+        let t = fork { run_recorder() }
+        for seq in 1..3u64 {
+            Mic.start(Start { seq, device: .None, stream: true })
+            assert Mic.event(2000) is .Some(.Live { .. })
+            Mic.stop(seq)
+            let last = Mic.event(3000)
+            assert last is .Some(.Done { .. })
+            if last is .Some(.Done { audio, stats, .. }) {
+                assert !stats.device_lost && stats.silence == ""
+                assert audio.samples.len() >= 3200
+                assert hum(audio.samples.view_of()[1600..3200]) == HUM
+                assert packets_of(seq, 50) == (audio.samples.len(), 1)
+            }
+        }
+        Mic.quit()
+        std.tasks.Task.join_ok(move t)
+    }
+}
+
+test "ALSA: a card that cannot be opened is named" {
+    let ran = if std.os.target() is .Linux { provide { std.sys.Host, TestEnv, PulseSys, Alsa } { provide { Capture.Pulse, Capture.OrAlsa } { refuses_alsa()? } }; true } else { false }
+    assert ran == (std.os.target() is .Linux)
+}
+priv fn refuses_alsa() needs { std.sys.Fs, std.sys.Env, std.sys.Random, TestEnv, Capture } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+    alsa_only(dir, "pcm.default { type hw card 31 hint { show on description \"Gone\" } }\n")?
+    let s = Capture.open(Capture.resolve(.None) catch { _ => "" }) catch { _ => { assert false; return } }
+    match try Capture.start(mut s) {
+        .Ok(_) => assert false
+        .Err(e) => assert e is .System { what } && what.starts_with("snd_pcm_open: ")
+    }
+    assert Capture.read(mut s, 0, mut []).health == .Dead
+    Capture.close(move s)
+}

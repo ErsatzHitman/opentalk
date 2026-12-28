@@ -17,8 +17,10 @@ pub struct Speakers {
     priv behind: bool = false
 }
 
-/// Reads what an earlier run left behind in `dir`; nothing is unmuted yet.
+/// Reads what an earlier run left behind in `dir`, which is made when missing; nothing is unmuted yet.
 pub fn Speakers.open(dir: str) -> Speakers needs { plat.Output, std.sys.Fs } {
+    // Failing means that no mute can be noted, which `behind` remembers.
+    let _ = try std.sys.Fs.make_dir_all(dir)
     let file = std.path.join(dir, "muted-device.txt")
     // No file: nothing is muted. An unreadable one cannot say what to undo.
     let text = std.sys.Fs.read_text(file) ?? ""
