@@ -1,0 +1,78 @@
+/// What the name of a model says about the parameters it takes.
+namespace llm
+
+/// Without a `vendor/` before it, in lower case: "gpt-5-mini" for "openai/GPT-5-mini".
+priv fn bare_model(model: str) -> str {
+    let from = match move try model.rfind("/") { .Ok(at) => at + 1, .Err(_) => 0 }
+    std.text.ascii_lower_str(model[from..].clone())
+}
+
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// "o3-mini", "o4".
+priv fn is_o_series(bare: str) -> bool { bare.len() >= 2 && bare.byte(0) == 'o' && digit(bare.byte(1)) }
+
+/// 5 for "gpt-5.6-luna", 4 for "gpt-4o".
+priv fn gpt_major(bare: str) -> Option<u32> {
+    if !bare.starts_with("gpt-") { return .None }
+    let end = 4u64
+    while end < bare.len() && digit(bare.byte(end)) { end += 1 }
+    number(bare[4..end])
+}
+
+priv fn number(s: str) -> Option<u32> {
+    let n: Option<u64> = try s.parse_u64()
+    if n is .Some(x) && x <= std.u32.MAX.to_u64() { .Some(x.to_u32()) } else { .None }
+}
+
+/// GPT-5 and later and the o-series think before they answer: they refuse a `temperature`, and their thoughts count
+/// as output.
+priv fn openai_thinks(model: str) -> bool {
+    let bare = bare_model(model)
+    (gpt_major(bare) ?? 0) >= 5 || is_o_series(bare)
+}
+
+/// The least thinking a model of OpenAI can be told to do. GPT-5, mini and nano know "minimal", later ones no longer;
+/// the o-series and models that do not think get nothing.
+priv fn openai_effort(model: str) -> Option<str> {
+    let bare = bare_model(model)
+    if bare == "gpt-5" || bare.starts_with("gpt-5-") { .Some("minimal") } else if (gpt_major(bare) ?? 0) >= 5 { .Some("low") } else { .None }
+}
+
+/// The first major version of a family whose models refuse a `temperature`.
+priv const CLAUDE_FAMILIES: [(str, u32); 3] = [("opus", 5), ("sonnet", 5), ("haiku", 6)]
+
+/// Claude models without a `temperature`: Opus 4.7 and later, Sonnet 5, Haiku 6, Fable and Mythos.
+priv fn claude_refuses_temperature(model: str) -> bool {
+    let bare = bare_model(model)
+    if bare.contains("fable") || bare.contains("mythos") { return true }
+    for (family, first) in CLAUDE_FAMILIES {
+        // "claude-4-opus", the old order of the name, takes a temperature
+        let parts = bare.split("$family-")
+        if parts.len() < 2 { continue }
+        let version = parts[1].replace(".", "-").split("-")
+        let .Some(major) = short_number(version[0]) else { continue }
+        let minor = if version.len() > 1 { short_number(version[1]) ?? 0 } else { 0 }
+        if major >= first || (family == "opus" && major == 4 && minor >= 7) { return true }
+    }
+    false
+}
+/// A part of a version; the date in "claude-3-5-sonnet-20241022" is none.
+priv fn short_number(s: str) -> Option<u32> { if number(s) is .Some(n) && n < 100 { .Some(n) } else { .None } }
+
+/// Google advises against a low temperature for these: they may repeat themselves without end.
+priv fn is_gemini3(bare: str) -> bool { bare.starts_with("gemini-3-") || bare.starts_with("gemini-3.") }
+
+/// The least thinking that a Gemini model can be told to do; `.None` for Gemma and others that know no such setting.
+priv fn gemini_thinking(model: str) -> Option<Thinking> {
+    let bare = bare_model(model)
+    if bare.starts_with("gemini-2.5-flash") { return .Some(Thinking { thinkingBudget: .Some(0) }) }
+    // 128 is the smallest that this one takes
+    if bare.starts_with("gemini-2.5-pro") { return .Some(Thinking { thinkingBudget: .Some(128) }) }
+    if !is_gemini3(bare) { return .None }
+    .Some(Thinking { thinkingLevel: .Some(if bare.contains("pro") { "low" } else { "minimal" }) })
+}
+
+/// The most a model may write about a text of `chars` characters: twice its length, at least 256. Hidden thoughts count
+/// too, so models that think get 4096. A limit, not a cost: the time of the call bounds that.
+priv fn max_tokens(chars: u64, thinks: bool) -> u32 { std.num.clamp(std.u64.saturating_mul(chars, 2), if thinks { 4096u64 } else { 256 }, 16_384u64).to_u32() }

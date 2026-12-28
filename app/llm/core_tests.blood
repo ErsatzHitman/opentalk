@@ -1,0 +1,349 @@
+/// The public functions: what is asked, what is refused, and how long it lasts.
+namespace llm
+
+priv const SPOKEN: str = "um so can you uh send me the report by friday"
+priv const CLEAN: str = "Can you send me the report by Friday?"
+priv const WORDY: str = "so I was thinking that maybe we could possibly move the meeting from Thursday to Friday afternoon if that works for everyone because the client is out on Thursday"
+priv const SHORT: str = "Can we move the meeting from Thursday to Friday afternoon? The client is out on Thursday."
+/// Nothing in it that looks like a key, so that only knowing it can hide it.
+priv const SECRET: str = "wombat-correct-horse"
+
+priv fn settings(p: conf.LlmProvider, model: str) -> conf.Config {
+    let c = conf.Config { language: "en" }
+    c.ai_cleanup.provider = p
+    let _ = c.ai_cleanup.models.insert(p.id(), model.clone())
+    let _ = c.ai_cleanup.rewrite_models.insert(p.id(), model.clone())
+    c
+}
+/// A server of the user's own.
+priv fn own(base: str) -> conf.Config { let c = settings(.Custom, "llama-3"); c.ai_cleanup.custom_base_url = base.clone(); c }
+
+priv fn chat(text: str) -> str { "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":${json(text)}},\"finish_reason\":\"stop\"}]}" }
+
+/// "Code|title for the card|detail", or the text.
+priv fn told(move r: Result<str, api.Fault>) -> str { match move r { .Ok(s) => s, .Err(f) => "${f.code}|${f.message}|${f.detail}" } }
+
+priv fn requests() -> Vec<net.Request> needs { net.Script } { [s.request.clone() for s in net.Script.sent() if s.what == .Request] }
+/// The system prompt and the text of the one request.
+priv fn messages() -> (str, str) needs { net.Script } {
+    let all = requests()
+    if all.len() != 1 { return ("${all.len()} requests", "") }
+    let v = std.json.decode<std.json.Value>(std.text.from_utf8_lossy(all[0].body)) ?? std.json.Value.Null
+    let m = list(v, "messages")
+    if m.len() != 2 { return ("${m.len()} messages", "") }
+    (text_at(m[0], "content") ?? "", text_at(m[1], "content") ?? "")
+}
+
+test "nothing said is nothing asked" {
+    provide { std.sys.Host, fake.Secrets(), net.Http.Scripted([]), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live } {
+        let c = settings(.Openai, "gpt-5-nano")
+        assert cleanup(1, " \u{a0}\n", c, "en")? == ""
+        assert told(try rewrite(1, "  ", .None, c)) == "Code.Other|Rewrite didn't look right|nothing to rewrite"
+        assert net.Script.sent().is_empty()
+    }
+}
+
+test "a cleanup with the prompt of the user and a rewrite with ours" {
+    provide { std.sys.Host, fake.Secrets(), net.Http.Scripted([net.answer(200, chat("<think>x</think>Here is the cleaned transcript:\n\"$CLEAN\""))]), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live } {
+        let c = own("http://localhost:11434/v1/")
+        c.dictionary = ["Friday"]
+        c.ai_cleanup.custom_prompt = "Translate for {{agentName}}."
+        assert cleanup(1, SPOKEN, c, "de")? == CLEAN
+        let (system, text) = messages()
+        assert system == "Translate for Assistant.\n\n${language_note("de")}\n\nCustom Dictionary (use these exact spellings when they appear in the text): Friday"
+        assert text == "<transcript>\n$SPOKEN\n</transcript>\n\nOutput only the cleaned transcript."
+        let r = requests()[0]
+        assert r.url == "http://localhost:11434/v1/chat/completions" && r.timeout_ms == 4_000
+        assert !r.headers.any() { h => h.name == "Authorization" }
+    }
+    provide { std.sys.Host, fake.Secrets(), net.Http.Scripted([net.answer(200, chat(SHORT))]), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live } {
+        let c = own("http://localhost:11434/v1")
+        c.ai_cleanup.custom_prompt = "Translate everything."
+        assert rewrite(1, WORDY, .None, c)? == SHORT
+        let (system, text) = messages()
+        assert system == rewrite_prompt("en", []) && text == rewrite_message(WORDY)
+        assert requests()[0].timeout_ms == 30_000
+    }
+}
+
+test "a rewrite names dictionary words and snippet triggers" { // after dict
+    provide { std.sys.Host, fake.Secrets(), net.Http.Scripted([net.answer(200, chat(SHORT))]), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live } {
+        let c = own("http://localhost:11434/v1")
+        c.dictionary = ["Friday"]
+        c.snippets = [conf.Snippet { trigger: "bob sig", replacement: "Best, Bob" }]
+        assert rewrite(1, WORDY, .None, c)? == SHORT
+        assert messages().0.ends_with("when they appear in the text): Friday, bob sig")
+    }
+}
+
+test "instructions loosen the checks, blank ones do not" {
+    let hola = "Hola equipo, cambiamos la reunión al viernes."
+    provide { std.sys.Host, fake.Secrets(), net.Http.Scripted([net.answer(200, chat(hola))]), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live } {
+        assert rewrite(1, WORDY, .Some(" translate it to Spanish "), own("localhost:11434"))? == hola
+        let (system, text) = messages()
+        assert system.starts_with(rewrite_prompt("en", [])) && system.ends_with("<instructions>\ntranslate it to Spanish\n</instructions>")
+        assert text.ends_with("following the extra instructions.")
+    }
+    provide { std.sys.Host, fake.Secrets(), net.Http.Scripted([net.answer(200, chat(hola))]), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live } {
+        assert told(try rewrite(1, WORDY, .Some(" \n"), own("localhost:11434"))).ends_with("the output does not look like a rewrite of the dictation")
+        assert !messages().0.contains("<instructions>")
+    }
+}
+
+test "each task has its own model" {
+    provide { std.sys.Host, fake.Secrets(), net.Http.Scripted([net.answer(200, chat(CLEAN)), net.answer(200, chat(SHORT))]), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live } {
+        let c = own("http://localhost:11434/v1")
+        let _ = c.ai_cleanup.rewrite_models.insert("custom", "the-other")
+        cleanup(1, SPOKEN, c, "en")?
+        rewrite(2, WORDY, .None, c)?
+        let bodies = [std.text.from_utf8_lossy(r.body) for r in requests()]
+        assert bodies.len() == 2 && bodies[0].contains("\"model\":\"llama-3\"") && bodies[1].contains("\"model\":\"the-other\"")
+    }
+}
+
+test "odd answers are refused, and nothing is asked twice" {
+    let odd = ["I'm sorry, but I can't help with that request.", "Here is the concise version:", "$WORDY and also something else the speaker never said at all today", "$SHORT $SHORT", "", "Fine."]
+    for text in odd {
+        provide { std.sys.Host, fake.Secrets(), net.Http.Scripted([net.answer(200, chat(text)), net.answer(200, chat(SHORT))]), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live } {
+            let r = told(try rewrite(1, WORDY, .None, own("localhost:1")))
+            assert r.starts_with("Code.Other|Rewrite didn't look right|")
+            assert requests().len() == 1
+        }
+    }
+}
+
+test "an error keeps its status and loses the key" {
+    for status in [401u32, 429, 500] {
+        let body = "{\"error\":{\"message\":\"no $SECRET for you\"}}"
+        provide { std.sys.Host, fake.Secrets(), net.Http.Scripted([net.answer(status, body), net.answer(200, chat(CLEAN))]), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live } {
+            fake.SecretsCtl.has("groq", " $SECRET\n")
+            let .Err(f) = try cleanup(1, SPOKEN, settings(.Groq, "m"), "en") else { assert false; return }
+            assert f.status == .Some(status) && f.detail == "no [redacted] for you" && !"$f".contains(SECRET)
+            assert f.message == match status { 401 => "Check your AI key", 429 => "AI provider rate limited", _ => "AI provider unreachable" }
+            let sent = requests()
+            assert sent.len() == 1 && sent[0].headers.any() { h => h.name == "Authorization" && h.value == "Bearer $SECRET" }
+        }
+    }
+}
+
+// --- what is missing
+
+priv fn not_ready(c: conf.Config, task: conf.LlmTask) -> str needs { plat.Secrets } {
+    match move try ready(c, task) { .Ok(_) => "", .Err(f) => { assert f.code is .NotConfigured; f.message } }
+}
+
+test "what is missing is said before anything is sent" {
+    provide { std.sys.Host, fake.Secrets(), net.Http.Scripted([]), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live } {
+        let c = settings(.Openai, "gpt-5-nano")
+        let no_key = "No API key is set for OpenAI. Add it in Settings."
+        assert not_ready(c, .Cleanup) == no_key
+        assert told(try cleanup(1, SPOKEN, c, "en")) == "Code.NotConfigured|Add an AI key to rewrite|$no_key"
+        fake.SecretsCtl.has("openai", "  ")
+        assert told(try rewrite(1, WORDY, .None, c)) == "Code.NotConfigured|Add an AI key to rewrite|$no_key"
+        fake.SecretsCtl.state_is(.Refused { say: "The keychain is locked." })
+        assert not_ready(c, .Cleanup) == "The keychain is locked."
+        let d = settings(.Custom, "")
+        assert not_ready(d, .Cleanup) == "No address is set for your AI server. Add it in Settings."
+        d.ai_cleanup.custom_base_url = "http://127.0.0.1:1"
+        assert not_ready(d, .Rewrite).starts_with("No model is set for ")
+        let _ = d.ai_cleanup.models.insert("custom", "llama")
+        assert not_ready(d, .Cleanup) == "" && not_ready(d, .Rewrite) != ""
+        assert net.Script.sent().is_empty()
+    }
+}
+
+test "a key makes every plain provider ready" {
+    provide { std.sys.Host, fake.Secrets() } {
+        for p in [conf.LlmProvider.Openai, .Anthropic, .Gemini, .Groq, .Openrouter] {
+            let c = conf.Config {}
+            c.ai_cleanup.provider = p
+            assert not_ready(c, .Cleanup) != ""
+            fake.SecretsCtl.has(catalog.llm(p).secret, SECRET)
+            assert not_ready(c, .Cleanup) == "" && not_ready(c, .Rewrite) == ""
+        }
+    }
+}
+
+test "what the enterprise providers need" {
+    provide { std.sys.Host, fake.Secrets() } {
+        let a = settings(.AzureOpenai, "")
+        assert not_ready(a, .Cleanup).starts_with("No endpoint is set")
+        a.ai_cleanup.azure_endpoint = "r.openai.azure.com"
+        assert not_ready(a, .Cleanup).starts_with("No deployment is set")
+        a.ai_cleanup.azure_deployment = "dep"
+        assert not_ready(a, .Cleanup).starts_with("No API key is set")
+        fake.SecretsCtl.has("azure_openai", SECRET)
+        assert not_ready(a, .Cleanup) == ""
+        let b = settings(.Bedrock, "m")
+        b.ai_cleanup.bedrock_region = " "
+        assert not_ready(b, .Cleanup).starts_with("No region is set")
+        b.ai_cleanup.bedrock_region = "us-east-1"
+        fake.SecretsCtl.has("aws_access_key_id", "AKIA")
+        assert not_ready(b, .Cleanup) != ""
+        fake.SecretsCtl.has("aws_secret_access_key", SECRET)
+        assert not_ready(b, .Cleanup) == ""
+        assert not_ready(settings(.Vertex, "m"), .Cleanup) != ""
+        fake.SecretsCtl.has("vertex_service_account_json", "{}")
+        assert not_ready(settings(.Vertex, "m"), .Cleanup) == ""
+    }
+}
+
+/// Fails the test when a key is read.
+priv layer Untouched: plat.Secrets {
+    fn get(name: str) -> Option<str> { assert name == "no key may be read"; .None }
+    fn set(name: str, value: Option<str>) fails { plat.Failed } {}
+    fn stored() -> Vec<str> { [] }
+    fn from_env(name: str) -> bool { false }
+    fn state() -> plat.KeyState { .Ready }
+    fn ask() {}
+    fn changed(wait_ms: u64) -> bool { false }
+}
+
+test "an address without protection is refused before the key is read" {
+    provide { std.sys.Host, Untouched, net.Http.Scripted([net.answer(200, chat(CLEAN))]), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live } {
+        for url in ["http://api.example.com/v1", "http://8.8.8.8/v1", "HTTP://example.com", "ftp://127.0.0.1", "https://api.example.com@evil.test", "http://127.0.0.1.evil.test"] {
+            let c = own(url)
+            assert not_ready(c, .Cleanup).starts_with("The address of your AI server cannot be used.")
+            assert told(try cleanup(1, SPOKEN, c, "en")).starts_with("Code.NotConfigured|")
+            assert told(try rewrite(1, WORDY, .None, c)).starts_with("Code.NotConfigured|")
+            c.ai_cleanup.enabled = true
+            warm(c)
+        }
+        assert net.Script.sent().is_empty()
+    }
+}
+
+test "a connection ahead only where it helps" {
+    provide { net.Http.Scripted([]) } {
+        let c = settings(.Groq, "m")
+        c.ai_cleanup.enabled = false
+        c.ai_cleanup.rewrite_enabled = false
+        warm(c)
+        warm(own("http://192.168.0.5:8080/v1"))
+        for p in [conf.LlmProvider.AzureOpenai, .Bedrock, .Vertex] { let e = settings(p, "m"); e.ai_cleanup.enabled = true; warm(e) }
+        assert net.Script.sent().is_empty()
+        c.ai_cleanup.enabled = true
+        warm(c)
+        // On by itself: the rewrite needs no cleanup
+        warm(settings(.Anthropic, "m"))
+        warm(own("llm.example.com/v1"))
+        let urls = [s.request.url.clone() for s in net.Script.sent() if s.what == .Prewarm]
+        assert urls == ["https://api.groq.com/openai/v1", "https://api.anthropic.com/v1", "https://llm.example.com/v1"]
+    }
+}
+
+test "no text of a model or a user stops the program" {
+    let pieces: Vec<str> = ["```", "\n", "<think>", "</think>", "<THINK", ">", "\"", "“", "”", "„", "«", "»", ":", "Cleaned transcript:", "Sure!", "*", "# ", " ", "\u{a0}", "word", "и\u{306}", "漢", "Ａ", "'", "ΑΣ", "İ", "<transcript>", "</transcript>", "\u{300}", "🙂", "output", "I'm sorry"]
+    let seed: u64 = 1
+    for _ in 0..3_000 {
+        let (a, b) = (some_of(pieces, 12, mut seed), some_of(pieces, 9, mut seed))
+        assert !kit.lower(without_thoughts(a)).contains("<think>")
+        let _ = try checked_cleanup(b, a)
+        let _ = try checked_rewrite(b, a)
+        let _ = try checked_guided_rewrite(a, b)
+    }
+}
+
+/// Fewer than `max` pieces; the same ones in every run.
+priv fn some_of(pieces: Vec<str>, max: u64, mut seed: u64) -> str {
+    let out = ""
+    seed = (seed * 48_271) % 2_147_483_647
+    for _ in 0..seed % max { seed = (seed * 48_271) % 2_147_483_647; out.push(pieces[seed % pieces.len()]) }
+    out
+}
+
+test "a megabyte of thoughts takes no time" {
+    let text = "${"<think>".repeat(100_000)}${"</think>".repeat(100_000)}$CLEAN"
+    let start = std.perf.now_ns()
+    assert checked_cleanup(SPOKEN, text)? == CLEAN
+    assert (std.perf.now_ns() - start) / 1_000_000 < 2_000
+}
+
+// --- over real connections
+
+/// Runs `job` while the engine and a server run that answers `reply` after `wait_ms`.
+priv fn with_server<T>(reply: str, wait_ms: u64, job: || -> T) -> T needs { net.Curl, net.Http, net.Mock, std.sys.Net, std.tasks.Tasks } {
+    scope {
+        let engine = fork { net.Http.run() }
+        let server = fork { net.serve() { a => if a.what == .Request { [.Wait { ms: wait_ms }, net.reply(200, reply)] } else { [] } } }
+        let r = job()
+        net.Http.stop()
+        net.Mock.stop()
+        std.tasks.Task.join_ok(move engine)
+        std.tasks.Task.join_ok(move server)
+        move r
+    }
+}
+
+/// Whether a request reaches the server within five seconds.
+priv fn asked_soon() -> bool needs { net.Mock, std.tasks.Tasks } {
+    for _ in 0..1_000 {
+        if !net.Mock.asked().is_empty() { return true }
+        std.tasks.sleep(std.time.millis(5)) ?? return false
+    }
+    false
+}
+
+priv fn ms_since(start: u64) -> u64 { (std.perf.now_ns() - start) / 1_000_000 }
+
+test "over a socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live, fake.Secrets() } {
+        fake.SecretsCtl.has("custom_llm", SECRET)
+        let text = with_server(chat(CLEAN), 0) { told(try cleanup(1, SPOKEN, own("${net.Mock.url()}/v1"), "en")) }
+        assert text == CLEAN
+        let a = net.Mock.asked()
+        assert a.len() == 1 && a[0].target == "/v1/chat/completions" && a[0].header("Authorization") == "Bearer $SECRET"
+    }
+}
+
+test "each task gives up after its own time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live, fake.Secrets() } {
+        let (took, first, second) = with_server(chat(SHORT), 900) {
+            let c = own(net.Mock.url())
+            c.ai_cleanup.timeout_ms = 300
+            c.ai_cleanup.rewrite_timeout_ms = 3_000
+            let start = std.perf.now_ns()
+            let first = told(try cleanup(1, WORDY, c, "en"))
+            (ms_since(start), first, told(try rewrite(2, WORDY, .None, c)))
+        }
+        assert first.starts_with("Code.Timeout|Rewrite timed out|") && took >= 290 && took < 800
+        assert second == SHORT
+    }
+}
+
+test "a rewrite that takes too long ends" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live, fake.Secrets() } {
+        let (took, r) = with_server(chat(SHORT), 2_500) {
+            let c = own(net.Mock.url())
+            c.ai_cleanup.rewrite_timeout_ms = 300
+            let start = std.perf.now_ns()
+            let r = told(try rewrite(1, WORDY, .None, c))
+            (ms_since(start), r)
+        }
+        assert r.starts_with("Code.Timeout|") && took < 800
+    }
+}
+
+test "a cancel ends a waiting call" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live, fake.Secrets() } {
+        let (arrived, took, r) = with_server(chat(SHORT), 2_500) {
+            scope {
+                let job = fork { told(try rewrite(7, WORDY, .None, own(net.Mock.url()))) }
+                let arrived = asked_soon()
+                let start = std.perf.now_ns()
+                api.Cancels.cancel(7)
+                let r = std.tasks.Task.join_ok(move job)
+                (arrived, ms_since(start), r)
+            }
+        }
+        assert arrived && r.starts_with("Code.Cancelled|") && took < 150
+    }
+}
+
+test "nobody answers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live, fake.Secrets() } {
+        // A port that is closed: nothing serves the second address
+        let r = with_server("", 0) { told(try cleanup(1, SPOKEN, own("http://127.0.0.1:1"), "en")) }
+        assert r.starts_with("Code.Unreachable|AI provider unreachable|")
+    }
+}

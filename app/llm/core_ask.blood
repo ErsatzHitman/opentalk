@@ -1,0 +1,107 @@
+/// From the settings and the text to the answer of a provider.
+namespace llm
+
+priv fn cleanup_ask(text: str, c: conf.Config, language: str) -> Ask {
+    let system = system_prompt(c.ai_cleanup.custom_prompt, language, c.dictionary)
+    new_ask(system, cleanup_message(text), text.char_count(), c, .Cleanup, c.cleanup_timeout_ms())
+}
+
+/// `how` is "" for a plain rewrite.
+priv fn rewrite_ask(text: str, how: str, c: conf.Config, words: Vec<str>) -> Ask {
+    let system = rewrite_prompt(c.language, words)
+    let chars = text.char_count()
+    if how == "" { return new_ask(system, rewrite_message(text), chars, c, .Rewrite, c.rewrite_timeout_ms()) }
+    // "Expand this into an email" needs room to grow
+    new_ask(with_instructions(system, how), guided_message(text), chars * 2, c, .Rewrite, c.rewrite_timeout_ms())
+}
+
+priv fn new_ask(move system: str, move user: str, chars: u64, c: conf.Config, task: conf.LlmTask, timeout_ms: u64) -> Ask {
+    let model = catalog.llm_model(c, task)
+    let thinks = c.ai_cleanup.provider is .Openai && openai_thinks(model)
+    Ask { system: move system, user: move user, model, max_tokens: max_tokens(chars, thinks), timeout_ms }
+}
+
+/// What the provider of `c` wrote, not checked yet.
+priv fn answer(seq: u64, a: Ask, c: conf.Config, task: conf.LlmTask) -> str
+    needs { net.Http, api.Cancels, api.Tokens, crypt.Crypt, plat.Secrets, std.sys.Clock } fails { api.Fault } {
+    if catalog.llm(c.ai_cleanup.provider).enterprise { return ask_enterprise(seq, a, c, task)? }
+    match move try login(c, task) {
+        .Ok(l) => complete(seq, l, a)?
+        .Err(why) => { let f = api.ai_not_configured(); f.detail = why.message.clone(); fail f }
+    }
+}
+
+/// One request; lasts `a.timeout_ms` at most, and a cancel of `seq` ends it.
+priv fn complete(seq: u64, l: Login, a: Ask) -> str needs { net.Http, api.Cancels } fails { api.Fault } {
+    let keys: Vec<str> = if l.key == "" { [] } else { [l.key.clone()] }
+    let r = request(l, a)
+    r.timeout_ms = a.timeout_ms
+    let got = match move try api.call(seq, catalog.llm(l.provider).name, move r) { .Ok(x) => x, .Err(f) => fail unanswered(f, keys) }
+    let body = got.text()
+    if !got.ok() { fail api.ai_refused(got.status, api.ai_detail(body, keys)) }
+    let v = match move try std.json.decode<std.json.Value>(body) { .Ok(x) => x, .Err(_) => fail api.ai_invalid("response was not JSON") }
+    answer_text(l.provider, v, body, keys)?
+}
+
+/// The fault of a call in the words for AI.
+priv fn unanswered(why: api.Fault, keys: Vec<str>) -> api.Fault {
+    let code: api.Code = match why.code { .Timeout => .Timeout, .Cancelled => .Cancelled, _ => .Unreachable }
+    let f = api.Fault { code, message: "", detail: api.redact(why.detail, keys) }
+    f.message = api.ai_card(f).0
+    f
+}
+
+// --- what a call needs
+
+/// Fails with `NotConfigured`. The address is looked at first: a key is not even read for one it must not go to.
+priv fn login(c: conf.Config, task: conf.LlmTask) -> Login needs { plat.Secrets } fails { api.Fault } {
+    let info = catalog.llm(c.ai_cleanup.provider)
+    let base = address(c)?
+    if catalog.llm_model(c, task) == "" { fail missing("No model is set for ${info.name}. Choose one in Settings.") }
+    let key = stored(info.secret)
+    // A server at home may want none
+    if key == "" && !(info.provider is .Custom) { fail no_key(info.name) }
+    Login { provider: info.provider, base, key }
+}
+
+/// Where the requests go, without a slash at the end.
+priv fn address(c: conf.Config) -> str fails { api.Fault } {
+    if !(c.ai_cleanup.provider is .Custom) { return catalog.llm(c.ai_cleanup.provider).base_url }
+    if kit.trim(c.ai_cleanup.custom_base_url).is_empty() { fail missing("No address is set for your AI server. Add it in Settings.") }
+    match move try api.check_base(c.ai_cleanup.custom_base_url) {
+        .Ok(base) => base
+        .Err(_) => fail missing("The address of your AI server cannot be used. It must begin with https://, or be in your own network.")
+    }
+}
+
+priv fn missing(words: str) -> api.Fault { api.Fault { code: .NotConfigured, message: words.clone() } }
+
+priv fn stored(name: str) -> str needs { plat.Secrets } { kit.trim(plat.Secrets.get(name) ?? "").clone() }
+
+/// A key may be there and only out of reach; then the system's words say what to do.
+priv fn no_key(provider: str) -> api.Fault needs { plat.Secrets } {
+    match plat.Secrets.state() {
+        .Asking { say } => missing(say)
+        .Refused { say } => missing(say)
+        .Broken { say } => missing(say)
+        .Ready | .FileOnly => api.not_configured(provider)
+    }
+}
+
+priv fn not_set(what: str, provider: str) -> api.Fault { missing("No $what is set for $provider. Add it in Settings.") }
+
+/// As far as it can be seen without signing in.
+priv fn enterprise_ready(c: conf.Config, task: conf.LlmTask) needs { plat.Secrets } fails { api.Fault } {
+    let (a, name) = (c.ai_cleanup.clone(), catalog.llm(c.ai_cleanup.provider).name)
+    if a.provider is .AzureOpenai {
+        if kit.trim(a.azure_endpoint).is_empty() { fail not_set("endpoint", name) }
+        if catalog.azure_deployment(c, task) == "" && catalog.llm_model(c, task) == "" { fail not_set("deployment", name) }
+    } else if catalog.llm_model(c, task) == "" { fail not_set("model", name) }
+    if a.provider is .Bedrock && kit.trim(a.bedrock_region).is_empty() { fail not_set("region", name) }
+    let secrets: Vec<str> = match a.provider {
+        .Bedrock => ["aws_access_key_id", "aws_secret_access_key"]
+        .Vertex => ["vertex_service_account_json"]
+        _ => ["azure_openai"]
+    }
+    for s in secrets { if stored(s) == "" { fail no_key(name) } }
+}
