@@ -1,5 +1,99 @@
-/// `--transcribe-file`, `--bench`, and the mock provider they are tested with.
+/// `--transcribe-file`: a recording from the disk goes the way of a dictation, without microphone, clipboard and
+/// history.
 namespace cmd
 
-pub fn transcribe_file(path: str, c: conf.Config) -> i32 needs { stt.Speech, std.sys.Fs, std.sys.Stdio, work.Net } { 1 } // STUB cmd
-pub fn bench(args: Vec<str>, c: conf.Config) -> i32 needs { stt.Speech, std.sys.Fs, std.sys.Stdio, work.Net } { 1 } // STUB cmd
+/// One line on standard output; fields in the order of the Rust app.
+@derive(std.Json, Eq, Show)
+priv struct FileText {
+    ai_cleaned: bool
+    /// Why the AI cleanup was wanted and not used.
+    cleanup_error: Option<str>
+    cleanup_ms: f64
+    model: str
+    /// Of a rewritten text: what the rewrite began with.
+    original: Option<str>
+    provider: str
+    /// What the recognizer wrote.
+    raw: str
+    /// none, done, skipped, failed, or nothing: only the phrase was said.
+    rewrite: str
+    rewrite_error: Option<str>
+    rewritten: bool
+    stt_ms: f64
+    text: str
+    total_ms: f64
+}
+
+priv struct Unusable { why: str }
+
+/// `options` are the words after the path, `c` the saved settings that they change for this one time. Prints one line
+/// of JSON; a failure goes to standard error as well and gives 1. `net.Http.run` must run beside this, and a local
+/// engine that it started ends with `local.Engine.shutdown`.
+pub fn transcribe_file(path: str, options: Vec<str>, c: conf.Config) -> i32 needs { stt.Speech, std.sys.Fs, std.sys.Stdio, work.Net } {
+    try {
+        let cfg = c.clone()
+        change(mut cfg, options)?
+        let done = hear(cfg, wav_file(path)?)?
+        say(std.json.encode(done))
+        0
+    } catch {
+        Unusable { why } => {
+            std.sys.Stdio.eprintln("error: $why")
+            say("{\"error\":${std.json.encode(why)}}")
+            1
+        }
+    }
+}
+
+priv fn change(mut c: conf.Config, options: Vec<str>) fails { Unusable } {
+    if flag(options, "--provider") is .Some(id) {
+        let known = conf.STT_PROVIDERS.to_vec().find() { p => p.id() == std.text.ascii_lower_str(id) }
+        c.stt.provider = known ?? { fail Unusable { why: "unknown provider '$id'" } }
+        c.stt.engine = .Cloud
+    }
+    if flag(options, "--local") is .Some(id) {
+        if catalog.local_model(id) is .None {
+            let all = std.text.join([m.id.clone() for m in catalog.local_models()], ", ")
+            fail Unusable { why: "unknown local model '$id' (one of: $all)" }
+        }
+        c.stt.engine = .Local
+        c.stt.local_model = id
+    }
+    if flag(options, "--model") is .Some(m) {
+        if c.stt.provider is .Custom { c.stt.custom_model = m } else { let _ = c.stt.models.insert(c.stt.provider.id(), m) }
+    }
+    if options.contains("--no-llm") { c.ai_cleanup.enabled = false }
+    if options.contains("--llm") { c.ai_cleanup.enabled = true }
+    if flag(options, "--rewrite-trigger") is .Some(phrase) {
+        c.rewrite_trigger = phrase
+        c.ai_cleanup.rewrite_enabled = true
+    }
+    if options.contains("--no-rewrite") { c.ai_cleanup.rewrite_enabled = false }
+}
+
+priv fn wav_file(path: str) -> mic.Audio needs { std.sys.Fs } fails { Unusable } {
+    let bytes = std.sys.Fs.read(path) catch { e => fail Unusable { why: "$path: ${e.kind.message()}" } }
+    mic.Audio.from_wav(bytes) ?? { fail Unusable { why: "$path: not a PCM16 WAV file" } }
+}
+
+/// The steps of `work.run` that a file needs. The one job of this process has the number 1.
+priv fn hear(c: conf.Config, move audio: mic.Audio) -> FileText needs { stt.Speech, work.Net } fails { Unusable } {
+    let start = std.sys.Clock.now()
+    let vad = mic.analyze(audio)
+    if vad.is_silent() { fail Unusable { why: "no speech detected in the recording" } }
+    // The mark is for tools/dev/rules.py, which takes every `trim` for one of text
+    let sound = mic.trim(move audio, PAD_MS) // ascii
+    let asked = std.sys.Clock.now()
+    let heard = stt.Speech.finish(1, c, sound) catch { f => fail Unusable { why: "${f.message} [${f.detail}]" } }
+    let stt_ms = round1(ms_since(asked))
+    let t = work.polish(1, c, heard.0, vad.speech_ms)
+    let (provider, model) = work.engine(c)
+    FileText {
+        raw: t.raw, text: t.text, provider, model, stt_ms, cleanup_ms: round1(t.ms), total_ms: round1(ms_since(start))
+        ai_cleaned: t.ai_cleaned, cleanup_error: t.cleanup_error, rewrite: t.rewrite.label(), rewritten: t.rewrite is .Done
+        rewrite_error: if t.rewrite is .Failed { fault } { .Some(work.ai_reason(fault)) } else { .None }, original: t.original
+    }
+}
+
+/// Silence left around the speech, as in a dictation.
+priv const PAD_MS: u64 = 150
