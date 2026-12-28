@@ -1,0 +1,685 @@
+//! The real thing: one Rune app without a window of its own, and windows and overlays on demand.
+use crate::lock;
+use crate::{
+    end,
+    place::{self, Ask, Target, displays_json},
+    push, reg, system, take_cmds,
+    view::{Mover, Spot, Win, view},
+    wire::{Able, Cmd, Ev, Options, Place},
+};
+use rune::*;
+use std::collections::HashMap;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+/// `Open::flags`.
+pub mod flag {
+    pub const HIDDEN: u32 = 1;
+    pub const TRANSPARENT: u32 = 2;
+    pub const BORDERLESS: u32 = 4;
+    pub const TOP: u32 = 8;
+    pub const RESIZABLE: u32 = 16;
+    pub const NO_CAPTURE: u32 = 32;
+    pub const FOLLOW: u32 = 64;
+    pub const KEYS: u32 = 128;
+    pub const NO_TASKBAR: u32 = 256;
+    pub const FIT_HEIGHT: u32 = 512;
+    pub const OUTSIDE: u32 = 1024;
+}
+enum Host {
+    Window(AppHandle<Win>, WindowHandle),
+    Overlay(OverlayHandle<Win>),
+}
+struct Slot {
+    host: Host,
+    size: (f32, f32),
+    place: Place,
+    display: u8,
+    shown: bool,
+    keys: bool,
+    follow: bool,
+    outside: bool,
+    /// What was told last, so that it is told once.
+    able: Able,
+}
+impl Slot {
+    fn show(&self, h: &OverlayHandle<Win>, focus: bool) {
+        h.show();
+        if self.outside {
+            h.set_outside(Some(OutsideArea::default()))
+        }
+        if focus && self.keys {
+            h.request_keys()
+        }
+    }
+}
+
+/// What the command `open` asks for.
+struct Want {
+    win: u32,
+    overlay: bool,
+    title: String,
+    size: (f32, f32),
+    min: (f32, f32),
+    flags: u32,
+    place: Place,
+    display: u8,
+}
+
+struct Hub {
+    me: Option<AppHandle<Hub>>,
+    wins: HashMap<u32, Slot>,
+    tray: Option<Tray>,
+    app_id: String,
+    fonts: (String, String),
+    x11_overlays: bool,
+    scheme: ColorScheme,
+    shortcuts: HashMap<u32, ShortcutId>,
+    able: Able,
+}
+
+fn hub_view(_: &Hub, _: &mut Cx<Hub>) -> El {
+    el()
+}
+fn geometry(w: &mut Win, g: WindowGeometry, _: &mut Tx) -> bool {
+    let scale = g.scale_factor as f32;
+    let size = (g.physical_size.0 as f32 / scale, g.physical_size.1 as f32 / scale);
+    w.moved(|s| (s.size, s.scale) = (size, scale));
+    false
+}
+/// Only Wayland's own overlays need it: everywhere else the window's place on the screen comes with its layout.
+fn placed(w: &mut Win, at: ResolvedPlacement, _: &mut Tx) {
+    let origin = place::areas().iter().find(|a| a.primary).map_or((0.0, 0.0), |a| (a.at[0], a.at[1]));
+    w.moved(|s| (s.at, s.size) = ((at.origin.0 + origin.0, at.origin.1 + origin.1), at.size))
+}
+fn focus(w: &mut Win, on: bool, _: &mut Tx) {
+    state(w.id, if on { 3 } else { 4 })
+}
+fn closed(w: &mut Win, _: &mut Tx) {
+    state(w.id, 0)
+}
+fn outside(w: &mut Win, _: PointerButton, _: &mut Tx) {
+    state(w.id, 5)
+}
+fn state(win: u32, state: u8) {
+    push(Ev::Window { win, state, note: String::new() })
+}
+
+/// The hub, for the callbacks Rune takes as plain functions.
+static HUB: Mutex<Option<AppHandle<Hub>>> = Mutex::new(None);
+fn hub(f: impl FnOnce(&mut Hub, &mut Tx) + Send + 'static) {
+    if let Some(h) = &*lock(&HUB) {
+        h.update(f)
+    }
+}
+fn available(w: &mut Win, a: Availability, _: &mut Tx) {
+    let (win, up) = (w.id, a == Availability::Available);
+    hub(move |hub, _| hub.report(win, up))
+}
+
+pub fn run(o: Options) -> Result<(), String> {
+    let hub = Hub {
+        me: None,
+        wins: HashMap::new(),
+        tray: None,
+        app_id: o.app_id.clone(),
+        fonts: (o.sans, o.mono),
+        x11_overlays: o.x11_overlays,
+        scheme: ColorScheme::System,
+        shortcuts: HashMap::new(),
+        able: system::able(o.x11_overlays),
+    };
+    let mut app = App::new(AppSpec::new("", (1.0, 1.0), || unreachable!("state is given"), hub_view))
+        .with_state(hub)
+        .args(Vec::<String>::new())
+        .windowless()
+        .keep_running()
+        .app_id(o.app_id.clone())
+        .on_open_url(|_, url, _| push(Ev::OpenUrl { url: url.to_string() }))
+        // True: whoever drives this decides what an app opened again shows.
+        .on_reopen(|_, visible, _| {
+            push(Ev::Reopened { visible });
+            true
+        })
+        .on_displays(|_, all| {
+            place::set_areas(all.iter().map(place::area).collect());
+            push(Ev::Displays { req: 0, json: displays_json(all) })
+        });
+    if o.accessory {
+        app = app.accessory()
+    }
+    identity(&o.app_id, &o.name);
+    rune::orderly_exit(); // else a quit ends the process inside `try_run`: the app could not save or join its threads
+    end::watch();
+    let me = app.handle();
+    *lock(&HUB) = Some(me.clone());
+    let started = Arc::new(AtomicBool::new(false));
+    let (h, s) = (me.clone(), started.clone());
+    me.update(move |hub, tx| {
+        s.store(true, Ordering::Relaxed);
+        if !hub.fonts.0.is_empty() || !hub.fonts.1.is_empty() {
+            let (a, b) = hub.fonts.clone();
+            tx.set_font_families(a, b)
+        }
+        hub.me = Some(h);
+        hub.look();
+        push(Ev::Able { win: 0, able: hub.able });
+    });
+    crate::set_wake(move || {
+        me.update(|hub, tx| {
+            end::watch();
+            hub.look();
+            for c in take_cmds() {
+                hub.apply(c, tx)
+            }
+        })
+    });
+    let ended = app.try_run();
+    *lock(&HUB) = None;
+    ended.map_err(|e| {
+        if started.load(Ordering::Relaxed) {
+            format!("the UI has ended by itself: {e}")
+        } else {
+            format!("the UI cannot start: {e}")
+        }
+    })
+}
+
+impl Hub {
+    /// The displays as they are now: the pointer and the panels move without an event.
+    fn look(&self) {
+        place::set_areas(displays().iter().map(place::area).collect())
+    }
+    fn resolve(&self, place: Place, size: (f32, f32), display: u8, follow: bool) -> Target {
+        let all = place::areas();
+        let icon = self.tray.as_ref().and_then(|t| t.rect());
+        place::resolve(Ask {
+            all: &all,
+            place,
+            display,
+            size,
+            pointer: system::pointer_area(&all),
+            icon,
+            follow,
+            from_work_area: cfg!(windows),
+        })
+    }
+    /// A step of a drag: `to` is the corner the overlay should have.
+    fn drag_to(&mut self, win: u32, to: Spot, done: bool) {
+        let all = place::areas();
+        let unit = if place::in_points() { 1.0 } else { to.scale };
+        let Some((i, x, y)) = place::whereabouts(&all, to.at.0 * unit, to.at.1 * unit, to.size) else { return };
+        let Some(s) = self.wins.get_mut(&win) else { return };
+        let display = (i + 2).min(255) as u8;
+        let Host::Overlay(h) = &s.host else { return };
+        if s.follow {
+            s.follow = false;
+            h.set_follow_pointer(false)
+        }
+        if (s.display != display || done)
+            && let Some(id) = &all[i].id
+        {
+            h.set_display(DisplayTarget::Id(id.clone()))
+        }
+        (s.place, s.display) = (Place::At { x, y }, display);
+        h.set_placement(Some(OverlayPlacement::Rect { x, y, width: s.size.0, height: s.size.1 }));
+    }
+    /// What an overlay turned out to be able to do. The first one also settles what was unknown
+    /// about the system.
+    fn report(&mut self, win: u32, up: bool) {
+        let tray = self.able.tray;
+        let Some(s) = self.wins.get_mut(&win) else { return };
+        let Host::Overlay(h) = &s.host else { return };
+        if !up {
+            return push(Ev::OverlayFailed {
+                win,
+                why: h.failure().unwrap_or_else(|| "the system cannot show it".into()),
+            });
+        }
+        let is = |v: &[OverlaySupport]| match () {
+            _ if v.iter().any(|v| matches!(v, OverlaySupport::Unsupported | OverlaySupport::Failed)) => system::NO,
+            _ if v.contains(&OverlaySupport::Unknown) => system::UNKNOWN,
+            _ => system::YES,
+        };
+        let c = h.capabilities();
+        let able = Able {
+            tray,
+            overlay: is(&[c.always_on_top, c.click_through]),
+            position: is(&[c.placement]),
+            blur: self.able.blur,
+        };
+        if std::mem::replace(&mut s.able, able) != able {
+            push(Ev::Able { win, able })
+        }
+        if self.able.overlay == system::UNKNOWN {
+            self.now_able(Able { overlay: able.overlay, position: able.position, ..self.able })
+        }
+    }
+    fn now_able(&mut self, able: Able) {
+        if std::mem::replace(&mut self.able, able) != able {
+            push(Ev::Able { win: 0, able })
+        }
+    }
+    fn open(&mut self, w: Want) {
+        let on = |f: u32| w.flags & f != 0;
+        let (win, shown, outside) = (w.win, !on(flag::HIDDEN), on(flag::OUTSIDE));
+        let follow = w.overlay && on(flag::FOLLOW);
+        let target = self.resolve(w.place, w.size, w.display, follow);
+        let slot = Slot {
+            size: w.size,
+            place: w.place,
+            display: w.display,
+            shown,
+            keys: on(flag::KEYS),
+            follow,
+            outside,
+            able: Able::default(),
+            host: if w.overlay { self.overlay(&w, target, follow) } else { self.window(w, target) },
+        };
+        if let (true, Host::Overlay(h)) = (shown, &slot.host) {
+            slot.show(h, false)
+        }
+        self.wins.insert(win, slot);
+        self.dress(win);
+        if shown {
+            state(win, 1)
+        }
+    }
+
+    fn window(&self, w: Want, t: Target) -> Host {
+        let on = |f: u32| w.flags & f != 0;
+        let app = App::new(AppSpec::new(w.title, w.size, || unreachable!("state is given"), view))
+            .with_state(Win::new(w.win))
+            .app_id(self.app_id.clone())
+            .on_window_geometry(geometry)
+            .on_focus(focus)
+            .on_close(closed);
+        let handle = app.handle();
+        let options = WindowOptions::default()
+            .transparent(on(flag::TRANSPARENT))
+            .borderless(on(flag::BORDERLESS))
+            .always_on_top(on(flag::TOP))
+            .resizable(on(flag::RESIZABLE))
+            .visible(!on(flag::HIDDEN))
+            // Rune's own least width is 420 points.
+            .min_size(if w.min.0 > 0.0 { w.min } else { (1.0, 1.0) })
+            .windows(|w| w.skip_taskbar(on(flag::NO_TASKBAR)).exclude_from_capture(on(flag::NO_CAPTURE)))
+            .linux(|l| l.skip_taskbar(on(flag::NO_TASKBAR)));
+        let window = open_window(WindowSpec::from_app(format!("w{}", w.win), app.window_options(options)));
+        // The middle of the primary display is where Rune puts a window anyway.
+        if w.place != Place::Center || w.display != 0 {
+            window.place(t.display, t.at)
+        }
+        Host::Window(handle, window)
+    }
+
+    fn overlay(&self, w: &Want, t: Target, follow: bool) -> Host {
+        let on = |f: u32| w.flags & f != 0;
+        let options = OverlayOptions {
+            placement: Some(t.at),
+            display: t.display,
+            follow_pointer: follow,
+            xwayland_input: self.x11_overlays,
+            exclude_from_capture: on(flag::NO_CAPTURE),
+            keys: if on(flag::KEYS) { KeyPolicy::OnDemand } else { KeyPolicy::None },
+            input: if on(flag::KEYS) { OverlayInput::All } else { OverlayInput::Regions },
+            ..Default::default()
+        };
+        let (win, size, fit, catch) = (w.win, w.size, on(flag::FIT_HEIGHT), on(flag::OUTSIDE));
+        let me = self.me.clone().expect("the hub runs");
+        let hub = me.clone();
+        let mover: Mover = Arc::new(move |win, to, done| hub.update(move |hub, _| hub.drag_to(win, to, done)));
+        Host::Overlay(me.overlay(move || {
+            // Rune keeps names for ever; the numbers of overlays are few.
+            let name = Box::leak(format!("w{win}").into_boxed_str());
+            let mut spec = OverlaySpec::new(name, size, view)
+                .options(options)
+                .on_focus(focus)
+                .on_availability(available)
+                .on_placement(placed);
+            if catch {
+                spec = spec.outside(format!("w{win}-outside"), outside)
+            }
+            if fit {
+                spec = spec.fit_content_height()
+            }
+            let mut w = Win::new(win);
+            w.mover = Some(mover);
+            (spec, w)
+        }))
+    }
+
+    /// Colours and fonts belong to a window in Rune, and to all of them here.
+    fn dress(&self, win: u32) {
+        let (scheme, (sans, mono)) = (self.scheme, self.fonts.clone());
+        self.with(win, move |_, tx| {
+            tx.set_color_scheme(scheme);
+            if !sans.is_empty() || !mono.is_empty() {
+                tx.set_font_families(sans, mono)
+            }
+        })
+    }
+    fn with(&self, win: u32, f: impl FnOnce(&mut Win, &mut Tx) + Send + 'static) {
+        match self.wins.get(&win).map(|s| &s.host) {
+            Some(Host::Window(h, _)) => h.update(f),
+            Some(Host::Overlay(h)) => h.update(f),
+            None => push(Ev::Refused { at: win, why: format!("no window {win}") }),
+        }
+    }
+    fn replace(&mut self, win: u32) {
+        let Some(s) = self.wins.get(&win) else { return };
+        let Target { display: target, at } = self.resolve(s.place, s.size, s.display, s.follow);
+        match &s.host {
+            Host::Window(_, w) => w.place(target, at),
+            Host::Overlay(h) => {
+                h.set_display(target);
+                h.set_placement(Some(at));
+                h.resize(match at {
+                    OverlayPlacement::Rect { width, height, .. } => (width, height),
+                    _ => s.size,
+                })
+            }
+        }
+    }
+    fn apply(&mut self, cmd: Cmd, tx: &mut Tx) {
+        match cmd {
+            Cmd::Open { win, .. } if self.wins.contains_key(&win) => {
+                push(Ev::Refused { at: win, why: format!("window {win} is open") })
+            }
+            Cmd::Open { win, kind, title, size, min, flags, place, display } => {
+                self.open(Want { win, overlay: kind != 0, title, size, min, flags, place, display })
+            }
+            Cmd::Tree { win, serial, instant, root } => {
+                self.with(win, move |w, tx| w.set_tree(serial, instant, root, tx))
+            }
+            Cmd::Show { win, focus } => self.show(win, focus),
+            Cmd::Hide { win } => self.hide(win),
+            Cmd::Close { win } => self.close(win),
+            Cmd::Move { win, place, display } => {
+                if let Some(s) = self.wins.get_mut(&win) {
+                    (s.place, s.display) = (place, display)
+                }
+                self.replace(win)
+            }
+            Cmd::Resize { win, size } => self.resize(win, size),
+            Cmd::Input { win, mode } => self.take_pointer(win, mode),
+            Cmd::Focus { win, key } => self.with(win, move |_, tx| tx.focus_when_shown(key, false)),
+            Cmd::ScrollTo { win, key } => self.with(win, move |_, tx| tx.scroll_into_view(key)),
+            Cmd::Title { win, title } => self.with(win, move |_, tx| tx.set_title(title)),
+            Cmd::Announce { win, text } => self.with(win, move |_, tx| tx.announce(text, LiveRegion::Polite)),
+            Cmd::RowsReset { .. }
+            | Cmd::RowPut { .. }
+            | Cmd::IconDef { .. }
+            | Cmd::Pixels { .. }
+            | Cmd::LiveText { .. }
+            | Cmd::LiveShape { .. }
+            | Cmd::Forget { .. } => {
+                let rows = matches!(cmd, Cmd::RowsReset { .. } | Cmd::RowPut { .. });
+                stores(cmd);
+                if rows {
+                    for id in self.wins.keys().copied().collect::<Vec<_>>() {
+                        self.with(id, |_, _| {})
+                    }
+                }
+            }
+            Cmd::Tray { w, h, rgba, template, tooltip, menu, primary_menu } => {
+                self.set_tray(TrayIcon { template, ..TrayIcon::rgba(w, h, rgba) }, tooltip, menu, primary_menu)
+            }
+            Cmd::TrayHighlight(on) => {
+                if let Some(t) = &self.tray {
+                    t.set_highlighted(on)
+                }
+            }
+            Cmd::HoldShortcut { id, chord, desktop_id, description } => {
+                self.hold_shortcut(id, chord, desktop_id, description)
+            }
+            Cmd::ClipSet { text, secret } => {
+                if secret {
+                    let _ = tx.copy_secret(text, std::time::Duration::from_secs(60));
+                } else {
+                    tx.copy(text)
+                }
+            }
+            Cmd::ClipGet { req } => tx.read_clipboard(move |_: &mut Hub, c, _| {
+                push(Ev::Clipboard { req, text: Some(c.text().to_string()).filter(|t| !t.is_empty()) })
+            }),
+            Cmd::Displays { req } => push(Ev::Displays { req, json: displays_json(&displays()) }),
+            Cmd::OpenUrl { url } => {
+                if tx.open_url(&url).is_err() {
+                    push(Ev::Refused { at: 0, why: "url refused".into() })
+                }
+            }
+            Cmd::Notify { id, title, body, sound } => notify(id, title, body, sound),
+            // Rune has no native menu on Linux: the app opens an overlay at `Place::Pointer` instead.
+            Cmd::Menu { win, .. } if cfg!(target_os = "linux") => {
+                push(Ev::Refused { at: win, why: "no native menu here".into() })
+            }
+            Cmd::Menu { win, at, items } => self.with(win, move |_, tx| menu(win, at, items, tx)),
+            Cmd::Scheme(v) => {
+                self.scheme = [ColorScheme::System, ColorScheme::Light, ColorScheme::Dark][v.min(2) as usize];
+                let s = self.scheme;
+                for id in self.wins.keys().copied().collect::<Vec<_>>() {
+                    self.with(id, move |_, tx| tx.set_color_scheme(s))
+                }
+            }
+            Cmd::Quit => {
+                self.tray = None;
+                if !end::answer() {
+                    tx.quit()
+                }
+            }
+            Cmd::Test(_) => push(Ev::Refused { at: 0, why: "test commands need headless mode".into() }),
+        }
+    }
+    fn show(&mut self, win: u32, focus: bool) {
+        self.replace_if_hidden(win);
+        let Some(s) = self.wins.get_mut(&win) else { return };
+        s.shown = true;
+        match &s.host {
+            Host::Window(_, w) => {
+                w.show();
+                if focus {
+                    w.focus()
+                }
+            }
+            Host::Overlay(h) => {
+                s.show(h, focus);
+            }
+        }
+        state(win, 1)
+    }
+    fn hide(&mut self, win: u32) {
+        if let Some(s) = self.wins.get_mut(&win) {
+            s.shown = false;
+            match &s.host {
+                Host::Window(_, w) => w.hide(),
+                Host::Overlay(h) => {
+                    if s.outside {
+                        h.set_outside(None)
+                    }
+                    h.hide()
+                }
+            }
+            state(win, 2)
+        }
+    }
+    fn close(&mut self, win: u32) {
+        if let Some(s) = self.wins.remove(&win) {
+            match &s.host {
+                Host::Window(_, w) => w.close(),
+                Host::Overlay(h) => {
+                    h.close();
+                    state(win, 0)
+                }
+            }
+        }
+    }
+    fn resize(&mut self, win: u32, size: (f32, f32)) {
+        if let Some(s) = self.wins.get_mut(&win) {
+            s.size = size;
+            if let Host::Window(_, w) = &s.host {
+                return w.resize(size);
+            }
+        }
+        self.replace(win)
+    }
+    fn hold_shortcut(&mut self, id: u32, chord: String, desktop_id: String, description: String) {
+        let me = self.me.clone().expect("the hub runs");
+        if let Some(old) = self.shortcuts.remove(&id) {
+            let _ = me.unregister_shortcut(old);
+        }
+        if chord.is_empty() {
+            return;
+        }
+        // Wayland's portal may ask the user first and wait two minutes: not on this thread.
+        std::thread::spawn(move || {
+            let r = chord.parse::<Shortcut>().map_err(|e| format!("{e:?}")).and_then(|c| {
+                me.register_hold_shortcut_named(c, desktop_id, description, move |_, e, _| {
+                    push(Ev::Shortcut { id, down: e.phase == ShortcutPhase::Pressed })
+                })
+                .map_err(|e| format!("{e:?}"))
+            });
+            match r {
+                Ok(s) => me.update(move |hub, _| {
+                    hub.shortcuts.insert(id, s);
+                }),
+                Err(why) => push(Ev::ShortcutFailed { id, why }),
+            }
+        });
+    }
+    fn take_pointer(&self, win: u32, mode: u8) {
+        match self.wins.get(&win).map(|s| &s.host) {
+            Some(Host::Overlay(h)) => h.set_input(match mode {
+                0 => OverlayInput::None,
+                1 => OverlayInput::Regions,
+                _ => OverlayInput::All,
+            }),
+            Some(Host::Window(_, w)) => {
+                if let Err(why) = w.set_click_through(mode == 0) {
+                    push(Ev::Refused { at: win, why })
+                }
+            }
+            None => {}
+        }
+    }
+    fn replace_if_hidden(&mut self, win: u32) {
+        if self.wins.get(&win).is_some_and(|s| !s.shown) {
+            self.replace(win)
+        }
+    }
+    fn set_tray(&mut self, icon: TrayIcon, tooltip: String, menu: Vec<(u32, String, u8)>, primary: bool) {
+        let items: Vec<TrayItem> = menu
+            .into_iter()
+            .map(|(id, label, f)| {
+                if label.is_empty() {
+                    TrayItem::Separator
+                } else if f & 4 != 0 {
+                    TrayItem::Check { id: id.to_string(), label, enabled: f & 1 == 0, checked: f & 2 != 0 }
+                } else {
+                    TrayItem::Action { id: id.to_string(), label, enabled: f & 1 == 0 }
+                }
+            })
+            .collect();
+        if let Some(t) = &self.tray {
+            let _ = t.set_icon(icon);
+            t.set_tooltip(tooltip);
+            t.set_menu(items);
+            return;
+        }
+        let spec = TraySpec::new(self.app_id.clone(), tooltip.clone(), icon)
+            .tooltip(tooltip)
+            .menu(items)
+            .menu_on_primary_click(primary);
+        let me = self.me.clone();
+        match Tray::new(spec, move |e| match e {
+            TrayEvent::Activate { .. } => {
+                if let Some(me) = &me {
+                    me.update(|hub, _| {
+                        push(Ev::TrayActivate { rect: hub.tray.as_ref().and_then(|t| t.rect()).unwrap_or_default() })
+                    })
+                }
+            }
+            TrayEvent::Menu(id) => push(Ev::MenuItem { win: 0, id: id.parse().unwrap_or(0) }),
+            TrayEvent::HostChanged(shown) => {
+                push(Ev::TrayHost { shown });
+                hub(move |hub, _| hub.now_able(Able { tray: shown as u8, ..hub.able }))
+            }
+            _ => {}
+        }) {
+            Ok(t) => self.tray = Some(t),
+            Err(e) => {
+                push(Ev::TrayFailed { why: format!("{e:?}") });
+                self.now_able(Able { tray: system::NO, ..self.able })
+            }
+        }
+    }
+}
+
+fn menu(win: u32, at: (f32, f32), items: Vec<(u32, String, u8)>, tx: &mut Tx) {
+    let mut m = PopupMenu::new();
+    for (id, label, flags) in items {
+        m = if label.is_empty() {
+            m.separator()
+        } else {
+            m.item(PopupItem::new(id.to_string(), label).enabled(flags & 1 == 0).checked(flags & 2 != 0))
+        }
+    }
+    tx.popup_menu(m, at, move |_: &mut Win, pick, _| {
+        push(Ev::MenuItem { win, id: pick.and_then(|p| p.parse().ok()).unwrap_or(0) })
+    })
+}
+
+/// Commands that only fill the registries; the headless runner shares them.
+pub fn stores(cmd: Cmd) {
+    let r = match cmd {
+        Cmd::RowsReset { list, count } => {
+            let l = reg::list(list);
+            let mut l = crate::lock(&l);
+            l.rows.clear();
+            l.count = count;
+            l.version += 1;
+            Ok(())
+        }
+        Cmd::RowPut { list, index, key, root } => {
+            let l = reg::list(list);
+            let mut l = crate::lock(&l);
+            l.count = l.count.max(index + 1);
+            l.rows.insert(index, (key, root));
+            l.version += 1;
+            Ok(())
+        }
+        Cmd::IconDef { id, svg } => reg::set_icon(id, &svg),
+        Cmd::Pixels { id, w, h, rgba } => {
+            reg::set_pixels(id, w, h, rgba);
+            Ok(())
+        }
+        Cmd::LiveText { id, text } => {
+            reg::text(id).set(text);
+            Ok(())
+        }
+        Cmd::LiveShape { id, ops } => reg::set_shape(id, &ops),
+        Cmd::Forget { what, from, to } => {
+            reg::forget(what, from..=to);
+            Ok(())
+        }
+        _ => Ok(()),
+    };
+    if let Err(why) = r {
+        push(Ev::Refused { at: 0, why })
+    }
+}
+
+fn identity(id: &str, name: &str) {
+    if let Err(e) = rune_notify::register(&rune_notify::Identity::new(id, name)) {
+        eprintln!("runebridge: {e}")
+    }
+    rune_notify::on_click(|c| push(Ev::Notification { id: c.id }));
+}
+
+fn notify(id: String, title: String, body: String, sound: bool) {
+    if !rune_notify::post(&rune_notify::Notification::new(id, title).body(body).sound(sound)) {
+        push(Ev::Refused { at: 0, why: "notification refused".into() })
+    }
+}
