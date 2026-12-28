@@ -1,0 +1,271 @@
+/// One test per rule that the walks would only show by chance (08, sections 2.1 to 2.5).
+namespace core
+
+priv fn on(mut s: State, msgs: Vec<Msg>) -> Vec<Cmd> {
+    let last: Vec<Cmd> = []
+    for m in msgs { last = step(mut s, m.clone()) }
+    last
+}
+priv fn with(s: State, change: |mut conf.Config| -> ()) -> Msg {
+    let c = s.cfg.clone()
+    change(mut c)
+    .Settings { cfg: c, save: true }
+}
+priv fn window(id: u64, path: str, pid: u32) -> plat.Target { plat.Target { id, pid, path: path.clone() } }
+priv fn room(cmds: Vec<Cmd>) -> Option<(bool, bool, bool)> {
+    for c in cmds { if c is .RoomBegin { cue, pause, mute, .. } { return .Some((cue, pause, mute)) } }
+    .None
+}
+priv fn bubble(cmds: Vec<Cmd>) -> Option<u64> {
+    for c in cmds { if c is .PillApp { target, .. } { return .Some(target.id) } }
+    .None
+}
+priv fn toast(cmds: Vec<Cmd>) -> Option<str> {
+    for c in cmds { if c is .Toast { card, .. } { return .Some(card.title.clone()) } }
+    .None
+}
+priv fn target(cmds: Vec<Cmd>) -> Option<u64> {
+    for c in cmds { if c is .RunJob { target: .Some(t), .. } { return .Some(t.id) } }
+    .None
+}
+/// The turn of the timer that these commands set.
+priv fn armed(cmds: Vec<Cmd>, want: Timer) -> u64 {
+    for c in cmds { if c is .SetTimer { timer, turn, .. } && timer == want { return turn } }
+    0
+}
+
+priv fn failure(mut s: State, kept: bool) -> Vec<Cmd> {
+    let _ = step(mut s, .Start)
+    let seq = s.seq
+    let _ = step(mut s, .MicLive { seq })
+    let t = ticket_of(step(mut s, .Stop))
+    step(mut s, job_done(seq, t, .Failed { card: Card { title: "f" }, kept }))
+}
+priv fn probe(mut s: State) -> u64 { if step(mut s, .RunTest { kind: .Ai })[0] is .StartTest { token, .. } { token } else { 0 } }
+
+test "arming ends by the key, Esc, cancel, an interruption and sleep, not by the pill" {
+    for (m, stays) in [(Msg.KeyUp, false), (Msg.Escape, false), (Msg.Cancel, false), (Msg.Interrupted, false), (Msg.Sleeping, false),
+        (Msg.CancelClick, true), (Msg.PillClick, true), (Msg.Toggle, true), (Msg.Start, true), (Msg.Stop, true), (Msg.KeyDown, true), (Msg.Retry, true)] {
+        let s = State.new(conf.Config { activation_mode: .Hold }, .Linux)
+        let turn = armed(step(mut s, .KeyDown), .Arm)
+        let _ = step(mut s, m.clone())
+        assert (s.phase is .Arming) == stays
+        // The timer still runs; it starts a recording only while the key is held.
+        let _ = step(mut s, .TimerFired { timer: .Arm, turn })
+        assert (s.phase is .Recording { .. }) == stays
+    }
+}
+
+test "a recording begun by a click ends at the next press, one begun by holding at the release" {
+    let s = State.new(conf.Config { activation_mode: .Hold }, .Linux)
+    let _ = on(mut s, [.PillClick, .KeyUp])
+    assert s.phase is .Recording { hold } && !hold
+    let _ = on(mut s, [.KeyDown])
+    assert s.phase is .Thinking
+    let h = State.new(conf.Config { activation_mode: .Hold }, .Linux)
+    let turn = armed(step(mut h, .KeyDown), .Arm)
+    let _ = on(mut h, [.TimerFired { timer: .Arm, turn }, .KeyDown])
+    assert h.phase is .Recording { hold } && hold
+    let _ = on(mut h, [.KeyUp])
+    assert h.phase is .Thinking
+}
+
+test "an interruption undoes a recording but never a transcription" {
+    let s = State.new(conf.Config {}, .Mac)
+    let _ = on(mut s, [.Start, .Interrupted])
+    assert s.phase is .Idle
+    let _ = on(mut s, [.Start, .MicLive { seq: 2 }, .Stop])
+    assert on(mut s, [.Interrupted]) == [] && s.phase is .Thinking
+}
+
+test "sleep ends a recording and keeps what was said" {
+    let s = State.new(conf.Config {}, .Linux)
+    let _ = on(mut s, [.Start, .MicLive { seq: 1 }])
+    let out = on(mut s, [.Sleeping])
+    assert out.contains(.CloseMic { seq: 1 }) && target(out) is .None && s.phase is .Thinking
+    assert on(mut s, [.Sleeping]) == [] && s.phase is .Thinking
+}
+
+test "mute and pause are those of the start; only turning mute off reaches a recording" {
+    let quiet = conf.Config { mute_system_audio: false, pause_media: false, audio_cues: false }
+    let s = State.new(quiet, .Linux)
+    let _ = on(mut s, [.Start, with(s) { mut c => { c.mute_system_audio = true; c.pause_media = true } }])
+    assert room(on(mut s, [.MicLive { seq: 1 }])) is .None
+    let loud = State.new(conf.Config { mute_system_audio: true, pause_media: true, audio_cues: false }, .Linux)
+    let _ = on(mut loud, [.Start])
+    assert !on(mut loud, [with(loud) { mut c => { c.mute_system_audio = false; c.pause_media = false; c.audio_cues = true } }]).contains(.RoomUnmute { seq: 1 })
+    assert room(on(mut loud, [.MicLive { seq: 1 }])) == .Some((true, true, false))
+}
+
+test "turning mute off gives the speakers back once" {
+    let s = State.new(conf.Config { mute_system_audio: true }, .Linux)
+    let _ = on(mut s, [.Start, .MicLive { seq: 1 }])
+    assert on(mut s, [with(s) { mut c => c.mute_system_audio = false }]).contains(.RoomUnmute { seq: 1 })
+    let _ = on(mut s, [with(s) { mut c => c.mute_system_audio = true }])
+    assert !on(mut s, [with(s) { mut c => c.mute_system_audio = false }]).contains(.RoomUnmute { seq: 1 })
+}
+
+test "the start refused after a stop goes back to rest with its card" {
+    let s = State.new(conf.Config {}, .Linux)
+    let _ = on(mut s, [.Start, .Stop])
+    assert s.phase is .Thinking
+    let out = on(mut s, [.Refused { seq: 1, card: Card { title: "Add your Groq key" } }])
+    assert s.phase is .Idle && toast(out) == .Some("Add your Groq key") && out.contains(.EscCapture { on: false }) && out.contains(.ForgetClipboard)
+    // The microphone answers all the same, too late.
+    assert on(mut s, [.MicLive { seq: 1 }]) == [] && on(mut s, [.MicFailed { seq: 1, card: Card { title: "x" } }]) == []
+}
+
+test "the bubble changes with the app, the target with the window" {
+    let notepad = window(10, "C:\\Apps\\Notepad.exe", 7)
+    let second = window(11, "c:\\apps\\notepad.exe", 9)
+    let chrome = window(20, "C:\\Apps\\chrome.exe", 8)
+    let s = State.new(conf.Config { show_app_bubble: true }, .Windows)
+    assert bubble(on(mut s, [.Front { target: notepad.clone() }])) is .None
+    assert bubble(on(mut s, [.Start])) == .Some(10)
+    assert on(mut s, [.Front { target: notepad.clone() }]) == [] && on(mut s, [.Front { target: second.clone() }]) == []
+    let _ = on(mut s, [.MicLive { seq: 1 }])
+    assert bubble(on(mut s, [.Front { target: chrome.clone() }])) == .Some(20) && bubble(on(mut s, [.Front { target: notepad.clone() }])) == .Some(10)
+    let _ = on(mut s, [.Front { target: second.clone() }])
+    assert target(on(mut s, [.Stop])) == .Some(11)
+    // The job has its target; the bubble goes on.
+    assert bubble(on(mut s, [.Front { target: chrome.clone() }])) == .Some(20)
+    let _ = on(mut s, [.Escape])
+    assert on(mut s, [.Front { target: notepad.clone() }]) == []
+}
+
+test "without the bubble the text goes back to the window of the start" {
+    let s = State.new(conf.Config { show_app_bubble: false }, .Windows)
+    let _ = on(mut s, [.Front { target: window(1, "a", 1) }, .Start, .MicLive { seq: 1 }, .Front { target: window(2, "b", 2) }])
+    // Switched on now, the bubble comes with the next dictation.
+    assert bubble(on(mut s, [with(s) { mut c => c.show_app_bubble = true }, .Front { target: window(3, "c", 3) }])) is .None
+    assert target(on(mut s, [.Stop])) == .Some(1)
+    let n = State.new(conf.Config { show_app_bubble: true }, .Windows)
+    assert bubble(on(mut n, [.Start])) is .None && bubble(on(mut n, [.Front { target: window(2, "b", 2) }])) == .Some(2)
+}
+
+test "apps without a readable path are told apart by process" {
+    let f = Follow {}
+    assert f.observe(window(1, "", 1)) is .Same
+    f.begin(.Some(window(5, "", 50)))
+    assert f.observe(window(7, "", 50)) is .Window && f.observe(window(6, "", 51)) is .App && f.observe(window(6, "", 51)) is .Same
+    assert f.observe(window(8, "/bin/x", 51)) is .App && f.observe(window(9, "", 51)) is .App
+}
+
+test "history that is kept for ever is never pruned" {
+    let s = State.new(conf.Config { history_retention_days: 0 }, .Linux)
+    let first = s.begin()
+    let turn = armed(first, .Prune)
+    let again = on(mut s, [.TimerFired { timer: .Prune, turn }])
+    for c in first { assert !(c is .Prune { .. }) }
+    assert again.len() == 1 && armed(again, .Prune) > turn
+    assert on(mut s, [with(s) { mut c => c.history_retention_days = 30 }]).contains(.Prune { days: 30 })
+    assert !on(mut s, [with(s) { mut c => c.history_retention_days = 0 }]).contains(.Prune { days: 0 })
+}
+
+test "a reset gives the defaults and writes no settings file" {
+    let s = State.new(conf.Config { hotkey: "F9", keep_failed_audio: true }, .Linux)
+    let out = on(mut s, [.WasReset])
+    assert s.cfg == conf.Config {} && !out.contains(.SaveConfig) && out[0] is .SetHotkey { .. }
+}
+
+test "a hotkey that cannot be read is replaced at the start, and the file is left alone" {
+    assert State.new(conf.Config { hotkey: "Banana" }, .Windows).cfg.hotkey == "F8" && State.new(conf.Config { hotkey: "" }, .Mac).cfg.hotkey == "Control+Super"
+    assert State.new(conf.Config { hotkey: "Fn" }, .Linux).cfg.hotkey == "Control+Super" && State.new(conf.Config { hotkey: "Fn" }, .Mac).cfg.hotkey == "Fn"
+    for os in [hotkey.Os.Windows, hotkey.Os.Mac, hotkey.Os.Linux] { assert (try hotkey.parse(fallback_hotkey(os), os)).is_ok() }
+    let s = State.new(conf.Config { hotkey: "Banana" }, .Windows)
+    assert !s.begin().contains(.SaveConfig)
+}
+
+test "a lost hotkey is said, but not over a dictation" {
+    let s = State.new(conf.Config {}, .Linux)
+    assert on(mut s, [.HotkeyLost { why: "The X server is gone" }]) == [.Toast { card: Card { title: "Hotkey unavailable", body: "The X server is gone. Choose another hotkey in Settings." }, retry: false }]
+    assert on(mut s, [.Start, .HotkeyLost { why: "x" }]) == []
+}
+
+test "one card per result: the paste problem, else the limit, and only once" {
+    let s = State.new(conf.Config {}, .Linux)
+    for (card, want) in [(Option.Some(Card { title: "Couldn't paste" }), "Couldn't paste"), (Option.None, "Recording limit reached")] {
+        let first = on(mut s, [.Start])
+        let seq = s.seq
+        let out = on(mut s, [.MicLive { seq }, .TimerFired { timer: .Cap, turn: armed(first, .Cap) }])
+        assert toast(on(mut s, [job_done(seq, ticket_of(out), .Done { card: card.clone(), copied: false })])) == .Some(want.clone())
+    }
+    let _ = on(mut s, [.Start])
+    let seq = s.seq
+    let out = on(mut s, [.MicLive { seq }, .Stop])
+    assert toast(on(mut s, [job_done(seq, ticket_of(out), .Done { card: .None, copied: false })])) is .None
+}
+
+test "a retry sends the kept sound under a new number, with the rights of now" {
+    let s = State.new(conf.Config { keep_failed_audio: true, history_enabled: true }, .Linux)
+    assert on(mut s, [.Retry]) == []
+    let t = ticket_of(on(mut s, [.Start, .MicLive { seq: 1 }, .Stop]))
+    assert on(mut s, [job_done(1, t, .Failed { card: Card { title: "x" }, kept: true })]).contains(.Toast { card: Card { title: "x" }, retry: true })
+    let _ = on(mut s, [.ClearHistory, .Front { target: window(4, "d", 4) }, .Start])
+    assert on(mut s, [.Retry]) == [] && s.kept == .Some(1)
+    let out = on(mut s, [.Escape, .RetryClick])
+    let now = ticket_of(out)
+    assert out.contains(.RunJob { seq: 3, source: .Kept { seq: 1 }, ticket: now, target: .Some(window(4, "d", 4)) }) && !s.can_retry()
+    assert now.history_epoch == t.history_epoch + 1
+    // Silence says nothing about an older failure, and there is none now.
+    assert toast(on(mut s, [job_done(3, ticket_of(out), .Nothing)])) == .Some("We didn't catch that") && !s.can_retry()
+}
+
+test "the newest failure is the one that can be sent again, and only with its sound" {
+    let s = State.new(conf.Config { keep_failed_audio: true }, .Linux)
+    let _ = failure(mut s, true)
+    assert failure(mut s, true).contains(.DropKept { seq: 1 }) && s.kept == .Some(2)
+    let out = failure(mut s, false)
+    assert out.contains(.DropKept { seq: 2 }) && !s.can_retry() && out.contains(.Toast { card: Card { title: "f" }, retry: false })
+    // Switched off and on again while the job ran: its sound may not stay.
+    let _ = on(mut s, [.Start, .MicLive { seq: 4 }])
+    let t = ticket_of(on(mut s, [.Stop]))
+    let _ = on(mut s, [with(s) { mut c => c.keep_failed_audio = false }, with(s) { mut c => c.keep_failed_audio = true }])
+    assert on(mut s, [job_done(4, t, .Failed { card: Card { title: "f" }, kept: true })]).contains(.DropKept { seq: 4 }) && !s.can_retry()
+}
+
+test "a test answers for the settings and keys it was started with" {
+    let s = State.new(conf.Config {}, .Linux)
+    let result = TestResult { kind: .Ai, ok: true, badge: "ok", text: "" }
+    let token = probe(mut s)
+    assert on(mut s, [.TestDone { token, result: result.clone() }]) == [.ShowTest { result: result.clone() }]
+    for m in [Msg.SecretsChanged, Msg.WasReset, Msg.RunTest { kind: .Speech }, with(s) { mut c => c.ai_cleanup.enabled = !c.ai_cleanup.enabled }] {
+        let old = probe(mut s)
+        assert on(mut s, [m.clone(), .TestDone { token: old, result: result.clone() }]) == []
+    }
+    let kept = probe(mut s)
+    assert on(mut s, [with(s) { mut c => c.theme = .Dark }, .TestDone { token: kept, result: result.clone() }]) == [.ShowTest { result: result.clone() }]
+}
+
+test "times count from the key, the end of arming and the stop" {
+    let s = State.new(conf.Config { activation_mode: .Hold }, .Linux)
+    s.at_ns = 100
+    let turn = armed(step(mut s, .KeyDown), .Arm)
+    s.at_ns = 250
+    let _ = step(mut s, .TimerFired { timer: .Arm, turn })
+    assert s.times == Times { pressed_ns: 100, started_ns: 250 }
+    s.at_ns = 300
+    let _ = step(mut s, .MicLive { seq: 1 })
+    s.at_ns = 900
+    let _ = step(mut s, .KeyUp)
+    assert s.times == Times { pressed_ns: 100, started_ns: 250, stopped_ns: 900 }
+    // A recording that starts without the key owes nothing to an old press; a retry has only an end.
+    s.at_ns = 1000
+    let _ = step(mut s, .Escape)
+    let _ = step(mut s, .Start)
+    assert s.times == Times { pressed_ns: 1000, started_ns: 1000 }
+    s.kept = .Some(1)
+    let _ = step(mut s, .Escape)
+    let _ = step(mut s, .Retry)
+    assert s.times == Times { stopped_ns: 1000 }
+}
+
+test "hidden stays hidden, and a new mode waits for the next press" {
+    let s = State.new(conf.Config { activation_mode: .Tap }, .Linux)
+    assert on(mut s, [.ShowPill { on: false }]) == [.Pill { mode: .Hidden }]
+    assert on(mut s, [.Start, .ShowPill { on: true }]) == [] && on(mut s, [.ShowPill { on: false }, .Escape]).contains(.Pill { mode: .Hidden })
+    let _ = on(mut s, [.KeyDown, with(s) { mut c => c.activation_mode = .Hold }, .KeyUp])
+    assert s.phase is .Recording { hold } && !hold
+    let _ = on(mut s, [.KeyDown, .Escape, .KeyDown])
+    assert s.phase is .Arming
+}

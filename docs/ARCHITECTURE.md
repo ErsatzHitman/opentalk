@@ -102,12 +102,12 @@ A namespace must not clash with `std`: a package named `cli` is refused (`duplic
 pub fn step(mut s: State, move m: Msg) -> Vec<Cmd>
 ```
 
-It is complete. 8 scenario tests and 399 random walks of 80 steps pass; three planted bugs were each found by the walks [ran].
+It is complete. Scenario tests, one test per rule and 2,500 random walks of 80 steps against a small model of the world pass; planted bugs were each found [ran].
 
 ```
 Idle --KeyDown (tap), Toggle, Start, PillClick--> Recording{hold: false}
-Idle --KeyDown (hold)--> Arming --150 ms--> Recording{hold: true};  Arming --KeyUp, Interrupted, Escape--> Idle
-Recording --KeyDown (tap), KeyUp (hold), Toggle, Stop, PillClick, 5 min--> Thinking
+Idle --KeyDown (hold)--> Arming --150 ms--> Recording{hold: true};  Arming --KeyUp, Interrupted, Escape, Cancel, Sleeping--> Idle
+Recording --KeyDown (tap), KeyUp (hold), Toggle, Stop, PillClick, Sleeping, 5 min--> Thinking
 Recording --Escape, Cancel, Interrupted--> Idle;  Recording --Refused, MicFailed--> Idle + toast
 Thinking --JobDone--> Idle;  Thinking --Escape, Cancel--> Idle (the job's late answer is dropped)
 Idle --Retry (a recording was kept)--> Thinking
@@ -120,6 +120,10 @@ Rules the types do not show:
 - Timers are never cancelled. Each has a `turn`; an old one is ignored.
 - A job's `Ticket` holds what history and kept audio allowed when it began. The core compares it with the settings now, so switching history off, or clearing it, also covers a running job. Workers never decide this.
 - `RoomBegin` and `RoomEnd` come in pairs, except that `RoomEnd` alone plays the stop cue.
+- Mute and "pause media" are those of the settings when the recording began. Of later changes only "mute off" reaches it: before the microphone is live nothing gets muted, afterwards `RoomUnmute` follows.
+- `RunJob.target` is the window in front at the start. While the app bubble is on it follows the front window, and the worker looks once more (`Keys.front`) before it pastes. `PillApp` comes only when the app changes, not for another window of it.
+- `State.at_ns` is the time of the message, written by the runner before each `step` (for keys `hotkey.event_time`); `State.times` then has the moments the latency line counts from.
+- A hotkey in `config.json` that cannot be read is replaced in `State.new`, not in the file; the runner takes the hotkey for `Keys.start` from `State.cfg`.
 - The newest failure is the only one that can be retried; success drops it.
 - One toast per result: paste problem before rewrite problem before "Recording limit reached".
 - A hotkey that does not parse is refused with a line in the popup; the old one stays, the rest of the change applies.
@@ -344,6 +348,7 @@ Packages: `OpenTalk-windows-x64.zip` (folder with exe, `runebridge.dll`, `libcur
 
 - One agent, one package of work, one git worktree, one branch. Touch only the files your package owns.
 - The contracts of the seed are fixed. If one is wrong: change it in your branch as a separate commit titled `contract: ...`, keep it additive (new field with default, new function), and say so in your result. The merger applies it to `app/` before the next wave. Never edit another package's code.
+- `fake` has a layer for every `plat` service and for `store.Guard`. Beside each stands a service that moves it: `provide { fake.Host() } { fake.HostCtl.say(.SessionEnds) }`. Its keys go through the real matcher.
 - Tests needing another package's stub use `fake` or a scripted layer. If a result depends on code of the same wave, mark the test `// after <package>`; the merger runs all of them.
 - Defects in another package go into your result, with a script or test that shows them. Wave 7 (`fix-round`) closes them all with the right to change every file of the port, while the Rust app is still there to compare with. Only `app-main`, which is alone in its wave, may fix a line that blocks it.
 - After each wave: merge, `blood check`, all tests, IR for five targets, `grep STUB`, then the next wave.

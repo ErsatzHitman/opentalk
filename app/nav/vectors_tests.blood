@@ -1,0 +1,54 @@
+namespace nav
+
+/// A page as the vectors write it, for example "Settings(About)" or "SnippetEdit(Some(0))".
+priv fn Route.named(r: Route) -> str {
+    match r {
+        .Home => "Home", .History => "History", .HistoryEntry { id } => "HistoryEntry($id)", .Dictionary => "Dictionary", .Snippets => "Snippets"
+        .SnippetEdit { index } => if index is .Some(i) { "SnippetEdit(Some($i))" } else { "SnippetEdit(None)" }
+        .SettingsIndex => "SettingsIndex", .Settings { section } => "Settings(${short("$section")})", .Pick { picker } => "Picker(${short("$picker")})"
+        .SttCloud => "SttCloud", .SttLocal => "SttLocal", .Setup => "Setup"
+    }
+}
+/// "About" of "Section.About".
+priv fn short(shown: str) -> str { let parts = shown.split("."); parts[parts.len() - 1].clone() }
+
+priv fn every_route() -> Vec<Route> {
+    let all: Vec<Route> = [
+        .Home, .History, .HistoryEntry { id: 0 }, .HistoryEntry { id: 1_760_000_000_123 }, .HistoryEntry { id: 1_798_416_000_123 }, .HistoryEntry { id: -5 }
+        .Dictionary, .Snippets, .SnippetEdit { index: .None }, .SnippetEdit { index: .Some(0) }, .SnippetEdit { index: .Some(41) }
+        .SettingsIndex, .SttCloud, .SttLocal, .Setup
+    ]
+    for section in SECTIONS { all.push(.Settings { section }) }
+    for picker in PICKERS { all.push(.Pick { picker }) }
+    all
+}
+
+test "page names lead where they lead in the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("core/core.nav.parse.json", { x => std.json.encode(parse_on(x.as_str() ?? "?", false).named()) })? == ""
+    }
+}
+
+test "pages have the numbers of the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("core/core.nav.encode.json", { x =>
+            let r = every_route().find() { r => r.named() == (x.as_str() ?? "") } ?? { return "\"no such page\"" }
+            let back = if decode_on(r.encode(), false) is .Some(d) { d.named() } else { "nothing" }
+            "{\"decoded\":\"$back\",\"word\":${r.encode()}}"
+        })? == ""
+        assert golden.mismatches("core/core.nav.decode.json", { x => if decode_on(x.as_u64() ?? 0, false) is .Some(r) { "\"${r.named()}\"" } else { "null" } })? == ""
+    }
+}
+
+test "the settings index has the groups and labels of the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("core/core.nav.sections.json", { _ =>
+            let all: Vec<str> = []
+            for g in groups() {
+                let inner = ["[\"${short("$s")}\",\"${s.label()}\"]" for s in g.sections]
+                all.push("[\"${g.label}\",[${std.text.join(inner, ",")}]]")
+            }
+            "[${std.text.join(all, ",")}]"
+        })? == ""
+    }
+}
