@@ -258,10 +258,12 @@ impl Hub {
         let Some(s) = self.wins.get_mut(&win) else { return };
         let Host::Overlay(h) = &s.host else { return };
         if !up {
-            return push(Ev::OverlayFailed {
-                win,
-                why: h.failure().unwrap_or_else(|| "the system cannot show it".into()),
-            });
+            let why = h.failure().unwrap_or_else(|| "the system cannot show it".into());
+            // An ordinary window can do without a graphics card, an overlay cannot.
+            let why =
+                if why.contains("GPU") { format!("there is no graphics driver that works here ({why})") } else { why };
+            crate::say(format_args!("overlay {win}: {why}"));
+            return push(Ev::OverlayFailed { win, why });
         }
         let is = |v: &[OverlaySupport]| match () {
             _ if v.iter().any(|v| matches!(v, OverlaySupport::Unsupported | OverlaySupport::Failed)) => system::NO,

@@ -306,8 +306,9 @@ Displays: `[{"name","x","y","w","h","scale","primary","work":[x,y,w,h]}]` in pix
 
 ## What the systems cannot do
 
-- Wayland does not say where a window is, so event 24 comes only for overlays, and the corner in event 21 is otherwise 0, 0. Where the compositor picks the display (1, or flag 64)
-  nobody says which, and the first one stands for it.
+- Wayland does not say where a window is, so event 24 comes only for overlays, and the corner in
+  event 21 is otherwise 0, 0. Where the compositor picks the display (1, or flag 64) nobody says
+  which, and the first one stands for it.
 - On Wayland without layer-shell (GNOME) an overlay is an ordinary window that the compositor places,
   and event 22 says so, unless it takes no keys and `x11 overlays` is on.
 - On X11 a new window is told to be at 0, 0 until the window manager has placed it.

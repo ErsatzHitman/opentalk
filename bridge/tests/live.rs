@@ -16,12 +16,16 @@ mod linux {
 
     /// Set for the program under test, to the name of what it does.
     const ROLE: &str = "LIVE_ROLE";
-    const ROLES: [(&str, fn()); 4] = [
+    const ROLES: [(&str, fn()); 5] = [
         ("closed by the user", closed_by_the_user),
         ("closed and opened in one go", closed_and_opened_in_one_go),
         ("height of the content", height_of_the_content),
         ("shortcut", shortcut),
+        (NO_DRIVER, without_a_driver),
     ];
+
+    /// Its program gets a list of Vulkan drivers that is empty.
+    const NO_DRIVER: &str = "without a graphics driver";
 
     pub fn main() {
         if let Ok(role) = std::env::var(ROLE) {
@@ -39,7 +43,11 @@ mod linux {
         }
         for (role, _) in ROLES {
             let (_server, display) = server();
-            let done = again(ROLE, role, &display).output().unwrap();
+            let mut program = again(ROLE, role, &display);
+            if role == NO_DRIVER {
+                program.env("VK_DRIVER_FILES", "/nowhere").env("VK_ICD_FILENAMES", "/nowhere");
+            }
+            let done = program.output().unwrap();
             assert!(done.status.success(), "{role}: {}: {}", done.status, String::from_utf8_lossy(&done.stderr));
             println!("live: {role}: ok");
         }
@@ -179,6 +187,13 @@ mod linux {
         let seen = until("moved", |e| at(e) == Some(50.0));
         let heights: Vec<f32> = seen.iter().filter_map(|e| height(e)).collect();
         assert!(heights.iter().all(|h| *h == 80.0), "{heights:?}");
+    }
+
+    fn without_a_driver() {
+        submit(&open(1, 1, "", (200.0, 100.0), 0));
+        let seen = until("cannot show it", |e| e[0] == 23);
+        let why = String::from_utf8_lossy(&seen.last().unwrap()[17..]).into_owned();
+        assert!(why.starts_with("there is no graphics driver that works here"), "{}", why.replace('"', ""));
     }
 
     fn hold(chord: &str) -> Vec<u8> {
