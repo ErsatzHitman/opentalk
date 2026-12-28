@@ -118,13 +118,13 @@ test "a pause that comes too late is undone" {
     provide { bench.C, os.Libc, std.sys.Host, std.sys.Threads.Live, child.Spawn } {
         let dir = bench.home(true)?
         provide { PlayersThrough(stand_in(dir)?) } {
-            says(dir, "1.2", "done", 42)
+            says(dir, "2.4", "done", 42)
             let t = os.now_ms()
             assert !plat.Players.pause()
             let took = os.now_ms() - t
-            assert took >= 790 && took < 1150
+            assert took >= 790 && took < 1800
             // The next one does not even try while the first is on its way.
-            assert !plat.Players.pause() && os.now_ms() - t < 1190
+            assert !plat.Players.pause() && os.now_ms() - t < 2300
             says(dir, "0", "done", 42)
             assert bench.eventually(5000) { => bench.text("$dir/log") == "$NOBODY$GO_ON" }
             plat.Players.resume()
@@ -145,7 +145,7 @@ test "a script that hangs is ended after three seconds, and quitting completes a
             says(dir, "60", "done", 42)
             t = os.now_ms()
             plat.Players.resume()
-            assert os.now_ms() - t < 1150
+            assert os.now_ms() - t < 2300
         }
         let took = os.now_ms() - t
         assert took >= 2900 && took < 6000

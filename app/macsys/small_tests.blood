@@ -9,7 +9,7 @@ priv fn listing(dir: str) -> Vec<str> needs { std.sys.Fs } {
 
 test "the agent of the Rust app" {
     let p = autostart.plist("/Applications/Tom & <Jerry>.app/Contents/MacOS/OpenTalk")
-    // sha256 of what the Rust function wrote for the same path
+    // What the function of the Rust app wrote for the same path.
     assert p == "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>com.opentalk.OpenTalk.login</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/Applications/Tom &amp; &lt;Jerry&gt;.app/Contents/MacOS/OpenTalk</string>\n\t\t<string>--hidden</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>ProcessType</key>\n\t<string>Interactive</string>\n\t<key>LimitLoadToSessionType</key>\n\t<string>Aqua</string>\n\t<key>AssociatedBundleIdentifiers</key>\n\t<string>com.opentalk.OpenTalk</string>\n</dict>\n</plist>\n"
 }
 

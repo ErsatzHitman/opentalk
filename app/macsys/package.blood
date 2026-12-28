@@ -10,6 +10,9 @@ Package {
         Dep { name: "nav" }
         Dep { name: "seal", allow_ffi: true }
     ]
+    test_deps: [
+        Dep { name: "golden", caps: [.Env, .Fs] }
+    ]
     ffi: Ffi {
         symbols: [
             "ot_*", "dlsym", "memmove", "calloc", "free",
