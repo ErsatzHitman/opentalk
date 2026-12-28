@@ -102,12 +102,12 @@ A namespace must not clash with `std`: a package named `cli` is refused (`duplic
 pub fn step(mut s: State, move m: Msg) -> Vec<Cmd>
 ```
 
-It is complete. 8 scenario tests and 399 random walks of 80 steps pass; three planted bugs were each found by the walks [ran].
+It is complete. Scenario tests, one test per rule and 2,500 random walks of 80 steps against a small model of the world pass; planted bugs were each found [ran].
 
 ```
 Idle --KeyDown (tap), Toggle, Start, PillClick--> Recording{hold: false}
-Idle --KeyDown (hold)--> Arming --150 ms--> Recording{hold: true};  Arming --KeyUp, Interrupted, Escape--> Idle
-Recording --KeyDown (tap), KeyUp (hold), Toggle, Stop, PillClick, 5 min--> Thinking
+Idle --KeyDown (hold)--> Arming --150 ms--> Recording{hold: true};  Arming --KeyUp, Interrupted, Escape, Cancel, Sleeping--> Idle
+Recording --KeyDown (tap), KeyUp (hold), Toggle, Stop, PillClick, Sleeping, 5 min--> Thinking
 Recording --Escape, Cancel, Interrupted--> Idle;  Recording --Refused, MicFailed--> Idle + toast
 Thinking --JobDone--> Idle;  Thinking --Escape, Cancel--> Idle (the job's late answer is dropped)
 Idle --Retry (a recording was kept)--> Thinking
@@ -120,6 +120,10 @@ Rules the types do not show:
 - Timers are never cancelled. Each has a `turn`; an old one is ignored.
 - A job's `Ticket` holds what history and kept audio allowed when it began. The core compares it with the settings now, so switching history off, or clearing it, also covers a running job. Workers never decide this.
 - `RoomBegin` and `RoomEnd` come in pairs, except that `RoomEnd` alone plays the stop cue.
+- Mute and "pause media" are those of the settings when the recording began. Of later changes only "mute off" reaches it: before the microphone is live nothing gets muted, afterwards `RoomUnmute` follows.
+- `RunJob.target` is the window in front at the start. While the app bubble is on it follows the front window, and the worker looks once more (`Keys.front`) before it pastes. `PillApp` comes only when the app changes, not for another window of it.
+- `State.at_ns` is the time of the message, written by the runner before each `step` (for keys `hotkey.event_time`); `State.times` then has the moments the latency line counts from.
+- A hotkey in `config.json` that cannot be read is replaced in `State.new`, not in the file; the runner takes the hotkey for `Keys.start` from `State.cfg`.
 - The newest failure is the only one that can be retried; success drops it.
 - One toast per result: paste problem before rewrite problem before "Recording limit reached".
 - A hotkey that does not parse is refused with a line in the popup; the old one stays, the rest of the change applies.
