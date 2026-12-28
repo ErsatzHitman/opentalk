@@ -1,0 +1,48 @@
+/// Which control an event of the bridge belongs to, and under which key the bridge knows it.
+namespace look
+
+/// What a press means: an item, one part of it, or a control of the frame. Goes over the bridge as
+/// the event token.
+@derive(Copy, Eq, Show)
+pub enum Part {
+    Main, Delete, Copy
+    /// Part `index` of an item, less than `OPTIONS`.
+    Option { index: u32 }
+    /// A control of the frame; the id is one of the constants below.
+    Frame
+}
+
+/// How many options a token can tell apart: 64 bits hold every id, but not every number beside it.
+pub const OPTIONS: u32 = 0x2000_0000
+
+/// The id in the lower half, the option above it, the kind in the three highest bits. An index
+/// that no token can hold becomes the last one.
+pub fn token(id: u32, p: Part) -> u64 {
+    let kind: u64 = match p { .Main => 0, .Delete => 1, .Copy => 2, .Option { .. } => 3, .Frame => 4 }
+    let index = if p is .Option { index } { std.num.min(index, OPTIONS - 1) } else { 0 }
+    kind << 61 | index.to_u64() << 32 | id.to_u64()
+}
+pub fn from_token(t: u64) -> (u32, Part) {
+    let part: Part = match t >> 61 { 1 => .Delete, 2 => .Copy, 3 => .Option { index: (t >> 32).to_u32() & OPTIONS - 1 }, 4 => .Frame, _ => .Main }
+    (t.to_u32(), part)
+}
+
+/// The node that takes the keys, the pointer and the scroll position of a control: for `tree.focus`,
+/// `tree.scroll_to` and tests.
+pub fn key(id: u32, p: Part) -> str {
+    match p { .Main => "i$id", .Delete => "i$id.delete", .Copy => "i$id.copy", .Option { index } => "i$id.$index", .Frame => "f$id" }
+}
+
+// Controls of the frame, `key(BACK, .Frame)` and so on.
+pub const BACK: u32 = 1
+/// The two buttons of a dialog.
+pub const CANCEL: u32 = 2
+pub const CONFIRM: u32 = 3
+/// The dialog should go: Escape.
+pub const DISMISS: u32 = 4
+/// Everything between header and strip; it scrolls.
+pub const BODY: u32 = 5
+/// The rows of the list that are in sight.
+pub const ROWS: u32 = 6
+/// The window's whole content: its keys, wherever the focus is, and Escape.
+pub const PAGE: u32 = 7

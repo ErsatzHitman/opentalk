@@ -1,0 +1,23 @@
+namespace lookdraw
+
+test "try" {
+    provide { ui.Raw, std.tasks.PoolTasks } {
+        with_rune() {
+            let d = Desk.new(412.0, 1993.0)
+            for dark in [false, true] {
+                let p = look.palette(dark, .Windows)
+                d.u.tree(1, if dark { 2 } else { 1 }) { mut u =>
+                    u.box { mut u =>
+                        u.bg(if dark { 0x202226FF } else { 0xE4E6EAFF })
+                        look.card(mut u, p, "Gallery", look.PAGE_W, look.PAGE_LEAST, 2000.0) { mut u =>
+                            look.header(mut u, p, look.Now {}, "Gallery")
+                            look.body(mut u, p, page.Body { head: all_kinds() }, look.Now {}, 9)
+                        }
+                    }
+                }
+                d.step(0.5)
+                d.picture("/tmp/claude-0/s/600662639169/scratchpad/tmp/look/our${if dark { "--dark" } else { "" }}.png")
+            }
+        }
+    }
+}

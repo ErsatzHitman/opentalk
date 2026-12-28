@@ -1,0 +1,39 @@
+/// A window of the bridge without a screen, for the tests that draw.
+namespace lookdraw
+
+pub struct Desk { pub u: tree.Ui, pub buf: std.bytes.Bytes, pub asked: u32, pub seen: Vec<tree.Event> }
+pub fn Desk.new(w: f32, h: f32) -> Desk {
+    let d = Desk { u: tree.Ui.new(), buf: std.bytes.Bytes.new(), asked: 0, seen: [] }
+    for i in assets.icons() { d.u.icon_def(i.number(), i.svg()) }
+    d.u.open_window(1, "Test", w, h, tree.TRANSPARENT | tree.BORDERLESS, .Center)
+    d
+}
+/// Sends what was written, and waits until the bridge has answered `asked`. Its answer.
+pub fn Desk.wait(mut d: Desk) -> str needs { ui.Raw } {
+    ui.send(mut d.u)
+    loop {
+        let e = ui.next(mut d.buf, 30000)
+        if e is .Test { req, ok, text } && req == d.asked {
+            assert ok
+            return text.clone()
+        }
+        assert !(e is .Closed) && !(e is .Woken)
+        if e is .Refused { why, .. } { assert why == "" }
+        d.seen.push(move e)
+    }
+}
+pub fn Desk.next(mut d: Desk) -> u32 { d.asked += 1; d.asked }
+pub fn Desk.step(mut d: Desk, seconds: f32) needs { ui.Raw } { let n = d.next(); d.u.t_step(n, seconds); let _ = d.wait() }
+pub fn Desk.dump(mut d: Desk) -> str needs { ui.Raw } { let n = d.next(); d.u.t_dump(n, 1); d.wait() }
+pub fn Desk.picture(mut d: Desk, path: str) needs { ui.Raw } { let n = d.next(); d.u.t_png(n, 1, path); let _ = d.wait() }
+
+/// Runs `f` beside a Rune that draws with the font of the reference pictures.
+pub fn with_rune(f: || -> ()) needs { ui.Raw, std.tasks.Tasks } {
+    scope {
+        let ran = fork { ui.run_with(ui.Options { headless: true, app_id: "test", name: "Test", sans: "Liberation Sans, Arial" }) }
+        f()
+        let u = tree.Ui.new()
+        u.quit(); ui.send(mut u)
+        assert std.tasks.Task.join_ok(move ran) == 0
+    }
+}

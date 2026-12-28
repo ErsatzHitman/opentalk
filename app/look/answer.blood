@@ -1,0 +1,85 @@
+/// What pointer and keys mean for a control. The frame's own controls are the popup's business.
+namespace look
+
+/// What the page hears when `e` comes for `i`: the number the event is for, which in a line of
+/// tools is the tool's, and the event. `.None`: it is not for `i`, or means nothing.
+pub fn answer(i: page.Item, e: tree.Event) -> Option<(u32, page.Event)> {
+    let (id, part) = match e {
+        .Press { token: t, .. } | .Edit { token: t, .. } | .Submit { token: t, .. } | .Key { token: t, .. } => from_token(t)
+        _ => return .None
+    }
+    let what: Option<page.Event> = match i {
+        .Toggle { id: mine, on, .. } if mine == id => pressed(e, .Toggled { on: !on })
+        .Segmented { id: mine, options, selected, .. } if mine == id => picked(e, part, options.len().to_u32(), selected)
+        .Radio { id: mine, on, .. } if mine == id => if on { .None } else { pressed(e, .Toggled { on: true }) }
+        .Choice { id: mine, .. } if mine == id => pressed(e, .Pressed)
+        .Press { id: mine, enabled, .. } if mine == id => if enabled { pressed(e, .Pressed) } else { .None }
+        .Tools { tools, .. } => if tools.any({ t => t.id == id && t.enabled }) { pressed(e, .Pressed) } else { .None }
+        .Field { id: mine, .. } if mine == id => match e {
+            .Edit { text, .. } => .Some(.Edited { text: text.clone() })
+            .Submit { text, .. } => .Some(.Committed { text: text.clone() })
+            _ => pressed(e, .Pressed)
+        }
+        .Line { row } => return answer_row(row, e)
+        _ => .None
+    }
+    what.map() { move x => (id, move x) }
+}
+
+pub fn answer_row(r: page.Row, e: tree.Event) -> Option<(u32, page.Event)> {
+    match e {
+        .Press { token: t, .. } => {
+            let (id, part) = from_token(t)
+            if id != r.id { return .None }
+            .Some((id, match part { .Delete => .Deleted, .Copy => .Copy, _ => .Pressed }))
+        }
+        // `Delete` is also what `row_now` puts on the keys of a row that can be deleted.
+        .Key { token: t, mods, name, .. } => if t == token(r.id, .Delete) && mods == 0 && name == "Delete" { .Some((r.id, .Deleted)) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn pressed(e: tree.Event, move what: page.Event) -> Option<page.Event> { if e is .Press { .. } { .Some(move what) } else { .None } }
+
+/// A press picks what it is on, Enter and Space the next one round, the arrows stop at the ends.
+priv fn picked(e: tree.Event, part: Part, count: u32, selected: u32) -> Option<page.Event> {
+    let to: u32 = match (e, part) {
+        (.Press { .. }, .Option { index }) => index
+        (.Press { .. }, _) => if selected + 1 < count { selected + 1 } else { 0 }
+        (.Key { name, mods: 0, .. }, _) => match name {
+            "Left" => if selected > 0 { selected - 1 } else { return .None }
+            "Right" => selected + 1
+            _ => return .None
+        }
+        _ => return .None
+    }
+    if to == selected || to >= count { .None } else { .Some(.Picked { index: to }) }
+}
+
+/// The controls of a page in the order of Tab, as keys for `tree.focus`; rows of a list have
+/// `key(row id, .Main)`.
+pub fn stops(items: Vec<page.Item>) -> Vec<str> {
+    let all: Vec<str> = []
+    for i in items {
+        match i {
+            .Toggle { id, .. } | .Segmented { id, .. } | .Choice { id, .. } | .Radio { id, .. } | .Field { id, .. } => all.push(key(id, .Main))
+            .Press { id, enabled, .. } => if enabled { all.push(key(id, .Main)) }
+            .Tools { tools, .. } => for t in tools { if t.enabled { all.push(key(t.id, .Main)) } }
+            .Line { row } => all.push(key(row.id, .Main))
+            _ => ()
+        }
+    }
+    all
+}
+/// Where Up, Down, Home and End lead from place `at` of `count` stops: round at the ends, and into
+/// the first or the last from nowhere.
+pub fn walk(count: u64, at: Option<u64>, name: str) -> Option<u64> {
+    if count == 0 { return .None }
+    match name {
+        "Home" => .Some(0)
+        "End" => .Some(count - 1)
+        "Down" => .Some(if at is .Some(n) && n + 1 < count { n + 1 } else { 0 })
+        "Up" => .Some(if at is .Some(n) && n > 0 && n < count { n - 1 } else { count - 1 })
+        _ => .None
+    }
+}
