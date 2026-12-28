@@ -41,9 +41,37 @@ jobs:
       group: release-build-${{ github.ref }}
       cancel-in-progress: true
     uses: ./.github/workflows/build.yml
+
+  # The Mac app, built, signed and started on every system. A run that publishes nothing also does the tests here, on
+  # the same machines. One that publishes gives the signing secrets to this job and does the tests in the next, because
+  # they run programs of other people (a sound driver, Python packages) that must not get near the secrets.
+  macos:
+    needs: plan
+    concurrency:
+      group: release-macos-${{ github.ref }}
+      cancel-in-progress: true
+    uses: ./.github/workflows/macos.yml
     with:
       sign: ${{ needs.plan.outputs.target != 'none' }}
-    secrets: inherit
+      tests: ${{ needs.plan.outputs.target == 'none' }}
+    secrets:
+      MACOS_DEVELOPER_ID_P12: ${{ needs.plan.outputs.target != 'none' && secrets.MACOS_DEVELOPER_ID_P12 || '' }}
+      MACOS_DEVELOPER_ID_PASSWORD: ${{ needs.plan.outputs.target != 'none' && secrets.MACOS_DEVELOPER_ID_PASSWORD || '' }}
+      MACOS_SELF_SIGNED_P12: ${{ needs.plan.outputs.target != 'none' && secrets.MACOS_SELF_SIGNED_P12 || '' }}
+      MACOS_SELF_SIGNED_PASSWORD: ${{ needs.plan.outputs.target != 'none' && secrets.MACOS_SELF_SIGNED_PASSWORD || '' }}
+      NOTARY_KEY_P8: ${{ needs.plan.outputs.target != 'none' && secrets.NOTARY_KEY_P8 || '' }}
+      NOTARY_KEY_ID: ${{ needs.plan.outputs.target != 'none' && secrets.NOTARY_KEY_ID || '' }}
+      NOTARY_ISSUER_ID: ${{ needs.plan.outputs.target != 'none' && secrets.NOTARY_ISSUER_ID || '' }}
+
+  # After the package and not beside it: there are too few Macs. Nothing waits for it, as nothing waits for ci.yml.
+  macos-tests:
+    needs: [plan, macos]
+    if: ${{ !cancelled() && needs.plan.outputs.target != 'none' }} # also when `plan` refused to publish
+    concurrency:
+      group: release-macos-${{ github.ref }}
+      cancel-in-progress: true
+    uses: ./.github/workflows/macos.yml
+    with: { package: false, tests: true }
 
   # The files as users get them, on the systems they run on
   smoke:
@@ -55,7 +83,7 @@ jobs:
 
   # One job for all, because it deletes and recreates the rolling release.
   publish:
-    needs: [plan, build, smoke]
+    needs: [plan, build, macos, smoke]
     if: needs.plan.outputs.target != 'none'
     concurrency:
       group: release-publish

@@ -41,7 +41,7 @@ tests/PARITY.md           every feature of the Rust app with its Blood file and 
 tools/dev/                check.sh, vendor.sh, grants.py, cc/clang (links tests against vendored libraries)
 tools/gen/                generators of Blood constants (catalog.py, assets.py); local_models.json, the hashes of the local models
 tools/{native,ci,linux,windows,macos,release,loopback,tear,shots}/
-.github/workflows/        ci build smoke release, desktop-{linux,windows,macos}, tear
+.github/workflows/        ci build smoke macos release, desktop-{linux,windows}, tear
 android/                  as today; its shared Rust files move to android/rust/shared/
 src/ Cargo.toml build.rs tests/*.rs    the Rust app; removed in wave 8
 ```
@@ -331,6 +331,8 @@ Cleanup is not idempotent, in Rust either; that property holds only with filler 
 
 Drafts in `P/ship/draft`, described in 10. Names change to this layout: `APP_ENTRY=opentalk.main`, `APP_MANIFEST=app/opentalk/package.blood`, `BRIDGE_VENDOR=app/ui/vendor`, `CURL_VENDOR=app/net/vendor/win-x64`, `SODIUM_VENDOR=app/seal/native`; commands run in `app/`; the `path:` list of `action.yml`, `package.ps1` and `LD_LIBRARY_PATH`/`DYLD_LIBRARY_PATH` follow.
 
+Macs: GitHub gives this repository about one Apple silicon Mac at a time and cancels a job that has waited 15 minutes for one. `macos.yml`, called by `ci.yml` and `release.yml`, therefore has one job for each system, macos-26 and then macos-15, which do everything one after another; a new check for a Mac, also the desktop tests, becomes a step there and not a job or a workflow of its own. On `main` only `release.yml` calls it. The signing secrets and the tests never share a machine.
+
 Packages: `OpenTalk-windows-x64.zip` (folder with exe, `runebridge.dll`, `libcurl.dll`, `vcruntime140.dll`, loopback DLL), `OpenTalk.dmg` (universal), `OpenTalk-linux-x86_64.tar.gz` and AppImage, each with `.sha256`. The loopback libraries are built and signed with the app and lie beside it; the Rust app unpacked them at run time. `OpenTalk.apk` and other hand-made files stay in the `latest` release. Signing uses the workflow secrets as today; nobody reads the signing folder.
 
 **Channels.** The rolling release `latest` holds the Rust exe, the only DMG for macOS 13 and 14, and the apk. The port must not replace them by accident:
@@ -396,7 +398,7 @@ Full briefs are in the plan returned with this file. "Owns" is everything the pa
 | tear-core | 4 | `app/{models,tearkit}`, `tools/tear`, `tear.yml` | waves 2, 3 |
 | app-main | 5 | `app/opentalk`, `app/workspace.blood` | runner work cmd visual ship, all system packages, wave 3 |
 | docs | 6 | `README.md SECURITY.md THIRD_PARTY_NOTICES.md docs bench` | app-main ship |
-| desktop-linux, -windows, -macos | 6 | `tests/desktop/<os>`, `desktop-<os>.yml` | app-main |
+| desktop-linux, -windows, -macos | 6 | `tests/desktop/<os>`, `desktop-<os>.yml` (for the Mac steps in `macos.yml`) | app-main |
 | fix-round | 7 | everything of the port, `tests/PARITY.md`; not the Rust app | waves 4 to 6, android |
 | cutover | 8 | removes the Rust desktop app, and lines that name it | fix-round |
 | tear-rounds | 9 | everything of the port | cutover |
