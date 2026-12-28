@@ -79,10 +79,9 @@ test "labels and validation speak each system's language" {
 
 test "a modifier-only hotkey fires in any order, on either side, once per press" {
     for os in [Os.Windows, Os.Mac, Os.Linux] {
-        let m = if os is .Windows { "m" } else { "m" }
-        assert go("Control+Super", os, "+LC +LW -LC -LW")? == ". D U $m"
-        assert go("Control+Super", os, "+LW +LC -LW -LC")? == ". D U$m ."
-        assert go("Control+Super", os, "+RC +RW -RW")? == ". D U$m"
+        assert go("Control+Super", os, "+LC +LW -LC -LW")? == ". D U m"
+        assert go("Control+Super", os, "+LW +LC -LW -LC")? == ". D Um ."
+        assert go("Control+Super", os, "+RC +RW -RW")? == ". D Um"
         assert go("Control+Super", os, "+LS +LC +LW -LS +LW -LC")? == ". . D . . U"
         assert go("Alt+Shift", os, "+LA +LS -LS +LS")? == ". D U D"
     }
