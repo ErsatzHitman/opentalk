@@ -1,0 +1,41 @@
+namespace conf
+
+priv fn after(change: |mut Config|) -> Diff {
+    let c = Config {}
+    change(mut c)
+    Diff.between(Config {}, c)
+}
+
+test "each change of the settings asks for its own action and no other" {
+    assert Diff.between(Config {}, Config {}) == Diff {}
+    assert after({ c => c.hotkey = "F8" }) == Diff { hotkey: true, look: true }
+    assert after({ c => c.mic_device_id = .Some("x") }) == Diff { microphone: true } && after({ c => c.mic_warm_hold_secs = 900 }) == Diff { microphone: true }
+    assert after({ c => c.pause_media = true }) == Diff { warm_media: true }
+    assert after({ c => c.mute_system_audio = false }) == Diff { release_mute: true }
+    assert after({ c => c.keep_failed_audio = false }) == Diff { drop_kept: true }
+    assert after({ c => c.history_retention_days = 30 }) == Diff { prune: true }
+    assert after({ c => c.stt.provider = .Groq }) == Diff { providers: true }
+    assert after({ c => c.ai_cleanup.models.insert("openrouter", "m") }) == Diff { providers: true }
+    for d in [after({ c => c.theme = .Dark }), after({ c => c.panel_position = .BottomLeft }), after({ c => c.floating_icon_auto_hide = true }), after({ c => c.show_app_bubble = false })] {
+        assert d == Diff { look: true }
+    }
+    for d in [after({ c => c.rewrite_trigger = "shorten this" }), after({ c => c.mic_device_label = .Some("x") }), after({ c => c.dictionary = ["a"] }), after({ c => c.activation_mode = .Hold })] {
+        assert d == Diff {}
+    }
+}
+
+test "switching something on is not the same as switching it off" {
+    let quiet = Config { audio_cues: false, pause_media: true, mute_system_audio: false, keep_failed_audio: false }
+    assert Diff.between(quiet, Config {}) == Diff { warm_cues: true }
+    // Nothing may be kept while that setting is off, whatever else changes
+    assert Diff.between(quiet, quiet) == Diff { drop_kept: true }
+}
+
+test "models in another order are the same models" {
+    let (a, b) = (Config {}, Config {})
+    a.stt.models.insert("openai", "x")
+    a.stt.models.insert("groq", "y")
+    b.stt.models.insert("groq", "y")
+    b.stt.models.insert("openai", "x")
+    assert a == b && Diff.between(a, b) == Diff {}
+}
