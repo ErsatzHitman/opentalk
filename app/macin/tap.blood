@@ -83,7 +83,7 @@ pub fn tap_proc(_proxy: u64, ty: u32, event: u64, cell: u64) -> u64 needs { Os }
     }
     if ty != KEY_DOWN && ty != KEY_UP && ty != FLAGS_CHANGED { return event }
     if Os.event_field(event, USER_DATA) == PASTE_MARK { return event }
-    let kc = Os.event_field(event, KEYCODE).to_u32()
+    let kc = (Os.event_field(event, KEYCODE) & 0xFFFF).to_u32()
     let flags = Os.event_flags(event)
     let repeat = Os.event_field(event, REPEAT) != 0
     // The keyboard has no process.

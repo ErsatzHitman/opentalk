@@ -248,4 +248,9 @@ pub fn keep_callbacks() needs { Os } {
 }
 
 /// Serves the main thread's loop for a while: what sends us keys, news and errands arrives there.
-pub fn run_main_loop() needs { Os } { pooled(|| { let _ = Os.run_mode(constant(c"kCFRunLoopDefaultMode"), 0.2, false) }) }
+pub fn run_main_loop() needs { Os } {
+    pooled(|| {
+        let _ = Os.application(Os.ns_application())
+        let _ = Os.run_mode(constant(c"kCFRunLoopDefaultMode"), 0.2, false)
+    })
+}

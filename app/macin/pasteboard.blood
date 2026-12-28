@@ -192,7 +192,7 @@ priv fn write_item(item: Obj) -> Option<i64> needs { Os } {
 /// Main thread.
 priv fn promise_text(text: str) -> Option<Promise> needs { Os } {
     let .Some(class) = provider_class() else { return .None }
-    let cell = std.hot.try_box_new_shared<Receipt>(Receipt { text: text.clone(), reads: Reads {} }) catch { _ => return .None }
+    let .Ok(cell) = std.hot.try_box_new_shared<Receipt>(Receipt { text: text.clone(), reads: Reads {} }) else { return .None }
     let .Some(provider) = with_handle(class, cell) else { std.hot.box_drop<Receipt>(cell); return .None }
     let item = Os.new(Os.ns_item())
     let p = Promise { item, provider, cell, seq: 0 }
@@ -207,12 +207,17 @@ pub fn Promise.reads(p: Promise) -> Reads needs { Os } { with_receipt<Reads>(p.c
 /// The keystroke is about to go out: reads from now on are the target's.
 pub fn Promise.note_sent(p: Promise) needs { Os } { let now = std.perf.now_ns(); with_receipt<()>(p.cell, (), { mut r => r.reads.sent_ns = now }) }
 
-/// Main thread, once.
+/// Main thread. A second time does nothing, because the box is gone then.
 pub fn Promise.release(p: Promise) needs { Os } {
-    Os.release(p.item)
-    Os.release(p.provider)
-    // Free since the main thread is here and the paste waits for it.
-    let _ = std.hot.try_box_into_inner<Receipt>(p.cell)
+    for _ in 0..100 {
+        if std.hot.try_box_into_inner<Receipt>(p.cell) is .Some(_) {
+            Os.release(p.item)
+            Os.release(p.provider)
+            return
+        }
+        // The paste looks at it just now.
+        let _ = Os.usleep(20)
+    }
 }
 
 /// Text that stays, also when we quit. Main thread.

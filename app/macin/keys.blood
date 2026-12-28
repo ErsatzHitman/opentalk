@@ -183,15 +183,15 @@ priv fn sleep(mode: u64, seconds: f64) needs { Os } {
 priv fn KeysJob.serve(j: KeysJob, home: std.sync.Channel<Report>, cell: u64) needs { Os } {
     let mode = constant(c"kCFRunLoopDefaultMode")
     let started = false
+    let pulse = Pulse {}
     while !started {
-        match j.obey(home, cell, mut started) { .Stop => return, .GoOn => () }
+        match j.obey(home, cell, mut started, mut pulse) { .Stop => return, .GoOn => () }
         if !started { sleep(mode, 86400.0) }
     }
     let privacy = Privacy.open(cell)
     defer Privacy.close(privacy)
     if privacy.token < 0 { j.warn("hotkey: cannot listen for privacy changes") }
     let tap = Tap {}
-    let pulse = Pulse {}
     loop {
         let found = std.hot.with_box_mut<State, Found>(cell, { mut s => s.collect() })
         j.report(cell, found)
@@ -223,7 +223,7 @@ priv fn KeysJob.serve(j: KeysJob, home: std.sync.Channel<Report>, cell: u64) nee
             }
         }
         while home.try_recv() is .Ok(r) { j.hear(cell, r) }
-        match j.obey(home, cell, mut started) { .Stop => break, .GoOn => () }
+        match j.obey(home, cell, mut started, mut pulse) { .Stop => break, .GoOn => () }
         sleep(mode, pulse.sleep(std.perf.now_ns()))
     }
     tap.close()
@@ -264,7 +264,7 @@ priv fn KeysJob.report(j: KeysJob, cell: u64, f: Found) {
     }
 }
 
-priv fn KeysJob.obey(j: KeysJob, home: std.sync.Channel<Report>, cell: u64, mut started: bool) -> Next needs { Os } {
+priv fn KeysJob.obey(j: KeysJob, home: std.sync.Channel<Report>, cell: u64, mut started: bool, mut pulse: Pulse) -> Next needs { Os } {
     while j.orders.try_recv() is .Ok(o) {
         let h = held()
         let ms = std.perf.now_ns().to_f64() / 1000000.0
@@ -284,7 +284,7 @@ priv fn KeysJob.obey(j: KeysJob, home: std.sync.Channel<Report>, cell: u64, mut 
                 .BeginCapture => j.edit(cell, { mut s => s.m.begin_capture(h, ms) })
                 .EndCapture => j.edit(cell, { mut s => s.m.end_capture(h) })
                 .RearmCapture => j.edit(cell, { mut s => { s.m.capture_rearm(); .None } })
-                .Reset => { j.reset(cell); j.ask(home, .ReadLayout) }
+                .Reset => { j.reset(cell); j.ask(home, .ReadLayout); pulse.look_at = 0; pulse.tries = 0 }
                 // macOS has no Start menu.
                 .MaskStartMenu { .. } => ()
             }

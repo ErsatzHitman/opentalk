@@ -33,8 +33,8 @@ priv fn drive() needs { std.tasks.Tasks, std.sys.Stdio, macin.Os, plat.Keys, pla
         let orders = fork {
             let input = std.io.StdinLineReader.new(.{})
             loop {
-                let line = input.next_line() catch { _ => break }
-                let .Some(l) = line else { break }
+                let line: Option<Option<str>> = try input.next_line()
+                let .Some(.Some(l)) = line else { break }
                 if !obey(l, pastes) { break }
             }
             over.with() { a => a.store(true, .Release) }

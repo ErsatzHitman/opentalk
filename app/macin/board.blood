@@ -125,14 +125,19 @@ priv fn obey(mut p: flow.Paster, h: u64, move what: BoardOrder) -> Answer needs 
             std.hot.with_box_mut<Hands, ()>(h, { mut a => a.seq = job.seq; a.target = target.clone() })
             .Outcome { o: p.paste(job.text, job.spacing, job.restore) }
         }
-        .Copy { text } => .Copied { ok: done_on_main(.Copy { text }) }
+        .Copy { text } => .Copied { ok: done_on_main(.Copy { text }, MAIN_LIMIT) }
         .Read => .Text { t: match on_main(.ReadText, MAIN_LIMIT) { .Some(.Text { t }) => t, _ => .None } }
-        .Finish | .Quit => { finish(mut p); .Done }
+        .Finish | .Quit => {
+            std.hot.with_box_mut<Hands, ()>(h, { mut a => a.patience = LAST_LIMIT })
+            finish(mut p)
+            .Done
+        }
     }
 }
 
-/// With the errand that follows, `finish` stays within its second.
+/// `finish` has a second: this for the app that reads our text, the rest for the main thread.
 priv const FINISH_NS: u64 = 800000000
+priv const LAST_LIMIT: u64 = 200000000
 
 /// The app quits. An owed clipboard goes back now, once the app in front had its time to read our
 /// text; if it asks for more than we can wait, the text stays, as plain data.

@@ -18,10 +18,12 @@ pub linear struct Hands {
     /// The layout as of the last look.
     v_key: u32 = ANSI_V
     input_method: bool = false
+    /// How long the main thread may let the user's clipboard wait.
+    patience: u64 = PATIENT_LIMIT
 }
 pub fn Hands.close(move a: Hands) needs { Os } {
     let Hands { taken_back, log, promise, .. } = move a
-    if promise is .Some(p) { let _ = done_on_main(.Forget { p }) }
+    if promise is .Some(p) { let _ = done_on_main(.Forget { p }, LAST_LIMIT) }
     Shared.release_mutex(move taken_back)
     std.sync.Sink.release(move log)
 }
@@ -34,6 +36,7 @@ priv const BUSY_READ_LIMIT: u64 = 3000000000
 priv fn of<R>(h: u64, f: |mut Hands| -> R from { f }) -> R { std.hot.with_box_mut<Hands, R>(h, f) }
 priv fn target_of(h: u64) -> Option<plat.Target> { of<Option<plat.Target>>(h, { mut a => a.target.clone() }) }
 priv fn bundle_id_of(t: Option<plat.Target>) -> str { match t { .Some(t) => t.class_name.clone(), .None => "" } }
+priv fn patience_of(h: u64) -> u64 { of<u64>(h, { mut a => a.patience }) }
 priv fn promise_of(h: u64) -> Option<Promise> { of<Option<Promise>>(h, { mut a => a.promise }) }
 
 /// Every paste asks again, so a new layout needs no notification.
@@ -96,7 +99,7 @@ priv layer Fingers(h: u64): flow.Desk needs { std.sys.Fs, Os } {
         let kept = of<Option<Snapshot>>(h, { mut a => std.mem.replace(mut a.kept, Option<Snapshot>.None) })
         let .Some(snap) = kept else { return false }
         let .Some(p) = of<Option<Promise>>(h, { mut a => let p = a.promise; a.promise = .None; p }) else { return false }
-        done_on_main(.Restore { snap, p })
+        done_on_main(.Restore { snap, p }, patience_of(h))
     }
     fn put_text(text: str) -> bool {
         let .Some(.Promised { p }) = on_main(.PutPromise { text: text.clone(), old: promise_of(h) }, MAIN_LIMIT) else { return false }
@@ -106,7 +109,7 @@ priv layer Fingers(h: u64): flow.Desk needs { std.sys.Fs, Os } {
     fn keep_text() {
         let .Some(p) = promise_of(h) else { return }
         let text = of<str>(h, { mut a => a.text.clone() })
-        if done_on_main(.Keep { p, text }) { of<()>(h, { mut a => a.promise = .None; a.text = "" }) }
+        if done_on_main(.Keep { p, text }, patience_of(h)) { of<()>(h, { mut a => a.promise = .None; a.text = "" }) }
         else { of<()>(h, { mut a => let _ = a.log.send(Note { warning: true, line: "paste: the clipboard text could not be made permanent; it is gone when OpenTalk quits" }) }) }
     }
     fn modifiers_held() -> bool { modifiers_held() }

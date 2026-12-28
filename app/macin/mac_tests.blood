@@ -81,8 +81,11 @@ test "esc is reported and hidden only while it is wanted" {
 }
 
 test "caps lock always passes" {
-    let s = state("CapsLock") catch { _ => return }
-    assert !s.decide(12, 0x39, 0x10000, false, false, false, 1)
+    let s = state("Alt+Space")?
+    assert !s.decide(12, 0x39, 0x10000, false, false, false, 1) && took(mut s).is_empty()
+    // not even while a hotkey is recorded, because the lock has changed already
+    let _ = s.m.begin_capture(hotkey.Held {}, 0.0)
+    assert !s.decide(12, 0x39, 0, false, false, false, 2)
 }
 
 test "a lost release does not make the hotkey deaf" {

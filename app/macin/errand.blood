@@ -2,9 +2,11 @@
 /// promised text on the run loop of the thread that wrote the promise.
 namespace macin
 
-/// Every wait for the main thread ends after this (ns). The UI answers within a frame; when it does
-/// not, the text is worth more than the wait.
+/// Waits for the main thread end after this (ns). The UI answers within a frame; when it does not, the
+/// text is worth more than the wait.
 priv const MAIN_LIMIT: u64 = 1000000000
+/// The user's own clipboard is worth a longer one.
+priv const PATIENT_LIMIT: u64 = 10000000000
 
 pub enum Errand {
     ReadLayout
@@ -82,13 +84,13 @@ priv fn on_main(move what: Errand, limit_ns: u64) -> Option<Report> needs { Os }
     let answer = match move back.recv_timeout(limit_ns) {
         .Ok(r) => Option<Report>.Some(move r)
         // It has just begun: it takes milliseconds, so wait for it.
-        .Err(_) => if step_stage(stage, TOO_LATE) { Option<Report>.None } else { match move back.recv_timeout(limit_ns) { .Ok(r) => Option<Report>.Some(move r), .Err(_) => Option<Report>.None } }
+        .Err(_) => if step_stage(stage, TOO_LATE) { Option<Report>.None } else { match move back.recv_timeout(std.num.max(limit_ns, MAIN_LIMIT)) { .Ok(r) => Option<Report>.Some(move r), .Err(_) => Option<Report>.None } }
     }
     std.sync.Channel.release(move back)
     Shared.release_atomic(move stage)
     move answer
 }
-priv fn done_on_main(move what: Errand) -> bool needs { Os } { match on_main(move what, MAIN_LIMIT) { .Some(.Done { ok }) => ok, _ => false } }
+priv fn done_on_main(move what: Errand, limit_ns: u64) -> bool needs { Os } { match on_main(move what, limit_ns) { .Some(.Done { ok }) => ok, _ => false } }
 
 /// Without waiting: the report goes to `to`, and then `ring` is pulled.
 priv fn send_to_main(move what: Errand, to: std.sync.Sink<Report>, ring: Ring) needs { Os } {
