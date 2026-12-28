@@ -1,0 +1,92 @@
+/// Files of lines: reading them from the end or as a stream, and appending.
+namespace store
+
+/// The end of a file. `whole`: it is all there is.
+priv struct Tail { priv text: std.bytes.Bytes, priv whole: bool }
+
+/// At most `count` bytes; a missing file is an empty one.
+priv fn last_bytes(path: str, count: u64) -> Tail needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.new()
+    let fd = std.sys.Fs.open(path, .Read) catch { e => if e.kind is .NotFound { return Tail { text: move text, whole: true } } else { fail e } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let from = size.saturating_sub(count)
+    let _ = std.sys.Fs.read_at(fd, from, size - from, mut text)?
+    Tail { text: move text, whole: from == 0 }
+}
+
+/// The lines that lie wholly in the last `window` bytes.
+priv fn tail(path: str, window: u64) -> Tail needs { std.sys.Fs } fails { std.sys.IoError } {
+    let end = last_bytes(path, window)?
+    if !end.whole { let cut = std.num.min(line_end(end.text.view_of(), 0) + 1, end.text.len()); end.text.consume(cut) }
+    end
+}
+
+/// Where the line that `from` is in ends: at its `\n` or at the end of the text.
+priv fn line_end(text: [u8], from: u64) -> u64 { text.find_byte(from, text.len(), '\n') }
+
+/// Start and end of every line, without the `\n`. What follows the last `\n` counts if it is not empty.
+priv fn lines_of(text: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at = 0u64
+    while at < text.len() {
+        let end = line_end(text, at)
+        out.push((at, end))
+        at = end + 1
+    }
+    out
+}
+
+/// Every line in the order of the file, a chunk in memory at a time. A missing file has none.
+priv fn each_line(path: str, f: |[u8]| -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => if e.kind is .NotFound { return } else { fail e } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    loop {
+        // What is there already has no line end
+        let seen = buf.len()
+        buf.reserve(CHUNK)
+        if std.sys.Fs.read_some(fd, mut buf)? == 0 { break }
+        let text = buf.view_of()
+        let start = 0u64
+        let end = line_end(text, seen)
+        while end < text.len() {
+            f(text[start..end])
+            start = end + 1
+            end = line_end(text, start)
+        }
+        buf.consume(start)
+    }
+    if buf.len() > 0 { f(buf.view_of()) }
+}
+priv const CHUNK: u64 = 65_536
+
+/// As Rust's `is_ascii_whitespace`, for all of it.
+priv fn blank(line: [u8]) -> bool {
+    for b in line { if !(b is ' ' | '\t' | '\r' | '\n' | 12) { return false } }
+    true
+}
+
+/// Whole file, `.None` if there is none.
+priv fn read_if_there(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.read(path)?) } catch { e => if e.kind is .NotFound { .None } else { fail e } }
+}
+
+priv fn remove_if_there(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(path) catch { e => if !(e.kind is .NotFound) { fail e } }
+}
+
+/// One write at the end of the file. The file, and its folder, are made if need be.
+priv fn append_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    make_folder_of(path)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, PRIVATE)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+}
+/// 0600: dictated text is nobody else's business.
+priv const PRIVATE: u32 = 384
+
+priv fn make_folder_of(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder: Option<str> = try std.path.parent(path)
+    if folder is .Some(f) && !f.is_empty() { std.sys.Fs.make_dir_all(f)? }
+}

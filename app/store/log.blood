@@ -1,0 +1,79 @@
+/// The log: `logs/<mode>.log` in the data folder, for people who look for a fault.
+namespace store
+
+/// One line: time since the start, level, area, text. An empty area leaves only the text. Every line goes
+/// through `hide_keys`; dictated text does not belong here at all.
+pub shareable service Log {
+    fn say(area: str, text: str)
+    fn warn(area: str, text: str)
+    fn error(area: str, text: str) { Log.warn(area, text) }
+    /// Written only after `show_debug(true)`.
+    fn debug(_area: str, _text: str) {}
+    /// What `OPENTALK_LOG=debug` asks for.
+    fn show_debug(_on: bool) {}
+    /// Until this is over the log is on the disk, not only in the system's memory.
+    fn flush()
+}
+
+/// Larger than this at the start, the file is deleted, as in the Rust app.
+priv const START_MAX: u64 = 2_000_000
+/// Larger than this while the app runs, it becomes `<mode>.old.log`.
+priv const RUN_MAX: u64 = 5_000_000
+
+/// `logs/<mode>.log` in `dir`; line format of 06, section 4.6. A log that cannot be written is no reason to
+/// disturb the app: every failure is swallowed.
+pub layer FileLog(dir: str, mode: str): Log needs { std.sys.Fs, std.sys.Clock } {
+    let path: str = log_path(dir, mode)
+    let state: std.sync.Mutex<LogState> = begin(path)
+    fn say(area: str, text: str) { state.with { mut s => s.write(path, "INFO ", area, text) } }
+    fn warn(area: str, text: str) { state.with { mut s => s.write(path, "WARN ", area, text) } }
+    fn error(area: str, text: str) { state.with { mut s => s.write(path, "ERROR", area, text) } }
+    fn debug(area: str, text: str) { state.with { mut s => if s.debug { s.write(path, "DEBUG", area, text) } } }
+    fn show_debug(on: bool) { state.with { mut s => s.debug = on } }
+    fn flush() { state.with { mut _s => sync_file(path) ?? () } }
+}
+
+priv struct LogState { priv began: u64, priv debug: bool = false }
+
+/// `mode` is the word on the command line, or empty for the app itself.
+priv fn log_path(dir: str, mode: str) -> str {
+    let dashes = run(mode, 0, { b => b == '-' })
+    let name = mode[dashes..].clone().replace("/", "_").replace("\\", "_")
+    std.path.join(std.path.join(dir, "logs"), "${if name.is_empty() { "daemon" } else { name }}.log")
+}
+
+/// Deletes a log that has grown too large; gives the time from which the lines count.
+priv fn begin(path: str) -> std.sync.Mutex<LogState> needs { std.sys.Fs, std.sys.Clock } {
+    let old: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if old is .Some(s) && s.len > START_MAX { std.sys.Fs.remove(path) ?? () }
+    std.sync.Mutex.new(LogState { began: std.sys.Clock.now() })
+}
+
+priv fn LogState.write(s: LogState, path: str, level: str, area: str, text: str) needs { std.sys.Fs, std.sys.Clock } {
+    let line = log_line(std.sys.Clock.now().saturating_sub(s.began), level, area, text)
+    add_to_log(path, line) ?? ()
+}
+
+priv fn add_to_log(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if old is .Some(s) && s.len > RUN_MAX { std.sys.Fs.rename(path, "${path[..path.len() - 4]}.old.log")? }
+    append_text(path, line)?
+}
+
+/// `[     123.4] INFO  area: text`
+priv fn log_line(since_ns: u64, level: str, area: str, text: str) -> str {
+    let ms = kit.fixed(since_ns.to_f64() / 1_000_000.0, 1)
+    let out = "["
+    for _ in ms.len()..10 { out.push(" ") }
+    out.push("$ms] $level ")
+    if !area.is_empty() { out.push("$area: ") }
+    out.push(hide_keys(text))
+    out.push("\n")
+    out
+}
+
+priv fn sync_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .WriteOnly)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.sync(fd, .Stable)?
+}

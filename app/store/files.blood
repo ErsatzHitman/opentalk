@@ -2,33 +2,70 @@
 namespace store
 
 /// Unique temporary file next to `path`, flushed, 0600 where modes exist, then renamed over it.
-pub fn write_file(path: str, data: view [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {} // STUB store
+pub fn write_file(path: str, data: view [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // `Fs.write` does all that, and flushes the folder; a file that is replaced keeps its mode
+    make_folder_of(path)?
+    std.sys.Fs.write(path, data.to_vec())?
+}
+
+priv fn config_file(dir: str) -> str { std.path.join(dir, "config.json") }
+
+/// What `config.json` holds.
+priv enum Settings {
+    Missing
+    Broken { why: str }
+    Read { text: str, config: conf.Config, notes: Vec<str> }
+}
+
+priv fn settings(dir: str) -> Settings needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(config_file(dir))?
+        let (config, notes) = conf.read(text)?
+        .Read { text: move text, config: move config, notes: move notes }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { .Missing } else { .Broken { why: "cannot be read ($kind)" } }
+        std.Malformed { .. } => .Broken { why: "not UTF-8" }
+        conf.Broken { why } => .Broken { why: why.clone() }
+    }
+}
+
+/// Out of the way of a new file, but not lost.
+priv fn put_aside(dir: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.rename(config_file(dir), "${config_file(dir)}.bad")).is_ok() }
 
 /// Reads `config.json`. No file: defaults. Not JSON: the file is moved to `config.json.bad` and the
 /// defaults are used. `.1` are notes for the log.
-pub fn load_config(dir: str) -> (conf.Config, Vec<str>) needs { std.sys.Fs } { (conf.Config {}, []) } // STUB store
-pub fn save_config(dir: str, c: conf.Config) needs { std.sys.Fs, Guard } fails { std.sys.IoError } {} // STUB store
-/// "Reset app data": deletes `config.json`, `config.json.bad`, `history.jsonl` and `secrets.json`, and
-/// nothing else (06, section 4.1). Fails with the first error after trying all.
-pub fn wipe(dir: str) needs { std.sys.Fs, Guard } fails { std.sys.IoError } {} // STUB store
-
-/// One line: time since the start, level, area, text. An empty area leaves only the text. Every line goes
-/// through `hide_keys`; dictated text does not belong here at all.
-pub shareable service Log {
-    fn say(area: str, text: str)
-    fn warn(area: str, text: str)
-    fn error(area: str, text: str) { Log.warn(area, text) }
-    /// Written only after `show_debug(true)`.
-    fn debug(_area: str, _text: str) {}
-    /// What `OPENTALK_LOG=debug` asks for.
-    fn show_debug(_on: bool) {}
-    /// Until this is over the log is on the disk, not only in the system's memory.
-    fn flush()
+pub fn load_config(dir: str) -> (conf.Config, Vec<str>) needs { std.sys.Fs } {
+    match move settings(dir) {
+        .Read { config, notes, .. } => (move config, move notes)
+        .Missing => (conf.Config {}, [])
+        .Broken { why } => {
+            let there = if put_aside(dir) { "kept as config.json.bad" } else { "and it could not be renamed" }
+            (conf.Config {}, ["config.json is not usable: $why; $there, using defaults"])
+        }
+    }
 }
 
-/// `logs/<mode>.log` in `dir`; line format of 06, section 4.6.
-pub layer FileLog(dir: str, mode: str): Log needs { std.sys.Fs, std.sys.Clock } {
-    fn say(area: str, text: str) {}
-    fn warn(area: str, text: str) {}
-    fn flush() {}
-} // STUB store
+/// Keys this version does not know stay in the file. One that is no settings file any more, because it was
+/// changed by hand while the app ran, is kept as `config.json.bad`.
+pub fn save_config(dir: str, c: conf.Config) needs { std.sys.Fs, Guard } fails { std.sys.IoError } {
+    let entered = Guard.enter()
+    defer leave(entered)
+    let old = match move settings(dir) {
+        .Read { text, .. } => move text
+        .Missing => ""
+        .Broken { .. } => { let _ = put_aside(dir); "" }
+    }
+    write_file(config_file(dir), std.bytes.of_str(conf.write(c, old)).view_of())?
+}
+
+/// "Reset app data": deletes `config.json`, `config.json.bad`, `history.jsonl` and `secrets.json`, and
+/// nothing else (06, section 4.1). Fails with the first error after trying all.
+pub fn wipe(dir: str) needs { std.sys.Fs, Guard } fails { std.sys.IoError } {
+    let entered = Guard.enter()
+    defer leave(entered)
+    let first: Option<std.sys.IoError> = .None
+    for name in ["config.json", "config.json.bad", "history.jsonl", "secrets.json"] {
+        try { remove_if_there(std.path.join(dir, name))? } catch { e => if first is .None { first = .Some(e.clone()) } }
+    }
+    if first is .Some(e) { fail e.clone() }
+}

@@ -1,0 +1,40 @@
+namespace store
+
+test "keys do not get into the log" {
+    let cases: Vec<(str, str)> = [
+        ("bad key sk-proj-Abc123_def-456.", "bad key [redacted]"),
+        ("(gsk_0123456789abcdef)", "([redacted])"),
+        ("xai-0123456789, AIzaSyA0123456789_-x and AKIAIOSFODNN7EXAMPLE", "[redacted], [redacted] and [redacted]"),
+        ("Authorization: Bearer abc.def-ghi_jkl==", "Authorization: Bearer [redacted]"),
+        ("authorization: Token", "authorization: Token"),
+        ("GET /v1?key=short123&x=1", "GET /v1?key=[redacted]&x=1"),
+        ("{\"api_key\":\"0123 4567\",\"token\": \"abcdefgh\"}", "{\"api_key\":\"0123 4567\",\"token\": \"[redacted]\"}"),
+        ("client_secret='p@ss-w0rd!'", "client_secret='[redacted]'"),
+        ("key 0123456789abcdef0123456789abcdef refused", "key [redacted] refused"),
+        ("é sk-0123456789 é", "é [redacted] é"),
+        ("sk-0123456789", "[redacted]"),
+    ]
+    for (text, want) in cases { assert hide_keys(text) == want }
+}
+
+test "ordinary lines stay as they are" {
+    for text in [
+        "", "é 😀", "hotkey=Control+Super", "hotkey changed to Control+Super", "Token limit reached", "secret 'openai' saved", "the key: none",
+        "latency seq=12 hotkey_pill=31.2 total=812.4 provider=openai model=gpt-4o-mini-transcribe",
+        "mute: could not unmute {0.0.0.00000000}.{fd47d9cc-4218-4135-9ce2-0c195c87405b}; will retry",
+        "/home/user/.local/share/opentalk/local/models/sherpa-onnx-streaming-zipformer-en-2023-06-26/manifest.json: not found",
+        "risk-averse task-1234567890", "key=", "bearer", "sk-", "Bearer x",
+    ] { assert hide_keys(text) == text }
+}
+
+test "no text can stop the log" {
+    let d = Draw { state: 5 }
+    let parts: [str; 12] = ["key", "=", ":", "\"", " ", "é", "😀", "sk-", "Bearer", "0123abcd", "\n", "token"]
+    for _ in 0..5000 {
+        let text = ""
+        for _ in 0..below(mut d, 9) { text.push(parts[below(mut d, 12)]) }
+        let hidden = hide_keys(text)
+        assert !hidden.contains(" sk-0123abcd") && !hidden.contains("é sk-0123abcd")
+        assert hidden.contains(GONE) || hidden == text
+    }
+}
