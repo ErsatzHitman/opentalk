@@ -34,6 +34,8 @@ priv struct House {
     // The app
     seq: u64 = 0
     rec: Option<Recording> = .None
+    /// The recording for which muting was switched off before it began.
+    unmuted_early: u64 = 0
     /// The last recording that this program was told the end of.
     ended: Option<u64> = .None
     closing: Option<u64> = .None
@@ -185,6 +187,7 @@ priv layer App(h: u64): room.Room needs { tearkit.host.Stage, Baton, std.sys.Fs 
         at_home(h) { mut w =>
             if w.closing is .Some(at) && !w.dead {
                 w.closed = true
+                w.wants(w.over || w.orders.is_empty() && !w.running || w.now >= at + 800 * MILLI, "players-end-first", "${w.orders} wait, one runs: ${w.running}")
                 w.wants(w.now - at <= 1000 * MILLI, "closed-in-time", "after ${(w.now - at) / MILLI} ms")
                 w.labels.push("closed")
             }
@@ -229,14 +232,15 @@ priv fn House.offer(mut w: House, mut t: tearkit.host.Turn, until: u64) {
         if w.rec is .None {
             for (cue, pause, mute) in [(true, true, true), (false, false, true), (true, false, true), (false, true, true), (true, true, false)] { out.add(5, "{\"op\":\"Begin\",\"cue\":$cue,\"pause\":$pause,\"mute\":$mute}") }
             out.op(1, "End alone")
+            out.op(1, "Unmute early")
         } else { out.op(8, "End"); out.op(1, "Unmute") }
         if w.ended is .Some(_) { out.op(1, "Begin late") }
         out.op(2, "Devices changed")
         out.op(1, "Open")
         out.op(1, "Close")
     }
-    for i in 0u64..2 { out.with(1, if w.boxes[i].there { "Unplug" } else { "Plug in" }, "i", i); out.with(1, "User's mute", "i", i) }
-    out.op(1, "Other default")
+    for i in 0u64..2 { out.with(if w.boxes[i].ours && w.boxes[i].there { 4 } else { 1 }, if w.boxes[i].there { "Unplug" } else { "Plug in" }, "i", i); out.with(1, "User's mute", "i", i) }
+    out.op(if w.boxes[w.chosen].missed { 4 } else { 1 }, "Other default")
     out.op(1, if w.refuses { "Obeys" } else { "Refuses" })
     out.op(1, "User's play")
     if w.dies_in is .None { out.upto(2, "Dies", "n", 6) }
@@ -251,7 +255,9 @@ priv fn House.happens(mut w: House, a: tearkit.host.Action, until: u64) -> Optio
         "Begin" => {
             w.seq += 1
             let r = Recording { seq: w.seq, cue: a.flag("cue"), pause: a.flag("pause"), mute: a.flag("mute"), began: w.now }
-            w.rec = .Some(r)
+            let kept = r
+            kept.mute = r.mute && w.unmuted_early != w.seq
+            w.rec = .Some(kept)
             return .Some(.Begin { seq: r.seq, cue: r.cue, pause: r.pause, mute: r.mute })
         }
         // It was stopped while the microphone was starting, and then became live all the same
@@ -262,6 +268,8 @@ priv fn House.happens(mut w: House, a: tearkit.host.Action, until: u64) -> Optio
             if w.rec is .Some(r) { let quiet = r; quiet.mute = false; w.rec = .Some(quiet) }
             return .Some(.Unmute { seq: w.seq })
         }
+        // The microphone is still starting
+        "Unmute early" => { w.unmuted_early = w.seq + 1; return .Some(.Unmute { seq: w.seq + 1 }) }
         "Devices changed" => { w.forgive(); return .Some(.DevicesChanged) }
         "Open" => return .Some(.Open { cues: true, media: true })
         "Close" => { w.rec = .None; w.closing = .Some(w.now); return .Some(.Close) }
@@ -290,6 +298,10 @@ priv fn House.rules(mut w: House, noted: str, mut c: tearkit.host.Check) {
         let wanted = w.rec is .Some(r) && r.mute
         if b.ours && !wanted { c.that(b.missed, "speakers-come-back", "${b.id} is still muted") }
     }
+    if w.rec is .None && !w.dead {
+        // Else a later start would unmute what the user has muted
+        for line in noted.split("\n") { c.that(line.is_empty() || w.boxes.any({ b => b.id == line && b.missed }), "only-what-is-left-is-noted", "the file still names $line") }
+    }
     if w.rec is .None && w.orders.is_empty() && !w.running { c.that(!w.stopped, "music-comes-back", "it is still stopped") }
 }
 
@@ -310,7 +322,7 @@ priv fn room_model(o: tearkit.host.Open) needs { tearkit.host.Stage, std.tasks.T
         provide { Batons() } {
             while !at_home(h, { mut w => w.over }) {
                 at_home(h) { mut w =>
-                    w.rec = .None; w.ended = .None; w.closing = .None; w.dies_in = .None; w.dead = false; w.starts = true
+                    w.rec = .None; w.ended = .None; w.closing = .None; w.unmuted_early = 0; w.dies_in = .None; w.dead = false; w.starts = true
                     // Nobody knows of the music that a dead program stopped
                     w.orders = []; w.running = false; w.stopped = false
                     w.forgive()

@@ -36,6 +36,8 @@ priv struct Desk {
     /// The newest number of a recording or retry.
     newest: u64 = 0
     capped: bool = false
+    /// The clipboard was put aside for a paste to come.
+    aside: bool = false
     over: bool = false
 }
 
@@ -44,7 +46,7 @@ priv fn dictation_info() -> tearkit.host.Info {
         id: "dictation", description: "The dictation core in any order of events", max_steps: 40, bug: "stale-result"
         cover: [
             cover("done", 20), cover("answer after cancel", 10), cover("microphone answers late", 5), cover("held key", 20)
-            cover("limit reached", 1), cover("sent again", 2), cover("stopped before live", 10), cover("muted", 10)
+            cover("limit reached", 1), cover("sent again", 2), cover("stopped before live", 10), cover("muted", 10), cover("hotkey refused", 10)
         ]
     }
 }
@@ -78,12 +80,19 @@ priv fn Desk.offer(w: Desk, mut out: tearkit.host.Choices) {
         for (weight, how) in [(10u64, "Pasted"), (2, "Copied"), (2, "Nothing"), (6, "Kept"), (2, "Failed")] { out.add(weight, "{\"op\":\"Job\",\"seq\":${j.seq},\"how\":\"$how\"}") }
         if j.cancelled { out.add(6, "{\"op\":\"Job\",\"seq\":${j.seq},\"how\":\"Cancelled\"}") }
     }
-    for name in ["mute", "pause", "cues", "history", "audio", "hold", "bubble"] { out.add(1, "{\"op\":\"Switch\",\"name\":\"$name\"}") }
+    for name in ["mute", "pause", "cues", "history", "audio", "hold", "bubble", "clipboard"] {
+        // What was forbidden while a job runs stays so for that job, also when it is allowed again
+        let watched = !w.jobs.is_empty() && (name == "history" && !w.s.cfg.history_enabled || name == "audio" && !w.s.cfg.keep_failed_audio)
+        out.add(if watched { 12 } else { 1 }, "{\"op\":\"Switch\",\"name\":\"$name\"}")
+    }
     out.op(1, "ClearHistory")
     out.op(1, "ShowPill")
     out.op(1, "HidePill")
     out.upto(3, "Front", "id", 5)
     for x in w.old { if !(x.timer is .Prune) { out.add(2, "{\"op\":\"Timer\",\"name\":\"${x.timer}\",\"turn\":${x.turn}}") } }
+    out.upto(1, "Hotkey", "n", HOTKEYS.len - 1)
+    out.upto(1, "Keep for days", "n", 2)
+    out.op(1, "Hotkey lost")
     if w.newest > 0 { out.op(1, "Quit") }
 }
 
@@ -105,6 +114,9 @@ priv fn Desk.happens(mut w: Desk, a: tearkit.host.Action, mut t: tearkit.host.Tu
         "Job" => { w.job_ends(a, mut t); return }
         "Switch" => w.switched(a.text("name"))
         "Front" => { w.front(a.num("id"), mut t); return }
+        "Hotkey" => { w.hotkey_changes(HOTKEYS[a.num("n")], mut t); return }
+        "Keep for days" => { w.keeps_for(a.num("n").to_u32(), mut t); return }
+        "Hotkey lost" => { w.hotkey_goes(mut t); return }
         _ => { t.check.that(false, "model", "no action ${a.op()}"); return }
     }
     w.tell(move msg, mut t)
@@ -137,6 +149,7 @@ priv fn Desk.switched(mut w: Desk, name: str) -> core.Msg {
         "history" => c.history_enabled = !c.history_enabled
         "audio" => c.keep_failed_audio = !c.keep_failed_audio
         "hold" => c.activation_mode = if c.activation_mode is .Hold { .Tap } else { .Hold }
+        "clipboard" => c.keep_in_clipboard = !c.keep_in_clipboard
         _ => c.show_app_bubble = !c.show_app_bubble
     }
     for i in 0..w.jobs.len() {
@@ -144,6 +157,44 @@ priv fn Desk.switched(mut w: Desk, name: str) -> core.Msg {
         if !c.keep_failed_audio { w.jobs[i].may_keep = false }
     }
     .Settings { cfg: c, save: true }
+}
+
+/// The last two cannot be read.
+priv const HOTKEYS: [str; 4] = ["F9", "Control+Shift+Space", "", "Control+Nonsense"]
+
+/// A hotkey that cannot be used is refused, and the rest of the change applies all the same.
+priv fn Desk.hotkey_changes(mut w: Desk, name: str, mut t: tearkit.host.Turn) {
+    let old = w.s.cfg.hotkey.clone()
+    let good = (try hotkey.parse(name, .Linux)).is_ok()
+    let c = w.s.cfg.clone()
+    c.hotkey = name.clone()
+    c.dictionary = ["word ${c.dictionary.len()}"]
+    let words = c.dictionary.clone()
+    let out = core.step(mut w.s, .Settings { cfg: c, save: true })
+    let (sets, says) = (out.count({ x => x is .SetHotkey { .. } }), out.count({ x => x is .Say { .. } }))
+    if !good { t.check.label("hotkey refused") }
+    t.check.that(w.over || w.s.cfg.hotkey == (if good { name.clone() } else { old.clone() }), "good-hotkey-stays", "it is '${w.s.cfg.hotkey}' after '$old' and '$name'")
+    t.check.that(w.over || w.s.cfg.dictionary == words, "rest-of-the-change-applies", "")
+    t.check.that(w.over || (sets == (if good && name != old { 1u64 } else { 0 }) && says == (if good { 0u64 } else { 1 })), "hotkey-is-told", "set $sets times, refused $says times")
+    w.obey(out, mut t.check)
+}
+
+/// A shorter time counts at once and not only with the next look at the old entries.
+priv fn Desk.keeps_for(mut w: Desk, days: u32, mut t: tearkit.host.Turn) {
+    let c = w.s.cfg.clone()
+    let change = days != c.history_retention_days
+    c.history_retention_days = days
+    let out = core.step(mut w.s, .Settings { cfg: c, save: true })
+    let cuts = out.count({ x => x is .Prune { days: n } && n == days })
+    t.check.that(cuts == (if change && days > 0 && !w.over { 1u64 } else { 0 }), "history-is-cut-at-once", "$cuts times for $days days")
+    w.obey(out, mut t.check)
+}
+
+/// While something is recorded or written, the pill has no room for that.
+priv fn Desk.hotkey_goes(mut w: Desk, mut t: tearkit.host.Turn) {
+    let out = core.step(mut w.s, .HotkeyLost { why: "gone" })
+    t.check.that(out.len() == (if w.over || w.s.phase.busy() { 0u64 } else { 1 }), "lost-hotkey-is-told-when-idle", "$out in ${w.s.phase}")
+    w.obey(out, mut t.check)
 }
 
 /// The table of phases, written down a second time.
@@ -206,6 +257,7 @@ priv fn Desk.tell(mut w: Desk, move m: core.Msg, mut t: tearkit.host.Turn) {
         t.check.that(!out.is_empty() && out[out.len() - 1] is .Shutdown, "shutdown-is-last", "$out")
     }
     w.obey(out, mut t.check)
+    if !p.busy() && want is .Recording { .. } | .Thinking { t.check.that(w.aside == w.s.cfg.restores_clipboard(), "clipboard-is-put-aside", "put aside: ${w.aside}") }
 }
 /// It answers something that is over.
 priv fn Desk.is_stale(w: Desk, m: core.Msg) -> bool {
@@ -324,6 +376,8 @@ priv fn Desk.obey(mut w: Desk, cmds: Vec<core.Cmd>, mut c: tearkit.host.Check) {
             .PillApp { seq, target } => c.that(w.s.current() == .Some(seq) && w.follows && w.target == .Some(target.clone()), "bubble-shows-the-app", "$target")
             .DropKept { seq } => { c.that(w.sounds.contains(seq), "only-kept-is-dropped", "$seq"); w.sounds.retain() { s => s != seq } }
             .Toast { retry, .. } => c.that(!w.s.phase.busy() && (!retry || w.s.can_retry()), "toast-when-idle", "")
+            .SaveClipboard => w.aside = true
+            .ForgetClipboard => w.aside = false
             _ => ()
         }
     }
@@ -335,6 +389,7 @@ priv fn Desk.rules(w: Desk, mut c: tearkit.host.Check) {
     c.that(w.esc == p.busy(), "escape-is-ours-while-busy", "$p, taken: ${w.esc}")
     c.that(w.shown == p, "phase-is-told", "told ${w.shown}, is $p")
     c.that(!(p is .Recording { .. }) || w.mic.is_some(), "recording-has-a-microphone", "")
+    c.that(p.busy() || !w.aside, "clipboard-is-let-go", "still kept in $p")
     c.that(p.busy() || w.mic is .None, "microphone-only-while-recording", "open for ${w.mic} in $p")
     c.that(p is .Recording { .. } || (w.room is .None && !w.muted), "speakers-come-back", "still taken in $p")
     c.that(w.muted == (w.room.is_some() && w.mute), "muted-as-set", "muted: ${w.muted}")

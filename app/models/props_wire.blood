@@ -269,8 +269,9 @@ priv fn orders_round(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio }
     let (id, word) = o.encode()
     if bug { word = word & 0xFFFF_FFFF }
     d.same("the order that was sent", "${Option<nav.Order>.Some(o)}", "${nav.Order.decode(id, word)}")?
-    let p = pick(mut d, [core.Phase.Idle, .Arming, .Thinking])?
-    d.expect(p.code() != 0, "a phase is never 0", "$p")?
+    let p = pick(mut d, [core.Phase.Idle, .Arming, .Recording { hold: false }, .Recording { hold: true }, .Thinking])?
+    // The other process takes 0 for "nobody there"; the numbers are those of the Rust app
+    d.same("the number of a phase", "${match p { .Idle => 1u64, .Arming => 2, .Recording { .. } => 3, .Thinking => 4 }}", "${p.code()}")?
 }
 
 /// Any message of any process is no order, or one that reads the same when it is sent on.

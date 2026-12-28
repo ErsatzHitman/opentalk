@@ -98,8 +98,36 @@ priv fn resample_pieces(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdi
     }
     c.finish(mut pieces)
     d.expect(whole == pieces, "pieces make the same sound", first_other(whole, pieces))?
+    d.expect(from_device(mut d, sound, rate)? == whole, "a device makes the same sound", "other samples")?
     let due = sound.len() * 16000 / rate.to_u64()
     d.expect(rate < 1000 || (whole.len() + 40 >= due && whole.len() <= due + 40), "as long as it was", "${whole.len()} samples, not about $due")?
+}
+
+/// The sound as packets of a device with several channels, whole numbers in 16, 24 or 32 bits.
+priv fn from_device(mut d: tearkit.pbt.Draw, sound: Vec<i16>, rate: u32) -> Vec<i16> needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let fmt = pick(mut d, [mic.SampleFmt.I16, .I24, .I32])?
+    let channels: u64 = if d.bool()? { 2 } else { 1 }
+    d.note("device", "$fmt, $channels channels")
+    let c = mic.Converter.new(fmt, channels, rate)
+    let out: Vec<i16> = []
+    let at: u64 = 0
+    while at < sound.len() {
+        let n = std.num.min(d.index(400)? + 1, sound.len() - at)
+        let packet: Vec<u8> = []
+        for s in sound[at..at + n] {
+            for _ in 0..channels {
+                for _ in 0..fmt.bytes() - 2 { packet.push(0) }
+                packet.push(s.to_u16().to_u8())
+                packet.push((s.to_u16() >> 8).to_u8())
+            }
+        }
+        c.push(packet, n, false, mut out)
+        at += n
+    }
+    // A packet that is shorter than it says counts as nothing said, and one without sound as nothing at all
+    c.push([], 0, false, mut out)
+    c.finish(mut out)
+    out
 }
 
 priv fn trim_part(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {

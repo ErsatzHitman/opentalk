@@ -13,10 +13,14 @@ priv struct Table {
     /// Bytes on the clipboard.
     size: u64 = 1
     sequence: u64 = 1
+    /// Our text is only promised: nobody else can serve it once we are gone.
+    promised: bool = false
     /// The backup the layer keeps, and whether there is one.
     saved: str = ""
     has_saved: bool = false
     now_ns: u64 = 1
+    /// Until then the program in front may still read our text; 0 when it was not told to paste it.
+    read_until: u64 = 0
     /// What the user may expect on the clipboard when nothing is owed.
     rightful: str = "user 0"
     copies: u64 = 0
@@ -48,6 +52,7 @@ priv fn Table.write(mut w: Table, text: str, by: Writer, size: u64) {
     w.by = by
     w.size = size
     w.sequence += 1
+    w.promised = by is .Us
 }
 
 priv fn Table.copies_something(mut w: Table, size: u64) {
@@ -124,6 +129,7 @@ priv layer Desktop(h: u64): flow.Desk needs { tearkit.host.Stage } {
         touch(h) { mut w =>
             w.wants(w.by is .Us, "newer-copy-stays", "'${w.saved}' was put back over '${w.clip}'")
             w.wants(w.has_saved && w.saved == w.rightful, "first-backup-comes-back", "'${w.saved}' came back, not '${w.rightful}'")
+            w.wants(w.now_ns >= w.read_until, "read-before-it-goes", "'${w.clip}' was taken away at ${w.now_ns}, before ${w.read_until}")
             let text = w.saved.clone()
             w.write(text, .User, 1)
             w.labels.push("put back")
@@ -132,10 +138,10 @@ priv layer Desktop(h: u64): flow.Desk needs { tearkit.host.Stage } {
     }
     fn put_text(text: str) -> bool {
         if look(h, { w => w.no_put }) { return false }
-        touch(h) { mut w => w.write(text, .Us, 1) }
+        touch(h) { mut w => w.write(text, .Us, 1); w.read_until = 0 }
         true
     }
-    fn keep_text() {}
+    fn keep_text() { touch(h) { mut w => w.promised = false } }
     fn modifiers_held() -> bool { look(h, { w => w.held }) }
     fn to_front() -> bool { meanwhile(h, 1_000_000); look(h, { w => w.in_front }) }
     fn takes_text() -> Option<bool> { if look(h, { w => w.no_field }) { .Some(false) } else { .None } }
@@ -151,7 +157,10 @@ priv layer Desktop(h: u64): flow.Desk needs { tearkit.host.Stage } {
     }
     fn delivered() -> flow.Delivery {
         let (nobody, now, slow) = look(h) { w => (w.nobody, w.now_ns, w.slow) }
-        if nobody { .Nowhere } else { .At { ns: now + (if slow { 3_000_000_000u64 } else { 500_000_000 }) } }
+        if nobody { return .Nowhere }
+        let ns = now + (if slow { 3_000_000_000u64 } else { 500_000_000 })
+        touch(h) { mut w => w.read_until = ns }
+        .At { ns }
     }
 }
 
@@ -194,7 +203,7 @@ priv fn pastes(h: u64) needs { tearkit.host.Stage, flow.Desk } {
         t.choices.op(1, "Quit")
         for f in FAULTS { t.choices.op(1, f) }
         look(h) { w =>
-            if p.due() == 0 { t.check.that(w.clip == w.rightful, "clipboard-is-the-users", "it holds '${w.clip}', not '${w.rightful}'") }
+            if p.due() == 0 { t.check.that(w.clip == w.rightful, "clipboard-is-the-users", "it holds '${w.clip}', not '${w.rightful}'"); t.check.that(!w.promised, "text-outlives-us", "'${w.clip}' is only promised") }
             else { t.check.that(w.has_saved, "owed-is-kept", "nothing to put back") }
         }
         let op = turn_on(h, move t)
@@ -207,7 +216,7 @@ priv fn pastes(h: u64) needs { tearkit.host.Stage, flow.Desk } {
                 one_paste(h, mut p, "text $n", op != "Paste for good", op == "Paste with a key held")
             }
             "Record" => p.prepare()
-            "Forget" => p.discard()
+            "Forget" => { p.discard(); touch(h) { mut w => w.wants(p.due() != 0 || !w.has_saved, "backup-is-dropped", "'${w.saved}' stays in memory") } }
             "Half a second" => { flow.Desk.wait(500); p.tick() }
             "Copies" => touch(h) { mut w => w.copies_something(1) }
             "Copies 10 MB" => touch(h) { mut w => w.copies_something(10_000_000) }
@@ -232,6 +241,8 @@ priv fn one_paste(h: u64, mut p: flow.Paster, text: str, restore: bool, held: bo
         w.wants(w.sent.len() == (if o is .Pasted | .NoTextField && !w.sent.is_empty() || o is .Pasted { 1u64 } else { 0 }), "sent-once", "$o, but sent ${w.sent}")
         w.wants(!(o is .Cancelled) || w.cancelled, "cancelled-by-the-user", "")
         if o is .ClipboardPreserved { w.labels.push("too big"); w.wants(untouched, "too-big-is-left-alone", "now '${w.clip}'"); w.wants(size > flow.CAP, "only-too-big-is-refused", "$size bytes") }
+        w.wants(!(o is .Pasted && restore) || w.types || p.due() != 0, "clipboard-is-owed", "pasted '$text', and the clipboard will not come back")
+        w.wants(p.due() != 0 || !w.has_saved, "backup-is-dropped", "'${w.saved}' stays in memory after $o")
         // It lies there for the user to paste, or was meant to stay
         if p.due() == 0 && w.by is .Us && !(o is .Cancelled && restore) { w.rightful = w.clip.clone() }
     }

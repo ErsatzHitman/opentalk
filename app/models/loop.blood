@@ -18,6 +18,10 @@ priv struct Outside {
     mic: u64 = 0
     live: bool = false
     last_mic: u64 = 0
+    /// The recording whose sound had to be taken from a recorder that hangs.
+    salvaged: u64 = 0
+    /// The newest recording that was stopped or cancelled, also before its microphone ran.
+    dropped: u64 = 0
     /// Recordings that were stopped and whose sound is still to come.
     owed: Vec<u64> = []
     /// Recordings that a worker said yes to.
@@ -40,6 +44,8 @@ priv struct Outside {
     provider: Option<u64> = .None
     /// As `QueryPhase` answers.
     phase: u64 = 1
+    /// When the newest recording was asked for.
+    asked_at: u64 = 0
     /// Since when nothing is on its way.
     quiet: u64 = 0
     leaving: Option<u64> = .None
@@ -110,7 +116,7 @@ priv layer Clip(h: u64): plat.Board {
 priv layer Computer(h: u64): plat.Host {
     fn claim() -> plat.Claim { .First }
     fn next(_wait_ms: u64) -> Option<plat.HostEvent> { .None }
-    fn set_phase(code: u64) { outside(h) { mut w => w.phase = code } }
+    fn set_phase(code: u64) { outside(h) { mut w => if code == 3 && w.phase != 3 { w.asked_at = w.now }; w.phase = code } }
     fn send(_order: nav.Order, _wait_ms: u64) -> Option<u64> { .None }
     fn release() {}
 }
@@ -128,9 +134,13 @@ priv layer NoServers: work.Servers {
     fn speech() -> str { "" }
     fn ai() -> str { "" }
 }
-priv layer Silent: store.Log {
+priv layer LogBook(h: u64): store.Log {
     fn say(_area: str, _text: str) {}
-    fn warn(_area: str, _text: str) {}
+    /// The loop says nowhere else that it gave up by itself.
+    fn warn(_area: str, text: str) {
+        if !text.contains("whether it may begin") { return }
+        outside(h) { mut w => w.labels.push("nobody answers"); w.wants(w.now >= w.asked_at + 4900 * MILLI, "patient-with-the-keyring", "gave up after ${(w.now - w.asked_at) / MILLI} ms") }
+    }
     fn flush() {}
 }
 
@@ -145,9 +155,9 @@ priv layer Microphone(h: u64): mic.Mic {
             w.last_mic = req.seq
         }
     }
-    fn stop(seq: u64) { outside(h) { mut w => if w.mic == seq && w.bug != "microphone-left-on" { w.mic = 0; w.owed.push(seq) } } }
+    fn stop(seq: u64) { outside(h) { mut w => w.dropped = std.num.max(w.dropped, seq); if w.mic == seq && w.bug != "microphone-left-on" { w.mic = 0; w.owed.push(seq) } } }
     fn quit() { outside(h) { mut w => w.mic = 0; w.mic_quit = true } }
-    fn salvage() -> mic.Audio { outside(h) { mut w => w.labels.push("a recorder that hangs"); sound(w.last_mic) } }
+    fn salvage() -> mic.Audio { outside(h) { mut w => w.labels.push("a recorder that hangs"); w.salvaged = w.last_mic; sound(w.last_mic) } }
     fn event(_wait_ms: u64) -> Option<mic.Event> { .None }
     fn packet(_wait_ms: u64) -> Option<(u64, Vec<i16>)> { .None }
     fn command(_wait_ns: u64) -> Option<mic.Cmd> { .None }
@@ -216,9 +226,11 @@ priv fn Outside.takes(mut w: Outside, o: runner.Order) {
         let heard = if job.audio.samples.is_empty() { 0i16 } else { job.audio.samples[0] }
         w.wants(!w.done.contains(job.seq), "job-given-once", "${job.seq}")
         w.wants(heard == if job.again { w.again } else { job.seq.to_i16() }, "job-with-its-own-sound", "job ${job.seq} has the sound of $heard")
+        w.wants(job.again || job.seq != w.salvaged || !w.sessions.contains(job.seq), "session-heard-all", "that of ${job.seq} lacks the end of the sound")
         if job.again { w.labels.push("sent again") }
         w.done.push(job.seq)
     }
+    if o is .Check { seq, .. } { w.wants(seq > w.dropped, "looks-only-for-a-recording", "$seq was cancelled") }
     match o.lane() { .Jobs => w.jobs.push(o.clone()), .Files => w.files.push(o.clone()), _ => () }
 }
 
@@ -255,7 +267,8 @@ priv fn Outside.offer(w: Outside, mut t: tearkit.host.Turn) {
     t.seen = "{\"phase\":${w.phase},\"mic\":${w.mic},\"inbox\":${w.inbox.len()},\"jobs\":${w.jobs.len()},\"files\":${w.files.len()},\"running\":${w.running.len()},\"owed\":${w.owed},\"sessions\":${w.sessions}}"
     let out = t.choices
     // What is on its way mostly arrives before the user does the next thing
-    out.op(8, "Time")
+    // but now and then a keyring takes longer than the loop waits
+    out.op(if w.phase == 3 && w.mic == 0 { 60 } else { 8 }, "Time")
     if !w.inbox.is_empty() { out.op(100, "Loop") }
     if !w.jobs.is_empty() && w.running.len() < runner.Lane.Jobs.workers().to_u64() { out.op(60, "Worker") }
     if !w.running.is_empty() { out.upto(50, "Answer", "n", w.running.len() - 1); out.upto(4, "Refusal", "n", w.running.len() - 1); out.upto(8, "Failure", "n", w.running.len() - 1) }
@@ -374,7 +387,7 @@ priv fn loop_info() -> tearkit.host.Info {
         id: "loop", description: "The app loop between a user, a microphone, workers and a system", max_steps: 100, bug: "room-forgotten"
         cover: [
             cover("dictated", 20), cover("cancelled at work", 3), cover("refused", 10), cover("sent again", 2), cover("a recorder that hangs", 1), cover("microphone fails", 5)
-            cover("device lost", 5), cover("tested", 10), cover("settings saved", 10), cover("reset", 5), cover("quit", 10), cover("quit in the middle", 5)
+            cover("device lost", 5), cover("tested", 10), cover("settings saved", 10), cover("reset", 5), cover("nobody answers", 1), cover("quit", 10), cover("quit in the middle", 5)
         ]
     }
 }
@@ -383,7 +396,7 @@ priv fn loop_info() -> tearkit.host.Info {
 priv fn loop_model(o: tearkit.host.Open) needs { tearkit.host.Stage } {
     let h = std.hot.box_new_shared<Outside>(Outside { bug: o.bug.clone() })
     while !outside(h, { mut w => w.over }) {
-        provide { Around(h), Keyboard(h), Clip(h), Computer(h), Stops(h), Blank, NoServers, Silent, Microphone(h), Speakers(h), Ears(h), NoEngine, mic.Cues.Live(), fake.Secrets, fake.Login, fake.Apps, fake.Consent, fake.Shell } { one_life(h) }
+        provide { Around(h), Keyboard(h), Clip(h), Computer(h), Stops(h), Blank, NoServers, LogBook(h), Microphone(h), Speakers(h), Ears(h), NoEngine, mic.Cues.Live(), fake.Secrets, fake.Login, fake.Apps, fake.Consent, fake.Shell } { one_life(h) }
         outside(h) { mut w => let _ = std.mem.replace(mut w, Outside { bug: w.bug.clone(), now: w.now, quiet: w.now, key: w.key, typed: w.typed, wanted: w.key, disk: w.disk.clone(), over: w.over, broken: w.broken.clone(), labels: w.labels.clone() }) }
     }
     std.hot.box_drop<Outside>(h)

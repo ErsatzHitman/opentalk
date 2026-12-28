@@ -52,6 +52,10 @@ pub struct Line {
     crossed: bool = false
     /// Something was slow, so that giving up is right.
     excused: bool = false
+    /// So often the session has looked for the server with more sound than it may keep.
+    full: u64 = 0
+    /// The session was told that the connection is over.
+    gone: bool = false
     /// So many times nothing happens.
     idle: u64 = 0
     /// The session should have ended by now, and gets nothing more.
@@ -117,12 +121,18 @@ priv layer Socket(h: u64): net.Http needs { net.Http, tearkit.host.Stage, Mouth,
     }
     fn prewarm(_url: str) {}
     fn next(_c: net.Call, timeout_ms: u64) -> Option<net.Event> {
-        if event(h) is .Some(e) { return .Some(e.clone()) }
-        on_line(h) { mut w => w.now += timeout_ms * MILLI }
+        if event(h) is .Some(e) {
+            if e is .Closed { .. } | .Failed { .. } | .Refused { .. } { on_line(h) { mut w => w.gone = !w.token_call } }
+            return .Some(e.clone())
+        }
+        on_line(h) { mut w =>
+            w.now += timeout_ms * MILLI
+            if !w.token_call && !w.ready && w.sound.len() > 48_000 { w.full += 1 }
+        }
         .None
     }
     fn say(_c: net.Call, move m: net.Message) { on_line(h) { mut w => w.said(m) } }
-    fn bye(_c: net.Call, _code: u16, _reason: str) { on_line(h) { mut w => w.left = true } }
+    fn bye(_c: net.Call, _code: u16, _reason: str) { on_line(h) { mut w => w.left = true; w.wants(!w.gone, "no-goodbye-to-nobody", "the connection is over") } }
     fn close(move c: net.Call) {
         net.Http.close(move c)
         // After the last call the listener still waits for a packet, and nobody else would give it one
@@ -151,6 +161,8 @@ priv fn event(h: u64) -> Option<net.Event> needs { tearkit.host.Stage, Mouth, ap
         if !w.down.is_empty() { return }
         w.wants(!w.cancelled, "cancel-is-heard", "the session goes on")
         w.wants(w.lost == "", "gives-up-at-once", "after: ${w.lost}")
+        // The first look may be the one that the sound came in
+        w.wants(w.full < 2 || w.ready, "keeps-no-endless-sound", "${w.sound.len()} samples wait")
         w.ending = w.cancelled || w.lost != ""
     }
     loop {
