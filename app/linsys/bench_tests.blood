@@ -51,8 +51,9 @@ pub fn tell(pid: u64, sig: str) needs { std.sys.Process } { let c = std.sys.comm
 pub fn bus(dir: str) -> u64 needs { C, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
     let conf = "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\" \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\"><busconfig><type>session</type><listen>unix:path=$dir/bus</listen><servicedir>$dir/services</servicedir><auth>EXTERNAL</auth><policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/><allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>"
     std.sys.Fs.write("$dir/bus.conf", std.bytes.of_str(conf))?
-    let pid = background("dbus-daemon --nofork --config-file=\"$$1/bus.conf\"", dir)?
-    appears("$dir/bus")
+    let pid = background("dbus-daemon --nofork --print-address=3 --config-file=\"$$1/bus.conf\" 3>\"$$1/ready\"", dir)?
+    // It writes its address once it listens; the socket's file is there before that and refuses callers.
+    for _ in 0..1000u64 { if (std.sys.Fs.read("$dir/ready") ?? []).len() > 0 { break }; nap(10) }
     for k in ["DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS"] { set(k, "unix:path=$dir/bus") }
     pid
 }

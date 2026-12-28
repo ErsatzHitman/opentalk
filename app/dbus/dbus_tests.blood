@@ -7,9 +7,10 @@ priv fn daemon(dir: str) -> Daemon needs { std.sys.Fs, std.sys.Process, std.sys.
     let conf = "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\" \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\"><busconfig><type>session</type><listen>unix:path=$dir/bus</listen><auth>EXTERNAL</auth><policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/><allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>"
     std.sys.Fs.write("$dir/bus.conf", std.bytes.of_str(conf))?
     let c = std.sys.command("sh")
-    c.args = ["-c", "timeout 50 dbus-daemon --nofork --config-file=\"$$1/bus.conf\" >/dev/null 2>&1 & echo $$!", "sh", dir.clone()]
+    c.args = ["-c", "timeout 50 dbus-daemon --nofork --print-address=3 --config-file=\"$$1/bus.conf\" 3>\"$$1/ready\" >/dev/null 2>&1 & echo $$!", "sh", dir.clone()]
     let out = std.sys.Process.run(c)?
-    for _ in 0..200u64 { if (try std.sys.Fs.stat("$dir/bus")) is .Ok(_) { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+    // It writes its address once it listens; the socket's file is there before that and refuses callers.
+    for _ in 0..1000u64 { if (std.sys.Fs.read("$dir/ready") ?? []).len() > 0 { break }; std.sys.Clock.sleep(std.time.millis(10)) }
     Daemon { dir: dir.clone(), pid: std.text.parse_u64(out.stdout.trim()) ?? 0 } // ascii
 }
 priv fn Daemon.at(d: Daemon) -> str { "unix:path=${d.dir}/bus" }
