@@ -471,7 +471,8 @@ def _(b):
         # Locked: the first answer comes without a dialog, and the end does not wait for the one that follows.
         security("lock-keychain", path)
         m = b.start("macsys", alone=False)
-        m.ask("get groq", "^value -$"); m.ask("keys", "^keys .*Asking"); m.quit()
+        # Where macOS can show no dialog, as on a machine without a screen, its question may already have ended with a no.
+        m.ask("get groq", "^value -$"); m.ask("keys", "^keys .*(Asking|Refused .*access to the keychain)"); m.quit()
 
 
 def build(folder):
