@@ -56,7 +56,10 @@ priv fn LogState.write(s: LogState, path: str, level: str, area: str, text: str)
 
 priv fn add_to_log(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let old: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
-    if old is .Some(s) && s.len > RUN_MAX { std.sys.Fs.rename(path, "${path[..path.len() - 4]}.old.log")? }
+    if old is .Some(s) && s.len > RUN_MAX {
+        // Without the old lines the log is still a log; without an end to its growth it fills the disk
+        std.sys.Fs.rename(path, "${path[..path.len() - 4]}.old.log") catch { _ => std.sys.Fs.remove(path)? }
+    }
     append_text(path, line)?
 }
 

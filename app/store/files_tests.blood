@@ -48,10 +48,18 @@ test "a file that is no settings file is kept beside the new one" {
         write_file(config_file(HOME), odd.view_of())?
         let (c, notes) = load_config(HOME)
         assert c == conf.Config {} && notes.len() == 1 && std.sys.Fs.read(std.path.join(HOME, "config.json.bad"))?.len() == 4
-        // Something that is no file at all
-        std.sys.Fs.remove(std.path.join(HOME, "config.json.bad"))?
-        std.sys.Fs.make_dir_all(config_file(HOME))?
-        assert load_config(HOME).1.len() == 1 && names(HOME)? == ["config.json.bad"]
+    }
+}
+
+test "a file that cannot be read stays until there is a new one" {
+    provide { std.sys.MemFs(), MemoryGuard(true) } {
+        // A folder cannot be read as a file, on any system
+        put_text("$HOME/config.json/inside", "x")?
+        let (c, notes) = load_config(HOME)
+        assert c == conf.Config {} && notes.len() == 1 && notes[0].contains("cannot be read")
+        assert names(HOME)? == ["config.json"]
+        save_config(HOME, conf.Config { hotkey: "F8" })?
+        assert text_of("config.json.bad/inside")? == "x" && load_config(HOME) == (conf.Config { hotkey: "F8" }, [])
     }
 }
 

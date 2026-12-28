@@ -56,6 +56,17 @@ test "a log that has grown too large starts anew" {
     }
 }
 
+test "a log whose old lines cannot be kept goes on without them" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test } {
+        put_text("$LOGS/daemon.old.log/inside", "x")?
+        provide { FileLog(HOME, "") } {
+            put_text("$LOGS/daemon.log", std.text.repeat("y", RUN_MAX + 1))?
+            Log.say("a", "next")
+            assert log_text("daemon.log")? == "[       0.0] INFO  a: next\n"
+        }
+    }
+}
+
 test "a log that cannot be written disturbs nobody" {
     provide { std.sys.MemFs(), std.sys.Clock.Test } {
         // A file stands where the folder should be
