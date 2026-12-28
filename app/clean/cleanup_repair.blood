@@ -142,7 +142,8 @@ priv fn raised(word: str, turkish: bool) -> Option<str> {
 priv fn may_have_breaks(s: str) -> bool {
     let bytes: [u8] = s
     for i in 4..bytes.len() {
-        if bytes[i - 1] == ' ' && (bytes[i] | 0x20) is 'l' | 'p' && (bytes[i - 4] | 0x20) == 'n' && (bytes[i - 3] | 0x20) == 'e' && (bytes[i - 2] | 0x20) == 'w' { return true }
+        let command = bytes[i - 1] == ' ' && (bytes[i] | 0x20) is 'l' | 'p'
+        if command && (bytes[i - 4] | 0x20) == 'n' && (bytes[i - 3] | 0x20) == 'e' && (bytes[i - 2] | 0x20) == 'w' { return true }
     }
     false
 }

@@ -42,7 +42,8 @@ priv fn is_colon(p: Part) -> bool { p.mark is .Some(':' | ';') }
 
 /// A mark that belongs to the word before it.
 priv fn is_closing(p: Part) -> bool {
-    p.mark is .Some(',' | '.' | ';' | ':' | '!' | '?' | '…' | ')' | ']' | '}' | '»' | '”' | '。' | '、' | '，' | '！' | '？' | '；' | '：' | '）' | '」' | '』' | '】')
+    p.mark is .Some(',' | '.' | ';' | ':' | '!' | '?' | '…' | ')' | ']' | '}' | '»' | '”' |
+        '。' | '、' | '，' | '！' | '？' | '；' | '：' | '）' | '」' | '』' | '】')
 }
 
 /// A mark that belongs to the word after it.
