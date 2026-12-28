@@ -29,6 +29,7 @@ test "a second start hands its orders over and leaves" {
             assert plat.Host.send(.Reload, 0) == Option.None
             assert plat.Host.claim() is .First
             assert plat.Host.claim() is .First
+            assert plat.Host.send(.QueryPhase, 1000) == Option.Some(1)
             plat.Host.set_phase(3)
             let (said, ok) = bench.again("second")?
             if !ok { std.sys.Stdio.eprintln(said) }

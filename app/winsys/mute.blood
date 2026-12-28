@@ -23,7 +23,8 @@ pub fn default_output() -> str needs { winsys.sys.W, winsys.com.V } fails { wins
     defer winsys.sys.W.CoTaskMemFree(p)
     winsys.sys.wide_at(p)
 }
-priv fn volume(id: str) -> u64 needs { winsys.sys.W, winsys.com.V } fails { winsys.sys.Failed } {
+/// `IAudioEndpointVolume` of a device; release it.
+pub fn volume(id: str) -> u64 needs { winsys.sys.W, winsys.com.V } fails { winsys.sys.Failed } {
     let e = devices()?
     defer winsys.com.release(e)
     let d = winsys.com.get_named(e, 5, id, "GetDevice")?

@@ -104,8 +104,9 @@ test "icon and name of classic programs" {
         let small = plat.Apps.icon(explorer, 4) ?? a
         assert small.size == 16 && small.rgba.len() == 16 * 16 * 4
         // Both ways, whichever of them the layer took.
-        let shown = winsys.com.inside(true) { => winsys.icon.shown(explorer.path, 32) }
-        for v in [winsys.icon.extract(explorer.path, 32), shown] {
+        let notepad = system_exe("notepad.exe")
+        let shown = winsys.com.inside(true) { => winsys.icon.shown(notepad, 32) }
+        for v in [winsys.icon.extract(notepad, 32), shown] {
             let rgba = v ?? []
             assert rgba.len() == 32 * 32 * 4 && alphas(rgba).0 > 200
         }

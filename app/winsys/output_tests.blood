@@ -137,20 +137,29 @@ test "the default output is muted and unmuted again" {
     provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, std.sys.Host } { provide { WinOutput } {
         assert !plat.Output.unmute("{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}")
         assert plat.Output.margin_ms() == 60
-        let marked: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
-        let token = plat.Output.mute() { id => marked.with { mut m => m.push(id.clone()) } }
-        match token {
-            .Some(id) => {
-                assert marked.with { mut m => m.clone() } == [id.clone()]
-                assert winsys.mute.is_muted(id) ?? false
-                // Muted already: not ours.
-                assert plat.Output.mute() { id => marked.with { mut m => m.push(id.clone()) } } == Option.None
-                assert plat.Output.unmute(id) && !(winsys.mute.is_muted(id) ?? true)
-                assert plat.Output.unmute(id)
-                assert marked.with { mut m => m.len() } == 1
-            }
-            .None => std.sys.Stdio.eprintln("SKIPPED: this computer has no output, or it is muted")
+        let id = winsys.mute.default_output() ?? { std.sys.Stdio.eprintln("SKIPPED: this computer has no output"); return }
+        // The switch itself, on one object.
+        let v = winsys.mute.volume(id)?
+        let before = winsys.com.get_i32(v, 15, "GetMute")?
+        for on in [1i32, 0i32] {
+            winsys.com.set(v, 14, on, 0, "SetMute")?
+            assert winsys.com.get_i32(v, 15, "GetMute")? == on
         }
+        winsys.com.set(v, 14, 1, 0, "SetMute")?
+        let shared = winsys.mute.is_muted(id)?
+        winsys.com.set(v, 14, before, 0, "SetMute")?
+        winsys.com.release(v)
+        if !shared { std.sys.Stdio.eprintln("SKIPPED: Wine forgets the switch with the object"); return }
+        if before != 0 { assert plat.Output.mute() { _ => } == Option.None; return }
+        let marked: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+        assert plat.Output.mute() { t => marked.with { mut m => m.push(t.clone()) } } == Option.Some(id.clone())
+        assert marked.with { mut m => m.clone() } == [id.clone()]
+        assert winsys.mute.is_muted(id) ?? false
+        // Muted already: not ours.
+        assert plat.Output.mute() { t => marked.with { mut m => m.push(t.clone()) } } == Option.None
+        assert plat.Output.unmute(id) && !(winsys.mute.is_muted(id) ?? true)
+        assert plat.Output.unmute(id)
+        assert marked.with { mut m => m.len() } == 1
         let _ = std.sync.Mutex.into_inner(move marked)
     } } }
 }

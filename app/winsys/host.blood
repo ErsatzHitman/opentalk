@@ -130,7 +130,7 @@ priv fn make_window(inst: u64, news: u64, left: u64) -> u64 needs { winsys.sys.W
     let h = winsys.sys.W.CreateWindowExW(0, winsys.sys.wide(CLASS), winsys.sys.wide("OpenTalk Daemon"), 0x80000000, 0, 0, 0, 0, 0, 0, inst, 0)
     if h == 0 { return 0 }
     let hook = winsys.sys.W.RegisterWindowMessageW(winsys.sys.wide("SHELLHOOK"))
-    for (name, value) in [(P_LEFT, left), (P_HOOK, hook.to_u64()), (P_NEWS, news)] { let _ = winsys.sys.W.SetPropW(h, winsys.sys.wide(name), value) }
+    for (name, value) in [(P_LEFT, left), (P_HOOK, hook.to_u64()), (P_PHASE, 1), (P_NEWS, news)] { let _ = winsys.sys.W.SetPropW(h, winsys.sys.wide(name), value) }
     // An elevated instance still gets orders from a normal one.
     for id in 0x8001u32..0x800Eu32 { let _ = winsys.sys.W.ChangeWindowMessageFilterEx(h, id, 1, 0) }
     let _ = winsys.sys.W.WTSRegisterSessionNotification(h, 0) // NOTIFY_FOR_THIS_SESSION
