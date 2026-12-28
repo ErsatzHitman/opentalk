@@ -1,0 +1,26 @@
+/// Windows. The compiler lets only `main` provide what calls into COM, so the layers are there, and the two halves of
+/// a start here.
+namespace opentalk
+
+pub bundle OnWindows = { winsys.sys.W, plat.Shell, plat.Host, store.Guard }
+
+/// Until the app is known to be the only one; the threads of the hotkey and the clipboard start afterwards.
+priv fn begin_windows(args: Vec<str>) -> Result<Ready, i32> needs { Libraries, OnWindows, Posix, Crt } {
+    // The program has no console of its own, and a write without one fails.
+    if !args.is_empty() && args[0] != "--hidden" { let _ = winsys.shell.attach_console() }
+    let run = asked(args) ?? return .Err(cmd.WRONG_USE)
+    if plain(run) is .Some(code) { return .Err(code) }
+    let s = settings(run)
+    let dir = folder() ?? return .Err(1)
+    provide { store.FileLog(dir, log_name(run, args)), winsys.WinSecrets(dir) } {
+        match move first(run, dir, s) { .Go(start) => .Ok(Ready { start, dir, s }), .Over(code) => .Err(code) }
+    }
+}
+
+priv fn on_windows(r: Ready, began_ns: u64) -> i32
+    needs { Libraries, OnWindows, plat.Keys, plat.Board, plat.Output, plat.Players, plat.Login, plat.Apps, plat.Consent, mic.Capture, mic.Speaker } {
+    provide { store.FileLog(r.dir, ""), winsys.WinSecrets(r.dir) } {
+        if !r.s.recording.is_empty() { provide { mic.Capture.Inject(r.s.recording.clone(), r.s.recording_ms) } { return app(r.start, r.dir, r.s, began_ns) } }
+        app(r.start, r.dir, r.s, began_ns)
+    }
+}

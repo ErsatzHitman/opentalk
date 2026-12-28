@@ -1,0 +1,84 @@
+namespace opentalk
+
+/// Another app that runs, or none. `told` counts the orders it was sent.
+priv layer Other(claim_: plat.Claim, answers: bool, told: std.sync.Atomic<u32>): plat.Host {
+    fn claim() -> plat.Claim { claim_ }
+    fn next(_wait_ms: u64) -> Option<plat.HostEvent> { .None }
+    fn set_phase(_code: u64) {}
+    fn send(_order: nav.Order, _wait_ms: u64) -> Option<u64> { let _ = told.fetch_add(1, .Relaxed); if answers { .Some(1) } else { .None } }
+    fn release() {}
+}
+priv layer Quiet: store.Log {
+    fn say(_area: str, _text: str) {}
+    fn warn(_area: str, _text: str) {}
+    fn error(_area: str, _text: str) {}
+    fn debug(_area: str, _text: str) {}
+    fn show_debug(_on: bool) {}
+    fn flush() {}
+}
+/// How a start ends beside that app, and how many orders went over. -1: it is the app now.
+priv fn beside_other(c: plat.Claim, answers: bool, order: Option<nav.Order>) -> (i32, u32) needs { std.sys.Stdio, store.Log } {
+    let told: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
+    let code = started(told, c, answers, order)
+    (code, std.sync.Atomic.into_inner(move told))
+}
+priv fn started(told: std.sync.Atomic<u32>, c: plat.Claim, answers: bool, order: Option<nav.Order>) -> i32 needs { std.sys.Stdio, store.Log } {
+    provide { Other(c, answers, told) } {
+        match move claim(Start { launch: runner.Launch {} }, order) { .Go(_) => -1, .Over(n) => n }
+    }
+}
+
+test "only one app runs, and a second start hands over its order" {
+    provide { std.sys.Host, Quiet } {
+        assert beside_other(.First, false, .Some(.Toggle)) == (-1, 0)
+        assert beside_other(.Taken, true, .Some(.Toggle)) == (0, 1)
+        // At login: there is nothing to say.
+        assert beside_other(.Taken, true, .None) == (0, 0)
+        assert beside_other(.Taken, false, .Some(.OpenPage { route: .Home })).0 == 1
+        assert beside_other(.Failed, false, .None) == (1, 0)
+    }
+}
+
+test "the log has the name of the mode, and that of the app is empty" {
+    assert log_name(.App { page: .None }, []) == "" && log_name(.Background, ["--hidden"]) == ""
+    assert log_name(.Tell { order: .Toggle, start: true }, ["--toggle"]) == "" && log_name(.SelfTest, ["--selftest"]) == "--selftest"
+}
+
+test "seconds and words of the demos" {
+    assert duration(["idle", "2.5"]) == .Some(2500) && duration(["idle", "99999"]) == .Some(600000)
+    assert duration(["idle"]) is .None && duration(["idle", "-1"]) is .None && duration(["idle", "x"]) is .None && duration(["idle", "nan"]) is .None
+    assert after_word(["a", "--level", "1"], "--level") == .Some("1") && after_word(["--level"], "--level") is .None
+}
+
+test "a server with a certificate of its own is refused before anything is sent to it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live, net.Http.Live(net.Config {}) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let refused = scope {
+            let wires = fork { net.Http.run() }
+            let server = fork { impostor(listener) }
+            let answer = try net.send(net.Request.get("https://localhost:$port/").timeout(5000))
+            net.Http.stop()
+            std.tasks.Task.join_ok(move server)
+            std.tasks.Task.join_ok(move wires)
+            match move answer { .Err(.Certificate { msg }) => msg.clone(), .Err(e) => "other: $e", .Ok(_) => "accepted" }
+        }
+        assert refused.contains("not from an authority") || std.sys.Env.var("OPENTALK_WINE") is .Some(_)
+    } }
+}
+
+test "a server that nobody comes to, or that hears something else, does not hang" {
+    provide { std.sys.Host, crypt.Crypt.Os } { provide { crypt.Crypt.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.send(client, b"GET / HTTP/1.1\r\n\r\n")?
+        std.sys.Net.shutdown_write(client)?
+        impostor(listener)
+        let said = std.bytes.Bytes.new()
+        assert (std.sys.Net.recv_upto(client, mut said, 100) ?? 0) == 0
+    } }
+}
