@@ -1,0 +1,121 @@
+/// `--render-tray-popup`: Home or a page of the popup in a state that the arguments name.
+namespace visual
+
+priv const DESK: u32 = 0xE9EBF0
+priv const DESK_DARK: u32 = 0x101215
+priv const RECENT: [str; 2] = ["Send the revised budget to Priya before the Thursday review.", "Remind me to renew the domain and check the DNS records."]
+
+/// The route a page name stands for: those of `--settings`, and `entry:<id>`, `picker:<name>`, `snippet:new` and `snippet:<index>`.
+priv fn route_of(name: str) -> nav.Route {
+    let lower = kit.lower(kit.trim(name))
+    if after(lower, "entry:") is .Some(n) && whole(n) is .Some(id) { return .HistoryEntry { id } }
+    if after(lower, "picker:") is .Some(p) && picker_of(p) is .Some(picker) { return .Pick { picker } }
+    if after(lower, "snippet:") is .Some(s) {
+        if s == "new" { return .SnippetEdit { index: .None } }
+        if natural(s) is .Some(i) { return .SnippetEdit { index: .Some(i) } }
+    }
+    nav.Route.parse(.Some(name.clone()))
+}
+
+priv fn picker_of(name: str) -> Option<nav.Picker> {
+    match name {
+        "language" => .Some(.Language), "inputdevice" => .Some(.InputDevice), "micwarm" => .Some(.MicWarm), "retention" => .Some(.Retention)
+        "sttprovider" => .Some(.SttProvider), "llmprovider" => .Some(.LlmProvider), "llmmodel" => .Some(.LlmModel), "llmrewritemodel" => .Some(.LlmRewriteModel)
+        _ => .None
+    }
+}
+
+/// Draws one picture into `path`; what is wrong with the arguments, or with Rune.
+pub fn draw_popup(path: str, a: Args, home: Home, version: str) needs { ui.Raw, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let page = a.value("--page") ?? ""
+    let os = a.os()
+    let dark = a.has("--dark")
+    let shot = if page == "gallery" || page == "gallery-list" || page == "list" { draw_gallery(path, a, page != "gallery")? } else {
+        let now_ms = whole(a.value("--now") ?? "") ?? std.sys.Clock.wall().ns / 1000000
+        // Home shows what the arguments say, whoever draws it.
+        let x = Screen.new(if page == "" { Home {} } else { home.clone() }, os, dark, now_ms, version)
+        x.zones = [(e.ts, offset_at(e.ts)) for e in home.file]
+        x.d.utc_offset = offset_at(now_ms)
+        x.s.set_env(dark, a.scale())?
+        // Whatever happens, the next one finds no window.
+        let p = try { x.shoot(path, page, a)? } catch { e => { x.leave()?; fail e.clone() } }
+        x.leave()?
+        p
+    }
+    if !a.has("--transparent") { shot.on_color(if dark { DESK_DARK } else { DESK }) }
+    save(path, shot)?
+}
+/// How far the clocks here are from UTC at a time, as the app shows it.
+priv fn offset_at(ms: i64) -> i64 needs { std.sys.Clock } {
+    // The year 2255: nanoseconds fit into 64 bits.
+    let most: i64 = 9_000_000_000_000
+    std.sys.Clock.zone_offset(std.time.Timestamp { ns: std.num.clamp(ms, -most, most) * 1_000_000 }) ?? 0
+}
+pub fn save(path: str, p: Picture) needs { std.sys.Fs } fails { Failed } { std.sys.Fs.write(path, write_png(p)) catch { _ => fail Failed { why: "could not write $path" } } }
+
+priv fn Screen.shoot(mut x: Screen, path: str, page: str, a: Args) -> Picture needs { ui.Raw, std.sys.Fs } fails { Failed } {
+    if page == "" { x.at_home(a)? } else { x.at_page(page, a)? }
+    x.fit()?
+    x.picture(path)?
+}
+priv fn Screen.at_home(mut x: Screen, a: Args) needs { ui.Raw } fails { Failed } {
+    if a.has("--recording") { x.phase = .Recording { hold: false } } else if a.has("--transcribing") { x.phase = .Thinking }
+    x.d.pill_hidden = a.has("--pill-hidden")
+    x.d.can_retry = a.has("--retry")
+    if a.has("--setup") { x.d.permissions = .Some(plat.Permissions { microphone: .NotAsked, control: .Denied, pane: "Accessibility" }) }
+    if a.has("--recent") { for i in 0..RECENT.len() { x.file.push(hist.Entry { id: (2 - i).to_i64(), ts: x.d.now_ms - i.to_i64(), text: RECENT[i].clone() }) } }
+    x.answer(.History { limit: 200, query: "" })
+    x.order(if a.has("--focus") { .ToggleByKeys } else { .Toggle })?
+    if a.value("--hover") is .Some(label) { let key = x.row_named(label)?; x.hover(key)? }
+}
+/// The row of Home whose name holds these words.
+priv fn Screen.row_named(mut x: Screen, label: str) -> str needs { ui.Raw } fails { Failed } {
+    let all = x.dump()?.all()
+    for t in x.p.choices() { for n in all { if n.key == popup.home_key(t) && kit.lower(n.name).contains(kit.lower(label)) { return n.key.clone() } } }
+    fail Failed { why: "no row matches '$label'", wrong: true }
+}
+
+priv fn Screen.at_page(mut x: Screen, name: str, a: Args) needs { ui.Raw } fails { Failed } {
+    let route = route_of(name)
+    if popup.open_sheet(route, x.c, x.d) is .None { fail Failed { why: "no page '$name'", wrong: true } }
+    x.p.win.room = height_of(a)
+    x.fresh()
+    x.order(.Open { route })?
+    // Everything in reach of the pointer, before the page scrolls.
+    x.fit()?
+    if a.number("--scroll") is .Some(dy) && dy > 0.0 { x.wheel(dy)? }
+    if a.value("--hover") is .Some(what) { let key = x.item_key(what)?; x.hover(key)? }
+    if a.id("--focus") is .Some(id) {
+        let t = popup.Todo {}
+        let fx = x.p.go_to(mut t, .Item { id })
+        x.p.run(mut t, fx)
+        x.fresh(); x.s.u.focus(WIN, look.key(id, .Main)); x.step(0.3)?
+    }
+    if a.id("--edit") is .Some(id) {
+        if x.dump()?.at(look.key(id, .Main)) is .None { fail Failed { why: "no field '$id'", wrong: true } }
+        x.press(look.key(id, .Main))?
+        x.let_go()?
+    }
+    if a.value("--type") is .Some(text) { x.typed(text)? }
+    if a.has("--select-all") { x.key("a", 2)? }
+    let fx: Vec<page.Effect> = []
+    if a.value("--toast") is .Some(text) { fx.push(.Toast { text: text.clone() }) }
+    if a.has("--confirm") { fx.push(.Ask { title: "Delete this entry?", body: "It is removed from this computer and cannot be recovered.", action: "Delete", destructive: true, then: .DeleteEntry { id: 1 } }) }
+    if !fx.is_empty() { let t = popup.Todo {}; x.p.run(mut t, fx); x.fresh(); x.step(0.3)? }
+}
+/// A lower screen than that the Rust app did not take into account.
+pub fn height_of(a: Args) -> f32 { std.num.clamp(a.number("--height") ?? look.PAGE_MOST, 240.0, 2000.0) }
+/// `row:<n>` of the list, or the number of an item.
+priv fn Screen.item_key(x: Screen, what: str) -> str fails { Failed } {
+    let id: Option<u32> = if after(what, "row:") is .Some(i) {
+        if natural(i) is .Some(n) && n < x.p.body().rows.to_u64() { .Some(x.p.stops().first + n.to_u32()) } else { .None }
+    } else if natural(what) is .Some(n) { .Some(n.to_u32()) } else { .None }
+    if id is .Some(id) && x.p.stops().place(id) is .Some(_) { return look.key(id, .Main) }
+    fail Failed { why: "no item '$what' to hover", wrong: true }
+}
+/// Points per pixel and theme of the pretended display. Nothing slides into place, a picture shows the end of it.
+pub fn Stage.set_env(mut s: Stage, dark: bool, scale: f32) needs { ui.Raw } fails { Failed } {
+    let n = s.next()
+    s.u.t_env(n, dark, scale, false)
+    let _ = s.wait()?
+}

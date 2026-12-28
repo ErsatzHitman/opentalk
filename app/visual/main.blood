@@ -1,0 +1,41 @@
+/// The program behind `tools/shots`: many pictures from one Rune, which takes longer to start than to draw.
+///
+///   blood run visual.main.main -- <list>
+///   blood run visual.main.main -- --render-pill|--render-tray-popup <as for the app>
+///
+/// Each line of the file is one command of the app, its arguments parted by tabs. A line on standard output says
+/// what became of each: "ok <ms>" or "failed <why>". The exit code is 1 when one has failed.
+namespace visual.main
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    if args.is_empty() { std.sys.Stdio.eprintln("usage: visual.main <list of commands>, or one command of the app: --render-pill ..., --render-tray-popup ..."); return 2 }
+    if args[0].starts_with("--render-") {
+        let rest = args[1..].to_vec()
+        provide { std.tasks.PoolTasks, ui.Raw } { return (if args[0] == "--render-pill" { visual.render_pill(rest) } else { visual.render_popup(rest) }).to_u8() }
+    }
+    let list = std.sys.Fs.read_text(args[0]) catch { _ => { std.sys.Stdio.eprintln("could not read ${args[0]}"); return 2 } }
+    let home = visual.read_home(std.sys.Env.var("OPENTALK_HOME") ?? "")
+    provide { std.tasks.PoolTasks, ui.Raw } {
+        // The font that the pictures in tests/ref are drawn with.
+        let trouble = visual.with_rune("Liberation Sans, Arial") {
+            let bad: u32 = 0
+            for line in list.split("\n") {
+                if line == "" { continue }
+                let from = std.sys.Clock.now()
+                let said = try { draw(line.split("\t"), home)?; "ok ${(std.sys.Clock.now() - from) / 1000000}" } catch { visual.Failed { why, .. } => { bad += 1; "failed $why" } }
+                let _ = try std.sys.Stdio.write_out("$said\n")
+            }
+            if bad == 0 { "" } else { "$bad failed" }
+        }
+        if trouble != "" { std.sys.Stdio.eprintln(trouble); return 1 }
+    }
+    0
+}
+priv fn draw(all: Vec<str>, home: visual.Home) needs { ui.Raw, std.sys.Fs, std.sys.Clock } fails { visual.Failed } {
+    let a = visual.Args { list: all[1..].to_vec() }
+    if all[0] == "--render-pill" && all.len() > 3 { visual.draw_pill(all[1], (visual.number(all[2]) ?? 0.0).to_u64(), all[3], visual.Args { list: all[4..].to_vec() })?; return }
+    // The version of the Rust app that drew the pictures in tests/ref.
+    if all[0] == "--render-tray-popup" && all.len() > 1 { visual.draw_popup(all[1], a, home, "1.0.0")?; return }
+    fail visual.Failed { why: "unknown command '${all[0]}'" }
+}
