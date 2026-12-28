@@ -17,7 +17,7 @@ pub shareable service Checks {
     /// Says what was checked, and remembers a failure.
     fn note(good: bool, line: str)
     fn passed() -> bool
-    fn shown(win: u32)
+    fn shown(win: u32, on: bool)
     fn sees(win: u32) -> bool
 }
 
@@ -34,7 +34,7 @@ pub layer Checks.Live(file: str): Checks needs { std.sys.Stdio, std.sys.Fs } {
         }
     }
     fn passed() -> bool { found.with { mut f => !f.failed } }
-    fn shown(win: u32) { found.with { mut f => if !f.windows.contains(win) { f.windows.push(win) } } }
+    fn shown(win: u32, on: bool) { found.with { mut f => f.windows.retain() { w => w != win }; if on { f.windows.push(win) } } }
     fn sees(win: u32) -> bool { found.with { mut f => f.windows.contains(win) } }
 }
 priv fn put(mut f: Found, file: str, line: str) needs { std.sys.Stdio, std.sys.Fs } {
@@ -46,17 +46,23 @@ priv fn put(mut f: Found, file: str, line: str) needs { std.sys.Stdio, std.sys.F
 /// Looks at what the bridge says about the windows, on its way to the loop.
 pub layer Watched: runner.Queues needs { runner.Queues, Checks } {
     fn post(move n: runner.Note) {
-        if n is .Ui { event: .Window { win, state: 1, .. } } { Checks.shown(win) }
-        if n is .Ui { event: .OverlayFailed { win, why } } { Checks.say("note: window $win does not float: $why") }
+        if n is .Ui { event: .Window { win, state, .. } } && state < 3 { Checks.shown(win, state == 1) }
+        // It counted as shown before. The app opens an ordinary window in its place, which has to come too.
+        if n is .Ui { event: .OverlayFailed { win, why } } { Checks.shown(win, false); Checks.say("note: window $win does not float: $why") }
         runner.Queues.post(move n)
     }
     ..
 }
 
 /// One fork beside the app. Afterwards the app quits, and [[finish_checks]] has the last word.
-priv fn check_all(wine: bool) needs { Checks, runner.Queues, net.Http, crypt.Crypt, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Random } {
+priv fn check_all(wine: bool, place: plat.Claim) needs { Checks, runner.Queues, net.Http, crypt.Crypt, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Random } {
     let wide = std.tasks.Tasks.width()
     Checks.note(wide >= 32, "$wide threads for what waits, 32 are needed")
+    match place {
+        .First => Checks.note(true, "it is the only $NAME that runs, and others can reach it")
+        .Taken => Checks.say("note: another $NAME runs, so nobody can reach this one")
+        .Failed => Checks.note(false, "it can neither find nor become the running $NAME")
+    }
     check_requests(wine)
     let until = std.sys.Clock.now() + WINDOWS_WAIT_MS * 1000000
     while !(Checks.sees(PILL) && Checks.sees(runner.POPUP)) && std.sys.Clock.now() < until { nap(50) }

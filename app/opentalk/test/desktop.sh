@@ -5,7 +5,7 @@
 #
 #   app/opentalk/test/desktop.sh <program> [folder for logs and pictures]
 #
-# Needs Xvfb, openbox, xterm, xdotool, dbus-daemon, pulseaudio with pactl and paplay, xclip, ImageMagick and curl. DISPLAY_NO and
+# Needs Xvfb, openbox, flock, xterm, xdotool, dbus-daemon, pulseaudio with pactl and paplay, ImageMagick and curl. DISPLAY_NO and
 # PORT choose what others use already.
 set -uo pipefail
 exe=$(realpath "$1"); out=$(realpath -m "${2:-$(mktemp -d)}")
@@ -65,7 +65,9 @@ app --hidden
 sed -n 's/^.*ready in/        ready in/p' "$log"
 picture 1-idle
 unmuted || bad "speakers start unmuted"
-speaking() { until_ 20 muted && ok "speakers are muted while it listens" || bad "speakers are muted while it listens"; picture 2-recording; }
+speaking() { until_ 20 muted && ok "speakers are muted while it listens" || bad "speakers are muted while it listens"; picture 2-recording; check "the pill shows" test "$(pill_colours 2-recording)" -gt 20; }
+# The lower right corner of the empty desktop has one colour.
+pill_colours() { convert "$out/$1.png" -crop 180x60+1090+740 -format %k info:; }
 dictate speaking || bad "the hotkey starts a recording"
 until_ 100 typed "quick brown fox jumps" && ok "the text arrives in xterm by hotkey" || bad "the text arrives in xterm by hotkey"
 check "the speakers come back" until_ 30 unmuted
@@ -83,6 +85,7 @@ until_ 100 typed "Second try works" && ok "a failure is tried again" || bad "a f
 for win in $(xdotool search --onlyvisible --name '^OpenTalk$'); do
   eval "$(xdotool getwindowgeometry --shell "$win")"; [ "$HEIGHT" -lt 300 ] || break
 done
+check "the popup opens" test "${HEIGHT:-0}" -ge 300
 before=$(cat "$OPENTALK_HOME/config.json")
 # The switch of the first line that has one.
 for y in $(seq $((Y + 70)) 12 $((Y + HEIGHT - 10))); do
@@ -91,7 +94,7 @@ for y in $(seq $((Y + 70)) 12 $((Y + HEIGHT - 10))); do
 done
 picture 6-changed
 diff <(echo "$before") "$OPENTALK_HOME/config.json" | sed 's/^/        /' | cut -c1-200 | head -8
-check "a click changes a setting on disk" test "$(cat "$OPENTALK_HOME/config.json")" != "$before"
+check "a click changes that setting on disk" grep -q '"audio_cues": false' "$OPENTALK_HOME/config.json"
 "$exe" --quit; check "it quits" until_ 60 gone; wait "$app"; check "with code 0" test $? -eq 0
 check "the speakers are on after it" unmuted
 
@@ -100,6 +103,8 @@ echo '{"version":3,"stt":{"provider":"deepgram","prefer_streaming":true}}' | set
 app --hidden
 xdotool windowfocus "$(xdotool search --class xterm | tail -1)"
 dictate; until_ 100 typed "live dictation of the fox" && ok "a live dictation arrives" || bad "a live dictation arrives"
+# The text would be the same if the whole recording had been sent at the end.
+check "and it was streamed" until_ 20 grep -q "latency .*streamed=1 provider=deepgram" "$log"
 
 hotkey; until_ 30 phase recording; until_ 20 muted || bad "muted again"
 "$exe" --quit; check "it quits during a recording" until_ 60 gone
@@ -108,9 +113,13 @@ check "and the speakers are on" unmuted
 app --hidden
 hotkey; until_ 30 phase recording; until_ 20 muted || bad "muted once more"
 kill -9 "${pids[0]}"
-check "without its display it ends" until_ 100 gone; wait "$app"; echo "        exit code $?"
+check "without its display it ends" until_ 100 gone; wait "$app"; check "with code 1" test $? -eq 1
 check "and the speakers are on again" unmuted
-check "no lock is left" test ! -e "$OPENTALK_HOME/daemon.sock"
+free() { [ ! -e "$OPENTALK_HOME/daemon.sock" ] && flock -n "$OPENTALK_HOME/daemon.lock" true; }
+check "no lock is left" free
+timeout 5 "$exe" >"$out/none.out" 2>&1; check "without a display it ends with code 1" test $? -eq 1
+check "says why" grep -q "OpenTalk cannot show its windows: " "$out/none.out"
+check "and leaves no lock" free
 
 grep -iE "warn|error" "$log" | sed 's/^/        /' | head -20
 [ "$failed" -eq 0 ] && echo "all well; logs and pictures in $out"

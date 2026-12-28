@@ -44,6 +44,23 @@ test "the log has the name of the mode, and that of the app is empty" {
     assert log_name(.Tell { order: .Toggle, start: true }, ["--toggle"]) == "" && log_name(.SelfTest, ["--selftest"]) == "--selftest"
 }
 
+test "only what prints something takes the terminal it was started from" {
+    assert !speaks([])
+    for line in ["--hidden", "--settings", "--settings stt", "--toggle", "--start", "--press"] { assert !speaks(line.split(" ")) }
+    for line in ["--help", "--version", "--nix", "--stop", "--bench", "--bench start", "--transcribe-file", "--transcribe-file a.wav", "--selftest", "--mock-stt"] { assert speaks(line.split(" ")) }
+}
+
+/// Whether the pill counts as open after `event`.
+priv fn sees(event: tree.Event) -> bool needs { runner.Queues, Checks } { runner.Queues.post(.Ui { event: event.clone() }); Checks.sees(PILL) }
+test "a window that could not be drawn does not count as open, and one in its place does" {
+    provide { std.sys.Host } { provide { runner.Queues.Live(), Checks.Live("") } { provide { Watched } {
+        assert sees(.Window { win: PILL, state: 1 }) && sees(.Window { win: PILL, state: 4 })
+        assert !sees(.OverlayFailed { win: PILL, why: "no driver" })
+        assert sees(.Window { win: PILL, state: 1 }) && !sees(.Window { win: PILL, state: 0 })
+        assert runner.Queues.next(0) is .Some(.Ui { event: .Window { win: PILL, state: 1, .. } })
+    } } }
+}
+
 test "seconds and words of the demos" {
     assert duration(["idle", "2.5"]) == .Some(2500) && duration(["idle", "99999"]) == .Some(600000)
     assert duration(["idle"]) is .None && duration(["idle", "-1"]) is .None && duration(["idle", "x"]) is .None && duration(["idle", "nan"]) is .None

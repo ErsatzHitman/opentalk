@@ -7,7 +7,7 @@ pub shareable extern service Terminal {
     priv fn write(fd: i32, bytes: [u8], n: std.ffi.CSize) -> i64 = "write"
 }
 
-priv const MARKS: [str; 4] = ["blood trap:", "blood failure:", "panicked at", "rune bridge:"]
+priv const MARKS: [str; 4] = ["blood trap:", "blood failure:", "panicked at", "runebridge: internal error:"]
 /// A trace of the calls is longer than the reason, which comes first.
 priv const MOST: u64 = 4000
 
@@ -56,6 +56,8 @@ priv fn no_windows(code: i32, said: str) -> str {
 test "the reason of a crash is found, and chatter is none" {
     assert reason("MESA: warning\nlibEGL: x\n") == ""
     assert reason("MESA: warning\nblood trap: index out of range in a.b at c.blood:3\n  frame\n") == "blood trap: index out of range in a.b at c.blood:3\n  frame"
+    // As `say_panics` of the bridge writes it; its other lines are no crash.
+    assert reason("runebridge: overlay 1: x\nrunebridge: internal error: boom (a.rs:3)\n") == "runebridge: internal error: boom (a.rs:3)"
     let long = "blood failure: ä"
     for _ in 0..3000 { long.push("ä") }
     let cut = reason(long)
