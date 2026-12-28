@@ -43,8 +43,8 @@ priv fn locked_card(mac: bool, say: str) -> core.Card {
     core.Card { title: "Unlock your keyring", body: "$say." }
 }
 
-/// No recording has this number, and nobody cancels it.
-priv const TEST_SEQ: u64 = 0xffff_ffff_ffff_ffff
+/// The number of a test at `api.Cancels`; no recording has it. Whoever cancels it also forgets it, when the test has answered.
+pub const TEST_SEQ: u64 = 0xffff_ffff_ffff_ffff
 
 pub const SAMPLE_TEXT: str = "um so i think we should uh ship the new release on friday you know because the the client is waiting"
 
