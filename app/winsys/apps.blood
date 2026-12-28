@@ -117,7 +117,7 @@ priv fn find_exe(exe: str) -> Option<str> needs { winsys.sys.W, std.sys.Fs } {
         let size: u32 = 1040
         // The default value, text with or without variables.
         if winsys.sys.W.RegGetValueW(root, winsys.sys.wide("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\$name"), 0, 6, 0, mut buf, mut size) != 0 { continue }
-        let path = kit.trim(winsys.sys.text_of(buf)).replace("\"", "")
+        let path = kit.trim(winsys.sys.text_of(buf)).clone().replace("\"", "")
         if path.len() > 0 && (std.sys.Fs.exists(path) ?? false) { return .Some(path) }
     }
     running(name)

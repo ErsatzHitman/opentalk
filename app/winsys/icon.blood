@@ -170,5 +170,5 @@ pub fn description(path: str) -> Option<str> needs { winsys.sys.W } {
 pub fn clean(s: str) -> str {
     let out = ""
     for c in s.chars() { if !(c < 32 || (c >= 127 && c < 160)) { out.push_char(c) } }
-    kit.trim(out)
+    kit.trim(out).clone()
 }

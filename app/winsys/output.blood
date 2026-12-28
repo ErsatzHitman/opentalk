@@ -19,7 +19,7 @@ pub layer WinOutput: plat.Output needs { winsys.sys.W, winsys.com.V } {
     }
     /// The Rust app keeps one id in the file; more than one, one to a line, appear when a device was gone at the end of
     /// a recording and another one was muted since.
-    fn tokens(file: str) -> Vec<str> { [kit.trim(l) for l in file.lines() if kit.trim(l).len() > 0] }
+    fn tokens(file: str) -> Vec<str> { [kit.trim(l).clone() for l in file.lines() if kit.trim(l).len() > 0] }
     fn file(tokens: Vec<str>) -> str { std.text.join(tokens, "\n") }
     fn margin_ms() -> u64 { 60 }
 }

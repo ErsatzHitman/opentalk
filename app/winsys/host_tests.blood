@@ -3,11 +3,6 @@ namespace winsys
 
 priv fn heard(ms: u64) -> Option<plat.HostEvent> needs { plat.Host } { plat.Host.next(ms) }
 priv fn window() -> u64 needs { winsys.sys.W } { winsys.sys.W.FindWindowW(winsys.sys.wide("OpenTalkDaemon"), 0) }
-/// What a page order means here: a page this version cannot read opens the window.
-priv fn landing(o: nav.Order) -> plat.HostEvent {
-    let (id, word) = o.encode()
-    .Order { order: nav.Order.decode(id, word) ?? .OpenHome }
-}
 
 priv fn second_start() -> bool needs { plat.Host } {
     let open: nav.Order = .OpenPage { route: .Dictionary }
@@ -34,7 +29,7 @@ test "a second start hands its orders over and leaves" {
             let (said, ok) = bench.again("second")?
             if !ok { std.sys.Stdio.eprintln(said) }
             assert ok
-            assert heard(1000) == Option.Some(landing(.OpenPage { route: .Dictionary }))
+            assert heard(1000) == Option.Some(.Order { order: .OpenPage { route: .Dictionary } })
             for o in [nav.Order.OpenHome, nav.Order.Press, nav.Order.Release, nav.Order.Quit] { assert heard(1000) == Option.Some(.Order { order: o }) }
             assert heard(50) == Option.None
             plat.Host.release()
