@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=OpenTalk
+GenericName=Dictation
+Comment=Hold a key, speak, and the text appears where you type
+Comment[de]=Taste halten, sprechen, und der Text erscheint dort, wo du schreibst
+Exec=opentalk
+Icon=com.opentalk.OpenTalk
+Terminal=false
+Categories=Utility;
+Keywords=dictation;speech;voice;transcription;microphone;
+StartupNotify=false
+StartupWMClass=com.opentalk.OpenTalk

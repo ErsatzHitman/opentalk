@@ -11,10 +11,10 @@ import org.junit.Test
 import java.io.File
 
 class LlmProviderDefaultsTest {
-    /** Drift guard: the built-in table must equal desktop `src/llm/registry.rs` (the source of truth). */
+    /** Drift guard: the built-in table must equal `rust/shared/llm/registry.rs` (the source of truth). */
     @Test
     fun builtInTableMatchesTheDesktopRegistry() {
-        val src = File(Fixtures.repoRoot(), "src/llm/registry.rs").readText()
+        val src = File(Fixtures.androidDir(), "rust/shared/llm/registry.rs").readText()
         val rows = Regex("""LlmProviderInfo \{ id: LlmProviderId::(\w+), name: "[^"]*", base_url: "([^"]*)", key_url: "[^"]*", secret: "([^"]*)", models: &\[([^\]]*)\], enterprise: (true|false) \}""")
             .findAll(src).toList()
         assertEquals("every provider row is parsed", LlmProviderId.entries.size, rows.size)
