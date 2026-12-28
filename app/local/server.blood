@@ -1,0 +1,252 @@
+/// The speech server that holds the chosen model: one at a time, kept until another model is wanted, so that only the
+/// first dictation after a start waits for it. It listens on 127.0.0.1 only, at a port that is free when it starts,
+/// and ends with OpenTalk: on Windows through a job object, elsewhere through the library that confines it.
+namespace local
+
+/// A model of two gigabytes on a slow disk takes a while.
+priv const START_MS: u64 = 180_000
+/// The library speaks before `main` begins.
+priv const CONFINE_MS: u64 = 10_000
+
+/// What the output of a starting server says so far.
+@derive(Eq, Show)
+priv enum Start {
+    Silent
+    Confined
+    Ready
+    /// It runs without its protection; the line that shows it.
+    Open { line: str }
+}
+
+/// `whole`: nothing more will come, so the last line counts even without its end.
+priv fn judge(log: str, wants_word: bool, whole: bool) -> Start {
+    let lines = log.split("\n")
+    let last = lines.len() - 1
+    let confined = !wants_word
+    let ready = false
+    for i in 0..lines.len() {
+        if i == last && !whole { break }
+        let line = kit.trim(lines[i])
+        if !confined {
+            confined = line == CONFINED
+            // The system's loader may speak first
+            if !confined && line != "" && !line.starts_with("dyld[") && !line.starts_with("objc[") { return .Open { line: line.clone() } }
+        }
+        if line.contains("Listening on:") { ready = true }
+    }
+    if ready { .Ready } else if confined { .Confined } else { .Silent }
+}
+
+/// The last words of a server that ended.
+priv fn tail(log: str) -> str {
+    let lines = [kit.truncate(kit.trim(l).clone(), 300) for l in log.split("\n") if kit.trim(l) != "" && !l.contains("winediag")]
+    std.text.join([l.clone() for l in lines[std.u64.saturating_sub(lines.len(), 6)..]], " | ")
+}
+priv fn exit_text(e: std.sys.Exit) -> str { match e { .Code { code } => "exit $code", .Signal { number } => "signal $number", .Unknown => "ended" } }
+
+priv fn log_file(shop: Shop) -> str { std.path.join(shop.root, "server.log") }
+priv fn log_text(shop: Shop) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy(std.sys.Fs.read(log_file(shop)) ?? []) }
+/// Windows servers are changed on the disk, and need not say anything.
+priv fn wants_word(shop: Shop) -> bool { !(shop.runtime.system is .Windows) }
+
+priv fn insecure(detail: str) -> api.Fault { fault(.Unavailable, "The local engine could not be secured. Download it again.", detail) }
+priv fn no_start(detail: str) -> api.Fault { fault(.Unavailable, "The local model could not start.", detail) }
+
+/// The chosen model with its files, or what the user has to do first.
+priv fn selected(d: Shared<Mutex<State>>, shop: Shop, id: str) -> (catalog.LocalModel, Manifest) needs { std.sys.Fs } fails { api.Fault } {
+    let m = shop.model(kit.trim(id)) ?? { fail unchosen(id) }
+    if manifest(shop.root, m.id) is .Some(files) { return (m, files) }
+    fail absent(m, d.with_mutex() { mut s => s.notes.clone() })
+}
+priv fn unchosen(id: str) -> api.Fault { fault(.NotConfigured, "Choose a local model in Settings > Speech-to-Text.", "local model \"$id\"") }
+priv fn absent(m: catalog.LocalModel, notes: Vec<catalog.Progress>) -> api.Fault {
+    if notes.any({ p => p.model == m.id && active(p) }) { return fault(.NotConfigured, "${m.name} is still downloading.", "downloading") }
+    fault(.NotConfigured, "${m.name} is not downloaded. Download it in Settings > Speech-to-Text.", "not installed")
+}
+
+/// How the server ended; `.None` while it runs.
+priv fn exited(mut s: State) -> Option<std.sys.Exit> needs { std.sys.Process } {
+    match move s.child.take() {
+        .None => .Some(.Unknown)
+        .Some(c) => {
+            let end = c.try_wait() ?? .Some(.Unknown)
+            end_child(std.mem.replace(mut s.child, .Some(move c)))
+            end
+        }
+    }
+}
+
+/// Ends the server.
+priv fn halt(d: Shared<Mutex<State>>) needs { std.sys.Process } { end_child(d.with_mutex() { mut s => s.live = .None; s.child.take() }) }
+/// Ends the server if it holds this model.
+priv fn halt_model(d: Shared<Mutex<State>>, model: str) needs { std.sys.Process } {
+    end_child(d.with_mutex() { mut s =>
+        if s.want is .Some(w) && w.0 == model { s.want = .None }
+        if s.live is .Some(l) && l.key.model == model { s.live = .None; s.child.take() } else { Option<std.sys.IoChild>.None }
+    })
+}
+/// Ends the server `id`, unless a later one runs already.
+priv fn halt_start(d: Shared<Mutex<State>>, id: u64) needs { std.sys.Process } {
+    end_child(d.with_mutex() { mut s => if s.live is .Some(l) && l.id == id { s.live = .None; s.child.take() } else { Option<std.sys.IoChild>.None } })
+}
+
+/// A port of 127.0.0.1 that nobody uses.
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}
+
+/// Starts the server for `m` and returns once it is known to be confined; its model still loads. The caller holds
+/// `starting`.
+priv fn launch(d: Shared<Mutex<State>>, shop: Shop, m: catalog.LocalModel, files: Manifest, key: Key, go: || -> bool from { go }) -> Live needs { Tools } fails { api.Fault } {
+    let dir = shop.programs()
+    if confine(shop.runtime, dir, std.sys.Fs.read(shop.lib) ?? []) is .Err(why) { fail insecure(why) }
+    if !runtime_ready(shop.runtime, dir) { restore(d, shop, go)? }
+    let port = free_port() ?? { fail no_start("no free port") }
+    let (server, args) = match command(m, files, model_dir(shop.root, m.id), key.language, port, threads()) {
+        .Ok(c) => c
+        .Err(why) => fail fault(.NotConfigured, "${m.name} is incomplete. Download it again.", why)
+    }
+    let program = std.path.join(dir, shop.runtime.program(server))
+    let cmd = std.sys.Command { args, cwd: dir, env: environment(shop.runtime, dir), ..std.sys.command(program) }
+    launch_command(d, shop, m.name, cmd, key, port)?
+}
+
+/// Without the engine's programs: they are fetched on macOS and Linux, where a new Mac or a new version of OpenTalk
+/// needs its own although the models are here.
+priv fn restore(d: Shared<Mutex<State>>, shop: Shop, go: || -> bool from { go }) needs { Tools } fails { api.Fault } {
+    let r: Result<(), Halt> = if shop.runtime.system is .Windows { .Err(failed("the engine is missing")) }
+        else { try { install_runtime(d, shop, { _done, _total => () }, go)? } }
+    match r {
+        .Ok(_) => {}
+        .Err(.Cancelled) => fail api.live_cancelled()
+        .Err(.Failed { why, .. }) => fail fault(.NotConfigured, "The local engine is not installed. Download a model in Settings > Speech-to-Text.", why)
+    }
+}
+
+priv fn launch_command(d: Shared<Mutex<State>>, shop: Shop, name: str, cmd: std.sys.Command, key: Key, port: u16) -> Live needs { Tools } fails { api.Fault } {
+    // The output goes to a file: nobody has to drain a pipe, and it is there to read after an error
+    let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .File { path: log_file(shop) }, own_group: true, reset_sigpipe: true }
+    std.sys.Fs.remove(log_file(shop)) ?? ()
+    let since = std.sys.Clock.now()
+    let id = d.with_mutex() { mut s => s.starts += 1; s.starts }
+    let live = Live { id, key: key.clone(), port, since }
+    let child = try { std.sys.spawn_io(cmd, how)? } catch { e => fail no_start("cannot run ${leaf(cmd.program)}: ${io_text(e.kind)}") }
+    end_child(d.with_mutex() { mut s => seat(mut s, live, move child) })
+    loop {
+        let end = ended_start(d, id)
+        match judge(log_text(shop), wants_word(shop), end is .Some(_)) {
+            .Confined | .Ready => break
+            .Open { line } => { halt_start(d, id); fail insecure("not confined to loopback: $line") }
+            .Silent => {}
+        }
+        if end is .Some(how) { fail broken(name, how, log_text(shop)) }
+        if std.sys.Clock.now() - since > CONFINE_MS * 1_000_000 { halt_start(d, id); fail insecure("it does not say that it is confined") }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    d.with_mutex() { mut s => if s.live is .Some(l) && l.id == id { s.live = .Some(Live { confined: true, ..l.clone() }) } }
+    live
+}
+
+priv fn broken(name: str, end: str, log: str) -> api.Fault {
+    fault(.Unavailable, "$name could not start. Try downloading it again.", "$end: ${tail(log)}")
+}
+/// Makes a new process the server; what has to end instead comes back.
+priv fn seat(mut s: State, live: Live, move child: std.sys.IoChild) -> Option<std.sys.IoChild> {
+    if s.leaving { return .Some(move child) }
+    s.live = .Some(live.clone())
+    std.mem.replace(mut s.child, .Some(move child))
+}
+/// How start `id` ended; `.None` while it runs. The server is forgotten then.
+priv fn ended_start(d: Shared<Mutex<State>>, id: u64) -> Option<str> needs { std.sys.Process } {
+    d.with_mutex() { mut s =>
+        if !(s.live is .Some(l) && l.id == id) { return .Some("stopped") }
+        let end = exited(mut s) ?? { return .None }
+        s.live = .None
+        end_child(s.child.take())
+        .Some(exit_text(end))
+    }
+}
+
+/// What a caller does next about the server it needs.
+@derive(Eq, Show)
+priv enum Next { Use { port: u16 }, Watch { live: Live }, Begin, Later, Leave }
+
+/// Decides, and takes what it decided: `Use` counts the caller among the users, `Begin` holds `starting`.
+priv fn decide(mut s: State, key: Key) -> Next needs { std.sys.Process } {
+    if s.leaving { return .Leave }
+    if s.starting { return .Later }
+    if s.live is .Some(l) && exited(mut s) is .None {
+        if l.key == key {
+            if !l.ready { return .Watch { live: l.clone() } }
+            s.users += 1
+            return .Use { port: l.port }
+        }
+        // Another dictation still needs the other model
+        if s.users > 0 { return .Later }
+    }
+    s.starting = true
+    .Begin
+}
+
+/// The port of the server for `m`, which is started if need be, in the place of any other. Give the server back with
+/// [[done_with]].
+priv fn ensure(d: Shared<Mutex<State>>, shop: Shop, m: catalog.LocalModel, files: Manifest, language: str, seq: u64) -> u16 needs { Tools, api.Cancels } fails { api.Fault } {
+    let key = Key { model: m.id.clone(), language: whisper_language(m, language) }
+    loop {
+        if api.Cancels.is_cancelled(seq) { fail api.live_cancelled() }
+        let next = d.with_mutex() { mut s => decide(mut s, key) }
+        match next {
+            .Use { port } => return port
+            .Leave => fail api.live_cancelled()
+            .Begin => { let _ = begin(d, shop, m, files, key, { || !api.Cancels.is_cancelled(seq) && !leaving(d) })? }
+            .Watch { live } => watch(d, shop, m.name, live)?
+            .Later => std.sys.Clock.sleep(std.time.millis(20))
+        }
+    }
+}
+priv fn done_with(d: Shared<Mutex<State>>) { d.with_mutex() { mut s => if s.users > 0 { s.users -= 1 } } }
+
+/// [[launch]] in the place of the server that was; frees `starting`.
+priv fn begin(d: Shared<Mutex<State>>, shop: Shop, m: catalog.LocalModel, files: Manifest, key: Key, go: || -> bool from { go }) -> Live needs { Tools } fails { api.Fault } {
+    defer d.with_mutex() { mut s => s.starting = false }
+    // First: two large models may not fit into the memory together
+    halt(d)
+    launch(d, shop, m, files, key, go)?
+}
+
+/// One look at a server whose model loads.
+priv fn watch(d: Shared<Mutex<State>>, shop: Shop, name: str, live: Live) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { api.Fault } {
+    let end = ended_start(d, live.id)
+    if end is .Some(how) { fail broken(name, how, log_text(shop)) }
+    if judge(log_text(shop), wants_word(shop), false) is .Ready {
+        d.with_mutex() { mut s => if s.live is .Some(l) && l.id == live.id { s.live = .Some(Live { ready: true, ..l.clone() }) } }
+        return
+    }
+    if std.sys.Clock.now() - live.since > START_MS * 1_000_000 {
+        halt_start(d, live.id)
+        fail fault(.Timeout, "$name took too long to load.", "no 'Listening on' within the start timeout")
+    }
+    std.sys.Clock.sleep(std.time.millis(10))
+}
+
+/// Remembers which model shall be ready; empty for none. The installing lane sees to it.
+priv fn wish(d: Shared<Mutex<State>>, model: str, language: str) {
+    d.with_mutex() { mut s => s.want = .Some((model.clone(), language.clone())) }
+    wake(d)
+}
+
+/// Does what [[wish]] asked for, without waiting for a model to load. A failure is told to the next dictation, which
+/// tries again.
+priv fn tend(d: Shared<Mutex<State>>, shop: Shop) needs { Tools } {
+    let (id, language) = d.with_mutex() { mut s => if s.starting || s.users > 0 { Option<(str, str)>.None } else { s.want.take() } } ?? { return }
+    if kit.trim(id) == "" { halt(d); return }
+    let m = shop.model(kit.trim(id)) ?? { return }
+    let files = manifest(shop.root, m.id) ?? { return }
+    let key = Key { model: m.id.clone(), language: whisper_language(m, language) }
+    let start = d.with_mutex() { mut s => !(s.live is .Some(l) && l.key == key && exited(mut s) is .None) && decide(mut s, key) is .Begin }
+    if start {
+        let _ = try begin(d, shop, m, files, key, { || !leaving(d) })
+    }
+}

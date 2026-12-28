@@ -1,0 +1,133 @@
+/// What the lanes of the engine know together: the queue of installations, what the page shows, and the server.
+namespace local
+
+/// The server that runs, or loads its model.
+@derive(Eq, Show)
+priv struct Live {
+    /// Counts starts, so that who waits for one does not take a later one for it.
+    id: u64
+    key: Key
+    port: u16
+    /// It has said that it is confined; it listens.
+    confined: bool = false
+    ready: bool = false
+    /// Nanoseconds of the clock.
+    since: u64 = 0
+}
+
+priv struct State {
+    /// Something changed; something is to be done. One token at a time is enough.
+    news: std.sync.Sink<u8>
+    orders: std.sync.Sink<u8>
+    /// Models to install, in the order they were asked for. The first is `busy` while its files come.
+    queue: Vec<str> = []
+    busy: str = ""
+    /// The installation that is running shall end.
+    stop: bool = false
+    notes: Vec<catalog.Progress> = []
+    version: u64 = 0
+    seen: u64 = 0
+    leaving: bool = false
+    /// Someone installs the engine's programs, or starts a server: one at a time.
+    fixing: bool = false
+    starting: bool = false
+    /// The model that shall be ready, and the language it will hear.
+    want: Option<(str, str)> = .None
+    starts: u64 = 0
+    live: Option<Live> = .None
+    child: Option<std.sys.IoChild> = .None
+    /// Dictations the server is working on.
+    users: u64 = 0
+}
+
+priv fn open_bell() -> std.sync.Channel<u8> { std.sync.Channel.new(1) }
+priv fn close_bell(move c: std.sync.Channel<u8>) { std.sync.Channel.release(move c) }
+priv fn open_desk(news: std.sync.Channel<u8>, orders: std.sync.Channel<u8>) -> Shared<Mutex<State>> { Shared.new_mutex<State>(State { news: std.sync.Channel.sink(news), orders: std.sync.Channel.sink(orders) }) }
+priv fn close_desk(move d: Shared<Mutex<State>>) needs { std.sys.Process } {
+    Shared.release_mutex_with(move d) { move s =>
+        let State { child, news, orders, .. } = move s
+        end_child(move child)
+        std.sync.Sink.release(move news)
+        std.sync.Sink.release(move orders)
+    }
+}
+priv fn end_child(move c: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move c { .Some(x) => std.sys.IoChild.abort(move x), .None => {} }
+}
+
+/// Changes what the page shows.
+priv fn tell(d: Shared<Mutex<State>>, f: |mut State| -> () from { f }) {
+    d.with_mutex() { mut s =>
+        f(mut s)
+        s.version += 1
+        let _ = s.news.try_send(0)
+    }
+}
+priv fn wake(d: Shared<Mutex<State>>) { d.with_mutex() { mut s => let _ = s.orders.try_send(0) } }
+
+priv fn is_news(d: Shared<Mutex<State>>) -> bool { d.with_mutex() { mut s => let new = s.version != s.seen; s.seen = s.version; new } }
+priv fn await_news(d: Shared<Mutex<State>>, news: std.sync.Channel<u8>, wait_ms: u64) -> bool needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + std.num.min(wait_ms, 86_400_000) * 1_000_000
+    loop {
+        if is_news(d) { return true }
+        let now = std.sys.Clock.now()
+        if now >= end { return false }
+        let _ = news.recv_timeout(end - now)
+    }
+}
+
+priv fn note(mut s: State, p: catalog.Progress) {
+    for i in 0..s.notes.len() { if s.notes[i].model == p.model { s.notes[i] = p.clone(); return } }
+    s.notes.push(p.clone())
+}
+priv fn forget(mut s: State, model: str) { s.notes.retain { p => p.model != model } }
+priv fn active(p: catalog.Progress) -> bool { !(p.stage is .Done | .Failed) }
+
+priv fn ask_install(d: Shared<Mutex<State>>, model: str) {
+    tell(d) { mut s =>
+        if s.leaving || s.queue.contains(model) { return }
+        s.queue.push(model.clone())
+        // At the end again, in the order of asking
+        forget(mut s, model)
+        note(mut s, catalog.Progress { model: model.clone(), stage: .Downloading })
+    }
+    wake(d)
+}
+
+/// Takes a model off the queue, or makes the lane stop that has it. True: the lane has it, and cleans up itself.
+priv fn ask_cancel(d: Shared<Mutex<State>>, model: str) -> bool {
+    let running = false
+    tell(d) { mut s =>
+        if s.busy == model { s.stop = true; running = true; return }
+        s.queue.retain { m => m != model }
+        forget(mut s, model)
+    }
+    running
+}
+
+priv fn next_job(d: Shared<Mutex<State>>) -> Option<str> {
+    d.with_mutex() { mut s =>
+        if s.leaving || s.queue.is_empty() { return .None }
+        s.busy = s.queue[0].clone()
+        s.stop = false
+        .Some(s.busy.clone())
+    }
+}
+priv fn end_job(d: Shared<Mutex<State>>, model: str, end: Option<catalog.Progress>) {
+    tell(d) { mut s =>
+        s.busy = ""
+        s.queue.retain { m => m != model }
+        if end is .Some(p) { note(mut s, p) } else { forget(mut s, model) }
+    }
+}
+priv fn busy_with(d: Shared<Mutex<State>>) -> str { d.with_mutex() { mut s => s.busy.clone() } }
+priv fn leaving(d: Shared<Mutex<State>>) -> bool { d.with_mutex() { mut s => s.leaving } }
+
+/// Waits until `take` gets what it asks for; false when `go` says to give up.
+priv fn claim(d: Shared<Mutex<State>>, take: |mut State| -> bool from { take }, go: || -> bool from { go }) -> bool needs { std.sys.Clock } {
+    while go() {
+        if (d.with_mutex() { mut s => take(mut s) }) { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}

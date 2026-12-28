@@ -27,9 +27,9 @@ priv fn whisper_language(m: catalog.LocalModel, language: str) -> str {
 /// ONNX threads for one recognition: three quarters of the processors, at most four. More do not make a single
 /// stream faster and starve the rest of the machine. On a Mac only the fast cores count, because each parallel step
 /// waits for its slowest thread.
-priv fn threads() -> u64 needs { EngineOs } {
-    let n = if std.os.target() is .MacOs { fast_cores() } else { std.os.cpu_count() * 3 / 4 }
-    std.num.clamp(n, 1, 4)
+priv fn threads() -> u64 needs { Os } {
+    let n = cores()
+    std.num.clamp(if std.os.target() is .MacOs { n } else { n * 3 / 4 }, 1, 4)
 }
 
 /// The flags of a kind of model: each file it needs, by the role it has in the manifest.

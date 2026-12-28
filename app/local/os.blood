@@ -6,6 +6,8 @@ pub shareable extern service Os {
     @target(os: "windows") priv fn getenv_w(@ptr name: [u16], @ptr mut to: [u16], room: u32) -> u32 = "GetEnvironmentVariableW"
     @target(os: "linux", os: "macos") priv fn statvfs(path: std.ffi.CStr, @ptr mut out: [u8]) -> i32 = "statvfs"
     @target(os: "windows") priv fn free_space(@ptr path: [u16], mut mine: u64, all: u64, unused: u64) -> i32 = "GetDiskFreeSpaceExW"
+    @target(os: "linux") priv fn affinity(pid: i32, room: std.ffi.CSize, @ptr mut to: [u8]) -> i32 = "sched_getaffinity"
+    @target(os: "windows") priv fn processors(group: u16) -> u32 = "GetActiveProcessorCount"
     @target(os: "macos") priv fn sysctl(name: std.ffi.CStr, mut out: i32, mut len: u64, set: u64, set_len: u64) -> i32 = "sysctlbyname"
     @target(os: "macos") priv fn cf_url(alloc: u64, @ptr path: [u8], len: i64, folder: u8) -> u64 = "CFURLCreateFromFileSystemRepresentation"
     @target(os: "macos") priv fn cf_url_set(url: u64, key: u64, value: u64, error: u64) -> u8 = "CFURLSetResourcePropertyForKey"
@@ -14,9 +16,6 @@ pub shareable extern service Os {
     @target(os: "macos") @c_symbol("kCFURLIsExcludedFromBackupKey") priv fn no_backup_key() -> std.ffi.Ptr<u8>
     @target(os: "macos") @c_symbol("kCFBooleanTrue") priv fn cf_true() -> std.ffi.Ptr<u8>
 }
-
-/// What [[EngineLive]] asks of the system beside the services of `std`.
-pub bundle EngineOs = { Os, std.os.Libc }
 
 priv fn wide(s: str) -> Vec<u16> { let w = std.utf16.utf8_to_utf16(s); w.push(0); w }
 
@@ -62,6 +61,17 @@ priv fn mac_fact(name: std.ffi.CStr) -> Option<i32> needs { Os } {
 priv fn fast_cores() -> u64 needs { Os } {
     let n = mac_fact(c"hw.perflevel0.physicalcpu") ?? mac_fact(c"hw.physicalcpu") ?? 2
     std.num.max(n, 1).to_u64()
+}
+
+/// The processors this process may use; the fastest kind on a Mac.
+priv fn cores() -> u64 needs { Os } {
+    if std.os.target() is .MacOs { return fast_cores() }
+    if std.os.target() is .Windows { return Os.processors(0xFFFF).to_u64() }
+    let set = Vec.filled<u8>(1024, 0)
+    if Os.affinity(0, std.ffi.CSize.from_u64(set.len()), mut set) != 0 { return 2 }
+    let n: u64 = 0
+    for b in set { for i in 0..8u8 { if b >> i & 1 == 1 { n += 1 } } }
+    n
 }
 
 /// The Mac's own processor, also when this process is the Intel half of the app under Rosetta.

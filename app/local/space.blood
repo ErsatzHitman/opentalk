@@ -1,0 +1,29 @@
+/// What an installation takes on the disk.
+namespace local
+
+/// Stays free: the system and the history need some too.
+priv const MARGIN: u64 = 100_000_000
+
+/// Bytes that come out of a model's archive, without the samples. Measured on each of them.
+priv fn unpacked_size(id: str, archive: u64) -> u64 {
+    match id {
+        _ => archive + archive / 2
+    }
+}
+
+/// Bytes of a file that need not be fetched again: all of it, or what an interrupted download left.
+priv fn have(path: str) -> u64 needs { std.sys.Fs } {
+    let n = length(path) ?? { return length("$path.part") ?? 0 }
+    n
+}
+priv fn length(path: str) -> Option<u64> needs { std.sys.Fs } {
+    try { Option<u64>.Some(std.sys.Fs.stat(path)?.len) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Refuses what cannot fit, before anything is fetched. `room`: a test's word for how much is free.
+priv fn check_space(folder: str, need: u64, room: Option<u64>) needs { Os } fails { Halt } {
+    let free = room ?? (free_space(folder) ?? { return })
+    if free >= need + MARGIN { return }
+    fail .Failed { why: "the disk is too full: ${catalog.size_label(mb(need + MARGIN))} needed, ${catalog.size_label(mb(free))} free" }
+}
+priv fn mb(n: u64) -> u32 { std.num.min(n / 1_000_000, 4_000_000).to_u32() }

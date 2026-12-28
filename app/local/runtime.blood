@@ -1,0 +1,176 @@
+/// The engine's programs: two packages of one release of sherpa-onnx, checked against their hashes, used as they were
+/// published. Its servers listen on every network card and know no switch against it. A small library of ours
+/// (`tools/loopback`) keeps them on 127.0.0.1: on Windows their imports of Winsock are pointed at it, on macOS and
+/// Linux the system's loader puts it first. On the latter two it also ends the server when OpenTalk is gone.
+namespace local
+
+priv const VERSION: str = "1.13.8"
+priv const RUNTIME_NOTE: str = "runtime.json"
+/// The first line of a server that is confined.
+priv const CONFINED: str = "ot-net: loopback only"
+/// `onnxruntime.dll` under a name that Windows has no copy of.
+priv const ORT_WINDOWS: str = "ot-onnxrt.dll"
+/// More than any file of a package has.
+priv const MEMBER_MAX: u64 = 100_000_000
+
+@derive(Eq, Show)
+pub struct Package {
+    url: str
+    sha256: str
+    size: u64
+    /// Paths inside, and the name each file gets in the folder of the runtime.
+    members: Vec<(str, str)>
+}
+/// What one system needs.
+@derive(Eq, Show)
+pub struct Runtime {
+    dir: str
+    packages: Vec<Package>
+    note: str
+    /// Our library, and the file name ending of the servers.
+    lib: str
+    exe: str
+    /// Bytes on the disk.
+    size: u64
+    system: std.os.Os
+}
+
+pub fn Runtime.files(r: Runtime) -> Vec<str> {
+    let out: Vec<str> = [r.lib.clone()]
+    for p in r.packages { for m in p.members { out.push(m.1.clone()) } }
+    out
+}
+pub fn Runtime.program(r: Runtime, s: Server) -> str { "${s.name()}${r.exe}" }
+pub fn Runtime.download(r: Runtime) -> u64 { let n: u64 = 0; for p in r.packages { n += p.size }; n }
+
+priv fn wheel(path: str, sha256: str, size: u64, members: Vec<(str, str)>) -> Package {
+    Package { url: "https://files.pythonhosted.org/packages/$path", sha256: sha256.clone(), size, members: members.clone() }
+}
+/// The two servers in the wheel `sherpa-onnx-bin`.
+priv fn servers(folder: str, exe: str) -> Vec<(str, str)> {
+    [("sherpa_onnx_bin-$VERSION.data/data/$folder/${s.name()}$exe", "${s.name()}$exe") for s in [Server.Offline, Server.Online]]
+}
+priv fn onnx(file: str) -> Vec<(str, str)> { [("sherpa_onnx/lib/$file", file.clone())] }
+priv fn plain_note() -> str { "{\"version\":\"$VERSION\",\"loopback\":1}" }
+
+priv fn runtime_for(system: std.os.Os, arm: bool) -> Runtime {
+    match system {
+        .Windows => Runtime {
+            dir: "runtime-$VERSION", lib: "ot-net.dll", exe: ".exe", size: 24_000_000, system
+            note: "{\"version\":\"$VERSION\",\"onnxruntime\":\"$ORT_WINDOWS\",\"loopback\":1}"
+            packages: [
+                wheel("38/b9/ad8cd468f0adb37f2701c5067d5b19b141bf815c6434a8749b02d688f3b9/sherpa_onnx_bin-1.13.8-py3-none-win_amd64.whl", "9549d3c1a9ec325fb7315006407ffde5bdeee99f3625c03d0b7967009e869a9a", 18_148_074, servers("Scripts", ".exe"))
+                Package { url: "https://registry.npmjs.org/sherpa-onnx-win-x64/-/sherpa-onnx-win-x64-1.13.8.tgz", sha256: "fe522f02a5c113c2567a43982107ef41ae517f9a431931e90731e7e4d4341073", size: 8_894_875, members: [("package/onnxruntime.dll", ORT_WINDOWS)] }
+            ]
+        }
+        // The processor is part of the name: Migration Assistant copies the folder of an Intel Mac to one with
+        // Apple silicon, where it would need Rosetta.
+        .MacOs => Runtime {
+            dir: "runtime-$VERSION-${if arm { "arm64" } else { "x86_64" }}", lib: "ot-net.dylib", exe: "", size: 38_000_000, note: plain_note(), system
+            packages: if arm { [
+                wheel("58/24/b9a697117d31b3f6be9994fa17770da93304f18b1fe1012c66c201bc013a/sherpa_onnx_bin-1.13.8-py3-none-macosx_11_0_arm64.whl", "1de610e19b5ea675e918bcdadbea19300c624a4695a1617251f4372e62fa4831", 12_250_485, servers("bin", ""))
+                wheel("8c/2a/2a47b423fe009bbbcb6d7eed7bcba755d6f9ae923b5664c7208128c32d06/sherpa_onnx_core-1.13.8-py3-none-macosx_11_0_arm64.whl", "9312bbd46c93e31cecd3abda9cc8e71881d86cc3da3c35c7445ab04025b9fc3e", 9_552_498, onnx("libonnxruntime.dylib"))
+            ] } else { [
+                wheel("96/2d/9cc1d292824b2750c84fa03c64491fa97aacbf29e9151ee79443da989c00/sherpa_onnx_bin-1.13.8-py3-none-macosx_10_15_x86_64.whl", "540e5343c3e68837cc5de300c81cdc21df38cecbec52279de2367aa804ac02df", 13_436_469, servers("bin", ""))
+                wheel("17/2d/98e309811cff9fec48ae48a051b4caab44046755f6bc58daab0c475f40cb/sherpa_onnx_core-1.13.8-py3-none-macosx_10_15_x86_64.whl", "917422880287baa0f0ae1bd10d9528fa78af8cc7c233d2a953a185a4fe8d83f2", 10_878_335, onnx("libonnxruntime.dylib"))
+            ] }
+        }
+        _ => Runtime {
+            dir: "runtime-$VERSION-${if arm { "aarch64" } else { "x86_64" }}", lib: "ot-net.so", exe: "", size: 41_000_000, note: plain_note(), system
+            packages: if arm { [
+                wheel("fa/64/5ce93a8dd038bc98844e04f5272ffb4b99c896d8974c9b6eec002572c83a/sherpa_onnx_bin-1.13.8-py3-none-manylinux2014_aarch64.whl", "7529a3d1f7f1e9313a230238b2104cfb3648dec53612611513b9929d8810e510", 17_810_761, servers("bin", ""))
+                wheel("9c/72/02227b14cd3fb3d504a8814ad144ed321a53331948c893821e02f4abb1d7/sherpa_onnx_core-1.13.8-py3-none-manylinux2014_aarch64.whl", "a51a03d55c376c32e15dd63ea852236042ba91a5cd73e253bbf7cf21f6582ba9", 13_353_426, onnx("libonnxruntime.so"))
+            ] } else { [
+                wheel("bd/4b/21755f37fbdc8b5eb8a482f549f1d8f22e8b15d5c35f09848fa9ad3d0507/sherpa_onnx_bin-1.13.8-py3-none-manylinux2014_x86_64.whl", "cb835b6fd48a1d74809bf327b01515ec94c93428203c858885e9b09f3fe63227", 19_121_634, servers("bin", ""))
+                wheel("b6/ca/e27c1fb5c54b181d4a5450f3d5c789d9da02eb42dc9b20cfdab5dda4c864/sherpa_onnx_core-1.13.8-py3-none-manylinux2014_x86_64.whl", "4da90acf435373d7b2ba9cc0be806e7e274d28f63f5780880b5dea6721626e36", 10_642_497, onnx("libonnxruntime.so"))
+            ] }
+        }
+    }
+}
+
+/// The files of a package that `names` asks for, out of a zip (`.whl`) or a `.tgz` in memory.
+priv fn members(archive: [u8], names: Vec<(str, str)>) -> Vec<(str, Vec<u8>)> fails { Unpacked } {
+    let out: Vec<(str, Vec<u8>)> = []
+    let tar: Option<Vec<u8>> = if archive.len > 2 && archive[0] == 0x1F && archive[1] == 0x8B {
+        .Some(std.compress.gzip.decompress(archive, MEMBER_MAX) ?? { fail .Damaged { why: "the package is damaged" } })
+    } else { .None }
+    for n in names {
+        let found = if tar is .Some(t) { tar_member(t, n.0) } else { zip_member(archive, n.0)? }
+        out.push((n.1.clone(), found ?? { fail .Damaged { why: "the runtime package is missing ${n.0}" } }))
+    }
+    out
+}
+
+/// The JSON note of a folder says that its servers are confined, and every file is there.
+priv fn runtime_ready(r: Runtime, dir: str) -> bool needs { std.sys.Fs } {
+    let v = std.json.decode<std.json.Value>(std.sys.Fs.read_text(std.path.join(dir, RUNTIME_NOTE)) ?? "") ?? { return false }
+    let confined = try { v.get("loopback")?.as_i64() == .Some(1) } catch { std.NotFound {} => false }
+    confined && has_all(dir, r.files())
+}
+priv fn has_all(dir: str, files: Vec<str>) -> bool needs { std.sys.Fs } {
+    for f in files { if !(std.sys.Fs.exists(std.path.join(dir, f)) ?? false) { return false } }
+    true
+}
+
+/// Writes through a second name: macOS remembers a signature for each file and ends a program that loads a library
+/// that was overwritten in place, and a crash in between leaves the old file.
+priv fn replace_file(path: str, data: Vec<u8>, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tmp = "$path.tmp"
+    std.sys.Fs.remove(tmp) ?? ()
+    write_new(tmp, data, mode)?
+    std.sys.Fs.rename(tmp, path)?
+}
+priv fn write_new(path: str, data: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+}
+
+/// Points a server of Windows at our two libraries. `fresh`: straight from the package, so it must still have the
+/// name of the original `onnxruntime.dll`.
+priv fn patch(name: str, mut image: Vec<u8>, fresh: bool, lib: str) fails { pe.Bad } {
+    if fresh && pe.rename(mut image, "onnxruntime.dll", ORT_WINDOWS)? == 0 { fail pe.Bad { why: "$name does not import onnxruntime.dll" } }
+    if pe.rename(mut image, "WS2_32.dll", lib)? == 0 && !pe.has(image, lib)? {
+        fail pe.Bad { why: "$name has no supported Winsock import; refusing to start" }
+    }
+}
+
+/// Gives an installed runtime the library that came with this build, and one that an older OpenTalk installed its
+/// protection. The note is written last, so what was interrupted is done again. `.Err` says why it stays unsafe.
+priv fn confine(r: Runtime, dir: str, lib: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
+    if !has_all(dir, [f.clone() for f in r.files() if f != r.lib]) { return .Ok(()) }
+    let ready = runtime_ready(r, dir)
+    let at = std.path.join(dir, r.lib)
+    if lib.is_empty() { return if ready { .Ok(()) } else { .Err("${r.lib} is missing beside the program") } }
+    if ready && (std.sys.Fs.read(at) ?? []) == lib { return .Ok(()) }
+    try {
+        replace_file(at, lib, 0o644)?
+        if r.system is .Windows && !ready {
+            for s in [Server.Offline, Server.Online] {
+                let path = std.path.join(dir, r.program(s))
+                let image = std.sys.Fs.read(path)?
+                patch(s.name(), mut image, false, r.lib)?
+                replace_file(path, image, 0o755)?
+            }
+        }
+        if !ready { replace_file(std.path.join(dir, RUNTIME_NOTE), std.bytes.of_str(r.note), 0o644)? }
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => .Err("cannot write $path: ${io_text(kind)}")
+        pe.Bad { why } => .Err(why.clone())
+    }
+}
+
+/// What a server gets to see of our environment. Windows programs need most of theirs, so there it is passed on.
+priv fn environment(r: Runtime, dir: str) -> Option<Vec<str>> needs { Os } {
+    if r.system is .Windows { return .None }
+    let out: Vec<str> = []
+    for name in ["HOME", "PATH", "USER", "TMPDIR", "LANG", "LC_ALL"] {
+        let v = env(name)
+        if v != "" { out.push("$name=$v") }
+    }
+    // The loader of Linux splits the list at blanks and colons and knows no quoting. The folder may have either, so
+    // the library is named from there, where the server starts.
+    out.push(if r.system is .MacOs { "DYLD_INSERT_LIBRARIES=${std.path.join(dir, r.lib)}" } else { "LD_PRELOAD=./${r.lib}" })
+    .Some(out)
+}

@@ -1,19 +1,112 @@
-/// A program to try the local engine by hand and in `testdata/real.sh`:
+/// A program that drives the local engine for real, without the app. `testdata/real.sh` runs it against a mirror.
 ///
-///     blood build local.main -o drive
-///     ./drive unpack ARCHIVE FOLDER
+///     drive [--with-test-model] FOLDER ORDER...
+///
+/// An order is one argument: `install ID`, `cancel ID`, `remove ID`, `warm ID`, `wait` (until nothing downloads),
+/// `transcribe ID WAV`, `stream ID WAV` (at the speed of speech), `sleep MS`, `show`.
 namespace local
+
+/// A small streaming model for tests; the catalog only has large ones.
+priv fn test_model() -> catalog.LocalModel {
+    let a = "sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-480ms-int8"
+    catalog.LocalModel {
+        id: "test-streaming", name: "Test streaming", kind: .StreamingTransducer, size_mb: 106, languages: "English", tags: [], recommended: false, community: false
+        source: .Release { archive: "$a.tar.bz2", dir: a, sha256: "da93061cbf7b708b6b65976f70b29f519be29df750d8cdcabf98c65645930f13", size: 105_913_204 }
+    }
+}
+priv fn trial_shop(dir: str) -> Shop needs { Os, std.sys.Process } { let s = real_shop(dir); s.models.push(test_model()); s }
+
+/// [[EngineLive]] that knows [[test_model]] too.
+priv layer Trial(dir: str): Engine needs { Os, net.Http, crypt.Crypt, api.Cancels, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let shop: Shop = trial_shop(dir)
+    let news: std.sync.Channel<u8> = open_bell()
+    defer close_bell(move news)
+    let orders: std.sync.Channel<u8> = open_bell()
+    defer close_bell(move orders)
+    let d: Shared<Mutex<State>> = open_desk(news, orders)
+    defer close_desk(move d)
+    fn installed() -> Vec<str> { installed_in(shop.root, shop.models) }
+    fn progress() -> Vec<catalog.Progress> { d.with_mutex() { mut s => s.notes.clone() } }
+    fn install(model: str) { ask_install(d, model) }
+    fn cancel_install(model: str) { cancel_model(d, shop, model) }
+    fn remove(model: str) { remove_model(d, shop, model) }
+    fn changed(wait_ms: u64) -> bool { await_news(d, news, wait_ms) }
+    fn warm(model: str) { wish(d, model, "") }
+    fn transcribe(seq: u64, audio: mic.Audio, o: stt.Options) -> stt.Transcript fails { api.Fault } { hear_all(d, shop, seq, audio, o)? }
+    fn stream(seq: u64, o: stt.Options, next: || -> Vec<i16>) -> stt.Transcript fails { api.Fault } { hear_live(d, shop, seq, o, next)? }
+    fn run() { run_lane(d, orders, shop) }
+    fn shutdown() { close_shop(d) }
+}
 
 priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
 
-pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     let args = std.os.args()
-    if args.len() == 3 && args[0] == "unpack" { return unpack(args[1], args[2]) }
-    say("what?")
+    let extra = !args.is_empty() && args[0] == "--with-test-model"
+    let from: u64 = if extra { 1 } else { 0 }
+    if args.len() < from + 2 { say("usage: drive [--with-test-model] FOLDER ORDER..."); return }
+    let dir = args[from].clone()
+    let orders = [a.clone() for a in args[from + 1..]]
+    provide { std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } {
+        provide { net.Http.Live(net.Config {}), crypt.Crypt.Live, api.Cancels.Live() } {
+            if extra { provide { Trial(dir) } { with_lanes(orders) } } else { provide { EngineLive(dir) } { with_lanes(orders) } }
+        }
+    }
 }
 
-priv fn unpack(archive: str, into: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+priv fn with_lanes(orders: Vec<str>) needs { Engine, net.Http, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    scope {
+        let wires = fork { net.Http.run() }
+        let lane = fork { Engine.run() }
+        for i in 0..orders.len() { obey(i + 1, orders[i]) }
+        Engine.shutdown()
+        net.Http.stop()
+        std.tasks.Task.join_ok(move lane)
+        std.tasks.Task.join_ok(move wires)
+    }
+}
+
+priv fn obey(seq: u64, order: str) needs { Engine, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let w = order.split(" ")
+    let id = if w.len() > 1 { w[1].clone() } else { "" }
     let start = std.sys.Clock.now()
-    let r = try untar_bz2(archive, into, std.u64.MAX, { _read, _all => true })
-    say("${if r is .Err(u) { why_text(u) } else { "ok" }} in ${(std.sys.Clock.now() - start) / 1_000_000} ms, ${size_of(into)} bytes")
+    match w[0] {
+        "install" => Engine.install(id)
+        "cancel" => Engine.cancel_install(id)
+        "remove" => Engine.remove(id)
+        "warm" => Engine.warm(id)
+        "sleep" => std.sys.Clock.sleep(std.time.millis((std.num.parse_u64(id) ?? 0).to_i64()))
+        "wait" => await_downloads()
+        "transcribe" | "stream" => report(try recognize(seq, w[0], id, w[2]))
+        _ => {}
+    }
+    say("$order: ${(std.sys.Clock.now() - start) / 1_000_000} ms, installed ${Engine.installed()}, engine ${Engine.engine_mb()} MB, ${Engine.progress()}")
+}
+
+priv fn await_downloads() needs { Engine, std.sys.Stdio } {
+    let last = ""
+    while Engine.progress().any({ p => active(p) }) {
+        let _ = Engine.changed(1000)
+        let now = std.text.join(["${p.model} ${p.stage} ${p.done / 10_000_000}0 MB" for p in Engine.progress()], ", ")
+        if now != last { say("  $now") }
+        last = now
+    }
+}
+
+priv fn report(r: Result<str, api.Fault>) needs { std.sys.Stdio } {
+    match r { .Ok(text) => say("  heard: $text"), .Err(f) => say("  fault: ${f.code} ${f.message} (${f.detail})") }
+}
+
+priv fn recognize(seq: u64, how: str, id: str, file: str) -> str needs { Engine, std.sys.Fs, std.sys.Clock } fails { api.Fault } {
+    let raw = std.sys.Fs.read(file) ?? { fail fault(.Other, "cannot read $file", "") }
+    let audio = mic.Audio.from_wav(raw) ?? { fail fault(.Other, "$file is no WAV file", "") }
+    let o = stt.Options { model: id.clone() }
+    if how == "transcribe" { return Engine.transcribe(seq, audio, o)?.text }
+    let at: u64 = 0
+    Engine.stream(seq, o, { =>
+        std.sys.Clock.sleep(std.time.millis(20))
+        let from = at
+        at = std.num.min(at + 320, audio.samples.len())
+        std.slice.to_vec(audio.samples[from..at])
+    })?.text
 }

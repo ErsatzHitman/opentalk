@@ -17,7 +17,7 @@ Package {
         Dep { name: "golden", caps: [.Env, .Fs] }
     ]
     ffi: Ffi {
-        symbols: ["getenv", "GetEnvironmentVariableW", "statvfs", "GetDiskFreeSpaceExW", "sysctlbyname", "CF*", "kCF*", "memcpy"]
+        symbols: ["getenv", "GetEnvironmentVariableW", "statvfs", "GetDiskFreeSpaceExW", "sysctlbyname", "sched_getaffinity", "GetActiveProcessorCount", "CF*", "kCF*", "memcpy"]
         macos: Link { frameworks: ["CoreFoundation"] }
     }
 }
