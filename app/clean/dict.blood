@@ -28,6 +28,11 @@ pub fn hint_prompt(words: Vec<str>, max_chars: u64) -> str { "" } // STUB dict
 /// The provider answered with our own hint prompt instead of speech.
 pub fn is_prompt_echo(text: str, prompt: str) -> bool { false } // STUB dict
 
+/// Terms of the dictionary that differ only in case get its spelling ("openai" -> "OpenAI").
+pub fn case_fix(text: str, dictionary: Vec<str>) -> str { text.clone() } // STUB dict
+/// One to three words that nearly are a term become it ("open whisper" -> "OpenWhispr").
+pub fn fuzzy_fix(text: str, dictionary: Vec<str>) -> str { text.clone() } // STUB dict
+
 // --- the Dictionary and Snippets pages (`core/dictview.rs`)
 
 /// Words separated by commas or lines.
