@@ -8,8 +8,8 @@
 #   tools/dev/vendor.sh
 #
 # With OPENTALK_VENDOR=<folder>, laid out like app/ (another checkout's app/ will do), files come from there.
-# Otherwise from this checkout's bridge/target/release, then from OPENTALK_BUILT, a folder that checkouts on one
-# machine share: a library put into its vendor/ (laid out like app/) goes before the older ones beside it.
+# Otherwise from this checkout's bridge/target/release, then from OPENTALK_BUILT (~/.cache/opentalk-built), a
+# folder that checkouts on one machine share: its vendor/ is laid out like app/.
 # A bridge for one protocol only goes into its vendor-<number>/, so that checkouts of before and after a new
 # number find each their own.
 # What this system needs and nobody has is built by tools/native/build.sh. A missing library of another
@@ -17,7 +17,7 @@
 # Files are copied, because Blood refuses links, and only when they differ.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-built=${OPENTALK_BUILT:-/tmp/claude-0/s/600662639169/scratchpad/port}
+built=${OPENTALK_BUILT:-${XDG_CACHE_HOME:-$HOME/.cache}/opentalk-built}
 
 case "$(uname -s)" in
   Linux) os=linux ;;
@@ -49,15 +49,14 @@ lib() {
   fi
 }
 
-lib linux bridge ui/vendor/linux/librunebridge.so \
-  "$built/bridge/runebridge/target/release/librunebridge.so" "$built/ship/prebuilt/linux/librunebridge.so"
-lib mac bridge ui/vendor/mac/librunebridge.dylib "$built/ship/prebuilt/mac/librunebridge.dylib"
-lib win bridge ui/vendor/win/runebridge.dll "$built/ship/prebuilt/win/runebridge.dll"
-lib win bridge ui/vendor/win/runebridge.lib "$built/ship/prebuilt/win/runebridge.lib"
+lib linux bridge ui/vendor/linux/librunebridge.so
+lib mac bridge ui/vendor/mac/librunebridge.dylib
+lib win bridge ui/vendor/win/runebridge.dll
+lib win bridge ui/vendor/win/runebridge.lib
 # One folder for two systems: the file is that of the system this runs on
-if [ $os != win ]; then lib "linux mac" sodium seal/native/libsodium_static.a "$built/system/lin/native/libsodium_static.a"; fi
-lib win curl net/vendor/win-x64/libcurl.lib "$built/net/ws/net/vendor/win-x64/libcurl.lib"
+if [ $os != win ]; then lib "linux mac" sodium seal/native/libsodium_static.a; fi
+lib win curl net/vendor/win-x64/libcurl.lib
 for t in linux:linux/libtear_pbt_ffi.a mac:macos/libtear_pbt_ffi.a win:windows/tear_pbt_ffi.lib; do
-  lib "${t%%:*}" tear "tearkit/vendor/lib/${t#*:}" "$built/tear/blood/tearkit/vendor/lib/${t#*:}"
+  lib "${t%%:*}" tear "tearkit/vendor/lib/${t#*:}"
 done
 exit $failed

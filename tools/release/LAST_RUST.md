@@ -11,6 +11,9 @@ or a tag `v2.*`, until a release `v1.1.0` holds `opentalk.exe` and `OpenTalk.dmg
 one commit on top of it. GitHub runs the release workflow of the commit a tag points to, so the old `release.yml` builds
 it, signed with the certificates in the repository secrets, as every build until now.
 
+**When.** Before the branch with version 2 is deleted. The commit is part of that branch; if the pull request is squashed,
+`main` never contains it, and once the tag is pushed the tag keeps it.
+
 ## 1. Make the commit
 
 In a clone of this repository with a clean working tree:
@@ -59,7 +62,7 @@ git push origin --delete v1.1.0 && git tag --force v1.1.0 && git push origin v1.
 
 ## Later: the change to version 2
 
-Wait until the workflows desktop-windows and desktop-macos are green and the preview (`next`: Actions, release, "Run
+Wait until the workflow "ci" is green, on Windows and the Macs too, and the preview (`next`: Actions, release, "Run
 workflow") works on real computers. Then write `latest` into `tools/release/channel` in a pull request of its own. From
 its merge on, every push to `main` replaces the rolling release `latest`; `OpenTalk.apk` and other files added by hand
-stay in it. The tag `v2.0.0` makes the ordinary release of version 2.
+are never touched. The tag `v2.0.0` makes the ordinary release of version 2.

@@ -8,7 +8,7 @@ priv const SHORT_SECRET: u64 = 3
 priv const GONE: str = "[redacted]"
 priv const DETAIL_CHARS: u64 = 500
 
-/// Hides `secrets`, also percent-encoded, and anything that looks like a key.
+/// Hides `secrets`, also percent-encoded or with the `\/` of JSON, and anything that looks like a key.
 pub fn redact(text: str, secrets: Vec<str>) -> str { hide_patterns(hide_secrets(text, secrets)) }
 
 /// For a log line: redacted, on one line, 500 characters at most.
@@ -45,7 +45,7 @@ priv fn hide_secrets(text: str, secrets: Vec<str>) -> str {
     for raw in secrets {
         let s = kit.trim(raw)
         if s.len() < SHORT_SECRET { continue }
-        for form in [s.clone(), net.percent_encode_query(s), net.percent_encode(s)] {
+        for form in [s.clone(), net.percent_encode_query(s), net.percent_encode(s), s.clone().replace("/", "\\/")] {
             if s.len() < LONG_SECRET { if !short.contains(form) { short.push(form.clone()) } }
             else if !long.contains(form) { long.push(form.clone()) }
         }

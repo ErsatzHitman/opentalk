@@ -1,36 +1,47 @@
 #!/bin/bash
 # Stands in for the GitHub command line in test_publish.sh. A release is a folder $FAKE_GITHUB/<tag> with its files in
-# assets/; a deleted one goes to $FAKE_GITHUB/.deleted. Every call that changes something is written to
-# $FAKE_GITHUB/.calls. FAKE_FAIL holds the sub-commands that fail, create1 for a first creation that fails,
-# or tag for a deletion that leaves the tag.
+# assets/, the commit of its tag in commit and its options in options. Every call that changes something is written to
+# $FAKE_GITHUB/.calls. FAKE_FAIL holds the sub-commands that fail; with a 1 behind it (upload1) only the first time, and
+# after it did a part of its work. There is no way to delete a release: publish.sh must never want one.
 set -euo pipefail
+note() { echo "$*" >> "$FAKE_GITHUB/.calls"; }
+if [ "$1" = api ]; then
+  [[ " ${FAKE_FAIL:-} " != *" api "* ]] || { echo "fake gh: api fails" >&2; exit 1; }
+  [[ "$*" =~ ^"api --silent --method PATCH repos/$GITHUB_REPOSITORY/git/refs/tags/"([a-z]+)" -f sha="([0-9a-f]{40})" -F force=true"$ ]]
+  [ -d "$FAKE_GITHUB/${BASH_REMATCH[1]}" ]; echo "${BASH_REMATCH[2]}" > "$FAKE_GITHUB/${BASH_REMATCH[1]}/commit"; note "tag ${BASH_REMATCH[1]}"
+  exit
+fi
 [ "$1" = release ]; cmd=$2 tag=$3; shift 3
-at=$FAKE_GITHUB/$tag
+at=$FAKE_GITHUB/$tag half=0
 case " ${FAKE_FAIL:-} " in
   *" $cmd "*) echo "fake gh: $cmd fails" >&2; exit 1 ;;
-  *" create1 "*) if [ "$cmd" = create ] && [ ! -e "$FAKE_GITHUB/.failed" ]; then : > "$FAKE_GITHUB/.failed"; echo "fake gh: the first create fails" >&2; exit 1; fi ;;
+  *" ${cmd}1 "*) if [ ! -e "$FAKE_GITHUB/.failed" ]; then : > "$FAKE_GITHUB/.failed"; half=1; fi ;;
 esac
+broken() { echo "fake gh: the first $cmd breaks off" >&2; exit 1; }
 case "$cmd" in
   view)
     [ -d "$at" ] || { echo "release not found" >&2; exit 1; }
-    [ $# -gt 0 ] || exit 0
-    [ "$1 $2 $3" = "--json isDraft,assets --jq" ]
+    [ "$1 $3" = "--json --jq" ]
     draft=false; [ ! -e "$at/draft" ] || draft=true
     for f in "$at"/assets/*; do
       [ -e "$f" ] || continue
       jq -n --arg n "$(basename "$f")" --argjson s "$(stat -c %s "$f")" '{name: $n, size: $s, state: "uploaded"}'
     done | jq -s --argjson d "$draft" '{isDraft: $d, assets: .}' | jq -r "$4" ;;
-  download) [ "$1" = --dir ]; [ -d "$at" ]; cp "$at"/assets/* "$2/" ;;
-  delete)
-    [ "$*" = "--yes --cleanup-tag" ]; [ -d "$at" ]
-    echo "delete $tag" >> "$FAKE_GITHUB/.calls"; mkdir "$FAKE_GITHUB/.deleted"; mv "$at" "$FAKE_GITHUB/.deleted/"
-    if [ "${FAKE_FAIL:-}" = tag ]; then echo "fake gh: the release is gone, but its tag cannot be deleted" >&2; exit 1; fi ;;
+  upload)
+    [ -d "$at" ]; [ "${*: -1}" = --clobber ]; note "upload $tag"
+    for f in "${@:1:$#-1}"; do
+      rm -f "$at/assets/$(basename "$f")"; [ $half = 0 ] || broken
+      cp "$f" "$at/assets/"
+    done ;;
+  delete-asset) [ "$2" = --yes ]; [ $half = 0 ] || broken; rm "$at/assets/$1"; note "drop $1" ;;
+  edit) [ -d "$at" ]; [ $half = 0 ] || broken; printf '%s\n' "$@" > "$at/options"; note "edit $tag" ;;
   create)
     [ ! -d "$at" ] || { echo "a release with the same tag name already exists: $tag" >&2; exit 1; }
+    [ $half = 0 ] || broken
     files=(); while [ $# -gt 0 ] && [[ "$1" != --* ]]; do files+=("$1"); shift; done
     mkdir -p "$at/assets"
     for f in "${files[@]}"; do [ ! -e "$at/assets/$(basename "$f")" ]; cp "$f" "$at/assets/"; done
     printf '%s\n' "$@" > "$at/options"
-    echo "create $tag" >> "$FAKE_GITHUB/.calls" ;;
+    note "create $tag" ;;
   *) echo "fake gh: unknown $cmd" >&2; exit 2 ;;
 esac

@@ -9,6 +9,8 @@ priv const FRAME: u64 = 800
 priv const HELD: u64 = 48_000
 /// How long the session waits for anything at a time; then it looks for a cancel.
 priv const LOOK_MS: u64 = 50
+/// How long a text that may lack the last words waits for them: servers answer the end of the sound in about half a second.
+priv const DOUBT_MS: u64 = 700
 /// Messages read in one go, so that a server that never stops does not hold up the sound.
 priv const AT_ONCE: u64 = 64
 
@@ -78,6 +80,8 @@ priv fn token(seq: u64, name: str, move req: net.Request) -> net.Response needs 
 priv fn follow<P: Protocol>(lim: Limits, seq: u64, mut p: P, mut line: Line, c: net.Call, sound: std.sync.Channel<Vec<i16>>) -> stt.Transcript
     needs { net.Http, api.Cancels, std.sys.Clock } fails { api.Fault } {
     let s = Sound {}
+    // A text is there, and it counts if no more has come by then.
+    let settled: Option<u64> = .None
     loop {
         // While someone speaks the sound sets the pace, otherwise the server does.
         let speaking = line.open && Protocol.ready(p) && s.ended_at is .None
@@ -89,19 +93,28 @@ priv fn follow<P: Protocol>(lim: Limits, seq: u64, mut p: P, mut line: Line, c: 
         for _ in 0..AT_ONCE {
             let .Some(e) = net.Http.next(c, wait) else { break }
             wait = 1
-            if happened(lim, mut p, mut line, c, e)? is .Some(t) { return t }
+            match try happened(lim, mut p, mut line, c, e) {
+                .Ok(.None) => {}
+                .Ok(.Some(t)) => { if !Protocol.doubtful(p) { return t }; if settled is .None { settled = soon_enough() } }
+                // Hung up in good order: there was nothing more to come.
+                .Err(f) => { if settled is .Some(_) && line.lost && Protocol.fault(p) is .None && !Protocol.pending(p) { return so_far(p) }; fail f }
+            }
         }
 
         if line.open && Protocol.ready(p) {
-            if !line.asked && speak(lim, mut p, mut line, c, mut s)? is .Some(t) { return t }
+            if !line.asked && speak(lim, mut p, mut line, c, mut s)? is .Some(t) { if !Protocol.doubtful(p) { return t }; settled = soon_enough() }
         } else if s.heard > HELD {
             fail api.Fault { code: .Timeout, message: "The streaming connection opened too slowly. Try again.", detail: "audio exceeded the pre-open buffer; transcript is incomplete" }
         }
         let now = std.sys.Clock.now()
+        if settled is .Some(at) && now >= at && !Protocol.pending(p) { return so_far(p) }
         let late = s.ended_at is .Some(end) && now >= end + lim.finish_ms * 1_000_000
         if late || (line.until != 0 && now >= line.until) { fail too_late(Protocol.name(p), line) }
     }
 }
+
+priv fn soon_enough() -> Option<u64> needs { std.sys.Clock } { .Some(std.sys.Clock.now() + DOUBT_MS * 1_000_000) }
+priv fn so_far<P: Protocol>(p: P) -> stt.Transcript { stt.Transcript { text: kit.trim(Protocol.text(p)).clone() } }
 
 priv fn too_late(name: str, line: Line) -> api.Fault {
     if line.asked { api.Fault { code: .Timeout, message: "$name did not confirm the final transcript in time.", detail: "finalization deadline; transcript may be incomplete" } }

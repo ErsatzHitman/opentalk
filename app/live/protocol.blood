@@ -30,6 +30,9 @@ pub trait Protocol {
     fn finalized(x: Self) -> bool
     /// The server says that there is nothing more to come.
     fn done(x: Self) -> bool
+    /// [[done]], but the answer may be about earlier sound, with words after a pause still on their way. The session
+    /// then waits [[DOUBT_MS]] for them.
+    fn doubtful(x: Self) -> bool { false }
     /// Words were heard whose final form is still missing.
     fn pending(x: Self) -> bool
     /// The server gave up on a part of the sound, and this is why: the text would have a hole.
@@ -97,3 +100,41 @@ priv fn verdict<P: Protocol>(p: P) -> Option<Act> {
 priv fn told<P: Protocol>(p: P, message: str, detail: str) -> api.Fault {
     api.Fault { code: .Other, message: message.clone(), detail: api.scrub(detail, Protocol.secrets(p)) }
 }
+
+/// The noise of a room is at 0.003 to 0.010, speech above 0.0105: only sound this loud is a new turn
+/// and not the rest of one the server has closed.
+priv const SPEECH_RMS: f32 = 0.012
+/// All in frames of 50 ms. So much quiet lets a server end the turn.
+priv const PAUSE: u64 = 10
+/// After less quiet than this someone is still speaking.
+priv const TALKING: u64 = 4
+/// A piece of speech that began earlier has shown itself by its first words.
+priv const RECENT: u64 = 40
+
+/// Which speech the server has not answered yet. It cuts the sound at pauses, and its answer to an earlier piece may
+/// cross the question for the last one on the way.
+@derive(Copy) pub struct Spoken {
+    /// Pieces of speech between pauses.
+    open: u64 = 0
+    /// Frames since the last loud one, and since the newest piece began.
+    quiet: u64 = 0
+    age: u64 = 0
+}
+
+/// A frame that is sent. True when it is loud.
+pub fn Spoken.sent(mut s: Spoken, pcm: [i16]) -> bool {
+    let loud = rms(pcm) >= SPEECH_RMS
+    s.age += 1
+    if !loud { s.quiet += 1; return false }
+    if s.open == 0 || s.quiet >= PAUSE { s.open += 1; s.age = 0 }
+    s.quiet = 0
+    true
+}
+
+/// The server has ended a turn. It may have made one of several pieces, so at most the newest is left.
+pub fn Spoken.turn_over(mut s: Spoken, ended: bool) {
+    let left = std.num.min(s.open.saturating_sub(1), 1)
+    if !ended && s.open > 0 && s.quiet < TALKING { left = 1 }
+    s.open = left
+}
+pub fn Spoken.unanswered(s: Spoken) -> bool { s.open > 0 && s.age < RECENT }

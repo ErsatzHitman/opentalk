@@ -13,6 +13,8 @@ pub struct Realtime {
     priv finalize_sent: bool = false
     /// The last commit was answered, if only with "there was nothing left".
     priv commit_answered: bool = false
+    /// Items the server ends by itself, after a pause: their commit is no answer to ours.
+    priv cut: Vec<str> = []
     /// The server's words about an item it has no text for.
     priv failed: Option<str> = .None
     priv fault: Option<api.Fault> = .None
@@ -105,10 +107,16 @@ impl Protocol for Realtime {
                 false
             }
             "session.updated" => { x.ready = true; true }
+            "input_audio_buffer.speech_stopped" => {
+                let id = words_at(v, ["item_id"])
+                if id != "" { x.cut.push(id) }
+                false
+            }
             "input_audio_buffer.committed" => {
                 let id = words_at(v, ["item_id"])
                 if id != "" { let i = x.item(id); x.items[i].waiting = true }
-                if x.finalize_sent { x.commit_answered = true }
+                // Its own commit may cross ours. Ours is answered after it, if only with "there was nothing left".
+                if x.finalize_sent && (id == "" || !x.cut.contains(id)) { x.commit_answered = true }
                 true
             }
             "error" => { x.trouble(v); true }

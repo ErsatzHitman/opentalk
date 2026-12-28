@@ -69,7 +69,7 @@ priv fn from_file(path: str, options: Vec<str>, dir: str, s: Settings) -> i32 ne
     let (cfg, notes) = store.load_config(dir)
     for n in notes { store.Log.warn("config", n) }
     unlock()
-    provide { net.Http.Live(net.Config { system: net.desktop_proxies() }), crypt.Crypt.Live, api.Cancels.Live(), api.Tokens.Live(), work.Servers.At(s.speech_url, s.live_url, s.ai_url), work.Sessions.Live() } {
+    provide { net.Http.Desktop(net.Config {}, net.Desktop.here()), crypt.Crypt.Live, api.Cancels.Live(), api.Tokens.Live(), work.Servers.At(s.speech_url, s.live_url, s.ai_url), work.Sessions.Live() } {
         provide { local.EngineLive(dir) } { provide { work.SpeechLive() } {
             let code = 1i32
             scope {
@@ -110,7 +110,7 @@ priv fn app(start: Start, dir: str, s: Settings, began_ns: u64) -> i32
     let data = page.Data { os: hotkey.Os.current(), version: VERSION, now_ms: 0, utc_offset: 0, paths: paths(dir) }
     let ready = Ready { start: Start { launch: runner.Launch { began_ns, ..start.launch }, ..start }, dir: dir.clone(), s: s.clone() }
     provide {
-        net.Http.Live(net.Config { system: net.desktop_proxies() }), crypt.Crypt.Live, api.Cancels.Live(), api.Tokens.Live(),
+        net.Http.Desktop(net.Config {}, net.Desktop.here()), crypt.Crypt.Live, api.Cancels.Live(), api.Tokens.Live(),
         work.Servers.At(s.speech_url, s.live_url, s.ai_url), work.Sessions.Live(), Checks.Live(s.report),
         runner.Queues.Live(), runner.Screen.Rune, mic.Mic.Live(), mic.Cues.Live(), room.Room.Live()
     } { provide { local.EngineLive(dir) } { provide { work.SpeechLive() } {

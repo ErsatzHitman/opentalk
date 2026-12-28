@@ -20,7 +20,7 @@
 ///   gemini_live_setup_first..: ge-flow. gemini_unfinalized_turn..: ge-partial
 ///   gemini_rejected_key..: ge-close-1008. never_ready_provider..: ge-mute
 ///   desktop_tls_loopback..: "over a checked secure connection". desktop_session_cpu_budget: "a session costs little"
-/// Those of the single protocols and of util.rs are in `protocol_tests` and `vectors_tests`.
+/// Those of the single protocols are in `protocol_tests` and `vectors_tests`.
 namespace live
 
 priv const KEY1: str = "test-key-123"
@@ -218,6 +218,8 @@ priv fn assembly_server(name: str, a: net.Asked, first: bool, stop: bool) -> Vec
         "aa-3005" => if first { [.Bye { code: 3005, reason: "session $TOKEN2 of account $KEY2 expired" }] } else { [] }
         // The server ends the session in the middle of the sound.
         "aa-ends" => if first { [say_text(turn("half of it", true, true, 0)), say_text(r#"{"type":"Termination"}"#), .Bye { code: 1000, reason: "" }] } else { [] }
+        // What it says about the turn before the pause crosses the question for the rest.
+        "aa-cross" => if stop { [say_text(turn("First.", true, true, 0)), .Wait { ms: 200 }, say_text(turn("last words", true, false, 1)), say_text(turn("Last words.", true, true, 1))] } else { [] }
         _ => if first { [say_text(turn("hello wor", false, false, 0))] }
             else if stop { [say_text(turn("hello world", true, false, 0)), say_text(turn("Hello, world.", true, true, 0))] }
             else { [] }
@@ -236,6 +238,7 @@ priv fn openai_server(name: str, a: net.Asked, first: bool, stop: bool) -> Vec<n
     [say_text("{\"type\":\"input_audio_buffer.committed\",$item}"), say_text("{\"type\":\"conversation.item.input_audio_transcription.completed\",$item,\"transcript\":\"hello there\"}")]
 }
 
+priv fn finished(t: str) -> net.Act { say_text("{\"serverContent\":{\"inputTranscription\":{\"text\":\"$t\"},\"generationComplete\":true}}") }
 priv fn gemini_server(name: str, a: net.Asked, first: bool, stop: bool) -> Vec<net.Act> {
     if a.what == .Request { return [accept()] }
     if name == "ge-mute" { return [] }
@@ -243,6 +246,9 @@ priv fn gemini_server(name: str, a: net.Asked, first: bool, stop: bool) -> Vec<n
         return if name.starts_with("ge-close-") { [.Bye { code: (name[9..].parse_u64() ?? 0).to_u16(), reason: "API key not valid $KEY1" }] }
             else { [.Wait { ms: 150 }, say_text(r#"{"setupComplete":{}}"#)] }
     }
+    if name == "ge-cross" { return if stop { [finished("First."), .Wait { ms: 200 }, finished("Last words.")] } else { [] } }
+    // It made one turn of both, and hangs up or not.
+    if name.starts_with("ge-one") { return if !stop { [] } else if name == "ge-one-bye" { [finished("All of it."), .Bye { code: 1000, reason: "" }] } else { [finished("All of it.")] } }
     // Live answers in binary frames too.
     if first { return [.Frame { op: 2, last: true, body: std.bytes.of_str(r#"{"serverContent":{"interimInputTranscription":{"text":"good mor"}}}"#) }] }
     if stop && name == "ge-open" { return [say_text(r#"{"serverContent":{"interimInputTranscription":{"text":"Good mor"},"generationComplete":true}}"#), .Wait { ms: 50 }, .Bye { code: 1000, reason: "" }] }
@@ -717,6 +723,29 @@ test "a session costs little" {
             let before = cpu_ms()
             assert meet(1, "dg-brief", opts("nova-3"), Limits {}, cues).text() == "all"
             if start is .Some(a) && before is .Some(b) && cpu_ms() is .Some(d) { assert d - b < b - a + 150 }
+            net.Http.stop()
+            net.Mock.stop()
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "words after a pause are waited for when the answer may be about those before it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, api.Cancels.Live(), net.Http.Live(net.Config {}), net.Mock.Live(0), Voice.Live() } {
+        scope {
+            let engine = fork { net.Http.run() }
+            let server = fork { net.serve(answers) }
+            let word = tone(4800, 8000)
+            let cues: Vec<Cue> = [.Pcm { pcm: word.clone() }, .Pcm { pcm: Vec.filled<i16>(9600, 0) }, .Pcm { pcm: word }]
+            assert meet(1, "ge-cross", opts(""), Limits {}, cues).text() == "First. Last words."
+            assert meet(2, "aa-cross", opts(""), Limits {}, cues).text() == "First. Last words."
+            let one = meet(3, "ge-one", opts(""), Limits {}, cues)
+            assert one.text() == "All of it." && one.ms >= DOUBT_MS
+            assert meet(4, "ge-one-bye", opts(""), Limits {}, cues).text() == "All of it."
+            // Without a pause there is no doubt, and no wait.
+            let quick = meet(5, "ge-one", opts(""), Limits {}, pieces(tone(1600, 8000), 800))
+            assert quick.text() == "All of it."
             net.Http.stop()
             net.Mock.stop()
             std.tasks.Task.join_ok(move engine)

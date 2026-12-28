@@ -268,3 +268,46 @@ test "Win released unseen under a held key owes no mask, and a cancelled capture
     let _ = r.m.begin_capture(Held {}, 0.0)
     assert r.play("+Esc") == "cs" && r.m.capture_busy() && r.play("-Esc") == "s" && !r.m.capture_busy() && r.m.capture_active()
 }
+
+test "a key that the recorder kept starts nothing until it is up" {
+    for os in [Os.Windows, Os.Mac, Os.Linux] {
+        let r = rig("F1", os)?
+        let _ = r.m.begin_capture(Held {}, 0.0)
+        assert r.play("+F1") == "us"
+        let _ = r.m.end_capture(Held {})
+        // It repeats, and comes up: the apps see neither, and no dictation is left running.
+        assert r.play("+F1 +F1 -F1") == "s s s" && !r.m.is_active() && r.play("+F1 -F1") == "Ds Us"
+        // A modifier too, or it would stay down for the whole system.
+        let _ = r.m.begin_capture(Held {}, 0.0)
+        assert r.play("+LC") == "us"
+        let _ = r.m.end_capture(Held {})
+        assert r.play("+LC -LC +LC -LC") == "s s . ."
+        // Its release was missed: after another key it counts again.
+        let _ = r.m.begin_capture(Held {}, 0.0)
+        assert r.play("+F1") == "us"
+        let _ = r.m.end_capture(Held {})
+        assert r.play("+A -A +F1 -F1") == ". . Ds Us"
+    }
+    let m = rig("F1", .Mac)?
+    let _ = m.m.begin_capture(Held {}, 0.0)
+    assert m.play("+F1") == "us"
+    let _ = m.m.end_capture(Held {})
+    assert m.m.new_press(0x70) is .None && m.play("+F1 -F1") == "Ds Us"
+}
+
+test "a key that the apps saw go down comes up for them" {
+    for os in [Os.Windows, Os.Mac, Os.Linux] {
+        // A dictation begins while Esc is held.
+        let r = rig("Control+Super", os)?
+        assert r.play("+Esc") == "."
+        r.m.esc_capture = true
+        assert r.play("+Esc -Esc +Esc -Esc") == "Es . Es s"
+        // The modifiers come after the main key.
+        assert go("Control+Space", os, "+Space +LC +Space -Space -LC +LC +Space -Space")? == ". . Ds U . . Ds Us"
+        // The recorder opens while a key is held.
+        let s = rig("F8", os)?
+        assert s.play("+A") == "."
+        let _ = s.m.begin_capture(Held {}, 0.0)
+        assert s.play("+A -A") == "us d"
+    }
+}
