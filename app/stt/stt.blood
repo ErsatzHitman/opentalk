@@ -27,11 +27,11 @@ pub fn options(c: conf.Config) -> Options {
     }
 }
 
-/// Fails with `NotConfigured` and the words for the pill when a key or address is missing. `base_url` is empty
-/// unless the user gave an address; tests put that of their server there (`OPENTALK_STT_BASE_URL`).
-pub fn login(c: conf.Config) -> Login needs { plat.Secrets } fails { api.Fault } {
+/// Fails with `NotConfigured` and the words for the pill when a key or address is missing. `server` is the value of
+/// `OPENTALK_STT_BASE_URL`: tests send every provider's requests there, whatever address the settings have.
+pub fn login(c: conf.Config, server: str = "") -> Login needs { plat.Secrets } fails { api.Fault } {
     let info = catalog.stt(c.stt.provider)
-    let l = address(c)?
+    let l = address(c, server)?
     l.key = stored(info.secret)
     let whole = l.key != "" || c.stt.provider is .Custom
     if c.stt.provider is .Corti {
@@ -57,9 +57,9 @@ priv fn no_key(provider: str, s: plat.KeyState) -> api.Fault {
 }
 
 /// What a login holds besides keys.
-priv fn address(c: conf.Config) -> Login fails { api.Fault } {
-    let l = Login {}
-    if c.stt.provider is .Custom { l.base_url = api.check_base(c.stt.custom_base_url)? }
+priv fn address(c: conf.Config, server: str) -> Login fails { api.Fault } {
+    let l = Login { base_url: kit.trim(server).clone() }
+    if c.stt.provider is .Custom { l.base_url = api.check_base(if l.base_url == "" { c.stt.custom_base_url } else { l.base_url })? }
     if c.stt.provider is .Corti {
         l.extra.push(("environment", kit.lower(kit.trim(c.stt.corti_environment))))
         l.extra.push(("tenant", kit.trim(c.stt.corti_tenant).clone()))
@@ -102,11 +102,11 @@ priv fn heard(seq: u64, audio: mic.Audio, p: conf.SttProvider, o: Options, l: Lo
 }
 
 /// Connects ahead to the provider of `c`, so that the upload soon after finds an open connection. Reads no key.
-/// Not for a model that will stream: its session has a connection of its own.
-pub fn warm(c: conf.Config) needs { net.Http } {
+/// Not for a model that will stream: its session has a connection of its own. `server` as for [[login]].
+pub fn warm(c: conf.Config, server: str = "") needs { net.Http } {
     let model = catalog.stt(c.stt.provider).model(catalog.stt_model(c))
     if model is .Some(m) && (m.streams_only || (m.streams && c.stt.prefer_streaming)) { return }
-    if (try address(c)) is .Ok(l) && base_of(c.stt.provider, l) is .Some(url) { net.Http.prewarm(url) }
+    if (try address(c, server)) is .Ok(l) && base_of(c.stt.provider, l) is .Some(url) { net.Http.prewarm(url) }
 }
 
 priv fn corti_base(l: Login) -> Option<str> { if (try corti_target(l)) is .Ok(t) { .Some(t.api.clone()) } else { .None } }

@@ -53,6 +53,41 @@ test "a login for corti and for a custom server" {
     }
 }
 
+test "a server for tests stands in for every provider" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fake.Secrets(), net.Http.Scripted([]) } {
+        for p in PROVIDERS {
+            if p is .Assemblyai { continue }
+            fake.SecretsCtl.has(catalog.stt(p).secret, "key")
+            fake.SecretsCtl.has("corti_client_secret", "secret")
+            // One's own server needs no address in the settings then.
+            assert login(with_provider(p), " $BASE ")?.base_url == BASE
+            warm(with_provider(p), BASE)
+        }
+        let own = with_provider(.Custom)
+        own.stt.custom_base_url = "https://stt.example.com/v1"
+        assert login(own, BASE)?.base_url == BASE && login(own, " ")?.base_url == "https://stt.example.com/v1"
+        assert (try login(own, "http://stt.example.com")) is .Err(f) && f.code == .NotConfigured
+        let urls = [s.request.url.clone() for s in net.Script.sent() if s.what == .Prewarm]
+        assert urls == [BASE.clone() for _ in 0..10u64]
+    }
+}
+
+test "each call has its limit" {
+    provide { std.sys.Host } {
+        for p in PROVIDERS {
+            if p is .Assemblyai { continue }
+            provide { net.Http.Scripted(answers(p, "Hi.")), api.Cancels.Live(), api.Tokens.Live() } {
+                let _ = transcribe(1, sound(), with_provider(p), Options { model: "", timeout_ms: 7_000 }, login_at(p, BASE))?
+                for s in net.Script.sent() {
+                    if s.what != .Request { continue }
+                    let want = if s.request.url.contains("/token") { 12_000u64 } else if s.request.method == "DELETE" { 10_000 } else { 7_000 }
+                    assert s.request.timeout_ms == want
+                }
+            }
+        }
+    }
+}
+
 test "a login while keys are out of reach says why" {
     provide { std.sys.Host, std.tasks.PoolTasks, fake.Secrets() } {
         fake.SecretsCtl.has("openai", "key")
@@ -138,7 +173,7 @@ test "no key gets into an error" {
             let other = if p is .Corti { HIDDEN } else { PLANTED }
             for body in [
                 "{\"error\":{\"message\":\"bad key $PLANTED and $other\"}}", "$PLANTED $other", "{\"error\":{\"code\":401,\"message\":\"no $PLANTED\"}}"
-                "{\"status\":\"failed\",\"error\":{\"message\":\"$PLANTED\"}}", "{\"unexpected\":\"$PLANTED\",\"b\":\"$other\"}",
+                "{\"status\":\"failed\",\"error\":{\"message\":\"$PLANTED\"}}", "{\"status\":\"$PLANTED\"}", "{\"unexpected\":\"$PLANTED\",\"b\":\"$other\"}",
             ] {
                 for status in [200u32, 400, 401, 403, 404, 429, 500] {
                     provide { net.Http.Scripted([net.answer(status, body)]), api.Cancels.Live(), api.Tokens.Live() } {
@@ -156,7 +191,7 @@ test "no key gets into an error" {
 
 test "corti's token is a key too" {
     let replies: Vec<net.Reply> = [
-        net.answer(200, "{\"access_token\":\"$TOKEN\"}").at("/token"), net.answer(403, "{\"message\":\"token $TOKEN lacks scope\"}").at("/interactions/"),
+        net.answer(200, "{\"access_token\":\"$TOKEN\"}").at("/token"), net.answer(403, "{\"message\":\"no scope for $TOKEN\"}").at("/interactions/"),
     ]
     provide { std.sys.Host, net.Http.Scripted(replies), api.Cancels.Live(), api.Tokens.Live() } {
         let r = try transcribe(1, sound(), with_provider(.Corti), Options { model: "m" }, login_at(.Corti, BASE))
@@ -278,6 +313,57 @@ test "openai's words beyond nine hundred go into the prompt" {
         assert openai(1, sound(), Options { model: "gpt-transcribe", hints }, login_at(.Openai, BASE))?.text == "Hi."
         let body = std.text.from_utf8_lossy(net.Script.sent()[0].request.body)
         assert body.split("name=\"keywords[]\"").len() == 901 && body.contains("w900, w901") && !body.contains("w899, w900")
+    }
+}
+
+test "hints that come back instead of speech" {
+    provide { std.sys.Host } {
+        let hints: Vec<str> = ["Priya", "OpenTalk", "Kubernetes"]
+        // Corti gets no hints, so there the same words were spoken.
+        for (p, want) in [(conf.SttProvider.Mistral, "NoSpeech"), (.Corti, "ok")] {
+            provide { net.Http.Scripted(answers(p, "Priya, OpenTalk, Kubernetes.")), api.Cancels.Live(), api.Tokens.Live() } {
+                assert code_of(try transcribe(1, sound(), with_provider(p), Options { model: "", hints: hints.clone() }, login_at(p, BASE))) == want
+            }
+        }
+        // Compared with what was sent: Groq's limit leaves the second hint out, OpenAI's does not.
+        let long = "a".repeat(880)
+        let pair: Vec<str> = [long.clone(), "b".repeat(12)]
+        for (p, want) in [(conf.SttProvider.Groq, "NoSpeech"), (.Openai, "ok")] {
+            provide { net.Http.Scripted(answers(p, long)), api.Cancels.Live(), api.Tokens.Live() } {
+                assert code_of(try transcribe(1, sound(), with_provider(p), Options { model: "whisper-1", hints: pair.clone() }, login_at(p, BASE))) == want
+            }
+        }
+    }
+}
+
+test "groq behind a custom address keeps groq's limit" {
+    provide { std.sys.Host } {
+        for (base, whole) in [("https://api.groq.com/openai/v1", false), ("https://stt.example.com/v1", true)] {
+            provide { net.Http.Scripted(answers(.Custom, "Hi.")), api.Cancels.Live(), api.Tokens.Live() } {
+                let o = Options { model: "whisper-large-v3", hints: ["a".repeat(880), "b".repeat(12)] }
+                assert transcribe(1, sound(), with_provider(.Custom), o, login_at(.Custom, base))?.text == "Hi."
+                let sent = std.text.from_utf8_lossy(net.Script.sent()[0].request.body)
+                assert sent.contains("aaaa") && sent.contains("bbbb") == whole
+            }
+        }
+    }
+}
+
+test "azure gets the key in a header of its own" {
+    provide { std.sys.Host, net.Http.Scripted(answers(.Custom, "Hi.")), api.Cancels.Live(), api.Tokens.Live() } {
+        assert transcribe(1, sound(), with_provider(.Custom), Options { model: "my whisper" }, login_at(.Custom, "https://me.openai.azure.com"))?.text == "Hi."
+        let r = net.Script.sent()[0].request.clone()
+        assert r.url == "https://me.openai.azure.com/openai/deployments/my%20whisper/audio/transcriptions?api-version=2024-10-21"
+        assert net.find_header(r.headers, "api-key") == .Some(KEY) && net.find_header(r.headers, "Authorization") is .None
+    }
+}
+
+test "events only from models that were asked for them" {
+    let events = "data: {\"type\":\"transcript.text.done\",\"text\":\"Hi.\"}\n\n"
+    for (model, want) in [("gpt-4o-transcribe", "ok"), ("whisper-1", "Other")] {
+        provide { std.sys.Host, net.Http.Scripted([net.answer(200, events)]), api.Cancels.Live(), api.Tokens.Live() } {
+            assert code_of(try transcribe(1, sound(), with_provider(.Openai), Options { model: model.clone() }, login_at(.Openai, BASE))) == want
+        }
     }
 }
 
