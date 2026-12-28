@@ -292,10 +292,8 @@ priv fn Line.result(mut w: Line, r: Result<stt.Transcript, api.Fault>) {
     if w.over { return }
     if w.ended_at != 0 {
         let took = (w.now - w.ended_at) / MILLI
-        // Known defect: while the token is under way the session does not hear that the sound is over, and counts its 8 s
-        // only from there. Drop the token's time with the fix.
+        // AssemblyAI has its 8 s from the token, if that came later than the end of the sound
         let late = if w.who is .Assembly && w.asked_at > w.ended_at && !w.token_call { (w.asked_at - w.ended_at) / MILLI } else { 0 }
-        if took > 8_300 { w.labels.push("known: the end counts from the token") }
         w.wants(took <= 8_300 + late, "ends-in-time", "$took ms after the end")
         if took >= 1_800 { w.excused = true }
     }

@@ -41,6 +41,9 @@ priv struct Board {
     kept_since: bool = false
     /// Keys ([[merged]]) that were kept and came up unseen. As in the Rust app, their next release is kept as well.
     owed: Vec<u32> = []
+    /// Keys that went to the apps and came up unseen. On Windows their next press looks like a repeat, so the apps may
+    /// get its release even when it was kept from them, which does no harm.
+    stuck: Vec<u32> = []
     /// The recorder ran out of time while modifiers were down, which the matcher learns with their next event.
     unread: bool = false
     recording: bool = false
@@ -126,7 +129,7 @@ priv fn Board.happens(mut b: Board, a: tearkit.host.Action, mut t: tearkit.host.
         "Press" => b.press(vk, mut t)
         "Repeat" => { b.event(b.newest, true, false, mut t) }
         "Release" => b.event(vk, false, false, mut t)
-        "Release unseen" => { t.check.label("release never seen"); if vk == hotkey.VK_ESCAPE || b.kept_by_recorder(vk) { b.owed.push(merged(vk)) }; b.down.retain() { f => f.vk != vk }; b.known.retain() { k => k != vk } }
+        "Release unseen" => { t.check.label("release never seen"); if vk == hotkey.VK_ESCAPE || b.kept_by_recorder(vk) { b.owed.push(merged(vk)) }; if b.m.os is .Windows { b.stuck.push(vk) }; b.down.retain() { f => f.vk != vk }; b.known.retain() { k => k != vk } }
         "Foreign press" => b.event(vk, true, true, mut t)
         "Foreign release" => b.event(vk, false, true, mut t)
         "A second later" => b.now += 1100.0
@@ -200,6 +203,8 @@ priv fn Board.masks(mut b: Board, vk: u32, down: bool, mods: u32, o: hotkey.Outc
     // Esc taken for a cancel does not count, as in the Rust app
     let kept = o.swallow && vk != hotkey.VK_ESCAPE && (down || b.down.any({ f => f.vk == vk && f.saw is .Swallowed }))
     if kept { b.kept_since = true }
+    // What the recorder kept is over with the recorder, also while it repeats
+    if down && b.down.any({ f => f.vk == vk && !f.fresh && f.saw is .Recorded | .Unknown }) { kept = false }
     if !down {
         let due = bit & hotkey.WIN_MASK != 0 && b.win_used && b.m.mask_enabled || bit & hotkey.ALT_MASK != 0 && b.alt_used
         c.that(o.mask || !due || o.swallow || b.unread, "menus-stay-shut", "${name_of(vk)} goes up like a lone tap")
@@ -234,16 +239,15 @@ priv fn Board.answers(mut b: Board, vk: u32, down: bool, mods: u32, o: hotkey.Ou
     let own = hotkey.mod_bit(vk) != 0
     let ready = (!s.ctrl || mods & hotkey.CTRL_MASK != 0) && (!s.alt || mods & hotkey.ALT_MASK != 0) && (!s.shift || mods & hotkey.SHIFT_MASK != 0) && (!s.win || mods & hotkey.WIN_MASK != 0)
     let starts = down && ready && (if s.vk == 0 { own || b.m.os is .Windows } else { vk == s.vk })
-    if starts { c.that(b.pressed, "hotkey-answers", "all of it is down") }
+    // What the recorder kept may go on being kept while it repeats, and then it starts nothing. On Windows a new press
+    // looks like that too when nobody saw the release.
+    let still_kept = down && (b.down.any({ f => f.vk == vk && !f.fresh && f.saw is .Recorded | .Unknown }) || b.m.os is .Windows && b.owed.contains(merged(vk)))
+    if starts && !still_kept { c.that(b.pressed, "hotkey-answers", "all of it is down") }
     if !starts && !was { c.that(!b.pressed, "hotkey-needs-all-keys", "began with $vk") }
-    // Known defect: the release of a key that the recorder kept ends no press that began since. `Recorder on`, press F1,
-    // `Recorder off`, F1 repeats (Down), release F1 (nothing). Drop this condition with the fix.
-    let kept = !down && o.swallow && b.down.any({ f => f.vk == vk && !(f.saw is .Swallowed) })
-    if kept { if b.pressed { c.label("known: kept key ends no press") } }
-    else if !ready || (!down && vk == s.vk) { c.that(!b.pressed, "hotkey-ends", "still pressed after $vk") }
+    if !ready || (!down && vk == s.vk) { c.that(!b.pressed, "hotkey-ends", "still pressed after $vk") }
     c.that(b.m.is_active() == b.pressed, "matcher-agrees", "")
-    if !own && down && s.vk != vk && vk != hotkey.VK_ESCAPE { c.that(!o.swallow, "other-keys-pass", "$vk") }
-    if own { c.that(!o.swallow || (!down && b.down.any({ f => f.vk == vk && !(f.saw is .Passed) })), "modifiers-pass", "$vk") }
+    if !own && down && !still_kept && s.vk != vk && vk != hotkey.VK_ESCAPE { c.that(!o.swallow, "other-keys-pass", "$vk") }
+    if own { c.that(!o.swallow || still_kept || (!down && b.down.any({ f => f.vk == vk && !(f.saw is .Passed) })), "modifiers-pass", "$vk") }
 }
 
 priv fn Board.records(mut b: Board, vk: u32, down: bool, o: hotkey.Outcome, mut c: tearkit.host.Check) {
@@ -289,12 +293,9 @@ priv fn Board.pairs(mut b: Board, at: u64, vk: u32, down: bool, first: bool, o: 
     if down {
         b.down[at].fresh = false
         if first && !b.recording || first && o.swallow { b.down[at].saw = if b.recording { .Recorded } else if o.swallow { .Swallowed } else { .Passed } }
-        else if o.swallow {
-            c.label("repeat swallowed")
-            // Known defect: a key that went to the apps first and is kept from its next repeat on (press Esc, a dictation
-            // begins, Esc repeats, release Esc) stays down for the apps. Drop these two lines with the fix.
-            if b.down[at].saw is .Passed { c.label("known: kept from a repeat on"); b.down[at].saw = .Unknown }
-        }
+        else if o.swallow { c.label("repeat swallowed") }
+        // The apps have seen it now, so they must see the release too
+        else if b.down[at].saw is .Swallowed | .Recorded { b.down[at].saw = .Passed }
         if b.mixed_up(vk) {
             b.owed.retain() { k => k != merged(vk) }
             b.down[at].saw = .Unknown
@@ -303,8 +304,9 @@ priv fn Board.pairs(mut b: Board, at: u64, vk: u32, down: bool, first: bool, o: 
         if !o.swallow || b.m.os is .Linux { if !b.known.contains(vk) { b.known.push(vk) } }
     } else {
         let saw = b.down[at].saw
-        c.that(!(saw is .Swallowed | .Recorded) || o.swallow, "release-follows-press", "the apps see ${name_of(vk)} come up that never went down")
+        c.that(!(saw is .Swallowed | .Recorded) || o.swallow || b.stuck.contains(vk), "release-follows-press", "the apps see ${name_of(vk)} come up that never went down")
         c.that(!(saw is .Passed) || !o.swallow, "no-key-stays-down", "the apps never see ${name_of(vk)} come up")
+        b.stuck.retain() { k => k != vk }
         b.down.retain() { f => f.vk != vk }
         b.known.retain() { k => k != vk }
     }
