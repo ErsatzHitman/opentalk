@@ -1,0 +1,463 @@
+/// The lane against speakers, players and a disk that a test can unplug, slow down and crash.
+namespace room
+
+priv struct Speaker { id: str, muted: bool, there: bool }
+priv struct Scene {
+    speakers: Vec<Speaker>
+    /// Which one is the default.
+    chosen: u64 = 0
+    log: Vec<str> = []
+    /// Changes to the world so far, and the number after which the program is dead: none lands any more.
+    steps: u64 = 0
+    dies_after: u64 = 1_000_000_000
+    refuses: bool = false
+    pause_ms: u64 = 0
+}
+
+/// The test's side of the fakes.
+priv shareable service World {
+    fn step(what: str) -> bool
+    fn note(what: str)
+    fn log() -> Vec<str>
+    fn steps() -> u64
+    fn alive() -> bool
+    fn die_after(n: u64)
+    fn start_again()
+    fn plug(id: str, there: bool)
+    fn choose(i: u64)
+    fn turn(id: str, muted: bool)
+    fn is_muted(id: str) -> bool
+    /// Every call that mutes or unmutes fails while this is on.
+    fn refuse(on: bool)
+    fn pause_takes(ms: u64)
+}
+
+priv fn scene() -> std.sync.Mutex<Scene> {
+    std.sync.Mutex.new(Scene { speakers: [Speaker { id: "spk", muted: false, there: true }, Speaker { id: "usb", muted: false, there: true }] })
+}
+priv fn Scene.at(s: Scene, id: str) -> Option<u64> {
+    for i in 0..s.speakers.len() { if s.speakers[i].id == id && s.speakers[i].there { return .Some(i) } }
+    .None
+}
+/// False when the program is dead by now.
+priv fn Scene.step(mut s: Scene, what: str) -> bool {
+    if s.steps >= s.dies_after { return false }
+    s.steps += 1
+    s.log.push(what.clone())
+    true
+}
+
+priv layer Stage(): World, plat.Output, plat.Players, mic.Cues {
+    let state: std.sync.Mutex<Scene> = scene()
+
+    fn step(what: str) -> bool { state.with { mut s => s.step(what) } }
+    fn note(what: str) { state.with { mut s => s.log.push(what.clone()) } }
+    fn log() -> Vec<str> { state.with { mut s => s.log.clone() } }
+    fn steps() -> u64 { state.with { mut s => s.steps } }
+    fn alive() -> bool { state.with { mut s => s.steps < s.dies_after } }
+    fn die_after(n: u64) { state.with { mut s => s.dies_after = n } }
+    fn start_again() { state.with { mut s => { s.dies_after = 1_000_000_000; s.log.clear() } } }
+    fn plug(id: str, there: bool) { state.with { mut s => for sp in mut s.speakers { if sp.id == id { sp.there = there } } } }
+    fn choose(i: u64) { state.with { mut s => s.chosen = i } }
+    fn turn(id: str, muted: bool) { state.with { mut s => for sp in mut s.speakers { if sp.id == id { sp.muted = muted } } } }
+    fn is_muted(id: str) -> bool { state.with { mut s => { for sp in s.speakers { if sp.id == id { return sp.muted } }; false } } }
+    fn refuse(on: bool) { state.with { mut s => s.refuses = on } }
+    fn pause_takes(ms: u64) { state.with { mut s => s.pause_ms = ms } }
+
+    fn mute(mark: |str| -> ()) -> Option<str> {
+        let id = state.with { mut s => { let sp = s.speakers[s.chosen]; if sp.there && !sp.muted { sp.id.clone() } else { "" } } }
+        if id.is_empty() { return .None }
+        mark(id)
+        let done = state.with { mut s => {
+            if s.refuses { return false }
+            if s.step("mute $id") { let i = s.chosen; s.speakers[i].muted = true }
+            true
+        } }
+        if done { .Some(id) } else { .None }
+    }
+    fn unmute(token: str) -> bool {
+        state.with { mut s => {
+            let .Some(i) = s.at(token) else { return false }
+            if !s.speakers[i].muted { return true }
+            if s.refuses { return false }
+            if s.step("unmute $token") { s.speakers[i].muted = false }
+            true
+        } }
+    }
+    fn tokens(file: str) -> Vec<str> {
+        let out: Vec<str> = []
+        for line in file.split("\n") { if !line.is_empty() { out.push("$line") } }
+        out
+    }
+    fn file(tokens: Vec<str>) -> str { { let out = ""; for t in tokens { out = "$out$t\n" }; out } }
+    fn margin_ms() -> u64 { 60 }
+
+    fn warm() { state.with { mut s => s.log.push("warm players") } }
+    fn pause() -> bool {
+        let ms = state.with { mut s => s.pause_ms }
+        nap(ms)
+        state.with { mut s => s.log.push("pause") }
+        true
+    }
+    fn resume() { state.with { mut s => s.log.push("resume") } }
+
+    fn play(c: mic.Cue) { state.with { mut s => s.log.push(match c { .Warm => "cue warm", .Start => "cue start", .Stop => "cue stop" }) } }
+    fn quit() {}
+    fn next() -> Option<mic.Cue> { .None }
+    fn waiting() -> bool { false }
+}
+
+priv fn nap(ms: u64) {
+    let f = std.sync.WaitFlag.new()
+    if ms > 0 { let _ = f.wait_timeout(ms * MS) }
+    std.sync.WaitFlag.close(move f)
+}
+
+/// The disk of a program that can die: afterwards nothing reaches it.
+priv layer Disk: std.sys.Fs needs { std.sys.Fs, World } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { if World.step("write") { std.sys.Fs.write(path, bytes)? } else { fail dead(path) } }
+    fn remove(path: str) fails { std.sys.IoError } { if World.step("remove") { std.sys.Fs.remove(path)? } else { fail dead(path) } }
+    ..
+}
+priv fn dead(path: str) -> std.sys.IoError { std.sys.IoError { kind: .Denied, path: path.clone() } }
+
+priv const FILE: str = "/data/muted-device.txt"
+priv fn file() -> str needs { std.sys.Fs } { std.sys.Fs.read_text(FILE) ?? "" }
+
+priv bundle Fakes = { World, Room, mic.Cues, plat.Output, std.sys.Fs }
+
+priv fn new_lane(mute_first: bool) -> Lane needs { Fakes } { Lane { speakers: Speakers.open("/data"), mute_first } }
+
+/// Orders the players got since the last look, into the log.
+priv fn collect() needs { Fakes } {
+    while Room.media_busy() {
+        World.note(match Room.next_media() { .Warm => "ask warm", .Pause => "ask pause", .Resume => "ask resume", .Stop => "ask stop" })
+        Room.media_done()
+    }
+}
+
+/// A begin with a cue mutes this much later.
+priv const CUE_AND_MARGIN: u64 = 280 * MS
+
+test "begin: cue, pause, then the mute once the cue is over; end: unmute, cue, resume" {
+    provide { std.sys.MemFs, Stage(), Room.Live() } { provide { Disk } {
+        std.sys.Fs.make_dir_all("/data")?
+        let lane = new_lane(false)
+        lane.carry_out(.Begin { seq: 1, cue: true, pause: true, mute: true }, 1000)
+        collect()
+        assert mic.start_cue_ms() == 220
+        assert lane.speakers.next_mute() == .Some(1000 + CUE_AND_MARGIN)
+        lane.speakers.mute_if_due(999 + CUE_AND_MARGIN)
+        assert World.log() == ["cue start", "ask pause"] && !World.is_muted("spk")
+        lane.speakers.mute_if_due(1000 + CUE_AND_MARGIN)
+        // The file first: a crash right after the mute is covered.
+        assert World.log() == ["cue start", "ask pause", "write", "mute spk"]
+        assert World.is_muted("spk") && file() == "spk\n" && lane.speakers.next_mute() == .None
+        lane.carry_out(.End { seq: 1, cue: true }, 5000)
+        collect()
+        assert World.log()[4..] == ["unmute spk", "remove", "cue stop", "ask resume"]
+        assert !World.is_muted("spk") && !std.sys.Fs.exists(FILE)?
+    } }
+}
+
+test "without a cue the mute comes at once; macOS mutes before it asks for the pause" {
+    provide { std.sys.MemFs, Stage(), Room.Live() } { provide { Disk } {
+        std.sys.Fs.make_dir_all("/data")?
+        let lane = new_lane(true)
+        lane.carry_out(.Begin { seq: 1, cue: false, pause: true, mute: true }, 7)
+        collect()
+        assert World.log() == ["write", "mute spk", "ask pause"]
+        lane.carry_out(.End { seq: 1, cue: false }, 8)
+        collect()
+        assert World.log()[3..] == ["unmute spk", "remove", "ask resume"]
+    } }
+}
+
+test "a begin after its end does nothing, an end alone plays its cue, the next recording works" {
+    provide { std.sys.MemFs, Stage(), Room.Live() } { provide { Disk } {
+        std.sys.Fs.make_dir_all("/data")?
+        let lane = new_lane(false)
+        lane.carry_out(.End { seq: 3, cue: true }, 0)
+        assert World.log() == ["cue stop"]
+        for seq in [3u64, 2] { lane.carry_out(.Begin { seq, cue: true, pause: true, mute: true }, 0) }
+        collect()
+        assert World.log() == ["cue stop"] && lane.speakers.next_mute() == .None
+        // Said twice: no second cue.
+        lane.carry_out(.End { seq: 3, cue: true }, 0)
+        assert World.log() == ["cue stop"]
+        lane.carry_out(.Begin { seq: 4, cue: false, pause: false, mute: true }, 0)
+        lane.speakers.mute_if_due(0)
+        assert World.is_muted("spk")
+        lane.carry_out(.Unmute { seq: 4 }, 0)
+        assert !World.is_muted("spk") && file() == ""
+        lane.carry_out(.End { seq: 4, cue: false }, 0)
+        assert World.log()[1..] == ["write", "mute spk", "unmute spk", "remove"]
+    } }
+}
+
+test "the user's own mute and unmute are left alone" {
+    provide { std.sys.MemFs, Stage(), Room.Live() } { provide { Disk } {
+        std.sys.Fs.make_dir_all("/data")?
+        let lane = new_lane(false)
+        World.turn("spk", true)
+        lane.carry_out(.Begin { seq: 1, cue: false, pause: false, mute: true }, 0)
+        lane.speakers.mute_if_due(0)
+        lane.carry_out(.End { seq: 1, cue: false }, 0)
+        assert World.is_muted("spk") && World.log().is_empty()
+        World.turn("spk", false)
+        lane.carry_out(.Begin { seq: 2, cue: false, pause: false, mute: true }, 0)
+        lane.speakers.mute_if_due(0)
+        World.turn("spk", false)
+        lane.carry_out(.End { seq: 2, cue: false }, 0)
+        assert World.log() == ["write", "mute spk", "remove"]
+    } }
+}
+
+test "the device that was muted is given back, not the new default" {
+    provide { std.sys.MemFs, Stage(), Room.Live() } { provide { Disk } {
+        std.sys.Fs.make_dir_all("/data")?
+        let lane = new_lane(false)
+        lane.carry_out(.Begin { seq: 1, cue: false, pause: false, mute: true }, 0)
+        lane.speakers.mute_if_due(0)
+        World.choose(1)
+        lane.carry_out(.DevicesChanged, 0)
+        assert World.is_muted("spk") && file() == "spk\n"
+        lane.carry_out(.End { seq: 1, cue: false }, 0)
+        assert !World.is_muted("spk") && World.log() == ["write", "mute spk", "unmute spk", "remove"]
+    } }
+}
+
+test "an unplugged device is unmuted when it comes back, in this run or a later one" {
+    for later in [false, true] {
+        provide { std.sys.MemFs, Stage(), Room.Live() } { provide { Disk } {
+            std.sys.Fs.make_dir_all("/data")?
+            let lane = new_lane(false)
+            World.choose(1)
+            lane.carry_out(.Begin { seq: 1, cue: false, pause: false, mute: true }, 0)
+            lane.speakers.mute_if_due(0)
+            World.plug("usb", false)
+            World.choose(0)
+            lane.carry_out(.End { seq: 1, cue: false }, 0)
+            assert file() == "usb\n"
+            // Another recording meanwhile, with another device: both are remembered.
+            lane.carry_out(.Begin { seq: 2, cue: false, pause: false, mute: true }, 0)
+            lane.speakers.mute_if_due(0)
+            assert file() == "usb\nspk\n"
+            lane.carry_out(.End { seq: 2, cue: false }, 0)
+            assert file() == "usb\n" && !World.is_muted("spk")
+            if later { lane = new_lane(false); lane.carry_out(.Open { cues: false, media: false }, 0) }
+            assert World.is_muted("usb") && file() == "usb\n"
+            World.plug("usb", true)
+            lane.carry_out(.DevicesChanged, 0)
+            assert !World.is_muted("usb") && !std.sys.Fs.exists(FILE)?
+        } }
+    }
+}
+
+test "a mute that is refused leaves no mark, an unmute that is refused is tried again" {
+    provide { std.sys.MemFs, Stage(), Room.Live() } { provide { Disk } {
+        std.sys.Fs.make_dir_all("/data")?
+        let lane = new_lane(false)
+        World.refuse(true)
+        lane.carry_out(.Begin { seq: 1, cue: false, pause: false, mute: true }, 0)
+        lane.speakers.mute_if_due(0)
+        assert file() == "" && !World.is_muted("spk")
+        World.refuse(false)
+        lane.carry_out(.Begin { seq: 2, cue: false, pause: false, mute: true }, 0)
+        lane.speakers.mute_if_due(0)
+        World.refuse(true)
+        lane.carry_out(.End { seq: 2, cue: false }, 0)
+        assert World.is_muted("spk") && file() == "spk\n"
+        World.refuse(false)
+        lane.carry_out(.Begin { seq: 3, cue: false, pause: false, mute: true }, 0)
+        lane.speakers.mute_if_due(0)
+        lane.carry_out(.End { seq: 3, cue: false }, 0)
+        assert !World.is_muted("spk") && file() == ""
+        assert World.log()[2..] == ["write", "mute spk", "unmute spk", "remove", "write", "mute spk", "unmute spk", "remove"]
+    } }
+}
+
+/// What a test does next. `Later` lets every cue end.
+@derive(Eq, Show)
+priv enum Act { Do { task: Task }, Later, Plug { there: bool } }
+
+/// Plays `acts`; after `Close` the lane listens no more.
+priv fn play(mut lane: Lane, acts: Vec<Act>) needs { Fakes } {
+    let now: u64 = 0
+    let there = true
+    for a in acts {
+        match a {
+            .Do { task } => {
+                lane.carry_out(task, now)
+                collect()
+                // Whoever asks for the speakers back gets them at once.
+                if (task is .End { .. } || task is .Unmute { .. } || task is .Close) && there && World.alive() {
+                    assert !World.is_muted("spk")
+                    assert file() == ""
+                }
+                if task is .Close { return }
+            }
+            .Later => { now += 1000 * MS; lane.speakers.mute_if_due(now) }
+            .Plug { there: t } => { there = t; World.plug("spk", t) }
+        }
+        // Nothing is ever muted that the file does not name.
+        if World.is_muted("spk") { assert file() == "spk\n" }
+    }
+}
+
+/// Every order of the numbers below `n`.
+priv fn orders(n: u64) -> Vec<Vec<u64>> {
+    if n == 0 { return [[]] }
+    let out: Vec<Vec<u64>> = []
+    for shorter in orders(n - 1) {
+        for at in 0..n {
+            let one = shorter[..at].to_vec()
+            one.push(n - 1)
+            one.append_copy(shorter[at..].to_vec())
+            out.push(one)
+        }
+    }
+    out
+}
+
+/// Plays `acts` in a program that dies after its `dies_after`th change to the world, starts the next one
+/// and lets the device come back. How many changes there were.
+priv fn live_twice(acts: Vec<Act>, mute_first: bool, dies_after: u64) -> u64 needs { Fakes } {
+    World.start_again()
+    World.die_after(World.steps() + dies_after)
+    let before = World.steps()
+    World.plug("spk", true)
+    let first = new_lane(mute_first)
+    play(mut first, acts)
+    let steps = World.steps() - before
+    World.start_again()
+    let next = new_lane(mute_first)
+    next.carry_out(.Open { cues: true, media: true }, 0)
+    World.plug("spk", true)
+    next.carry_out(.DevicesChanged, 0)
+    collect()
+    assert !World.is_muted("spk")
+    assert file() == ""
+    steps
+}
+
+test "every order of tasks, and a crash after each step of it, ends with the speakers on" {
+    provide { std.sys.MemFs, Stage(), Room.Live() } { provide { Disk } {
+        std.sys.Fs.make_dir_all("/data")?
+        let crashes: u64 = 0
+        for cue in [false, true] {
+            // `Close` cuts an order short, so once with it and once without.
+            for close in [false, true] {
+            let acts: Vec<Act> = [
+                .Do { task: .Begin { seq: 1, cue, pause: true, mute: true } }, .Later, .Do { task: .Unmute { seq: 1 } }
+                .Do { task: .End { seq: 1, cue: true } }, .Do { task: .DevicesChanged }, .Do { task: if close { Task.Close } else { Task.Open { cues: false, media: false } } }
+            ]
+            for order in orders(acts.len()) {
+                let chosen: Vec<Act> = []
+                for i in order { chosen.push(acts[i].clone()) }
+                let steps = live_twice(chosen, cue, 1_000_000)
+                for n in 0..steps { let _ = live_twice(chosen, cue, n); crashes += 1 }
+            }
+            }
+        }
+        // Not an empty test: write, mute, unmute and remove happen in many of the 2,880 orders.
+        assert crashes > 1000
+    } }
+}
+
+test "two recordings with a device that comes and goes, crashing anywhere, end with the speakers on" (seed: u64) {
+    provide { std.sys.MemFs, Stage(), Room.Live() } { provide { Disk } {
+        std.sys.Fs.make_dir_all("/data")?
+        let x = seed % 1_000_003 * 7919 + 1
+        for _walk in 0..60 {
+            let acts: Vec<Act> = []
+            let seq: u64 = 0
+            for _i in 0..14 {
+                x = x * 48271 % 2147483647
+                acts.push(match x % 9 {
+                    0 | 1 => { seq += 1; Act.Do { task: .Begin { seq, cue: x % 2 == 0, pause: false, mute: true } } }
+                    2 | 3 => .Later
+                    4 => .Do { task: .End { seq, cue: true } }
+                    5 => .Do { task: .Unmute { seq } }
+                    6 => .Do { task: .DevicesChanged }
+                    _ => .Plug { there: x % 2 == 0 }
+                })
+            }
+            let steps = live_twice(acts, false, 1_000_000)
+            for n in 0..steps { let _ = live_twice(acts, false, n) }
+        }
+    } }
+}
+
+/// Waits until the log holds `what`; its place, or `.None` after two seconds.
+priv fn seen(what: str) -> Option<u64> needs { World } {
+    for _i in 0..400 {
+        let log = World.log()
+        for i in 0..log.len() { if log[i] == what { return .Some(i) } }
+        nap(5)
+    }
+    .None
+}
+
+test "the lane itself: a mute after the cue, a cancel before it, and a close that waits for the players" {
+    provide { std.sys.MemFs, Stage(), Room.Live(), std.sys.Clock.Live, std.tasks.PoolTasks } { provide { Disk } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write(FILE, std.bytes.of_str("spk\n"))?
+        World.turn("spk", true)
+        scope {
+            let lane = fork { run("/data") }
+            Room.tell(.Open { cues: true, media: true })
+            assert seen("unmute spk") is .Some(_)
+            Room.tell(.Begin { seq: 1, cue: true, pause: true, mute: true })
+            nap(100)
+            assert !World.is_muted("spk")
+            assert seen("mute spk") is .Some(_)
+            Room.tell(.End { seq: 1, cue: true })
+            assert seen("resume") is .Some(_)
+            assert !World.is_muted("spk")
+            Room.tell(.Begin { seq: 2, cue: true, pause: false, mute: true })
+            Room.tell(.End { seq: 2, cue: false })
+            nap(400)
+            let mutes: u64 = 0
+            for line in World.log() { if line == "mute spk" { mutes += 1 } }
+            assert mutes == 1
+            // Quit in the middle of a slow pause: the speakers come back at once, the music follows.
+            World.pause_takes(300)
+            Room.tell(.Begin { seq: 3, cue: false, pause: true, mute: true })
+            Room.tell(.Close)
+            assert Room.closed(1000)
+            assert !World.is_muted("spk") && World.log()[World.log().len() - 1] == "resume"
+            std.tasks.Task.join_ok(move lane)
+        }
+        assert !std.sys.Fs.exists(FILE)?
+    } }
+}
+
+test "a slow player holds up the mute for a moment, never the unmute or the end" {
+    for mute_first in [false, true] {
+        provide { std.sys.MemFs, Stage(), Room.Live(), std.sys.Clock.Live, std.tasks.PoolTasks } { provide { Disk } {
+            std.sys.Fs.make_dir_all("/data")?
+            World.pause_takes(1500)
+            scope {
+                let players = fork { run_players() }
+                let lane = fork { serve(new_lane(mute_first)) }
+                let t0 = std.sys.Clock.now()
+                Room.tell(.Begin { seq: 1, cue: false, pause: true, mute: true })
+                assert seen("mute spk") is .Some(_)
+                let muted_after = std.sys.Clock.now() - t0
+                assert mute_first || muted_after >= PAUSE_PATIENCE_NS
+                assert muted_after < 1000 * MS
+                Room.tell(.End { seq: 1, cue: true })
+                assert seen("cue stop") is .Some(_)
+                assert std.sys.Clock.now() - t0 < 1400 * MS && !World.is_muted("spk")
+                let t1 = std.sys.Clock.now()
+                Room.tell(.Close)
+                assert Room.closed(1000)
+                assert std.sys.Clock.now() - t1 < 1000 * MS
+                std.tasks.Task.join_ok(move lane)
+                std.tasks.Task.join_ok(move players)
+            }
+            assert World.log()[World.log().len() - 1] == "resume"
+        } }
+    }
+}

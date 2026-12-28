@@ -1,10 +1,12 @@
 /// One lane does everything other people hear: begin = start cue, pause media, mute after the cue;
-/// end = unmute, stop cue, resume. The dictation core never waits for it.
+/// end = unmute, stop cue, resume. The dictation core never waits for it. Other players answer slowly
+/// (macOS: most of a second), so they have a lane of their own and never hold up an unmute.
 namespace room
 
 @derive(Eq, Show)
 pub enum Task {
-    /// At start: undo a mute that a crash left behind, warm what the settings use.
+    /// At start: undo a mute that a crash left behind, warm what the settings use. May come again
+    /// when the settings change.
     Open { cues: bool, media: bool }
     Begin { seq: u64, cue: bool, pause: bool, mute: bool }
     /// `cue`: play the stop cue. Without its `Begin` (stopped before the microphone was live) only
@@ -17,6 +19,10 @@ pub enum Task {
     Close
 }
 
+/// Orders for the lane of the other players.
+@derive(Copy, Eq, Show)
+pub enum Media { Warm, Pause, Resume, Stop }
+
 pub shareable service Room {
     fn tell(t: Task)
     fn next() -> Task
@@ -24,23 +30,152 @@ pub shareable service Room {
     fn finished()
     /// Waits until `Close` is done or `ms` passed.
     fn closed(ms: u64) -> bool
+
+    // For the lanes of `run` only.
+    /// `.None` after `ns` without a task.
+    fn next_within(ns: u64) -> Option<Task>
+    fn ask_players(m: Media)
+    fn next_media() -> Media
+    /// The last order `next_media` gave is carried out.
+    fn media_done()
+    /// Whether an order for the players is still waiting or running.
+    fn media_busy() -> bool
 }
 
 priv fn drop_tasks(move c: std.sync.Channel<Task>) { std.sync.Channel.release(move c) }
+priv fn drop_media(move c: std.sync.Channel<Media>) { std.sync.Channel.release(move c) }
 priv fn drop_done(move c: std.sync.Channel<bool>) { std.sync.Channel.release(move c) }
 
 pub layer Room.Live(): Room {
     let tasks: std.sync.Channel<Task> = std.sync.Channel.new(0)
     defer drop_tasks(move tasks)
+    let media: std.sync.Channel<Media> = std.sync.Channel.new(0)
+    defer drop_media(move media)
+    let open_orders: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let done: std.sync.Channel<bool> = std.sync.Channel.new(1)
     defer drop_done(move done)
     fn tell(t: Task) { let _ = tasks.send(t.clone()) }
     fn next() -> Task { tasks.recv() ?? .Close }
+    fn next_within(ns: u64) -> Option<Task> {
+        match move tasks.recv_timeout(ns) {
+            .Ok(t) => .Some(t)
+            .Err(e) => if e is .Timeout { .None } else { .Some(.Close) }
+        }
+    }
     fn finished() { let _ = done.send(true) }
     fn closed(ms: u64) -> bool { done.recv_timeout(ms * 1000000) is .Ok(_) }
+    fn ask_players(m: Media) {
+        let _ = open_orders.fetch_add(1, .AcqRel)
+        let _ = media.send(m)
+    }
+    fn next_media() -> Media { media.recv() ?? .Stop }
+    fn media_done() { let _ = open_orders.fetch_sub(1, .AcqRel) }
+    fn media_busy() -> bool { open_orders.load(.Acquire) > 0 }
 }
 
-/// The lane; `dir` holds `muted-device.txt`.
-pub fn run(dir: str) needs { Room, mic.Cues, plat.Output, plat.Players, std.sys.Fs, std.sys.Clock } {
-    while true { if Room.next() is .Close { Room.finished(); return } }
-} // STUB room
+priv const MS: u64 = 1_000_000
+/// How long a mute that is due waits for the players to pause: their own limit and some room.
+priv const PAUSE_PATIENCE_NS: u64 = 200 * MS
+/// What `Close` may take, so that the caller's limit of a second holds.
+priv const CLOSE_NS: u64 = 800 * MS
+
+/// What the lane remembers between tasks.
+pub struct Lane {
+    speakers: Speakers
+    /// The newest recording that is over.
+    ended: u64 = 0
+    /// The players were asked to pause and not yet to go on.
+    paused: bool = false
+    /// macOS: a pause takes most of a second, so the mute does not wait for it.
+    mute_first: bool
+}
+
+/// The lane; `dir` holds `muted-device.txt`. Forks one more lane for the players.
+pub fn run(dir: str) needs { Room, mic.Cues, plat.Output, plat.Players, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let players = fork { run_players() }
+        serve(Lane { speakers: Speakers.open(dir), mute_first: std.os.target() is .MacOs })
+        std.tasks.Task.join_ok(move players)
+    }
+}
+
+/// Carries out tasks until `Close`.
+priv fn serve(move lane: Lane) needs { Room, mic.Cues, plat.Output, std.sys.Fs, std.sys.Clock } {
+    let now: u64 = 0
+    while true {
+        let task: Option<Task> = if lane.speakers.next_mute() is .Some(due) { Room.next_within(lane.patience(due, std.sys.Clock.now())) } else { .Some(Room.next()) }
+        now = std.sys.Clock.now()
+        if move task is .Some(t) {
+            lane.carry_out(t, now)
+            if t is .Close { break }
+        } else if !lane.waits_for_pause(now) { lane.speakers.mute_if_due(now) }
+    }
+    let until = now + CLOSE_NS
+    Room.ask_players(.Stop)
+    // A pause still under way must be undone before the process ends, or the music stays off.
+    while Room.media_busy() && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+    Room.finished()
+}
+
+/// How long to listen for the next task before the mute has to be looked at again.
+priv fn Lane.patience(lane: Lane, due: u64, now: u64) -> u64 needs { Room } {
+    if due > now { due - now } else if lane.waits_for_pause(now) { 5 * MS } else { 0 }
+}
+
+priv fn Lane.waits_for_pause(lane: Lane, now: u64) -> bool needs { Room } {
+    !lane.mute_first && lane.paused && lane.speakers.next_mute() is .Some(due) && now < due + PAUSE_PATIENCE_NS && Room.media_busy()
+}
+
+/// One task. The mute itself comes later, from [[Speakers.mute_if_due]].
+pub fn Lane.carry_out(mut lane: Lane, task: Task, now: u64) needs { Room, mic.Cues, plat.Output, std.sys.Fs } {
+    match task {
+        .Open { cues, media } => {
+            lane.speakers.retry()
+            if cues { mic.Cues.play(.Warm) }
+            if media { Room.ask_players(.Warm) }
+        }
+        .Begin { seq, cue, pause, mute } => {
+            // Stopped or cancelled while the microphone was starting.
+            if seq <= lane.ended { return }
+            if cue { mic.Cues.play(.Start) }
+            if mute { lane.speakers.mute_at(if cue { now + (mic.start_cue_ms() + plat.Output.margin_ms()) * MS } else { now }) } else { lane.speakers.give_back() }
+            if lane.mute_first { lane.speakers.mute_if_due(now) }
+            if pause { lane.paused = true; Room.ask_players(.Pause) }
+        }
+        .End { seq, cue } => {
+            // Speakers back first: the stop cue must be heard.
+            lane.speakers.give_back()
+            if seq > lane.ended && cue { mic.Cues.play(.Stop) }
+            lane.ended = std.num.max(lane.ended, seq)
+            lane.resume()
+        }
+        .Unmute { .. } => lane.speakers.give_back()
+        .DevicesChanged => lane.speakers.retry()
+        .Close => {
+            lane.speakers.give_back()
+            lane.resume()
+        }
+    }
+}
+
+priv fn Lane.resume(mut lane: Lane) needs { Room } {
+    if lane.paused { Room.ask_players(.Resume) }
+    lane.paused = false
+}
+
+/// The lane of the other players: orders one after the other, so a resume follows its pause.
+priv fn run_players() needs { Room, plat.Players } {
+    let paused = false
+    while true {
+        match Room.next_media() {
+            .Warm => plat.Players.warm()
+            .Pause => paused = plat.Players.pause() || paused
+            .Resume => {
+                if paused { plat.Players.resume() }
+                paused = false
+            }
+            .Stop => { Room.media_done(); return }
+        }
+        Room.media_done()
+    }
+}

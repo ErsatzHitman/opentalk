@@ -1,0 +1,78 @@
+namespace room
+
+/// Mutes the default output for a recording and gives it back. What is muted stands in
+/// `muted-device.txt` before it is muted, so a crash at any moment leaves the next start enough to undo
+/// it; a token leaves the file only once the device is unmuted again, by us or by the user.
+///
+/// Belongs to one lane. Times are `Clock.now`.
+pub struct Speakers {
+    priv file: str
+    /// A recording wants the speakers muted from this moment on.
+    priv due: Option<u64> = .None
+    /// The device muted for the recording that runs.
+    priv held: Option<str> = .None
+    /// Devices still to be unmuted: from a crash, or gone when their turn came.
+    priv left: Vec<str> = []
+    /// The file does not hold `left` and `held`: it could not be written.
+    priv behind: bool = false
+}
+
+/// Reads what an earlier run left behind in `dir`; nothing is unmuted yet.
+pub fn Speakers.open(dir: str) -> Speakers needs { plat.Output, std.sys.Fs } {
+    let file = std.path.join(dir, "muted-device.txt")
+    // No file: nothing is muted. An unreadable one cannot say what to undo.
+    let text = std.sys.Fs.read_text(file) ?? ""
+    Speakers { file, left: plat.Output.tokens(text) }
+}
+
+/// When the lane has to call [[Speakers.mute_if_due]].
+pub fn Speakers.next_mute(s: Speakers) -> Option<u64> { s.due }
+
+/// Mute at `due`, unless the recording ends before. Never two mutes at once.
+pub fn Speakers.mute_at(mut s: Speakers, due: u64) needs { plat.Output, std.sys.Fs } {
+    s.give_back()
+    s.due = .Some(due)
+}
+
+pub fn Speakers.mute_if_due(mut s: Speakers, now: u64) needs { plat.Output, std.sys.Fs } {
+    let .Some(at) = s.due else { return }
+    if now < at { return }
+    s.due = .None
+    s.retry()
+    let (file, left) = (s.file.clone(), s.left.clone())
+    let marked = false
+    s.held = plat.Output.mute() { token =>
+        marked = true
+        let _ = save(file, left, .Some(token.clone()))
+    }
+    // Refused after it was announced: the file must not name a device we did not mute.
+    if marked && s.held is .None { s.behind = !save(s.file, s.left, .None) }
+}
+
+/// The recording is over, however it ended, or the user no longer wants the speakers muted.
+pub fn Speakers.give_back(mut s: Speakers) needs { plat.Output, std.sys.Fs } {
+    s.due = .None
+    let held = std.mem.take(mut s.held)
+    if move held is .Some(token) { if !s.left.contains(token) { s.left.push(token) } }
+    s.retry()
+}
+
+/// Unmutes what an earlier attempt could not reach. Not the device of the recording that runs.
+pub fn Speakers.retry(mut s: Speakers) needs { plat.Output, std.sys.Fs } {
+    let before = s.left.len()
+    let still: Vec<str> = []
+    for token in s.left { if !plat.Output.unmute(token) { still.push(token.clone()) } }
+    s.left = still
+    if s.behind || s.left.len() != before { s.behind = !save(s.file, s.left, s.held) }
+}
+
+/// Whether the file now holds exactly these tokens. No tokens, no file.
+priv fn save(file: str, left: Vec<str>, held: Option<str>) -> bool needs { plat.Output, std.sys.Fs } {
+    let tokens = left.clone()
+    if held is .Some(t) { tokens.push(t.clone()) }
+    try {
+        if tokens.is_empty() { if std.sys.Fs.exists(file)? { std.sys.Fs.remove(file)? } }
+        else { std.sys.Fs.write(file, std.bytes.of_str(plat.Output.file(tokens)))? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
