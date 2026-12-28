@@ -1,0 +1,92 @@
+/// The small services: launch at login, app icons, permissions, the shell, and the lock of the history file.
+namespace macsys
+
+/// Unsupported with `OPENTALK_HOME`: a scratch home must not change the login of the real app.
+pub layer MacLogin: plat.Login needs { os.Libc, cf.C, oc.O, autostart.X, std.sys.Fs, std.sys.Process } {
+    fn state() -> plat.LoginState {
+        if place.isolated().len() > 0 { return .Unsupported }
+        let f = autostart.file() ?? return .Unsupported
+        if !(std.sys.Fs.exists(f) ?? false) { .Off } else if switched_off(f) { .SwitchedOff } else { .On }
+    }
+    /// macOS keeps the user's own switch above ours: all we can do is show it.
+    fn set(on: bool) fails { plat.Failed } {
+        if place.isolated().len() > 0 { fail plat.Failed { what: autostart.SECOND_COPY } }
+        try {
+            let f = autostart.file()?
+            if !on { autostart.disable(f)?; return }
+            let exe = autostart.own_exe()?
+            if autostart.passing_through(exe) { fail plat.Failed { what: autostart.PASSING_THROUGH } }
+            autostart.enable(f, exe)?
+            if switched_off(f) { show_login_items(); fail plat.Failed { what: autostart.SWITCHED_OFF } }
+        } catch {
+            plat.Failed { what } => fail plat.Failed { what }
+            e => fail plat.Failed { what: "$e" }
+        }
+    }
+    /// Without an entry, or when it cannot be written, everything stays as it is.
+    fn sync() {
+        if place.isolated().len() > 0 { return }
+        let exe = autostart.own_exe() ?? return
+        let _ = autostart.sync(autostart.file() ?? return, exe, autostart.passing_through(exe)) ?? return
+    }
+    fn open_settings() { show_login_items() }
+}
+/// The user's switch under General > Login Items. An agent that macOS does not know yet is not switched off.
+priv fn switched_off(file: str) -> bool needs { cf.C, oc.O } {
+    let u = cf.file_url(file)
+    let s = oc.pooled() { => oc.O.legacy_status(oc.O.sm_service(), u) }
+    cf.C.CFRelease(u)
+    s == 2 // SMAppServiceStatusRequiresApproval
+}
+priv fn show_login_items() needs { oc.O } { oc.pooled() { => oc.O.open_login_items(oc.O.sm_service()) } }
+
+pub layer MacApps: plat.Apps needs { apps.G, os.Libc, cf.C, oc.O, std.sys.Fs } {
+    fn icon(target: plat.Target, size: u32) -> Option<plat.Icon> {
+        let path = if target.path.len() > 0 { target.path.clone() } else { apps.find(target.exe) ?? return .None }
+        apps.at(path, std.num.clamp(size, 16, 256))
+    }
+}
+
+pub layer MacConsent: plat.Consent needs { perms.P, perms.Entry, shell.L, os.Libc, cf.C, oc.O } {
+    let asked: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn now() -> plat.Permissions { plat.Permissions { microphone: perms.microphone(), control: perms.control(true), pane: perms.pane(perms.version()) } }
+    fn ask_microphone() { perms.ask_microphone() }
+    /// The system's question has its own button to the pane; a second one would only pile up. It comes once per
+    /// process, and from macOS 27.3 on never.
+    fn ask_control() {
+        let trusted = perms.ask_control()
+        let question = !perms.per_app(perms.version()) && !asked.swap(true, .AcqRel)
+        if !question || trusted { let _ = shell.open_pane(false) }
+    }
+    fn open_pane(microphone: bool) { let _ = shell.open_pane(microphone) }
+}
+
+pub layer MacShell: plat.Shell needs { shell.L, os.Libc, cf.C, std.sys.Fs, std.sys.Clock } {
+    fn open(target: str) -> bool { shell.open(target) }
+    /// With the summer time of that day. A moment no zone file covers counts as UTC.
+    fn utc_offset(ts_ms: i64) -> i64 {
+        let most: i64 = 9_000_000_000_000 // the year 2255: nanoseconds fit into 64 bits
+        std.sys.Clock.zone_offset(std.time.Timestamp { ns: std.num.clamp(ts_ms, -most, most) * 1_000_000 }) ?? 0
+    }
+    fn stderr_to(path: str) -> bool { shell.stderr_to(path) ?? false }
+    fn data_dir() -> str fails { plat.Failed } { place.data_dir() catch { e => fail plat.Failed { what: "$e" } } }
+}
+
+/// `flock` on `history.lock` in the data folder, the file the Rust app locks. Between threads of this process it works
+/// as between processes, because every `enter` opens the file anew. Given up after 2 s.
+pub layer MacGuard: store.Guard needs { os.Libc, std.sys.Fs } {
+    let held: std.sync.Atomic<i32> = std.sync.Atomic.new(-1)
+    fn enter() -> bool {
+        let dir = place.data_dir() ?? return false
+        let fd = os.open_lock("$dir/history.lock")
+        if fd < 0 { return false }
+        let until = os.now_ms() + 2000
+        while os.Libc.flock(fd, 6) != 0 { // LOCK_EX | LOCK_NB
+            if os.now_ms() >= until { os.shut(fd); return false }
+            os.nap(5)
+        }
+        held.store(fd, .Release)
+        true
+    }
+    fn leave() { os.shut(held.swap(-1, .AcqRel)) }
+}

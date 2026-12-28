@@ -1,0 +1,154 @@
+/// Muting, with a loudspeaker made of numbers, and pausing, with a stand-in for `osascript`.
+namespace macsys
+
+/// `knobs`: (knob, element, value). `deaf`: takes a value and does not follow.
+priv struct Box2 { uid: str = "usb: dac 1", knobs: Vec<(str, u32, f32)> = [], deaf: bool = false, plugged: bool = true, log: Vec<str> = [] }
+priv fn label(k: mute.Knob) -> str { match k { .Switch => "switch", .MainVolume => "main", .Volume => "channel" } }
+priv layer Speaker(b: std.sync.Shared<std.sync.Mutex<Box2>>): mute.Devices {
+    fn default_output() -> Option<u32> { b.with_mutex { mut s => if s.plugged { .Some(7) } else { .None } } }
+    fn uid(_dev: u32) -> str { b.with_mutex { mut s => s.uid.clone() } }
+    fn by_uid(uid: str) -> Option<u32> { b.with_mutex { mut s => if s.plugged && uid == s.uid { .Some(7) } else { .None } } }
+    fn can_set(_dev: u32, k: mute.Knob, element: u32) -> bool { b.with_mutex { mut s => s.knobs.any({ x => x.0 == label(k) && x.1 == element }) } }
+    fn get(_dev: u32, k: mute.Knob, element: u32) -> Option<f32> {
+        b.with_mutex { mut s => for x in s.knobs { if x.0 == label(k) && x.1 == element { return .Some(x.2) } }; .None }
+    }
+    fn set(_dev: u32, k: mute.Knob, element: u32, v: f32) -> bool {
+        b.with_mutex { mut s =>
+            s.log.push("${label(k)} $element $v")
+            for i in 0..s.knobs.len() { if s.knobs[i].0 == label(k) && s.knobs[i].1 == element && !(s.deaf && v != 1.0) { s.knobs[i].2 = v } }
+            true
+        }
+    }
+}
+priv fn log_of(b: std.sync.Shared<std.sync.Mutex<Box2>>) -> str { b.with_mutex { mut s => let t = std.text.join(s.log, ", "); s.log = []; t } }
+
+test "a device with a switch" {
+    provide { os.Libc } {
+        let b: std.sync.Shared<std.sync.Mutex<Box2>> = std.sync.Shared.new_mutex(Box2 { knobs: [("switch", 0, 0.0), ("main", 0, 0.5)] })
+        provide { Speaker(b), MacOutput } {
+            let told: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+            // The marker is written while the device still plays.
+            let t = plat.Output.mute({ id => told.with { mut v => v.push("$id|${log_of(b)}") } }) ?? "-"
+            assert t == "usb: dac 1\t" && told.with({ mut v => v.clone() }) == ["usb: dac 1\t|"]
+            assert log_of(b) == "switch 0 1.0"
+            // Muted already: not ours.
+            assert plat.Output.mute({ _ => () }) == Option.None && log_of(b) == ""
+            // Unplugged: the marker stays, and is tried again later.
+            b.with_mutex { mut s => s.plugged = false }
+            assert !plat.Output.unmute(t) && plat.Output.mute({ _ => () }) == Option.None
+            b.with_mutex { mut s => s.plugged = true }
+            assert plat.Output.unmute(t) && log_of(b) == "switch 0 0.0"
+            // The user was faster.
+            assert plat.Output.unmute(t) && log_of(b) == ""
+            assert plat.Output.margin_ms() == 150
+            let _ = told.into_inner()
+        }
+        b.release_mutex()
+    }
+}
+test "a device with channels only" {
+    provide { os.Libc } {
+        let b: std.sync.Shared<std.sync.Mutex<Box2>> = std.sync.Shared.new_mutex(Box2 { knobs: [("channel", 1, 0.4375), ("channel", 2, 0.1)] })
+        provide { Speaker(b), MacOutput } {
+            let t = plat.Output.mute({ _ => () }) ?? "-"
+            assert t == "usb: dac 1\t0.4375 0.1" && log_of(b) == "channel 1 0.0, channel 2 0.0"
+            // After a crash the token comes back out of the file.
+            assert plat.Output.tokens(plat.Output.file([t.clone()])) == [t.clone()]
+            // Without the old volumes nobody guesses.
+            assert !plat.Output.unmute("usb: dac 1\t") && !plat.Output.unmute("usb: dac 1\t0.5") && log_of(b) == ""
+            assert plat.Output.unmute(t) && log_of(b) == "channel 1 0.4375, channel 2 0.1"
+        }
+        b.release_mutex()
+    }
+}
+test "a device that does not follow is put back, and one without a knob is left alone" {
+    provide { os.Libc } {
+        let b: std.sync.Shared<std.sync.Mutex<Box2>> = std.sync.Shared.new_mutex(Box2 { knobs: [("main", 0, 0.5)], deaf: true })
+        provide { Speaker(b), MacOutput } {
+            let t = os.now_ms()
+            assert plat.Output.mute({ _ => () }) == Option.None && log_of(b) == "main 0 0.0, main 0 0.5"
+            assert os.now_ms() - t < 1000
+            b.with_mutex { mut s => s.knobs = [] }
+            assert plat.Output.mute({ _ => () }) == Option.None && !plat.Output.unmute("usb: dac 1\t") && log_of(b) == ""
+        }
+        b.release_mutex()
+    }
+}
+
+/// Notes its arguments, checks what comes in on stdin, and answers what the file `answer` says, `delay` seconds later.
+priv const STAND_IN: str = "#!/bin/sh\nd=$$(dirname \"$$0\")\nhead -n 1 > \"$$d/first\"\ncat > /dev/null\nsleep \"$$(cat \"$$d/delay\")\"\necho \"$$* $$(cat \"$$d/first\")\" >> \"$$d/log\"\ncat \"$$d/answer\"\n"
+priv fn stand_in(dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.write("$dir/osascript", std.bytes.of_str(STAND_IN))?
+    let c = std.sys.command("chmod")
+    c.args = ["755", "$dir/osascript"]
+    let _ = std.sys.Process.run(c)?
+    says(dir, "0", "none", 0)
+    "$dir/osascript"
+}
+priv fn says(dir: str, delay: str, r: str, pid: u64) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.write("$dir/delay", std.bytes.of_str(delay))
+    let _ = try std.sys.Fs.write("$dir/answer", std.bytes.of_str("{\"r\":\"$r\",\"now\":{\"pid\":$pid,\"bundle\":\"com.apple.Music\",\"title\":\"It's \\\"on\\\"\",\"playing\":true}}\n"))
+}
+priv const NOBODY: str = "-l JavaScript - pause const OWNER = null;\n"
+priv const GO_ON: str = "-l JavaScript - resume const OWNER = {\"pid\":42,\"bundle\":\"com.apple.Music\",\"title\":\"It's \\\"on\\\"\"};\n"
+
+@timeout(ms: 30000)
+test "only what was seen to stop goes on, and only once" {
+    provide { bench.C, os.Libc, std.sys.Host, std.sys.Threads.Live, std.sys.ProcSys } {
+        let dir = bench.home(true)?
+        provide { PlayersThrough(stand_in(dir)?) } {
+            plat.Players.warm()
+            assert bench.eventually(5000) { => bench.text("$dir/log") == "-l JavaScript - get const OWNER = null;\n" }
+            std.sys.Fs.remove("$dir/log")?
+            assert !plat.Players.pause() // nobody plays
+            plat.Players.resume()
+            assert bench.text("$dir/log") == NOBODY
+            says(dir, "0", "done", 42)
+            assert plat.Players.pause()
+            plat.Players.resume()
+            plat.Players.resume()
+            assert bench.text("$dir/log") == "$NOBODY$NOBODY$GO_ON"
+        }
+        provide { PlayersThrough("$dir/no/such/program") } { assert !plat.Players.pause(); plat.Players.resume() }
+    }
+}
+
+@timeout(ms: 30000)
+test "a pause that comes too late is undone" {
+    provide { bench.C, os.Libc, std.sys.Host, std.sys.Threads.Live, std.sys.ProcSys } {
+        let dir = bench.home(true)?
+        provide { PlayersThrough(stand_in(dir)?) } {
+            says(dir, "1.2", "done", 42)
+            let t = os.now_ms()
+            assert !plat.Players.pause()
+            let took = os.now_ms() - t
+            assert took >= 790 && took < 1150
+            // The next one does not even try while the first is on its way.
+            assert !plat.Players.pause() && os.now_ms() - t < 1190
+            says(dir, "0", "done", 42)
+            assert bench.eventually(5000) { => bench.text("$dir/log") == "$NOBODY$GO_ON" }
+            plat.Players.resume()
+            assert bench.text("$dir/log") == "$NOBODY$GO_ON"
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "a script that hangs is ended after three seconds, and quitting completes a resume" {
+    provide { bench.C, os.Libc, std.sys.Host, std.sys.Threads.Live, std.sys.ProcSys } {
+        let dir = bench.home(true)?
+        let program = stand_in(dir)?
+        let t: u64 = 0
+        provide { PlayersThrough(program) } {
+            says(dir, "0", "done", 42)
+            assert plat.Players.pause()
+            says(dir, "60", "done", 42)
+            t = os.now_ms()
+            plat.Players.resume()
+            assert os.now_ms() - t < 1150
+        }
+        let took = os.now_ms() - t
+        assert took >= 2900 && took < 6000
+        assert bench.text("$dir/log") == NOBODY
+    }
+}

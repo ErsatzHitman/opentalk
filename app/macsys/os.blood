@@ -1,0 +1,95 @@
+/// The few system calls this package makes itself, the same on Linux, where the tests run. Descriptors are plain
+/// numbers because they cross threads and live in a layer's state; whoever makes one says who closes it.
+namespace macsys.os
+
+pub shareable extern service Libc {
+    priv fn getenv(name: std.ffi.CStr) -> Option<std.ffi.CStr> = "getenv"
+    pub fn pid() -> i32 = "getpid"
+    pub fn dup2(from: i32, to: i32) -> i32 = "dup2"
+    pub fn close(fd: i32) -> i32 = "close"
+    pub fn fcntl(fd: i32, op: i32, ...arg: i32) -> i32 = "fcntl"
+    pub fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "open"
+    pub fn flock(fd: i32, op: i32) -> i32 = "flock"
+    pub fn write(fd: i32, @ptr b: [u8], n: std.ffi.CSize) -> i64 = "write"
+    pub fn read(fd: i32, @ptr mut b: [u8], n: std.ffi.CSize) -> i64 = "read"
+    pub fn signal(sig: i32, handler: u64) -> u64 = "signal"
+    priv fn make_pipe(@ptr mut ends: [i32]) -> i32 = "pipe"
+    priv fn poll(@ptr mut fds: [u8], n: u32, ms: i32) -> i32 = "poll"
+}
+
+/// An environment variable; empty when unset or not UTF-8. A layer cannot use `std.sys.Env`.
+pub fn env(name: str) -> str needs { Libc } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(name) ?? return ""
+        if Libc.getenv(c) is .Some(v) { v.to_str() ?? "" } else { "" }
+    }
+}
+
+/// Programs started later do not get `fd`. macOS has no way to say so when a pipe is made.
+pub fn keep_to_us(fd: i32) needs { Libc } { let _ = Libc.fcntl(fd, 2, 1) } // F_SETFD, FD_CLOEXEC
+/// (to read, to write). `None`: out of descriptors.
+pub fn pipe() -> Option<(i32, i32)> needs { Libc } {
+    let ends: Vec<i32> = [-1, -1]
+    if Libc.make_pipe(mut ends) != 0 { return .None }
+    keep_to_us(ends[0])
+    keep_to_us(ends[1])
+    .Some((ends[0], ends[1]))
+}
+pub fn shut(fd: i32) needs { Libc } { if fd >= 0 { let _ = Libc.close(fd) } }
+
+/// Wait at most `ms` (-1: for ever) until one of `fds` has something to read or was closed at its other end; says
+/// which. Negative descriptors never do.
+pub fn wait(fds: Vec<i32>, ms: i32) -> Vec<bool> needs { Libc } {
+    let raw: Vec<u8> = []
+    for fd in fds { raw.push_u32_le(fd.to_u32()); raw.push_u32_le(1) } // POLLIN; revents behind it
+    let n = Libc.poll(mut raw, fds.len().to_u32(), ms)
+    let out: Vec<bool> = []
+    for i in 0..fds.len() { out.push(n > 0 && (raw[i * 8 + 6] != 0 || raw[i * 8 + 7] != 0)) }
+    out
+}
+pub fn nap(ms: i32) needs { Libc } { let _ = wait([], ms) }
+pub fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+
+/// Opens `path` to lock it, and makes it (0600) when missing. -1: impossible.
+pub fn open_lock(path: str) -> i32 needs { Libc } {
+    // O_RDWR | O_CREAT | O_CLOEXEC
+    let flags: i32 = if std.os.target() is .MacOs { 0x1000202 } else { 0x80042 }
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) ?? return -1
+        Libc.open(c, flags, 384)
+    }
+}
+
+/// Waits for every thread of a layer that is still there.
+pub fn disband(move crew: std.sync.Channel<std.sys.Thread<()>>) { crew.close_drain() { move t => std.sys.Thread.join(move t) } }
+
+/// A joinable thread for work that waits on something a pool worker must not wait for. The job comes back when the
+/// system gave no thread.
+pub fn start<A: ?Discard + std.Portable>(name: str, crew: std.sync.Channel<std.sys.Thread<()>>, move job: A, entry: (move A) -> ()) -> Option<A> needs { std.sys.Threads } {
+    match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some(name.clone()), stack_bytes: .Some(1048576) }, entry) {
+        .Ok(t) => {
+            // `crew` is open as long as its layer lives; otherwise there is nothing to do but wait here.
+            if (move crew.send(move t)) is .Err(e) {
+                match move e { .Full { item } | .Closed { item } => std.sys.Thread.join(move item) }
+            }
+            .None
+        }
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, error: _ } = move e; .Some(move arg) }
+    }
+}
+
+test "environment, pipe and waiting" {
+    provide { Libc } {
+        assert env("OPENTALK_NO_SUCH_VARIABLE") == "" && env("bad\0name") == ""
+        let (r, w) = pipe() ?? return
+        assert wait([r, -1], 0) == [false, false]
+        assert Libc.write(w, b"x", std.ffi.CSize.from_u64(1)) == 1
+        assert wait([-1, r], 1000) == [false, true]
+        let b: Vec<u8> = [0]
+        assert Libc.read(r, mut b, std.ffi.CSize.from_u64(1)) == 1 && b == [120u8]
+        assert Libc.fcntl(r, 1, 0) == 1 && Libc.fcntl(w, 1, 0) == 1
+        shut(w)
+        assert wait([r], 1000) == [true]
+        shut(r)
+    }
+}

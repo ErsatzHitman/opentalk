@@ -1,0 +1,87 @@
+/// Launch at login as files, the folders, the crash log and the lock of the history.
+namespace macsys
+
+priv fn listing(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] { out.push(e.name.clone()) }
+    out
+}
+
+test "the agent of the Rust app" {
+    let p = autostart.plist("/Applications/Tom & <Jerry>.app/Contents/MacOS/OpenTalk")
+    // sha256 of what the Rust function wrote for the same path
+    assert p == "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>com.opentalk.OpenTalk.login</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/Applications/Tom &amp; &lt;Jerry&gt;.app/Contents/MacOS/OpenTalk</string>\n\t\t<string>--hidden</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>ProcessType</key>\n\t<string>Interactive</string>\n\t<key>LimitLoadToSessionType</key>\n\t<string>Aqua</string>\n\t<key>AssociatedBundleIdentifiers</key>\n\t<string>com.opentalk.OpenTalk</string>\n</dict>\n</plist>\n"
+}
+
+test "enable, move and disable" {
+    provide { bench.C, os.Libc, std.sys.Host, autostart.X } {
+        let dir = bench.home(false)?
+        let f = autostart.file()?
+        assert f == "$dir/Library/LaunchAgents/com.opentalk.OpenTalk.login.plist"
+        let (old, new) = ("/Applications/OpenTalk.app/Contents/MacOS/OpenTalk", "/Users/x/OpenTalk.app/Contents/MacOS/OpenTalk")
+        assert !autostart.sync(f, old, false)? && !bench.there(f) // never makes one
+        autostart.enable(f, old)?
+        assert bench.text(f) == autostart.plist(old)
+        assert !autostart.sync(f, old, false)? // already current
+        assert !autostart.sync(f, new, true)? && bench.text(f) == autostart.plist(old) // only passing through
+        assert autostart.sync(f, new, false)? && bench.text(f) == autostart.plist(new)
+        assert listing("$dir/Library/LaunchAgents") == ["com.opentalk.OpenTalk.login.plist"]
+        autostart.disable(f)?
+        autostart.disable(f)?
+        assert !bench.there(f)
+    }
+}
+test "a normal folder is no place to pass through" {
+    provide { std.sys.Host, autostart.X } {
+        assert !autostart.passing_through(autostart.own_exe()?) && !autostart.passing_through("/no/such/file")
+        // A read-only file system that every Linux container has.
+        if std.sys.Fs.read_text("/proc/self/mounts")?.contains(" /sys sysfs ro") { assert autostart.passing_through("/sys/kernel") }
+    }
+}
+
+test "folders" {
+    provide { bench.C, os.Libc, std.sys.Host } {
+        let dir = bench.home(false)?
+        assert place.data_dir()? == "$dir/Library/Application Support/OpenTalk" && bench.there("$dir/Library/Application Support/OpenTalk")
+        bench.set("OPENTALK_HOME", "$dir/scratch")
+        assert place.data_dir()? == "$dir/scratch" && bench.there("$dir/scratch")
+        bench.set("OPENTALK_HOME", "")
+        bench.set("HOME", "")
+        assert (try place.data_dir()) is .Err(_)
+    }
+}
+
+test "what a trap prints goes to the file" {
+    provide { bench.C, os.Libc, std.sys.Host } {
+        let f = "${bench.home(true)?}/crash.txt"
+        std.sys.Fs.write(f, std.bytes.of_str("before\n"))?
+        assert shell.stderr_to(f)?
+        assert os.Libc.write(2, b"after\n", std.ffi.CSize.from_u64(6)) == 6
+        assert bench.text(f) == "before\nafter\n"
+        std.sys.Fs.write(f, Vec.filled<u8>(1_000_001, 32))?
+        assert shell.stderr_to(f)? && bench.text(f) == ""
+    }
+}
+
+@timeout(ms: 20000)
+test "one at a time in the history, and nobody waits for ever" {
+    provide { bench.C, os.Libc, std.sys.Host } {
+        let dir = bench.home(true)?
+        let other = os.open_lock("$dir/data/history.lock")
+        provide { MacGuard } {
+            assert store.Guard.enter()
+            assert os.Libc.flock(other, 6) != 0
+            store.Guard.leave()
+            assert os.Libc.flock(other, 6) == 0
+            let t = os.now_ms()
+            assert !store.Guard.enter()
+            let took = os.now_ms() - t
+            assert took >= 1990 && took < 3000
+            store.Guard.leave() // nothing was taken: nothing happens
+            os.shut(other)
+            assert store.Guard.enter()
+            store.Guard.leave()
+        }
+        assert std.sys.Fs.stat("$dir/data/history.lock")?.mode & 511 == 384
+    }
+}

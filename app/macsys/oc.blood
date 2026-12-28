@@ -1,0 +1,65 @@
+/// Objective-C, as far as this package needs it. Every call here is documented for any thread or made on the main
+/// thread; the caller says which. Strings, URLs and errors are CoreFoundation's, which are the same objects.
+namespace macsys.oc
+
+/// Everything here runs inside [[pooled]], which keeps autoreleased objects alive until its end, so a copyable
+/// handle is enough. Never keep one longer unless it was retained.
+@derive(Copy) @repr(transparent) pub struct Obj { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Cls { priv raw: u64 }
+
+pub shareable extern service O {
+    priv fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    priv fn pool_pop(p: u64) = "objc_autoreleasePoolPop"
+    fn retain(o: Obj) -> Option<Obj> = "objc_retain"
+
+    @objc_class("NSWorkspace") fn ns_workspace() -> Cls
+    @objc_class("NSFileManager") fn ns_files() -> Cls
+    @objc_class("NSProcessInfo") fn ns_process() -> Cls
+    @objc_class("NSBundle") fn ns_bundle() -> Cls
+    @objc_class("AVCaptureDevice") fn av_capture() -> Cls
+    @objc_class("SMAppService") fn sm_service() -> Cls
+
+    @objc("count") fn count(list: Obj) -> u64
+    @objc("objectAtIndex:") fn at(list: Obj, i: u64) -> Obj
+    @objc("path") fn path_of(url: Obj) -> u64
+
+    @objc("sharedWorkspace") fn workspace(c: Cls) -> Obj
+    @objc("notificationCenter") fn center_of(w: Obj) -> Obj
+    @objc("addObserverForName:object:queue:usingBlock:") fn observe(c: Obj, name: u64, object: u64, queue: u64, block: u64) -> Obj
+    /// Of an NSNotification.
+    @objc("name") fn name_of(note: Obj) -> u64
+    @objc("iconForFile:") fn icon(w: Obj, path: u64) -> Option<Obj>
+    @objc("runningApplications") fn running(w: Obj) -> Obj
+    @objc("bundleURL") fn bundle_url(app: Obj) -> Option<Obj>
+    /// `rect`: x, y, width, height. The CGImage belongs to the pool.
+    @objc("CGImageForProposedRect:context:hints:") fn cg_image(image: Obj, @ptr mut rect: [f64], context: u64, hints: u64) -> u64
+
+    @objc("defaultManager") fn files(c: Cls) -> Obj
+    @objc("displayNameAtPath:") fn display_name(m: Obj, path: u64) -> u64
+
+    @objc("processInfo") fn process(c: Cls) -> Obj
+    @objc("beginActivityWithOptions:reason:") fn begin(p: Obj, options: u64, reason: u64) -> Obj
+    @objc("mainBundle") fn bundle(c: Cls) -> Obj
+    @objc("objectForInfoDictionaryKey:") fn info(b: Obj, key: u64) -> u64
+
+    @objc("authorizationStatusForMediaType:") fn may_capture(c: Cls, media: u64) -> i64
+    @objc("requestAccessForMediaType:completionHandler:") fn ask_capture(c: Cls, media: u64, block: u64)
+    @objc("statusForLegacyURL:") fn legacy_status(c: Cls, url: u64) -> i64
+    @objc("openSystemSettingsLoginItems") fn open_login_items(c: Cls)
+}
+
+/// Run `f` with an autorelease pool: our threads have none.
+pub fn pooled<R: ?Discard>(f: || -> R from { f }) -> R needs { O } {
+    let p = O.pool_push()
+    defer O.pool_pop(p)
+    f()
+}
+
+/// A block that captures nothing and calls the C function at `invoke` with itself first. The system may keep it for
+/// ever and never frees it, so this is for the few blocks a process makes once.
+pub fn block(invoke: u64) -> u64 needs { macsys.cf.C } {
+    // struct { isa; flags, reserved; invoke; descriptor } and behind it the descriptor { reserved; size of the block }
+    let b = macsys.cf.C.calloc(6, 8)
+    macsys.cf.store(b, [macsys.cf.address(c"_NSConcreteGlobalBlock"), 1 << 28, invoke, b + 32, 0, 32]) // BLOCK_IS_GLOBAL
+    b
+}

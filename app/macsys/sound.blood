@@ -1,0 +1,118 @@
+/// Speakers and the other player: the layers over [[macsys.mute]] and [[macsys.media]].
+namespace macsys
+
+/// The token holds the device's uid and the volumes to go back to. `mute` takes at most 250 ms.
+pub layer MacOutput: plat.Output needs { mute.Devices, os.Libc } {
+    fn mute(mark: |str| -> ()) -> Option<str> { mute.mute(mark) }
+    fn unmute(token: str) -> bool { mute.unmute(token) }
+    fn tokens(file: str) -> Vec<str> { mute.tokens(file) }
+    fn file(tokens: Vec<str>) -> str { mute.file(tokens) }
+    /// A sleeping output device takes a moment to wake up.
+    fn margin_ms() -> u64 { 150 }
+}
+
+/// How long `pause` may take: the microphone is live by then. The script needs 150 to 250 ms.
+priv const BUDGET_MS: u64 = 800
+
+priv enum Wish { Warm, Pause { id: u64, until: u64 }, Resume { id: u64 } }
+/// Which request still has somebody waiting for it. `id` counts requests; `answer` belongs to it. `stuck`: a pause
+/// is on its way.
+priv struct Desk { id: u64 = 0, waiting: bool = false, answer: bool = false, stuck: bool = false }
+priv struct Shift { program: str, wishes: std.sync.Channel<Wish>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, bell: std.sync.Sink<u64> }
+
+/// One thread does everything in order, so that a quick stop waits for its own pause. It starts with the first wish.
+priv struct Team {
+    program: str
+    crew: std.sync.Channel<std.sys.Thread<()>>
+    line: std.sync.Mutex<Vec<std.sync.Sink<Wish>>>
+    desk: std.sync.Shared<std.sync.Mutex<Desk>>
+    bell: std.sync.Channel<u64>
+}
+priv fn gather(program: str) -> Team {
+    Team { program: program.clone(), crew: std.sync.Channel.new(0), line: std.sync.Mutex.new([]), desk: std.sync.Shared.new_mutex(Desk {}), bell: std.sync.Channel.new(0) }
+}
+/// After the last wish, so that a resume shortly before the end is still carried out.
+priv fn part(move t: Team) {
+    let Team { crew, line, desk, bell, .. } = move t
+    let sinks = line.into_inner()
+    for s in move sinks { s.close(); s.release() }
+    os.disband(move crew)
+    desk.release_mutex()
+    let _ = bell.into_vec()
+}
+
+pub layer MacPlayers(): plat.Players needs { std.sys.ProcSys, std.sys.Threads, os.Libc } {
+    let team: Team = gather("/usr/bin/osascript")
+    defer part(move team)
+    fn warm() { let _ = team.post(.Warm) }
+    fn pause() -> bool { team.pause() }
+    /// Waits too, so that the app does not quit before the player goes on; at most as long as `pause`.
+    fn resume() { let _ = team.ask(false, os.now_ms() + BUDGET_MS) }
+}
+/// The same with a stand-in for `osascript`, for tests.
+pub layer PlayersThrough(program: str): plat.Players needs { std.sys.ProcSys, std.sys.Threads, os.Libc } {
+    let team: Team = gather(program)
+    defer part(move team)
+    fn warm() { let _ = team.post(.Warm) }
+    fn pause() -> bool { team.pause() }
+    fn resume() { let _ = team.ask(false, os.now_ms() + BUDGET_MS) }
+}
+
+/// False: there is no thread for it.
+priv fn Team.post(t: Team, w: Wish) -> bool needs { std.sys.ProcSys, std.sys.Threads, os.Libc } {
+    t.line.with { mut l =>
+        if l.is_empty() {
+            let wishes: std.sync.Channel<Wish> = std.sync.Channel.new(0)
+            let sink = wishes.sink()
+            let job = Shift { program: t.program.clone(), wishes: move wishes, desk: t.desk.share(), bell: t.bell.sink() }
+            if os.start("ot-media", t.crew, move job, { move j => work(move j) }) is .Some(j) { j.drop(); sink.release(); return false }
+            l.push(move sink)
+        }
+        l[0].send(w.clone()) is .Ok(_)
+    }
+}
+/// While a player is stuck, further pauses give up at once.
+priv fn Team.pause(t: Team) -> bool needs { std.sys.ProcSys, std.sys.Threads, os.Libc } {
+    let stuck = t.desk.with_mutex { mut d => let was = d.stuck; d.stuck = true; was }
+    if stuck { return false }
+    t.ask(true, os.now_ms() + BUDGET_MS)
+}
+priv fn Team.ask(t: Team, pause: bool, until: u64) -> bool needs { std.sys.ProcSys, std.sys.Threads, os.Libc } {
+    let id = t.desk.with_mutex { mut d => d.id += 1; d.waiting = true; d.answer = false; d.id }
+    if !t.post(if pause { .Pause { id, until } } else { .Resume { id } }) { t.desk.with_mutex { mut d => d.stuck = false }; return false }
+    while true {
+        let now = os.now_ms()
+        if now >= until { break }
+        if t.bell.recv_timeout((until - now) * 1_000_000) == Result.Ok(id) { break }
+    }
+    // Decided under the lock: either the thread's answer counts, or it learns that it came too late.
+    t.desk.with_mutex { mut d => if d.id != id { return false }; d.waiting = false; d.answer }
+}
+
+priv fn Shift.drop(move j: Shift) { let Shift { wishes, desk, bell, .. } = move j; let _ = wishes.into_vec(); desk.release_mutex(); bell.release() }
+/// False: nobody waits for `id` any more, so nobody will ask for the resume.
+priv fn Shift.tell(j: Shift, id: u64, answer: bool) -> bool {
+    let heard = j.desk.with_mutex { mut d => if d.id != id || !d.waiting { return false }; d.answer = answer; true }
+    let _ = j.bell.send(id)
+    heard
+}
+priv fn work(move job: Shift) needs { std.sys.ProcSys, os.Libc } {
+    let paused: Option<media.Owner> = .None
+    while (try job.wishes.recv()) is .Ok(w) {
+        match w {
+            .Warm => media.warm(job.program)
+            .Pause { id, until } => {
+                let got: Option<media.Owner> = if os.now_ms() < until { media.pause(job.program) } else { .None }
+                job.desk.with_mutex { mut d => d.stuck = false }
+                if job.tell(id, got is .Some(_)) { if got is .Some(_) { paused = got } }
+                else if got is .Some(o) { media.resume(job.program, o) }
+            }
+            .Resume { id } => {
+                if paused is .Some(o) { media.resume(job.program, o) }
+                paused = .None
+                let _ = job.tell(id, true)
+            }
+        }
+    }
+    job.drop()
+}

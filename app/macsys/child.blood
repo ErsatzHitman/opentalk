@@ -1,0 +1,79 @@
+/// Running a small program from a thread that belongs to a layer: such a thread reaches no service but C, so
+/// `std.sys.spawn_io` is out of reach.
+namespace macsys.child
+
+/// What `program` prints within `limit_ms`; after that, and at the end of its output, it is killed with everything it
+/// started. `input` waits in the pipe before the program starts, so nobody writes to a program that has gone, and must
+/// fit there: 16 KB. Empty when the program does not start.
+pub fn output(program: str, args: Vec<str>, input: str, limit_ms: u64) -> str needs { std.sys.ProcSys, macsys.os.Libc } {
+    let until = macsys.os.now_ms() + limit_ms
+    let (in_read, in_write) = macsys.os.pipe() ?? return ""
+    let _ = macsys.os.Libc.fcntl(in_write, 4, if std.os.target() is .MacOs { 4 } else { 0x800 }) // F_SETFL, O_NONBLOCK
+    let sent = macsys.os.Libc.write(in_write, std.bytes.of_str(input), std.ffi.CSize.from_u64(input.len()))
+    macsys.os.shut(in_write)
+    defer macsys.os.shut(in_read)
+    if sent != input.len().to_i64() { return "" }
+    let (out_read, out_write) = macsys.os.pipe() ?? return ""
+    defer macsys.os.shut(out_read)
+    let pid = spawn(program, args, in_read, out_write)
+    macsys.os.shut(out_write)
+    if pid <= 0 { return "" }
+    let said = read_until(out_read, until)
+    let _ = std.sys.ProcSys.kill(-pid, 9)
+    let status = std.sys.SpawnStatus { value: 0 }
+    let _ = try std.sys.ProcSys.wait(pid, mut status, 0) // killed: this does not last
+    std.text.from_utf8(said) ?? ""
+}
+priv fn read_until(fd: i32, until: u64) -> Vec<u8> needs { macsys.os.Libc } {
+    let out: Vec<u8> = []
+    let part = Vec.filled<u8>(4096, 0)
+    while true {
+        let now = macsys.os.now_ms()
+        if now >= until || !macsys.os.wait([fd], (until - now).to_i32())[0] { break }
+        let n = macsys.os.Libc.read(fd, mut part, std.ffi.CSize.from_u64(4096))
+        if n <= 0 { break }
+        out.append_cloned(part[0..n.to_u64()].to_vec())
+    }
+    out
+}
+/// In a process group of its own, with SIGPIPE as programs expect it. 0: it did not start.
+priv fn spawn(program: str, args: Vec<str>, stdin: i32, stdout: i32) -> i32 needs { std.sys.ProcSys } {
+    let acts = std.sys.SpawnActions { words: [0; 12] }
+    if std.sys.ProcSys.actions_init(mut acts) != 0 { return 0 }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let ok = std.sys.ProcSys.attrs_init(mut attrs) == 0
+    if !ok { let _ = std.sys.ProcSys.actions_destroy(mut acts); return 0 }
+    let _ = std.sys.ProcSys.actions_dup(mut acts, stdin, 0)
+    let _ = std.sys.ProcSys.actions_dup(mut acts, stdout, 1)
+    let _ = std.sys.ProcSys.actions_open(mut acts, 2, "/dev/null", 1, 0) // O_WRONLY
+    let pipe_signal = std.sys.SigSet { words: [0; 16] }
+    pipe_signal.words[0] = 1 << 12 // SIGPIPE
+    let _ = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut pipe_signal)
+    let _ = std.sys.ProcSys.attrs_pgroup(mut attrs, 0)
+    // SETPGROUP and SETSIGDEF; on macOS also CLOEXEC_DEFAULT: nothing but the three descriptors above.
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, if std.os.target() is .MacOs { 0x4006 } else { 6 })
+    let argv: Vec<str> = [program.clone()]
+    for a in args { argv.push(a.clone()) }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let rc = std.sys.ProcSys.spawn_attrs(mut pid, program, .Some(acts), .Some(attrs), argv, std.sys.inherited_env()) ?? -1
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    let _ = std.sys.ProcSys.actions_destroy(mut acts)
+    if rc == 0 { pid.value } else { 0 }
+}
+
+@timeout(ms: 20000)
+test "output, limits and programs that are not there" {
+    provide { std.sys.ProcSys, macsys.os.Libc } {
+        let sh: str = "/bin/sh"
+        assert output(sh, ["-c", "cat; echo \"$$1 $$PATH\" | cut -c1-4; echo no >&2", "sh", "a b"], "in\n", 5000) == "in\na b \n"
+        assert output("/no/such/program", [], "", 5000) == "" && output(sh, ["-c", "exit 3"], "", 5000) == ""
+        assert output(sh, ["-c", "echo x"], std.text.repeat("y", 200_000), 5000) == "" // does not fit the pipe
+        // The child of the child goes too, and what was said before the limit counts.
+        let t = macsys.os.now_ms()
+        assert output(sh, ["-c", "echo first; sleep 30 & sleep 30"], "", 300) == "first\n"
+        assert macsys.os.now_ms() - t < 2000
+        // Nobody left the end of the output open.
+        assert output(sh, ["-c", "sleep 30 < /dev/null > /dev/null & echo done"], "", 5000) == "done\n"
+        assert macsys.os.now_ms() - t < 4000
+    }
+}

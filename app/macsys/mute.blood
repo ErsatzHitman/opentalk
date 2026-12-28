@@ -1,4 +1,5 @@
-/// Muting an output device: Core Audio's mute switch, else its volume (saved and put back).
+/// Muting an output device: Core Audio's mute switch, else its volume (saved and put back). Many USB and Bluetooth
+/// devices have no switch, HDMI and DisplayPort monitors often have neither and cannot be muted.
 namespace macsys.mute
 
 /// `AudioObjectPropertyAddress`
@@ -11,113 +12,188 @@ pub shareable extern service A {
     priv fn set_u32(o: u32, a: Addr, qn: u32, q: u64, size: u32, @ptr v: [u32]) -> i32 = "AudioObjectSetPropertyData"
     priv fn set_f32(o: u32, a: Addr, qn: u32, q: u64, size: u32, @ptr v: [f32]) -> i32 = "AudioObjectSetPropertyData"
     priv fn settable(o: u32, a: Addr, mut out: u8) -> i32 = "AudioObjectIsPropertySettable"
+    priv fn has(o: u32, a: Addr) -> u8 = "AudioObjectHasProperty"
 }
 priv const SYSTEM: u32 = 1
 priv const GLOBAL: u32 = 0x676c6f62 // 'glob'
 priv const OUTPUT: u32 = 0x6f757470 // 'outp'
-priv const MUTE: u32 = 0x6d757465 // 'mute'
-priv const MAIN_VOLUME: u32 = 0x766d7663 // 'vmvc'
-priv const VOLUME: u32 = 0x766f6c6d // 'volm'
 
-pub enum Control { Switch(Vec<u32>), Volume { selector: u32, elements: Vec<u32> } }
+/// Element 0 is the whole device, 1 and up are its channels.
+pub enum Knob { Switch, MainVolume, Volume }
 
-pub fn default_output() -> Option<u32> needs { A } {
-    let n: u32 = 4
-    let d: u32 = 0
-    if A.get_u32(SYSTEM, Addr { selector: 0x644f7574, scope: GLOBAL }, 0, 0, mut n, mut d) != 0 || d == 0 { return .None } // 'dOut'
-    .Some(d)
+/// The output devices, as far as muting goes. A test puts its own in place of [[CoreAudio]]. A number names a
+/// device until it is unplugged; its `uid` stays the same for ever.
+pub shareable service Devices {
+    fn default_output() -> Option<u32>
+    fn uid(dev: u32) -> str
+    fn by_uid(uid: str) -> Option<u32>
+    fn can_set(dev: u32, k: Knob, element: u32) -> bool
+    /// A switch is 1 when it mutes. `None`: the device is gone, or does not tell.
+    fn get(dev: u32, k: Knob, element: u32) -> Option<f32>
+    fn set(dev: u32, k: Knob, element: u32, v: f32) -> bool
 }
-pub fn uid(dev: u32) -> str needs { A, macsys.cf.C } {
-    let n: u32 = 8
-    let s: u64 = 0
-    if A.get_ref(dev, Addr { selector: 0x75696420, scope: GLOBAL }, 0, 0, mut n, mut s) != 0 || s == 0 { return "" } // 'uid '
-    let t = macsys.cf.text(s)
-    macsys.cf.C.CFRelease(s)
-    t
-}
-pub fn by_uid(id: str) -> Option<u32> needs { A, macsys.cf.C } {
-    let s = macsys.cf.string(id)
-    let n: u32 = 4
-    let d: u32 = 0
-    let st = A.by_ref(SYSTEM, Addr { selector: 0x75696464, scope: GLOBAL }, 8, [s], mut n, mut d) // 'uidd'
-    macsys.cf.C.CFRelease(s)
-    if st != 0 || d == 0 { .None } else { .Some(d) }
-}
-priv fn elements(dev: u32, selector: u32) -> Vec<u32> needs { A } {
-    let out: Vec<u32> = []
-    for e in 0..9u32 {
-        let ok: u8 = 0
-        if A.settable(dev, Addr { selector, scope: OUTPUT, element: e }, mut ok) == 0 && ok != 0 {
-            out.push(e)
-            if e == 0 { break } // the main element covers all channels
-        }
+pub layer CoreAudio: Devices needs { A, macsys.cf.C } {
+    fn default_output() -> Option<u32> {
+        let (n, d): (u32, u32) = (4, 0)
+        if A.get_u32(SYSTEM, Addr { selector: 0x644f7574, scope: GLOBAL }, 0, 0, mut n, mut d) != 0 || d == 0 { .None } else { .Some(d) } // 'dOut'
     }
-    out
+    fn uid(dev: u32) -> str {
+        let (n, s): (u32, u64) = (8, 0)
+        if A.get_ref(dev, Addr { selector: 0x75696420, scope: GLOBAL }, 0, 0, mut n, mut s) != 0 || s == 0 { return "" } // 'uid '
+        let t = macsys.cf.text(s)
+        macsys.cf.C.CFRelease(s)
+        t
+    }
+    fn by_uid(uid: str) -> Option<u32> {
+        let s = macsys.cf.string(uid)
+        let (n, d): (u32, u32) = (4, 0)
+        let st = A.by_ref(SYSTEM, Addr { selector: 0x75696464, scope: GLOBAL }, 8, [s], mut n, mut d) // 'uidd'
+        macsys.cf.C.CFRelease(s)
+        if st != 0 || d == 0 { .None } else { .Some(d) }
+    }
+    fn can_set(dev: u32, k: Knob, element: u32) -> bool {
+        let ok: u8 = 0
+        A.has(dev, at(k, element)) != 0 && A.settable(dev, at(k, element), mut ok) == 0 && ok != 0
+    }
+    fn get(dev: u32, k: Knob, element: u32) -> Option<f32> {
+        let n: u32 = 4
+        if k is .Switch {
+            let v: u32 = 0
+            return if A.get_u32(dev, at(k, element), 0, 0, mut n, mut v) != 0 { .None } else { .Some(if v != 0 { 1.0 } else { 0.0 }) }
+        }
+        let v: f32 = 0.0
+        if A.get_f32(dev, at(k, element), 0, 0, mut n, mut v) != 0 { .None } else { .Some(v) }
+    }
+    fn set(dev: u32, k: Knob, element: u32, v: f32) -> bool {
+        if k is .Switch { A.set_u32(dev, at(k, element), 0, 0, 4, [if v > 0.5 { 1u32 } else { 0u32 }]) == 0 } else { A.set_f32(dev, at(k, element), 0, 0, 4, [v]) == 0 }
+    }
 }
-pub fn control(dev: u32) -> Option<Control> needs { A } {
-    let s = elements(dev, MUTE)
-    if s.len() > 0 { return .Some(.Switch(s)) }
-    for selector in [MAIN_VOLUME, VOLUME] {
-        let v = elements(dev, selector)
-        if v.len() > 0 { return .Some(.Volume { selector, elements: v }) }
+priv fn at(k: Knob, element: u32) -> Addr {
+    // 'mute'; 'vmvc', the volume that the keys change; 'volm'
+    Addr { selector: match k { .Switch => 0x6d757465, .MainVolume => 0x766d7663, .Volume => 0x766f6c6d }, scope: OUTPUT, element }
+}
+
+/// How a device can be silenced.
+priv struct Control { knob: Knob, elements: Vec<u32> }
+priv fn control(dev: u32) -> Option<Control> needs { Devices } {
+    for k in [Knob.Switch, Knob.MainVolume, Knob.Volume] {
+        // The main element when it can be set, else every channel that can.
+        if Devices.can_set(dev, k, 0) { return .Some(Control { knob: k.clone(), elements: [0] }) }
+        let channels: Vec<u32> = []
+        for e in 1..9u32 { if Devices.can_set(dev, k, e) { channels.push(e) } }
+        if channels.len() > 0 { return .Some(Control { knob: k.clone(), elements: channels }) }
     }
     .None
 }
-/// The volumes now, for the marker file; empty for a switch.
-pub fn saved(dev: u32, c: Control) -> Vec<f32> needs { A } {
+priv fn Control.read(c: Control, dev: u32) -> Option<Vec<f32>> needs { Devices } {
     let out: Vec<f32> = []
-    if c is .Volume { selector, elements } {
-        for e in elements {
-            let n: u32 = 4
-            let v: f32 = 0.0
-            if A.get_f32(dev, Addr { selector, scope: OUTPUT, element: e }, 0, 0, mut n, mut v) != 0 { return [] }
-            out.push(v)
+    for e in c.elements { out.push(Devices.get(dev, c.knob, e) ?? return .None) }
+    .Some(out)
+}
+priv fn Control.write(c: Control, dev: u32, values: Vec<f32>) -> bool needs { Devices } {
+    for i in 0..c.elements.len() { if !Devices.set(dev, c.knob, c.elements[i], values[i]) { return false } }
+    true
+}
+/// `None`: the device does not tell. A volume up to 0.001 counts as muted.
+priv fn Control.muted(c: Control, dev: u32) -> Option<bool> needs { Devices } {
+    let v = c.read(dev) ?? return .None
+    .Some(if c.knob is .Switch { !v.any({ x => x == 0.0 }) } else { !v.any({ x => x > 0.001 }) })
+}
+/// `volumes`: from before. False when they are not known, because nobody should have to guess a loudness.
+priv fn Control.restore(c: Control, dev: u32, volumes: Vec<f32>) -> bool needs { Devices } {
+    if c.knob is .Switch { return c.write(dev, Vec.filled<f32>(c.elements.len(), 0.0)) }
+    volumes.len() == c.elements.len() && c.write(dev, volumes)
+}
+
+/// Core Audio changes a device later than it says so: at most 250 ms. One that does not follow would look, at the
+/// end, as if the user had unmuted it, and stay silent; so then everything is put back at once.
+priv const FOLLOW_MS: u64 = 250
+
+pub fn mute(tell: |str| -> ()) -> Option<str> needs { Devices, macsys.os.Libc } {
+    let dev = Devices.default_output() ?? return .None
+    let id = Devices.uid(dev)
+    let c = control(dev) ?? return .None
+    if id.len() == 0 || c.muted(dev) != Option.Some(false) { return .None }
+    let volumes = if c.knob is .Switch { [] } else { c.read(dev) ?? [] }
+    let token = "$id\t${volumes_text(volumes)}"
+    tell(token)
+    if c.write(dev, Vec.filled<f32>(c.elements.len(), if c.knob is .Switch { 1.0 } else { 0.0 })) {
+        let until = macsys.os.now_ms() + FOLLOW_MS
+        while true {
+            if c.muted(dev) == Option.Some(true) { return .Some(token) }
+            if macsys.os.now_ms() >= until { break }
+            macsys.os.nap(5)
         }
+    }
+    let _ = c.restore(dev, volumes)
+    .None
+}
+/// False also when the device cannot be reached or refuses: macOS remembers the mute of headphones while they are
+/// off, so the caller keeps the token and tries again when devices change.
+pub fn unmute(token: str) -> bool needs { Devices } {
+    let (id, volumes) = parts(token)
+    let dev = Devices.by_uid(id) ?? return false
+    let c = control(dev) ?? return false
+    match c.muted(dev) { .None => false, .Some(false) => true, .Some(true) => c.restore(dev, parse_volumes(volumes)) }
+}
+
+// --- the marker file: per line the uid of a device, a tab, and the volumes to restore (empty for a switch)
+
+priv fn parts(line: str) -> (str, str) {
+    match try line.find("\t") { .Ok(i) => (line[0..i].clone(), line[i + 1..line.len()].clone()), .Err(_) => (line.clone(), "") }
+}
+/// The shortest numbers that read back as the same `f32`.
+/// As the Rust app writes them: a whole number has no point.
+priv fn volumes_text(v: Vec<f32>) -> str {
+    let out: Vec<str> = []
+    for x in v { out.push(if x == 0.0 { "0" } else if x == 1.0 { "1" } else { "$x" }) }
+    std.text.join(out, " ")
+}
+priv fn parse_volumes(s: str) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for w in s.split(" ") { if (try std.num.parse_f32(w)) is .Ok(x) { if x >= 0.0 && x <= 1.0 { out.push(x) } } }
+    out
+}
+pub fn tokens(file: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in file.lines() { let (id, volumes) = parts(l); if kit.trim(id).len() > 0 { out.push("$id\t$volumes") } }
+    out
+}
+/// One line per device, the newest one counts. At most eight, so that a device that never comes back does not fill
+/// the file; the oldest goes first.
+pub fn file(tokens: Vec<str>) -> str {
+    let keep: Vec<str> = []
+    for i in 0..tokens.len() {
+        let id = parts(tokens[i]).0
+        let again = false
+        for j in i + 1..tokens.len() { if parts(tokens[j]).0 == id { again = true } }
+        if !again { keep.push(tokens[i].clone()) }
+    }
+    let out = ""
+    for i in (if keep.len() > 8 { keep.len() - 8 } else { 0 })..keep.len() {
+        let (id, volumes) = parts(keep[i])
+        out.push("$id\t$volumes\n")
     }
     out
 }
-pub fn is_muted(dev: u32, c: Control) -> bool needs { A } {
-    match c {
-        .Switch(els) => {
-            for e in els {
-                let n: u32 = 4
-                let v: u32 = 0
-                if A.get_u32(dev, Addr { selector: MUTE, scope: OUTPUT, element: e }, 0, 0, mut n, mut v) != 0 || v == 0 { return false }
-            }
-            true
-        }
-        .Volume { .. } => {
-            let v = saved(dev, c)
-            for x in v { if x > 0.001 { return false } }
-            v.len() > 0
-        }
-    }
+
+test "the marker keeps one line per device" {
+    assert file(["spk\t"]) == "spk\t\n" && tokens("spk\t\n") == ["spk\t"]
+    let b = file(["spk\t", "usb: dac 1\t0.5 0.25"])
+    assert b == "spk\t\nusb: dac 1\t0.5 0.25\n" && tokens(b) == ["spk\t", "usb: dac 1\t0.5 0.25"]
+    // Muted again: replaced, not doubled.
+    assert file(["spk\t", "usb: dac 1\t0.5 0.25", "spk\t1"]) == "usb: dac 1\t0.5 0.25\nspk\t1\n"
+    assert file([]) == "" && tokens("") == [] && tokens("\n \t1\nold line\r\n") == ["old line\t"]
 }
-/// `back`: the saved volumes when unmuting. `false` when a volume device's old volumes are unknown: never guess one.
-pub fn apply(dev: u32, c: Control, on: bool, back: [f32]) -> bool needs { A } {
-    match c {
-        .Switch(els) => {
-            for e in els { if A.set_u32(dev, Addr { selector: MUTE, scope: OUTPUT, element: e }, 0, 0, 4, [if on { 1u32 } else { 0u32 }]) != 0 { return false } }
-            true
-        }
-        .Volume { selector, elements } => {
-            if !on && back.len() != elements.len() { return false }
-            for i in 0..elements.len() {
-                if A.set_f32(dev, Addr { selector, scope: OUTPUT, element: elements[i] }, 0, 0, 4, [if on { 0.0 } else { back[i] }]) != 0 { return false }
-            }
-            true
-        }
-    }
+test "the marker forgets the oldest devices" {
+    let all: Vec<str> = []
+    for i in 0..20u64 { all.push("d$i\t") }
+    let left = tokens(file(all))
+    assert left.len() == 8 && left[0] == "d12\t" && left[7] == "d19\t"
 }
-/// Core Audio applies changes later: wait up to 250 ms until the device follows, else put everything back.
-pub fn mute(dev: u32, c: Control, back: [f32]) -> bool needs { A, std.sys.Clock } {
-    if apply(dev, c, true, back) {
-        let until = std.sys.Clock.now() + 250_000_000
-        while std.sys.Clock.now() < until {
-            if is_muted(dev, c) { return true }
-            std.sys.Clock.sleep(std.time.millis(5))
-        }
-    }
-    let _ = apply(dev, c, false, back)
-    false
+test "saved volumes read back exactly" {
+    let v: Vec<f32> = [0.4375, 0.1, 1.0]
+    assert volumes_text(v) == "0.4375 0.1 1" && parse_volumes(volumes_text(v)) == v
+    assert parse_volumes("") == [] && parse_volumes("0.5 NaN 7 x -1 inf") == [0.5f32]
+    assert parse_volumes("0.33333334") == [0.33333334f32]
 }

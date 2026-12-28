@@ -1,0 +1,69 @@
+/// What the tests of this package share. Every test is a process of its own, so it may change its environment.
+namespace macsys.bench
+
+pub shareable extern service C {
+    priv fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, over: i32) -> i32 = "setenv"
+    priv fn access(path: std.ffi.CStr, how: i32) -> i32 = "access"
+    priv fn unlink(path: std.ffi.CStr) -> i32 = "unlink"
+}
+pub fn set(name: str, value: str) needs { C } {
+    provide { std.mem.Arena } {
+        let n = std.ffi.CStr.from_str(name) ?? return
+        let v = std.ffi.CStr.from_str(value) ?? return
+        let _ = C.setenv(n, v, 1)
+    }
+}
+/// A folder of this test as home, with `data` in it. `alone`: as `OPENTALK_HOME` too.
+pub fn home(alone: bool) -> str needs { C, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = "${std.sys.Env.var("TMPDIR") ?? "/nonexistent"}/${std.sys.Process.pid()}"
+    std.sys.Fs.make_dir_all("$dir/data")?
+    std.sys.Fs.make_dir_all("$dir/chain")?
+    set("HOME", dir)
+    set("OPENTALK_HOME", if alone { "$dir/data" } else { "" })
+    dir
+}
+pub fn text(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+pub fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+pub fn eventually(ms: u64, ready: || -> bool) -> bool needs { macsys.os.Libc } {
+    let until = macsys.os.now_ms() + ms
+    while macsys.os.now_ms() < until { if ready() { return true }; macsys.os.nap(5) }
+    ready()
+}
+
+/// A keychain made of files in `$HOME/chain`, because the thread that asks can reach no state of a test and nothing
+/// but C: `key` holds the key, `locked` means that only a dialog opens it, `broken` that the service is out of order,
+/// `slow` that it takes 3 s. The user answers by making `yes` or `no`. `looks` gets a letter for every look: `q`uiet
+/// or `a`sking.
+pub fn paper_keychain(create: bool, ask: bool) -> macsys.keychain.Found needs { C, macsys.os.Libc, seal.Sys } {
+    let d = "${macsys.os.env("HOME")}/chain"
+    add("$d/looks", if ask { b"a" } else { b"q" })
+    if lies("$d/slow") { macsys.os.nap(3000) }
+    if lies("$d/broken") { return .Broken("keychain error -25291") }
+    if lies("$d/locked") {
+        if !ask { return .NeedsUser }
+        while !lies("$d/yes") && !lies("$d/no") { macsys.os.nap(5) }
+        if lies("$d/no") { drop("$d/no"); return .NeedsUser }
+        drop("$d/locked")
+    }
+    if lies("$d/key") {
+        let k = Vec.filled<u8>(32, 0)
+        let fd = macsys.os.open_lock("$d/key")
+        let _ = macsys.os.Libc.read(fd, mut k, std.ffi.CSize.from_u64(32))
+        macsys.os.shut(fd)
+        return .Key(k)
+    }
+    if !create { return .Missing }
+    let key = seal.random_bytes(32)
+    add("$d/key", key)
+    .Key(key)
+}
+priv fn lies(path: str) -> bool needs { C } { provide { std.mem.Arena } { C.access(std.ffi.CStr.from_str(path) ?? return false, 0) == 0 } }
+priv fn drop(path: str) needs { C } { provide { std.mem.Arena } { let _ = C.unlink(std.ffi.CStr.from_str(path) ?? return) } }
+priv fn add(path: str, what: [u8]) needs { macsys.os.Libc } {
+    let fd = macsys.os.open_lock(path)
+    let old = Vec.filled<u8>(64, 0)
+    let _ = macsys.os.Libc.read(fd, mut old, std.ffi.CSize.from_u64(64)) // to the end of what is there
+    let _ = macsys.os.Libc.write(fd, what, std.ffi.CSize.from_u64(what.len()))
+    macsys.os.shut(fd)
+}
+pub fn touch(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.write(path, []) }
