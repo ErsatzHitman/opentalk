@@ -83,6 +83,13 @@ xdotool keyup super keyup ctrl; expect "and released" 'key .*Up'
 now; xdotool keydown super keydown ctrl; expect "the other order" 'key .*Down'
 xdotool keyup ctrl keyup super; expect "and released" 'key .*Up'
 now; xdotool keydown ctrl keydown super key j keyup super keyup ctrl; expect "another key does not end it" 'key .*Up'; silent "nor is it an interruption" 'Interrupted'
+for on in on off; do
+  tell mask $on; user watch log 1500; until_ok 3 said u '^watching true'
+  xdotool keydown ctrl keydown super; sleep .1; xdotool keyup super keyup ctrl; until_ok 4 said u '^watched'
+  if said u '^saw 232 down'; then got=on; else got=off; fi
+  if [ $got = $on ]; then ok "the key in between that keeps the Start menu shut: $on"; else bad "the key in between: $on"; fi
+done
+tell mask on
 clear_it; tell hotkey F9; sleep .2
 xdotool keydown F9; expect "F9 held" 'key .*Down'; xdotool keyup F9; expect "and released" 'key .*Up'
 tell hotkey Control+Alt+K; sleep .2
