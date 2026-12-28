@@ -1,5 +1,6 @@
 //! Two systems end a program in ways a Rust library does not notice: Xlib when the X server is
 //! gone, AppKit when somebody quits the app.
+#[cfg(not(windows))]
 use std::time::Duration;
 
 #[cfg(target_os = "macos")]
