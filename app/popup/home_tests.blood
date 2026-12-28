@@ -171,6 +171,69 @@ test "home closes when rows come or go, but not right after it opened" {
     assert !hides(y.fresh(conf.Config {}, RECORDING)) && y.p.is_open()
 }
 
+test "an answer that home waits for does not close it, however late it is" {
+    // Back from a search: Home still shows the dictations from before
+    let d = with_history(3)
+    d.history.more = true
+    let x = Desk.with(.Home, conf.Config {}, d)
+    let _ = x.choose(.History)
+    let _ = x.typed(1, "zzz")
+    let _ = x.enter(1, "zzz")
+    x.d.query = "zzz"
+    x.d.history = hist.Recent {}
+    let _ = x.fresh(conf.Config {})
+    let out = x.back()
+    assert x.p.route() == .Home && effects(out) == [NEWEST]
+    x.now += 2000
+    x.d.query = ""
+    assert !hides(x.fresh(conf.Config {})) && x.p.is_open() && x.p.recent.is_empty()
+    // It has come: from now on a change of the rows closes it
+    x.d.can_retry = true
+    assert hides(x.fresh(conf.Config {}))
+    // Home that has just come into sight, long after the popup opened
+    let y = Desk.at(.SettingsIndex)
+    y.now += 60000
+    let _ = y.key("Escape")
+    y.now += 100
+    y.d.can_retry = true
+    assert !hides(y.fresh(conf.Config {})) && y.p.is_open()
+}
+
+test "home asks for the dictations whichever way it comes into sight" {
+    let d = data()
+    d.history_limit = 0
+    let x = Desk.new(conf.Config {}, d)
+    assert effects(x.order(.Open { route: .Home })) == [NEWEST]
+    let y = Desk.new(conf.Config {}, d)
+    let _ = y.order(.Open { route: .SettingsIndex })
+    assert effects(y.key("Escape")) == [NEWEST]
+    let z = Desk.new(conf.Config { history_enabled: false }, d)
+    assert effects(z.order(.Toggle)) == []
+}
+
+test "home forgets its mark when it comes back" {
+    let x = Desk.at(.Home)
+    for _ in 0..4 { let _ = x.key("Down") }
+    let _ = x.key("Enter")
+    assert x.p.route() == .SettingsIndex
+    let out = x.order(.Open { route: .Home })
+    assert x.p.route() == .Home && x.p.menu == Menu {} && focus_of(out) == "f7"
+}
+
+test "a permission that is given takes its row away in place" {
+    let d = data_on(.Mac)
+    d.permissions = .Some(plat.Permissions { microphone: .Granted, control: .Denied, pane: "Accessibility" })
+    let x = Desk.with(.Home, conf.Config {}, d)
+    let _ = x.key("Down")
+    x.d.permissions = .Some(plat.Permissions { microphone: .Granted, control: .Granted, pane: "Accessibility" })
+    let out = x.fresh(conf.Config {})
+    assert !hides(out) && x.p.is_open() && x.p.menu == Menu {} && !rows_of(x.p).contains("Finish setup")
+    // Another row at the same time closes it as ever
+    x.d.permissions = d.permissions.clone()
+    x.d.can_retry = true
+    assert hides(x.fresh(conf.Config {}))
+}
+
 test "recent dictations stay out of sight when history is off, and searches do not change them" {
     let c = conf.Config { history_enabled: false }
     assert !rows_of(Desk.with(.Home, c, full()).p).contains("Recent")

@@ -10,10 +10,12 @@ pub const CMD: u8 = 8
 pub fn Popup.event(mut p: Popup, mut t: Todo, e: tree.Event) {
     if e is .Displays { json, .. } { p.win.displays(json) }
     if e is .TrayActivate { x, y, w, h } { p.win.icon = .Some((x, y, w, h)); p.toggle(mut t, false); return }
-    if !p.is_open() || p.window_event(mut t, e) { return }
-    if e is .Key { name, .. } { p.tabbed = name == "Tab" } else if e is .Press { .. } { p.tabbed = false }
+    if p.win.is_past(e) || !p.is_open() || p.window_event(mut t, e) { return }
+    if e is .Key { name, .. } { p.last_key = name.clone() }
+    if e is .Key { name: " ", mods, .. } && p.d.os is .Mac && mods & (CTRL | CMD) == CTRL | CMD { p.emoji = p.editing(); return }
     if e is .Focus { on, .. } { p.lost = if on { .None } else { .Some(std.u64.saturating_add(p.now, LOST_MS)) } }
     if p.ask is .Some(_) { p.answer_event(mut t, e) } else if p.stack.is_empty() { p.menu_event(mut t, e) } else { p.page_event(mut t, e) }
+    if e is .Press { .. } { p.last_key = "" }
 }
 
 /// Keys that mean the same everywhere.
@@ -21,7 +23,7 @@ pub fn Popup.window_key(mut p: Popup, mut t: Todo, name: str, mods: u8) -> bool 
     if !(p.d.os is .Mac) || mods & CMD == 0 { return false }
     match name {
         "cmd:w" | "w" | "cmd:." | "." => p.close(mut t)
-        "cmd:," | "," => if !(p.route() is .SettingsIndex) { p.run(mut t, [.Go { route: .SettingsIndex }]) }
+        "cmd:," | "," => if !(p.route() is .SettingsIndex) { p.go_only(mut t, .SettingsIndex) }
         _ => { return false }
     }
     true
@@ -61,6 +63,8 @@ priv fn Popup.focus_moved(mut p: Popup, mut t: Todo, token: u64, on: bool) {
         if on { p.renewed = .None } else { p.lost = .None }
         if !on || p.editing() { return }
     }
+    // The recording takes the whole keyboard, so it ends when the user turns to anything else.
+    if p.capture is .Some((at, _)) && (spot == (Spot.Item { id: at })) != on { p.end_capture(mut t) }
     if !on {
         // One that left with Escape gave the keys away by itself and stays marked.
         if p.spot() != spot || p.parked() { return }
@@ -72,7 +76,7 @@ priv fn Popup.focus_moved(mut p: Popup, mut t: Todo, token: u64, on: bool) {
     if spot is .Item { id } && !p.exists(id) { return }
     let asked = p.wanted == Option<str>.Some(spot.key())
     if asked { p.wanted = .None }
-    let ring = asked || p.tabbed
+    let ring = asked || p.last_key == "Tab"
     if p.spot() != spot {
         let fx = p.end_edit()
         p.stack[top].at = spot
@@ -96,6 +100,8 @@ priv fn Popup.pressed(mut p: Popup, mut t: Todo, e: tree.Event, id: u32) {
     if e is .Press { .. } && p.capture is .Some((at, _)) && at != id { p.end_capture(mut t) }
     // Some presses leave the keys in a field. Its text is part of what the page answers with.
     let top = p.stack.len() - 1
+    // Space comes as a press too
+    if e is .Press { .. } && p.last_key != " " && p.stack[top].ring { p.stack[top].ring = false; t.draw = true }
     let depth = p.serial
     if p.stack[top].edit is .Some(x) && x.id != id { let fx = p.commit(); p.run(mut t, fx) }
     if p.stack.is_empty() || p.serial != depth || p.ask is .Some(_) { return }
@@ -124,7 +130,7 @@ priv fn Popup.page_key(mut p: Popup, mut t: Todo, name: str, mods: u8) {
         ("End", CTRL) | ("Down", CMD) => if !typing && mods == (if name == "Down" { jump } else { CTRL }) { t.scroll = .Some(END) }
         ("Enter", 0) => if p.parked() && p.spot() is .Item { id } { let fx = p.go_to(mut t, .Item { id }); p.run(mut t, fx) }
         ("Backspace", 0) => if !typing { p.run(mut t, [.Back]) }
-        ("Left", ALT) => if !typing || !mac { p.run(mut t, [.Back]) }
+        ("Left", ALT) => if !mac { p.run(mut t, [.Back]) }
         ("Left", CMD) | ("[", CMD) | ("cmd:[", _) => if mac && !typing { p.run(mut t, [.Back]) }
         _ => ()
     }
@@ -187,7 +193,7 @@ priv fn Popup.answer_event(mut p: Popup, mut t: Todo, e: tree.Event) {
             let sure = token == look.token(look.CONFIRM, .Frame)
             if (sure || token == look.token(look.CANCEL, .Frame)) && q.sure != sure { p.sure(mut t, sure) }
         }
-        .Key { token, name, .. } => if token == mine {
+        .Key { token, name, mods, .. } => if token == mine && !p.window_key(mut t, name, mods) {
             match name {
                 "Left" | "Right" | "Up" | "Down" => { p.sure(mut t, !q.sure); t.focus = .Some(p.keys_at()) }
                 "Enter" => p.answered(mut t, q.sure)

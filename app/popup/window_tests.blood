@@ -50,6 +50,46 @@ test "it closes when the keys go elsewhere, unless it is an ordinary window or w
     assert hides(y.ui(.Window { win: 1, state: 4 }))
 }
 
+test "a window that was closed long ago does not keep the next one open" {
+    let x = Desk.new(conf.Config {}, data())
+    let u = tree.Ui.new()
+    let opened = x.order(.Toggle)
+    let _ = x.p.send(mut u, 3, opened)
+    x.now += 500
+    let shut = x.order(.Close)
+    let _ = x.p.send(mut u, 3, shut)
+    // The bridge answers while nothing is open
+    assert x.ui(.Window { win: 3, state: 4 }).is_empty() && x.ui(.Window { win: 3, state: 0 }).is_empty()
+    x.now += 5000
+    let again = x.order(.Toggle)
+    let _ = x.p.send(mut u, 3, again)
+    assert hides(x.ui(.Window { win: 3, state: 4 })) && !x.p.is_open()
+}
+
+test "what a closing window still says does not reach the next one" {
+    let x = Desk.new(conf.Config {}, data())
+    let u = tree.Ui.new()
+    let opened = x.order(.Open { route: .Dictionary })
+    let _ = x.p.send(mut u, 3, opened)
+    let shut = x.order(.Close)
+    let _ = x.p.send(mut u, 3, shut)
+    let again = x.order(.Open { route: .Dictionary })
+    let _ = x.p.send(mut u, 3, again)
+    assert x.ui(.Edit { win: 3, token: look.token(10, .Main), text: "old" }).is_empty() && x.field(10).0 == ""
+    let _ = x.ui(.Window { win: 3, state: 0 })
+    let _ = x.typed(10, "new")
+    assert x.field(10).0 == "new"
+}
+
+test "macos: the emoji picker takes the keys and the popup waits" {
+    let x = Desk.with(.Dictionary, conf.Config {}, data_on(.Mac))
+    let _ = x.typed(10, "Smile ")
+    let _ = x.ui(.Key { win: 1, token: look.token(look.PAGE, .Frame), mods: CTRL | CMD, name: " " })
+    assert !hides(x.ui(.Window { win: 1, state: 4 })) && x.p.editing()
+    let _ = x.ui(.Window { win: 1, state: 3 })
+    assert hides(x.ui(.Window { win: 1, state: 4 }))
+}
+
 test "displays that change close it, and an answer about them does not" {
     let x = Desk.at(.Dictionary)
     let json = "[{\"name\":\"a\",\"x\":0,\"y\":0,\"w\":1600,\"h\":800,\"scale\":2,\"primary\":true,\"work\":[0,0,1600,720]}]"

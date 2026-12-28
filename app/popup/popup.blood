@@ -14,7 +14,8 @@ pub enum Order {
 }
 pub enum In {
     Order { order: Order }
-    /// New settings or data; `cfg` replaces the working copy unless a field is being edited.
+    /// New settings or data; `cfg` replaces the working copy. A field that is being edited keeps its text.
+    /// `data.history` is the newest the runner knows, also while the popup is closed: Home shows two of them.
     Data { cfg: conf.Config, data: page.Data, phase: core.Phase, dark: bool }
     Captured { accel: str, done: bool }
     /// Every event of the popup's window, and `TrayActivate`, `Displays` and `Geometry` as they come.
@@ -23,6 +24,8 @@ pub enum In {
     Tick
     /// The answer to `Out.Icon`: the number the bridge knows the picture by, 0 for none.
     Icon { target: plat.Target, picture: u32 }
+    /// A line for the page in sight, as a toast (`core.Cmd.Say`, "Could not save settings: ..."). Home shows none.
+    Say { text: str }
 }
 pub enum Out {
     /// The effects that leave the popup: everything except `Go`, `Back`, `Toast`, `Ask`, `Focus`.
@@ -54,8 +57,6 @@ priv const RENEW_MS: u64 = 500
 pub struct Popup {
     /// The working copy: pages change it, `Saved` hands it out.
     c: conf.Config
-    /// Settings that came while a field was being edited.
-    later: Option<conf.Config> = .None
     d: page.Data
     phase: core.Phase = .Idle
     dark: bool = false
@@ -63,8 +64,12 @@ pub struct Popup {
     recent: Vec<str> = []
     /// The last question for the history was a search, so `d.history` is or will be its answer.
     searched: bool = false
+    /// The newest dictations were asked for and have not come yet.
+    awaited: bool = false
     now: u64 = 0
     opened: Option<u64> = .None
+    /// When Home came into sight.
+    home_at: u64 = 0
     closed: Option<u64> = .None
     menu: Menu = Menu {}
     /// The pages, the one in sight last; empty on Home.
@@ -82,8 +87,10 @@ pub struct Popup {
     /// The field that is being edited gets another text until then: Rune makes it anew, takes the keys
     /// from it, and has to give them back.
     renewed: Option<(u32, u64)> = .None
-    /// The last key was Tab.
-    tabbed: bool = false
+    /// The last key, "" after a press with the pointer.
+    last_key: str = ""
+    /// macOS: the emoji picker was opened. It takes the keys, and what is picked there belongs in the field.
+    emoji: bool = false
     /// Nothing has the keys since then, as far as told.
     lost: Option<u64> = .None
     icons: Vec<(plat.Target, u32)> = []
@@ -119,6 +126,7 @@ pub fn Popup.on(mut p: Popup, move i: In, now_ms: u64) -> Vec<Out> {
         .Ui { event } => p.event(mut t, event)
         .Tick => p.tick(mut t)
         .Icon { target, picture } => p.pictured(mut t, target, picture)
+        .Say { text } => if p.is_open() { p.run(mut t, [.Toast { text: text.clone() }]) }
     }
     if p.is_open() { p.settle_down(mut t) }
     // One timer is enough for a runner: it is always set to what comes first.
@@ -157,7 +165,7 @@ priv fn Popup.obey(mut p: Popup, mut t: Todo, o: Order) {
         .Open { route } => {
             if p.is_open() && p.route() == route { p.show(mut t); return }
             let is_new = !p.is_open()
-            if is_new { p.begin() }
+            if is_new { p.opened = .Some(p.now) }
             p.go_only(mut t, route)
             if is_new { p.show(mut t) }
         }
@@ -169,14 +177,18 @@ pub fn Popup.toggle(mut p: Popup, mut t: Todo, by_keys: bool) {
         return
     }
     if p.closed is .Some(at) && p.now < std.u64.saturating_add(at, REOPEN_GUARD_MS) { return }
-    p.begin()
+    p.opened = .Some(p.now)
+    p.home_again(mut t)
     p.show(mut t)
     if by_keys { p.menu_key(mut t, "Home", 0) }
-    if p.c.history_enabled && p.d.history_limit == 0 { p.run(mut t, [NEWEST]) }
 }
-priv fn Popup.begin(mut p: Popup) {
-    p.opened = .Some(p.now)
+/// Home comes into sight, with nothing marked.
+pub fn Popup.home_again(mut p: Popup, mut t: Todo) {
+    p.toast = .None
     p.menu = Menu {}
+    p.home_at = p.now
+    t.focus = .Some(p.keys_at())
+    if p.c.history_enabled && p.d.history_limit == 0 && !p.awaited { p.run(mut t, [NEWEST]) }
 }
 /// Also for a window that is open already: it comes to the front.
 pub fn Popup.show(mut p: Popup, mut t: Todo) {
@@ -204,8 +216,7 @@ pub fn Popup.renew(mut p: Popup, mut t: Todo, id: u32) {
 pub fn Popup.close(mut p: Popup, mut t: Todo) {
     let fx = p.leave_all(mut t)
     p.run(mut t, fx)
-    if p.later.take() is .Some(c) { p.c = c.clone() }
-    p.ask = .None; p.toast = .None; p.lost = .None; p.wanted = .None; p.renewed = .None; p.tabbed = false
+    p.ask = .None; p.toast = .None; p.lost = .None; p.wanted = .None; p.renewed = .None; p.last_key = ""; p.emoji = false
     p.opened = .None
     p.closed = .Some(p.now)
     p.win.w = 0.0
@@ -214,33 +225,45 @@ pub fn Popup.close(mut p: Popup, mut t: Todo) {
 }
 
 /// Shows `route` as the only page. Home, or a route that is no page here, clears them all.
-priv fn Popup.go_only(mut p: Popup, mut t: Todo, route: nav.Route) {
+pub fn Popup.go_only(mut p: Popup, mut t: Todo, route: nav.Route) {
     p.ask = .None
     let fx = p.leave_all(mut t)
     if !(route is .Home) { fx.append_move(p.push(mut t, route)) }
     p.run(mut t, fx)
+    if p.stack.is_empty() { p.home_again(mut t) }
     if p.win.w > 0.0 { p.resized(mut t) }
 }
 
 priv fn Popup.told(mut p: Popup, mut t: Todo, cfg: conf.Config, move data: page.Data, phase: core.Phase, dark: bool) {
-    let rows = p.home().len()
-    let first = p.d.history_limit == 0
+    let (rows, setup) = (p.home().len(), p.needs_setup())
     p.d = move data
     p.phase = phase
     p.dark = dark
-    p.later = .None
-    if cfg != p.c { if p.editing() { p.later = .Some(cfg.clone()) } else { p.c = cfg.clone() } }
+    if cfg != p.c { p.c = cfg.clone() }
     p.recall()
-    let .Some(since) = p.opened else { return }
+    let late = p.awaited && p.d.query.is_empty() && p.d.history_limit > 0
+    if late { p.awaited = false }
+    if !p.is_open() { return }
     t.draw = true
-    if !p.stack.is_empty() {
-        let top = p.stack.len() - 1
-        let fx = p.stack[top].sheet.fresh(mut p.c, p.d)
-        p.run(mut t, fx)
-    } else if p.home().len() != rows {
-        // The menu would jump away under the pointer. What comes at once, or for the first time, was only late.
-        if !first && p.now >= std.u64.saturating_add(since, OPEN_GUARD_MS) { p.close(mut t) } else { p.resized(mut t) }
+    if !p.stack.is_empty() { p.page_told(mut t); return }
+    // The user has just given or taken a permission: that row comes and goes in place.
+    let same = p.home().len() == rows || p.needs_setup() != setup && p.home().len() == (if setup { rows - 1 } else { rows + 1 })
+    // The menu would jump away under the pointer. What comes at once, or was asked for, is only late.
+    if !same && !late && p.now >= std.u64.saturating_add(p.home_at, OPEN_GUARD_MS) { p.close(mut t); return }
+    if p.needs_setup() != setup { p.menu = Menu {}; t.focus = .Some(p.keys_at()) }
+    p.resized(mut t)
+}
+/// The page in sight hears the news. What is being typed stays, and where its field is gone it counts at once.
+priv fn Popup.page_told(mut p: Popup, mut t: Todo) {
+    let top = p.stack.len() - 1
+    let fx = p.stack[top].sheet.fresh(mut p.c, p.d)
+    if p.stack[top].edit is .Some(e) {
+        let id = e.id
+        if p.rev_of(id) is .Some(rev) {
+            for i in 0..p.stack[top].texts.len() { if p.stack[top].texts[i].id == id { p.stack[top].texts[i].seen = rev } }
+        } else { fx.append_move(p.end_edit()) }
     }
+    p.run(mut t, fx)
 }
 /// The dictations that Home offers for copying.
 priv fn Popup.recall(mut p: Popup) {

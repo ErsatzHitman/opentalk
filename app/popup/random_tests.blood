@@ -91,11 +91,13 @@ test "ten thousand random events: no trap, one focus, no edit lost" {
         let i_in = any_in(mut s, x.p, d)
         let out = x.on(move i_in)
         if x.p.is_open() { opened += 1; assert has_one_focus(x.p) }
-        else { assert x.p.stack.is_empty() && x.p.ask is .None && x.p.capture is .None && x.p.toast is .None && x.p.later is .None }
+        else { assert x.p.stack.is_empty() && x.p.ask is .None && x.p.capture is .None && x.p.toast is .None }
         if before { edits += 1 }
         // At most one of each at the end, and nothing for a window that is closed
         assert [1u8 for o in out if o is .Hide].len() < 3
         if i % 7 == 0 { u.clear(); let _ = x.p.send(mut u, 1, out) }
+        // The bridge says some time later that the window is closed
+        if x.p.win.closing > 0 && random(mut s, 3) == 0 { let _ = x.ui(.Window { win: 1, state: 0 }) }
     }
     assert opened > 3000 && edits > 200
 }

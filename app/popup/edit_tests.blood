@@ -162,9 +162,30 @@ test "a field that disappears while it is edited lets go" {
     let x = typing("shorten this")
     let c = conf.Config {}
     c.ai_cleanup.rewrite_enabled = false
-    let _ = x.fresh(c)
-    // Those settings come with the end of the edit
-    let out = x.key("Tab")
-    assert x.p.c.ai_cleanup.rewrite_enabled == false && !x.p.editing()
+    let out = x.fresh(c)
+    assert !x.p.c.ai_cleanup.rewrite_enabled && !x.p.editing() && x.p.spot() is .None
     assert saved(out) is .Some(n) && n.rewrite_trigger == "shorten this" && !n.ai_cleanup.rewrite_enabled
+}
+
+test "what a page saves by itself while a field is edited contains the newest settings" {
+    let x = Desk.at(.Dictionary)
+    let _ = x.press(6)
+    let _ = x.typed(WORD, "half a wor")
+    x.d.clipboard = .Some("Rune")
+    x.d.clipboard_count = 1
+    let out = x.fresh(conf.Config { audio_cues: false })
+    assert saved(out) is .Some(c) && !c.audio_cues && c.dictionary == ["Rune"]
+    assert x.p.editing() && x.field(WORD).0 == "half a wor"
+}
+
+test "news that change what stands in a field do not touch the text that is typed there" {
+    let c = conf.Config {}
+    c.ai_cleanup.enabled = true
+    let x = Desk.with(CLEANUP, c, data())
+    let _ = x.typed(PROMPT, "Be brief")
+    let rev = x.field(PROMPT).1
+    x.d.cleanup_prompt = "Built-in, German"
+    assert effects(x.fresh(c)) == []
+    assert x.field(PROMPT) == ("Be brief", rev) && x.p.editing()
+    assert saved(x.key("Tab")) is .Some(n) && n.ai_cleanup.custom_prompt == "Be brief"
 }

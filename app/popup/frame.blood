@@ -59,14 +59,23 @@ pub fn Shown.displays(mut s: Shown, json: str) {
     s.room = std.num.clamp((d.work[3].to_f64() / d.scale).to_f32() - 2.0 * GAP, look.PAGE_LEAST, look.PAGE_MOST)
 }
 
+/// The window that is closing speaks last with "closed": until then nothing counts that a window says.
+pub fn Shown.is_past(mut s: Shown, e: tree.Event) -> bool {
+    if s.closing == 0 || e is .Displays { .. } | .TrayActivate { .. } { return false }
+    if e is .Window { state: 0, .. } { s.closing -= 1 }
+    true
+}
+
 /// True: it was about the window and there is nothing more to it.
 pub fn Popup.window_event(mut p: Popup, mut t: Todo, e: tree.Event) -> bool {
     match e {
         .Window { state, .. } => {
-            if p.win.closing > 0 { if state == 0 { p.win.closing -= 1 }; return true }
             match state {
                 0 => { p.win.made = false; p.close(mut t) }
-                4 | 5 => if !p.stays_open() { p.close(mut t) }
+                3 => p.emoji = false
+                // Whoever has the keyboard now must get its keys.
+                4 => if p.stays_open() || p.emoji { p.end_capture(mut t) } else { p.close(mut t) }
+                5 => if p.stays_open() { p.end_capture(mut t) } else { p.close(mut t) }
                 _ => ()
             }
         }

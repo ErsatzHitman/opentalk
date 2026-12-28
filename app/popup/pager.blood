@@ -94,18 +94,17 @@ priv fn Popup.drop(mut p: Popup, mut t: Todo) -> Vec<page.Effect> {
 pub fn Popup.leave_all(mut p: Popup, mut t: Todo) -> Vec<page.Effect> {
     let fx: Vec<page.Effect> = []
     while !p.stack.is_empty() { fx.append_move(p.drop(mut t)) }
-    p.toast = .None
     fx
 }
 /// One page back; the first one leads Home.
 pub fn Popup.back(mut p: Popup, mut t: Todo) -> Vec<page.Effect> {
     if p.stack.is_empty() { return [] }
     let fx = p.drop(mut t)
-    if p.stack.is_empty() { p.toast = .None; p.menu = Menu {} } else {
+    if p.stack.is_empty() { p.home_again(mut t) } else {
         let top = p.stack.len() - 1
         fx.append_move(p.stack[top].sheet.fresh(mut p.c, p.d))
+        t.focus = .Some(p.keys_at())
     }
-    t.focus = .Some(p.keys_at())
     fx
 }
 
@@ -131,7 +130,7 @@ priv fn Popup.carry_out(mut p: Popup, mut t: Todo, e: page.Effect) -> Vec<page.E
     match e {
         .Go { route } => {
             let fx = if route is .Home { p.leave_all(mut t) } else { p.push(mut t, route) }
-            if route is .Home { p.menu = Menu {}; t.focus = .Some(p.keys_at()) }
+            if p.stack.is_empty() { p.home_again(mut t) }
             if p.win.w > 0.0 { p.resized(mut t) }
             return fx
         }
@@ -150,7 +149,7 @@ priv fn Popup.carry_out(mut p: Popup, mut t: Todo, e: page.Effect) -> Vec<page.E
             t.out.push(.Effect { effect: .Saved, cfg: .Some(p.c.clone()) })
         }
         .Fetch { need } => {
-            if need is .History { query, .. } { p.searched = !query.is_empty() }
+            if need is .History { query, .. } { p.searched = !query.is_empty(); p.awaited = query.is_empty() }
             t.effect(e)
         }
         _ => t.effect(e)
@@ -176,12 +175,15 @@ pub fn Popup.captured(mut p: Popup, mut t: Todo, accel: str, done: bool) {
 
 // --- the field
 
-/// Of the page in sight: text and `rev` of field `id`, unless it records hotkeys.
-pub fn Popup.text_field(p: Popup, id: u32) -> Option<page.FieldKind> {
+/// Of the page in sight: kind of the text field `id` and the page's own number for its text. A field
+/// that records hotkeys is none.
+priv fn Popup.field_of(p: Popup, id: u32) -> Option<(page.FieldKind, u32)> {
     let b = p.body()
-    for part in [b.head, b.tail] { for i in part { if i is .Field { id: mine, kind, .. } && mine == id { return if kind is .Hotkey { .None } else { .Some(kind) } } } }
+    for part in [b.head, b.tail] { for i in part { if i is .Field { id: mine, kind, rev, .. } && mine == id { return if kind is .Hotkey { .None } else { .Some((kind, rev)) } } } }
     .None
 }
+pub fn Popup.text_field(p: Popup, id: u32) -> Option<page.FieldKind> { if p.field_of(id) is .Some((kind, _)) { .Some(kind) } else { .None } }
+pub fn Popup.rev_of(p: Popup, id: u32) -> Option<u32> { if p.field_of(id) is .Some((_, rev)) { .Some(rev) } else { .None } }
 pub fn Popup.tell(mut p: Popup, id: u32, e: page.Event) -> Vec<page.Effect> {
     if p.stack.is_empty() { return [] }
     let top = p.stack.len() - 1
@@ -192,13 +194,11 @@ pub fn Popup.begin_edit(mut p: Popup, id: u32) {
     if p.stack[top].edit is .Some(e) && e.id == id { return }
     for x in p.stack[top].texts { if x.id == id { p.stack[top].edit = .Some(Edit { id, base: x.text.clone(), text: x.text.clone() }); return } }
 }
-/// Hands the edited text to the page if it changed since the last time, over the newest settings.
-/// The field stays open.
+/// Hands the edited text to the page if it changed since the last time. The field stays open.
 pub fn Popup.commit(mut p: Popup) -> Vec<page.Effect> {
     let fx: Vec<page.Effect> = []
     if p.stack.is_empty() { return fx }
     let top = p.stack.len() - 1
-    if p.later.take() is .Some(c) { p.c = c.clone(); fx.append_move(p.stack[top].sheet.fresh(mut p.c, p.d)) }
     let changed: Option<(u32, str)> = if p.stack[top].edit is .Some(e) && e.text != e.base { .Some((e.id, e.text.clone())) } else { .None }
     if changed is .Some((id, text)) {
         p.stack[top].edit = .Some(Edit { id, base: text.clone(), text: text.clone() })

@@ -29,6 +29,12 @@ test "home is drawn, walked with the keys and left for a page" {
         assert x.p.is_open() && focused(x.dump()) == "f7"
         x.press("f27")
         assert !x.p.is_open() && x.outs.any({ o => o is .ShowPill { on: false } })
+        // Rune has long said that this one is closed, and the third one closes when the keys go elsewhere
+        x.now += 5000
+        x.order(.Toggle)
+        assert x.p.is_open()
+        x.tell(.Ui { event: .Window { win: WIN, state: 4 } })
+        assert !x.p.is_open()
         x.quit()
         assert std.tasks.Task.join_ok(move ran) == 0
     } }
@@ -147,6 +153,40 @@ test "a question holds the keys until it is answered" {
         assert names(x.dump()).contains("App data reset")
         x.step(3.0)
         assert !names(x.dump()).contains("App data reset")
+        x.quit()
+        assert std.tasks.Task.join_ok(move ran) == 0
+    } }
+}
+
+test "a recording of keys ends with a press on nothing, and starts with one on its field" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { scope {
+        let ran = fork { rune() }
+        let x = Desk.new(conf.Config {}, data())
+        x.order(.Open { route: .Settings { section: .Hotkeys } })
+        x.press("i1")
+        assert x.p.capture is .Some(_) && x.outs.len() > 0 && x.outs[x.outs.len() - 1] is .Effect { effect: .BeginCapture { .. }, .. }
+        x.step(1.0)
+        assert x.p.capture is .Some(_)
+        x.press("end")
+        assert x.p.capture is .None && x.outs.any({ o => o is .Effect { effect: .EndCapture, .. } })
+        x.quit()
+        assert std.tasks.Task.join_ok(move ran) == 0
+    } }
+}
+
+test "a press leaves no ring, and nothing beside a question answers it" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { scope {
+        let ran = fork { rune() }
+        let x = Desk.new(conf.Config {}, data())
+        x.order(.Open { route: .Settings { section: .Preferences } })
+        x.keys(["Tab", "Tab"])
+        assert x.p.known().ring
+        x.press("i3")
+        assert focused(x.dump()) == "i3" && !x.p.known().ring
+        x.order(.Open { route: .Settings { section: .About } })
+        x.press("i4")
+        x.press("f1")
+        assert x.p.ask is .Some(_) && x.p.route() == (nav.Route.Settings { section: .About })
         x.quit()
         assert std.tasks.Task.join_ok(move ran) == 0
     } }

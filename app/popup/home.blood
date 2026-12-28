@@ -116,6 +116,8 @@ pub fn Popup.menu_key(mut p: Popup, mut t: Todo, name: str, mods: u8) {
             if at is .Some(i) { let chosen = all[i]; p.choose(mut t, chosen); return }
             look.walk(all.len(), at, "Home")
         }
+        ("Up", CMD) => if p.d.os is .Mac { look.walk(all.len(), at, "Home") } else { .None }
+        ("Down", CMD) => if p.d.os is .Mac { look.walk(all.len(), at, "End") } else { .None }
         (_, 0) => look.walk(all.len(), at, name)
         _ => .None
     }
