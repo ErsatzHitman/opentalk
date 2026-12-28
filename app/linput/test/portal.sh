@@ -130,7 +130,9 @@ if command -v sway foot wtype wl-copy >/dev/null; then
   printf 'xwayland disable\n' >"$tmp/config"; env -u WAYLAND_DISPLAY sway -c "$tmp/config" >"$tmp/sway" 2>&1 & kids+=($!)
   sock() { ls "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null | grep -v lock | head -n 1; }
   until_ok 10 eval '[ -n "$(sock)" ]'; WAYLAND_DISPLAY=$(basename "$(sock)"); sleep .5
-  foot -T target sh -c "stty raw -echo; cat >> $tmp/typed" >"$tmp/foot" 2>&1 & kids+=($!); sleep 1.5
+  foot -T target sh -c "stty raw -echo; cat >> $tmp/typed" >"$tmp/foot" 2>&1 & kids+=($!)
+  shown() { swaymsg -s "$(ls "$XDG_RUNTIME_DIR"/sway-ipc.*)" -t get_tree | grep -q '"target"'; }
+  until_ok 10 shown; sleep .5 # until its shell reads
   printf 'USER Ω' | wl-copy; printf 'by mouse' | wl-copy -p; sleep .2
   desktop noclipboard wtype; LINPUT_DESKTOP=Portal drive; asks "is allowed" '^started$'; sleep .1
   tell paste 12 restore 'für KDE '; expect "pastes" '^pasted 12 .*Pasted'
