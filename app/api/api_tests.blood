@@ -30,6 +30,26 @@ test "keys are hidden" {
     assert scrub(long, []).len() == 300 && scrub("${"x".repeat(295)}sk-12345678", []) == "${"x".repeat(295)}sk-12"
 }
 
+/// Whatever stands around it, a secret does not survive, and no text ends the app.
+test "keys are hidden in any text" (seed: u64) {
+    let words: Vec<str> = [
+        "bearer ", "Token ", "sk-", "key=", "ab%2F", "ab/", "\u{20ac}", "\u{1f600}", " ", "AIzaSy12", "abc.", "\"", "\n", "x", "secretlong\u{e4}/1",
+        "secretlong%C3%A4%2f1", "{\"error\":", "{\"message\":\"", "}", "invalid", "api", "model", "not found", "://", "[", "@", ":",
+    ]
+    let x = seed % 1_000_003 * 7_919 + 7
+    for _ in 0..900u64 {
+        let s = ""
+        for _ in 0..12u64 { x = x * 48_271 % 2_147_483_647; s.push(words[x % words.len()]) }
+        let secrets: Vec<str> = ["abc", "ab/", "secretlong\u{e4}/1"]
+        assert !redact(s, secrets).contains("secretlong") && !ai_detail(s, secrets).contains("secretlong")
+        assert !scrub("$s$s$s$s", secrets).contains("secretlong") && !tidy("$s$s$s$s$s$s", secrets).contains("secretlong")
+        assert !ai_login_detail(s, secrets).contains("secretlong")
+        let _ = ai_embedded(s, secrets)
+        let _ = code_for_status(400, s, true)
+        let _ = try check_base("http://$s")
+    }
+}
+
 test "words for a broken connection" {
     let p = Peer { name: "Groq" }
     let own = Peer { name: "Custom", self_hosted: true }
@@ -57,6 +77,7 @@ test "words of live transcription" {
     assert live_broken("Corti", .Network { msg: "dns" }, []).message == "Could not reach Corti."
     assert live_broken("Corti", .Network { msg: "WebSocket: protocol error" }, []).message == "Corti streaming failed."
     assert live_broken("Corti", .Tls { msg: "x" }, []).message == "Secure connection to Corti failed."
+    assert live_broken("Corti", .BadRequest { msg: "x" }, []).message == "Corti streaming URL is invalid."
     assert live_broken("Corti", .Cancelled, []) == live_cancelled()
     assert live_closed("Corti").message == "Corti closed the connection." && live_cancelled().message == "Dictation cancelled."
     assert live_not_configured("Corti").message == "Add your Corti API key in Settings."
@@ -76,7 +97,8 @@ priv fn page(url: str) -> net.Request { net.Request.get(url).timeout(2_000) }
 test "answers and errors of a call" {
     let limited = net.Response { status: 429, headers: [net.Header { name: "X-Request-Id", value: "r-1" }], body: b"slow down".to_vec() }
     provide { net.Http.Scripted([net.answer(200, "yes"), net.answer(500, "oops"), net.no_answer(.Timeout), net.no_answer(.Network { msg: "reset" }), net.answer(200, "again"), net.no_answer(.Network { msg: "reset" })]), Cancels.Live() } {
-        assert call(1, "Groq", page("https://x.test/"))?.text() == "yes"
+        // The limit comes from a config that anybody may edit.
+        assert call(1, "Groq", page("https://x.test/").timeout(std.u64.MAX))?.text() == "yes"
         let r = call(1, "Groq", page("https://x.test/"))?
         assert from_response("Groq", r, []) == Fault { code: .Unavailable, message: "Groq is having problems right now. Try again shortly.", detail: "HTTP 500: oops", status: .Some(500) }
         assert (try call(1, "Groq", page("https://x.test/"))) is .Err(f) && f.message == "Groq took too long to respond."

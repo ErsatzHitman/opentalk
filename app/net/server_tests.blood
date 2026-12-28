@@ -41,6 +41,11 @@ priv fn answers(a: Asked) -> Vec<Act> {
         "/round" => [with_header(302, "Location", "/round")]
         "/down" => [with_header(302, "Location", "ftp://127.0.0.1/x")]
         "/chunks" => [raw("${HELLO}Transfer-Encoding: chunked\r\n\r\n4\r\none,\r\n"), .Wait { ms: 20 }, raw("4\r\ntwo,\r\n5\r\nthree\r\n0\r\n\r\n")]
+        // Lines after the last chunk are not the start of another answer.
+        "/trailers" => [raw("${HELLO}X-Real: yes\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Sum: 418 no\r\n\r\n")]
+        "/moved-trailers" => [raw("HTTP/1.1 302 Found\r\nLocation: /conn\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Sum: 1\r\n\r\n")]
+        "/hang-up-on-post" => if a.method == "POST" { [.Cut] } else { [reply(200, "${a.conn}")] }
+        "/ws-odd" => [raw("HTTP/1.1 20\u{20ac}\r\n\r\n"), .Cut]
         "/short" => [raw("${HELLO}Content-Length: 1000\r\n\r\nabc"), .Cut]
         "/stall" => [raw("${HELLO}Content-Length: 1000\r\n\r\nabc")]
         "/dead" => [.Cut]
@@ -133,6 +138,9 @@ test "requests and answers" {
             assert said_by(get("/a/../b?x=%2F")) == "404 ?"
             assert count_of(.Request, "/a/../b?x=%2F") == 1
 
+            let t = got(get("/trailers"))
+            assert t.status == 200 && t.text() == "ok" && t.header("x-real") == .Some("yes")
+
             assert said_by(get("/short")).starts_with("network error") && said_by(get("/dead")).starts_with("network error")
             assert said_by(Request { max_body: 1_000, ..get("/file") }) == "the answer is too large"
             assert said_by(get("/conn").with("a", "b\r\nc: d")).starts_with("unusable request")
@@ -169,6 +177,13 @@ test "time limits and cancelling" {
             assert soon(.Left, "", gone + 1)
             assert ms(t2) < 150
 
+            // A limit beyond all measure, as a hand-written config may have it.
+            assert said_by(get("/conn").timeout(std.u64.MAX)).starts_with("200 ")
+            assert said_by(Request { connect_ms: std.u64.MAX, stall_ms: std.u64.MAX, ..get("/conn") }).starts_with("200 ")
+            let endless = Http.connect(get("/ws").with("Authorization", "Token k").timeout(std.u64.MAX))
+            assert Http.next(endless, std.u64.MAX) is .Some(.Open { .. })
+            Http.close(move endless)
+
             // A task that waits without a limit ends with its scope.
             let t3 = std.perf.now_ns()
             let r = try { with_timeout(std.time.millis(200)) { said_by(get("/never").timeout(0)) } } catch { std.tasks.Timeout { .. } => "cut" }
@@ -177,6 +192,38 @@ test "time limits and cancelling" {
             Http.stop()
             Mock.stop()
             std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+/// A name server that does not answer holds up only those who ask it. `testdata/slow_dns.sh` runs
+/// this test with one; elsewhere the name is unknown at once, and little is proven.
+test "a name server that is silent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl, Http.Live(Config { proxy: .Some("") }), Mock.Live(0) } {
+        scope {
+            let engine = fork { Http.run() }
+            let server = fork { serve(answers) }
+            let host = Request.get("http://slow.example.test/")
+            let limited = Http.start(host.clone().timeout(300))
+            let cancelled = Http.start(host.clone().timeout(20_000))
+            pause(100)
+            let t0 = std.perf.now_ns()
+            Http.close(move cancelled)
+            assert said_by(get("/conn")).starts_with("200 ") && ms(t0) < 150
+            // The one that ran out of time does not stop the others either.
+            assert Http.next(limited, 2_000) is .Some(.Failed { .. })
+            let t1 = std.perf.now_ns()
+            assert said_by(get("/conn")).starts_with("200 ") && ms(t1) < 150
+            Http.close(move limited)
+            let open_ = Http.start(move host)
+            pause(50)
+            let t2 = std.perf.now_ns()
+            Http.stop()
+            std.tasks.Task.join_ok(move engine)
+            assert ms(t2) < 300
+            Http.close(move open_)
+            Mock.stop()
             std.tasks.Task.join_ok(move server)
         }
     }
@@ -230,6 +277,7 @@ test "redirects" {
 
             assert said_by(get("/moved")) == "302 moved"
             assert said_by(Request { redirects: 3, ..get("/moved") }).starts_with("200 ")
+            assert said_by(Request { redirects: 3, ..get("/moved-trailers") }).starts_with("200 ")
             assert said_by(Request { method: "POST", redirects: 3, ..get("/moved") }) == "302 moved"
             assert said_by(Request { redirects: 3, ..get("/round") }) == "network error: too many redirects"
             assert count_of(.Request, "/round") == 4
@@ -267,6 +315,14 @@ test "connections are kept, warmed and dropped" {
             // An idle one is not trusted any more: a dropped one would swallow a request.
             pause(2_200)
             assert said_by(get("/conn")) == "200 2" && said_by(get("/conn")) == "200 2"
+
+            // A POST that a kept connection swallowed is not sent again: it may have arrived, and cost money.
+            assert said_by(get("/hang-up-on-post")).starts_with("200 ")
+            let first = Request.post("${Mock.url()}/hang-up-on-post", "text/plain", b"pcm".to_vec()).timeout(5_000)
+            assert said_by(move first).starts_with("network error")
+            pause(50)
+            let posts = [ a.conn for a in Mock.asked() if a.what == .Request && a.method == "POST" ]
+            assert posts.len() == 1
 
             // Twenty at a time, more than the pool has threads.
             let t0 = std.perf.now_ns()
@@ -401,6 +457,9 @@ test "websocket endings" {
             let f = dial("/ws-liar")
             assert next_word(f) == "network error: bad WebSocket handshake"
             Http.close(move f)
+            let odd = dial("/ws-odd")
+            assert next_word(odd).starts_with("refused 0")
+            Http.close(move odd)
             let g = Http.connect(get("/never").timeout(300))
             assert next_word(g) == "request timed out"
             Http.close(move g)
@@ -443,9 +502,8 @@ test "downloads" {
             assert load("/cut", dest, sha) is .Err(.Net { .. }) && !exists(dest)
             let part = std.sys.Fs.read("$dest.part") ?? []
             assert part.len() > 0 && part.len() <= 4_000_000
-            let first = 0u64
-            let again = try download("${Mock.url()}/cut", dest, .Some(sha.clone())) { at, _ => { if first == 0 { first = at }; true } }
-            assert again == done && first >= part.len()
+            assert load("/cut", dest, sha) == done
+            assert [ a.header("Range") for a in Mock.asked() if a.what == .Request ] == ["", "bytes=${part.len()}-"]
             assert (std.sys.Fs.read(dest) ?? []) == all && !exists("$dest.part") && !exists("$dest.part.tag")
 
             // The file is there completely, only the last call did not get to its end.

@@ -106,6 +106,8 @@ priv fn receive_file(c: Call, f: Fetch, p: Partial, have: u64, mut sha: crypt.Sh
     if resumed {
         if hash_file(p.part, have, total, mut sha, on) is .Some(e) { return .Err(over(e)) }
     } else {
+        // First, so that no old part is ever found beside the new tag.
+        std.sys.Fs.remove(p.part) ?? ()
         // A weak tag cannot be used with If-Range.
         let tag = find_header(headers, "ETag") ?? ""
         if !write_text(p.tag, if tag.starts_with("W/") { "" } else { tag }) { return .Err(over(.Disk { path: p.tag.clone() })) }

@@ -126,10 +126,11 @@ priv fn said(stage: std.sync.Shared<std.sync.Mutex<Stage>>, id: u64, m: Message)
 
 priv fn next_cue(stage: std.sync.Shared<std.sync.Mutex<Stage>>, c: Call, timeout_ms: u64) -> Option<Event> {
     let t0 = std.perf.now_ns()
+    let limit = std.num.min(timeout_ms, LONGEST_MS) * 1_000_000
     loop {
         let got = on_stage_get(stage) { mut s => if s.stopped { Option<Event>.Some(.Failed { why: .Cancelled }) } else { due_event(mut s.calls[c.id - 1]) } }
         if got is .Some(_) { return got }
-        if timeout_ms != 0 && std.perf.now_ns() - t0 >= timeout_ms * 1_000_000 { return .None }
+        if timeout_ms != 0 && std.perf.now_ns() - t0 >= limit { return .None }
         // Nothing is ever sent on this channel: it is a sleep that ends when the task is cancelled.
         let slept = c.rx.recv_timeout(1_000_000)
         if slept is .Err(why) && why != .Timeout { return .Some(.Failed { why: .Cancelled }) }

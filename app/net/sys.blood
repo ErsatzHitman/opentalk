@@ -1,5 +1,6 @@
 /// The part of libcurl's C API this package uses (curl/curl.h, curl/multi.h). Every option and
-/// constant here exists since curl 7.68 (2020) or earlier.
+/// constant here exists since curl 7.68 (2020) or earlier, but for
+/// `OPT_QUICK_EXIT` (7.87) and `MOPT_QUICK_EXIT` (8.20), which older ones refuse.
 ///
 /// `curl_easy_setopt` and `curl_easy_getinfo` are variadic in C. `...` marks the variadic argument,
 /// so the call is right on arm64 macOS too, where variadic arguments go on the stack. One Blood name
@@ -17,8 +18,6 @@ pub shareable extern service Curl {
     priv fn set_str(h: u64, opt: i32, ...v: std.ffi.CStr) -> i32 = "curl_easy_setopt"
     priv fn set_ptr(h: u64, opt: i32, ...v: u64) -> i32 = "curl_easy_setopt"
     priv fn set_cb(h: u64, opt: i32, ...v: std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.CSize, std.ffi.CSize, u64) -> std.ffi.CSize>) -> i32 = "curl_easy_setopt"
-    /// Only with `COPYPOSTFIELDS`, after `POSTFIELDSIZE_LARGE`: curl copies the bytes at once.
-    priv fn set_body(h: u64, opt: i32, ...@ptr v: [u8]) -> i32 = "curl_easy_setopt"
     priv fn info_i64(h: u64, info: i32, ...mut v: i64) -> i32 = "curl_easy_getinfo"
     /// The string it points to belongs to the handle.
     priv fn info_ptr(h: u64, info: i32, ...mut v: u64) -> i32 = "curl_easy_getinfo"
@@ -33,7 +32,7 @@ pub shareable extern service Curl {
     priv fn multi_add(m: u64, h: u64) -> i32 = "curl_multi_add_handle"
     priv fn multi_remove(m: u64, h: u64) -> i32 = "curl_multi_remove_handle"
     priv fn multi_perform(m: u64, mut running: i32) -> i32 = "curl_multi_perform"
-    /// `fds` holds packed `struct curl_waitfd`s (see [[wait_words]]); `n` is how many.
+    /// `fds` holds packed `struct curl_waitfd`s; `n` is how many.
     priv fn multi_poll(m: u64, @ptr mut fds: [u64], n: u32, ms: i32, mut ready: i32) -> i32 = "curl_multi_poll"
     priv fn multi_wakeup(m: u64) -> i32 = "curl_multi_wakeup"
     priv fn multi_info(m: u64, mut left: i32) -> Option<std.ffi.Ptr<u8>> = "curl_multi_info_read"
@@ -41,6 +40,7 @@ pub shareable extern service Curl {
     priv fn getenv(name: std.ffi.CStr) -> u64 = "curl_getenv"
     priv fn curl_free(p: u64) = "curl_free"
     priv fn memcpy(@ptr mut dst: [u8], src: std.ffi.Ptr<u8>, n: std.ffi.CSize) -> u64 = "memcpy"
+    priv fn fill(dst: std.ffi.Ptr<u8>, @ptr src: [u8], n: std.ffi.CSize) -> u64 = "memcpy"
     priv fn copy(@ptr mut dst: [u8], from: u64, n: std.ffi.CSize) -> u64 = "memcpy"
     /// `memcpy` of nothing, for its return value: the address of `dst`. Keep `dst` alive while C uses it.
     priv fn address(@ptr mut dst: [u16], @ptr src: [u8], n: std.ffi.CSize) -> u64 = "memcpy"
@@ -50,6 +50,7 @@ pub shareable extern service Curl {
     @target(os: "windows") priv fn time64(out: u64) -> i64 = "_time64"
     @target(os: "linux", os: "macos") priv fn time(out: u64) -> i64 = "time"
     @c_symbol("ot_net_on_body") priv fn on_body_fn() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.CSize, std.ffi.CSize, u64) -> std.ffi.CSize>
+    @c_symbol("ot_net_on_read") priv fn on_read_fn() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.CSize, std.ffi.CSize, u64) -> std.ffi.CSize>
     @c_symbol("ot_net_on_header") priv fn on_header_fn() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.CSize, std.ffi.CSize, u64) -> std.ffi.CSize>
 
     // Windows: the proxy settings of the user, and WinHTTP's engine for proxy scripts.
@@ -100,7 +101,8 @@ priv const OPT_HTTPGET: i32 = 80
 priv const OPT_NOBODY: i32 = 44
 priv const OPT_POST: i32 = 47
 priv const OPT_POSTFIELDSIZE_LARGE: i32 = 30120
-priv const OPT_COPYPOSTFIELDS: i32 = 10165
+priv const OPT_READFUNCTION: i32 = 20012
+priv const OPT_READDATA: i32 = 10009
 priv const OPT_WRITEFUNCTION: i32 = 20011
 priv const OPT_WRITEDATA: i32 = 10001
 priv const OPT_HEADERFUNCTION: i32 = 20079
@@ -122,6 +124,7 @@ priv const OPT_SSL_VERIFYHOST: i32 = 81
 priv const OPT_SSLVERSION: i32 = 32
 priv const OPT_CAINFO: i32 = 10065
 priv const OPT_SSL_OPTIONS: i32 = 216
+priv const OPT_QUICK_EXIT: i32 = 322
 priv const OPT_FRESH_CONNECT: i32 = 74
 priv const OPT_ERRORBUFFER: i32 = 10010
 priv const ERROR_SIZE: u64 = 256
@@ -131,6 +134,7 @@ priv const INFO_RESPONSE_CODE: i32 = 2097154
 priv const INFO_OS_ERRNO: i32 = 2097177
 priv const INFO_NUM_CONNECTS: i32 = 2097178
 priv const MOPT_MAXCONNECTS: i32 = 6
+priv const MOPT_QUICK_EXIT: i32 = 21
 priv const E_OK: i32 = 0
 priv const E_CONNECT: i32 = 7
 priv const E_TIMEOUT: i32 = 28

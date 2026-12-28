@@ -29,7 +29,8 @@ pub fn live_broken(provider: str, why: net.NetError, secrets: Vec<str>) -> Fault
         .Cancelled => live_cancelled()
         .Network { msg } => if msg.contains("WebSocket") { Fault { code: .Other, message: "$who streaming failed.", detail } }
             else { Fault { code: .Unreachable, message: "Could not reach $who.", detail } }
-        .BadRequest { .. } | .TooLarge => Fault { code: .Other, message: "$who streaming failed.", detail }
+        .BadRequest { .. } => Fault { code: .Other, message: "$who streaming URL is invalid.", detail }
+        .TooLarge => Fault { code: .Other, message: "$who streaming failed.", detail }
     }
 }
 

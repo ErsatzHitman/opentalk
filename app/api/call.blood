@@ -42,7 +42,7 @@ pub fn call(seq: u64, provider: str, move req: net.Request) -> net.Response need
 /// A question without a body that nobody answered is asked once more, for as long as its time lasts.
 /// Anything else is not: the first one may have arrived, and would be paid for twice.
 pub fn call_for(seq: u64, p: Peer, move req: net.Request) -> net.Response needs { net.Http, Cancels } fails { Fault } {
-    if req.timeout_ms == 0 { req.timeout_ms = LIMIT_MS }
+    req.timeout_ms = if req.timeout_ms == 0 { LIMIT_MS } else { std.num.min(req.timeout_ms, net.LONGEST_MS) }
     let end = std.perf.now_ns() + req.timeout_ms * 1_000_000
     let harmless = req.body.is_empty() && (req.method == "GET" || req.method == "HEAD")
     let again = req.clone()

@@ -9,7 +9,7 @@ Package {
     ]
     ffi: Ffi {
         symbols: [
-            "curl_*", "memcpy", "strlen", "calloc", "free", "time", "_time64", "ot_net_on_body", "ot_net_on_header", "ot_net_on_proxy",
+            "curl_*", "memcpy", "strlen", "calloc", "free", "time", "_time64", "ot_net_on_body", "ot_net_on_read", "ot_net_on_header", "ot_net_on_proxy",
             "WinHttp*", "GlobalFree", "lstrlenW", "CF*", "kCF*",
         ]
         linux: Link { libs: ["curl"] }

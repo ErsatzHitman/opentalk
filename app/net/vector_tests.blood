@@ -2,6 +2,7 @@
 namespace net
 
 @derive(std.Json) priv struct In { s: str }
+@derive(std.Json) priv struct Url { url: str }
 @derive(std.Json) priv struct Parts { boundary: str, parts: Vec<Vec<str>> }
 @derive(std.Json) priv struct Form { body: str, content_type: str }
 
@@ -33,5 +34,13 @@ test "multipart as in rust" {
             assert ct == o.content_type
             assert std.text.from_utf8_lossy(body) == o.body
         }
+    }
+}
+
+test "origins as in rust" {
+    provide { std.sys.Host } {
+        let all = golden.cases("core/core.http.origin_of.json")?
+        assert all.len() > 50
+        for c in all { assert origin(std.json.decode<Url>(c.given)?.url) == std.json.decode<str>(c.want)? }
     }
 }

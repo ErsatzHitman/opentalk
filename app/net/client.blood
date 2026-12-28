@@ -70,7 +70,7 @@ pub layer Http.Live(cfg: Config): Http needs { Curl, std.sys.Random } {
 priv fn receive(c: Call, timeout_ms: u64) -> Option<Event> {
     // The engine always sends a last event, so a closed channel means this task is cancelled.
     if timeout_ms == 0 { return .Some(c.rx.recv() ?? Event.Failed { why: .Cancelled }) }
-    let got = c.rx.recv_timeout(timeout_ms * 1_000_000)
+    let got = c.rx.recv_timeout(std.num.min(timeout_ms, LONGEST_MS) * 1_000_000)
     match move got {
         .Ok(e) => .Some(move e)
         .Err(why) => if why == .Timeout { .None } else { .Some(.Failed { why: .Cancelled }) }
@@ -102,6 +102,8 @@ priv fn multi_open() -> u64 needs { Curl } {
     let m = Curl.multi_init()
     // Without a limit curl keeps 4 idle connections per running transfer.
     let _ = Curl.multi_setopt(m, MOPT_MAXCONNECTS, 16)
+    // As for each request, see `configure`: the end must not wait for a name server either.
+    let _ = Curl.multi_setopt(m, MOPT_QUICK_EXIT, 1)
     m
 }
 priv fn multi_close(m: u64) needs { Curl } { let _ = Curl.multi_cleanup(m) }
@@ -136,6 +138,9 @@ priv fn post(multi: u64, cmds: std.sync.Channel<Cmd>, move c: Cmd) needs { Curl 
 
 priv fn enqueue(multi: u64, cmds: std.sync.Channel<Cmd>, ids: std.sync.Atomic<u64>, move req: Request, ws: bool) -> Call needs { Curl } {
     let id = ids.fetch_add(1, .Relaxed)
+    req.timeout_ms = std.num.min(req.timeout_ms, LONGEST_MS)
+    req.connect_ms = std.num.min(req.connect_ms, LONGEST_MS)
+    req.stall_ms = std.num.min(req.stall_ms, LONGEST_MS)
     let rx = std.sync.Channel.unbounded<Event>()
     let queued = std.sync.Shared.new_atomic<u64>(0)
     post(multi, cmds, .Start { id, req, ws, out: rx.sink(), queued: queued.share() })

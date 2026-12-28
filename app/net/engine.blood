@@ -4,6 +4,9 @@ namespace net
 /// What the C callbacks fill. It lives in a `std.hot` box, whose handle is curl's `userdata`.
 priv struct Inbox {
     body: Vec<u8> = [],
+    /// What curl has still to send, and how much of it curl has.
+    up: Vec<u8> = [],
+    up_at: u64 = 0,
     /// Raw header lines of the current response.
     head: Vec<u8> = [],
     /// The blank line after the headers arrived.
@@ -30,13 +33,40 @@ pub fn on_body(data: std.ffi.Ptr<u8>, size: std.ffi.CSize, n: std.ffi.CSize, use
 pub fn on_header(data: std.ffi.Ptr<u8>, size: std.ffi.CSize, n: std.ffi.CSize, user: u64) -> std.ffi.CSize needs { Curl } {
     let len = size.to_u64() * n.to_u64()
     let took = std.hot.try_with_box_mut<Inbox, u64>(user) { mut b =>
-        if b.head_done { b.head.clear(); b.head_done = false }
+        if b.head_done {
+            // After an answer comes the next one (a 100, then the real one) or a trailer, which nobody needs.
+            if !starts_answer(data, len) { return len }
+            b.head.clear()
+            b.head_done = false
+        }
         if b.head.len() + len > 262_144 { return 0u64 }
         append(mut b.head, data, len)
         if len <= 2 { b.head_done = true }
         len
     }
     std.ffi.CSize.from_u64(took ?? 0)
+}
+
+/// curl asks for more of the body. There is no way back in it, on purpose: when a kept connection
+/// breaks, curl sends a request again by itself unless that needs the body twice. So a POST that may
+/// have arrived is not repeated.
+@c_fn("ot_net_on_read")
+pub fn on_read(to: std.ffi.Ptr<u8>, size: std.ffi.CSize, n: std.ffi.CSize, user: u64) -> std.ffi.CSize needs { Curl } {
+    let room = size.to_u64() * n.to_u64()
+    let gave = std.hot.try_with_box_mut<Inbox, u64>(user) { mut b =>
+        let len = std.num.min(room, b.up.len() - b.up_at)
+        if len > 0 { let _ = Curl.fill(to, b.up.view_of()[b.up_at..b.up_at + len], std.ffi.CSize.from_u64(len)) }
+        b.up_at += len
+        len
+    }
+    std.ffi.CSize.from_u64(gave ?? 0)
+}
+
+priv fn starts_answer(line: std.ffi.Ptr<u8>, len: u64) -> bool needs { Curl } {
+    if len < 5 { return false }
+    let start: [u8; 5] = [0; 5]
+    let _ = Curl.memcpy(mut start, line, std.ffi.CSize.from_u64(5))
+    std.bytes.eq(start, "HTTP/")
 }
 
 priv fn append(mut to: Vec<u8>, data: std.ffi.Ptr<u8>, len: u64) needs { Curl } {
@@ -195,7 +225,7 @@ priv fn emit(t: Transfer, move e: Event) {
 /// Hands `req` to curl. False: it cannot be asked, and the caller knows.
 priv fn begin(mut desk: Desk, mut asked: Vec<Question>, mut t: Transfer, move req: Request) -> bool needs { Curl, std.sys.Random } {
     t.h = Curl.easy_init()
-    t.inbox = std.hot.box_new_shared<Inbox>(Inbox {})
+    t.inbox = std.hot.box_new_shared<Inbox>(Inbox { up: req.body.clone() })
     t.note = Curl.calloc(std.ffi.CSize.from_u64(1), std.ffi.CSize.from_u64(ERROR_SIZE))
     if t.note != 0 { let _ = Curl.set_ptr(t.h, OPT_ERRORBUFFER, t.note) }
     match configure(t.h, t.inbox, desk.cfg, idle_limit(desk), req, t.ws is .Some) {

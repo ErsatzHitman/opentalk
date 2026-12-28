@@ -38,6 +38,8 @@ test "heads and urls" {
     assert find_header(hs, "X-Empty") == .Some("")
     assert parse_head(b"HTTP/2 200\r\n\r\n").0 == 200
     assert parse_head(b"junk").0 == 0
+    // The third byte of the status begins a letter of several.
+    assert parse_head(b"HTTP/1.1 20\xe2\x82\xac\r\n\r\n").0 == 0
     assert origin("https://OpenRouter.ai/api/v1?x=1") == "https://openrouter.ai"
     assert origin("http://127.0.0.1:8080?x") == "http://127.0.0.1:8080"
     assert http_url("wss://h/x") == "https://h/x"
@@ -147,5 +149,27 @@ test "frames" {
             assert out.byte(1) & 0x80 != 0
             for i in 0..n { assert out.byte(head + 4 + i) ^ out.byte(head + (i & 3)) == 0x33 }
         }
+    }
+}
+
+/// A trap would end the app, so nothing from outside may cause one.
+test "readers take anything" (seed: u64) {
+    let x = seed % 1_000_003 * 7_919 + 7
+    for round in 0..900u64 {
+        let b: Vec<u8> = []
+        for _ in 0..round % 90 {
+            x = x * 48_271 % 2_147_483_647
+            b.push(match x % 7 { 0 => 0xe2, 1 => ' ', 2 => ':', 3 => '\n', 4 => '-', 5 => '%', _ => (x >> 8 & 255).to_u8() })
+        }
+        let s = std.text.from_utf8_lossy(b)
+        let _ = parse_head(b)
+        let _ = frame_at(b)
+        let _ = kde_text("[Proxy Settings]\n$s")
+        let _ = windows_text(s, s, s)
+        let _ = gnome_text("org.gnome.system.proxy mode 'manual'\norg.gnome.system.proxy.http host $s")
+        let _ = bypasses(s, host_of("http://$s"))
+        let _ = range_start([Header { name: "Content-Range", value: "bytes $s" }])
+        let _ = percent_decode(s)
+        let _ = number(s)
     }
 }

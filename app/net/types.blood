@@ -36,6 +36,9 @@ pub fn NetError.text(e: NetError) -> str {
     }
 }
 
+/// 23 days. Longer limits are cut to it: more does not fit into a C `long` of Windows.
+pub const LONGEST_MS: u64 = 2_000_000_000
+
 pub struct Request {
     method: str = "GET",
     url: str,

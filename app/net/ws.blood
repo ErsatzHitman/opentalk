@@ -176,6 +176,8 @@ priv fn ws_round(t: Transfer, mut w: Ws, mut fds: Vec<u64>, mut wait: u64) -> St
     let events = (if room { POLL_IN } else { 0 }) | (if blocked { POLL_OUT } else { 0 })
     // struct curl_waitfd { curl_socket_t fd; short events; short revents; }: `curl_socket_t` is an
     // int, but an 8-byte SOCKET on Windows.
+    // With nothing to wait for it stays out: a peer that hung up would wake the engine again and again.
+    if events == 0 { return .More }
     if std.os.target_os() == 2 { fds.push(fd.to_u64()); fds.push(events) }
     else { fds.push((fd.to_u64() & 0xffff_ffff) | (events << 32)) }
     .More

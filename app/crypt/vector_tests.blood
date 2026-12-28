@@ -6,6 +6,7 @@ namespace crypt
     amz_date: str, body: str, creds: Creds, headers: Vec<Vec<str>>, method: str, path: str, query: str, r#region: str, service: str,
 }
 @derive(std.Json) priv struct SignOut { authorization: str, canonical_request: str, signature: str, signed_headers: str, string_to_sign: str }
+@derive(std.Json) priv struct QueryIn { query: str }
 @derive(std.Json) priv struct DateIn { unix_secs: u64 }
 @derive(std.Json) priv struct Account { client_email: str, private_key: str }
 @derive(std.Json) priv struct Token { ok: Option<str> = .None, err: Option<str> = .None }
@@ -30,6 +31,9 @@ test "bedrock signatures" {
 }
 
 test "queries of signed requests" {
+    provide { std.sys.Host } {
+        for c in golden.cases("llm/llm.enterprise.bedrock.canonical_query.json")? { assert canonical_query(std.json.decode<QueryIn>(c.given)?.query) == std.json.decode<str>(c.want)? }
+    }
     assert canonical_query("") == ""
     assert canonical_query("b=c%20d&a=%2f") == "a=%2F&b=c%20d"
     assert canonical_query("Param2=value2&Param1=value1&Param1=a&x") == "Param1=a&Param1=value1&Param2=value2&x="

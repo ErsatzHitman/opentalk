@@ -38,6 +38,9 @@ priv fn configure(h: u64, inbox: u64, cfg: Config, idle_s: u64, req: Request, ws
 
     put(h, OPT_URL, url)
     let _ = Curl.set_long(h, OPT_NOSIGNAL, 1)
+    // Without this curl waits for a silent name server when a request ends early, and with it every
+    // other request, for half a minute. Since 7.87; an older one does not know the option and waits.
+    let _ = Curl.set_long(h, OPT_QUICK_EXIT, 1)
     let _ = Curl.set_long(h, OPT_PATH_AS_IS, 1)
     let _ = Curl.set_long(h, OPT_HTTP_VERSION, HTTP_1_1)
     let _ = Curl.set_long(h, OPT_PROTOCOLS, PROTO_HTTP | PROTO_HTTPS)
@@ -74,7 +77,8 @@ priv fn configure(h: u64, inbox: u64, cfg: Config, idle_s: u64, req: Request, ws
         if req.method == "POST" || req.body.len() > 0 {
             let _ = Curl.set_long(h, OPT_POST, 1)
             let _ = Curl.set_long(h, OPT_POSTFIELDSIZE_LARGE, req.body.len().to_i64())
-            let _ = Curl.set_body(h, OPT_COPYPOSTFIELDS, req.body)
+            let _ = Curl.set_cb(h, OPT_READFUNCTION, Curl.on_read_fn())
+            let _ = Curl.set_ptr(h, OPT_READDATA, inbox)
         }
         if req.method != "POST" { put(h, OPT_CUSTOMREQUEST, req.method) }
     }
@@ -109,6 +113,8 @@ priv fn explain(h: u64, code: i32, detail: str) -> NetError needs { Curl } {
     match code {
         28 => .Timeout
         1 | 3 => .BadRequest { msg }
+        // A request with a body met a dead connection.
+        65 => .Network { msg: "the connection broke off" }
         51 | 60 => .Certificate { msg: certificate_words(detail) }
         35 | 53 | 54 | 58 | 59 | 64 | 66 | 77 | 80 | 82 | 83 | 90 | 91 | 98 => .Tls { msg }
         _ => .Network { msg }
@@ -146,7 +152,7 @@ priv fn parse_head(raw: [u8]) -> (u32, Vec<Header>) {
         if first {
             first = false
             let sp = line.find(" ") ?? line.len()
-            if sp + 4 <= line.len() { status = (std.num.parse_u64(line[sp + 1..sp + 4]) ?? 0).to_u32() }
+            if sp + 4 <= line.len() && line.is_char_boundary(sp + 4) { status = (std.num.parse_u64(line[sp + 1..sp + 4]) ?? 0).to_u32() }
             continue
         }
         let colon = line.find(":") ?? continue
