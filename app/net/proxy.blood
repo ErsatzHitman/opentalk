@@ -1,0 +1,275 @@
+/// Which proxy a request takes: the environment first, then the settings of the system.
+///
+/// A script (PAC) that the settings name is asked on Windows and macOS. "Detect automatically"
+/// (WPAD) is left alone on purpose: it is on by default on Windows, would hold up the first request
+/// by seconds, and lets any network name a proxy.
+namespace net
+
+/// What the settings of a system say.
+@derive(Eq, Show)
+pub struct Proxies {
+    /// For http:// and https:// addresses: `host:port` or `scheme://host:port`, "" for none.
+    http: str = "",
+    https: str = "",
+    /// Hosts reached without one: names, `*.example.com`, `10.0.0.0/8`, `<local>` (no dot in it),
+    /// separated by `;`, `,` or blanks.
+    bypass: str = "",
+    /// The address of a script that decides.
+    script: str = "",
+}
+
+@derive(Eq, Show)
+priv enum Route {
+    /// libcurl reads the environment itself, `no_proxy` included.
+    Environment,
+    Direct,
+    Via { proxy: str },
+    Ask { script: str },
+}
+
+priv fn route(cfg: Config, url: str) -> Route needs { Curl } {
+    // Local servers (custom endpoints, the local speech model) never go through a proxy.
+    if is_loopback(url) { return .Direct }
+    if cfg.proxy is .Some(p) { return if p == "" { .Direct } else { .Via { proxy: p.clone() } } }
+    if in_environment() { return .Environment }
+    let p = if cfg.system != (Proxies {}) { cfg.system.clone() } else if std.os.target() is .Windows { windows_proxies() } else { mac_proxies() }
+    pick(p, url)
+}
+
+/// Curl ignores HTTP_PROXY in capitals, because a CGI server can be made to set it.
+priv fn in_environment() -> bool needs { Curl } {
+    for name in [c"http_proxy", c"https_proxy", c"HTTPS_PROXY", c"all_proxy", c"ALL_PROXY"] {
+        let p = Curl.getenv(name)
+        if p != 0 {
+            let set = Curl.strlen(p).to_u64() > 0
+            Curl.curl_free(p)
+            if set { return true }
+        }
+    }
+    false
+}
+
+priv fn pick(p: Proxies, url: str) -> Route {
+    if bypasses(p.bypass, host_of(url)) { return .Direct }
+    if p.script != "" && !(std.os.target() is .Linux) { return .Ask { script: p.script.clone() } }
+    let one = if has_prefix(url, "https://") { p.https.clone() } else { p.http.clone() }
+    if one == "" { .Direct } else { .Via { proxy: one } }
+}
+
+/// Splits at every byte that `marks` holds; no empty parts.
+priv fn split_at(s: str, marks: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from = 0u64
+    for i in 0..=s.len() {
+        if i < s.len() && count(marks, s.byte(i)) == 0 { continue }
+        if i > from { out.push(s[from..i].clone()) }
+        from = i + 1
+    }
+    out
+}
+
+priv fn count(s: str, b: u8) -> u64 {
+    let n = 0u64
+    for i in 0..s.len() { if s.byte(i) == b { n += 1 } }
+    n
+}
+
+pub fn bypasses(list: str, host: str) -> bool {
+    for raw in split_at(list, ";, \t\r\n") {
+        let e = lower_ascii(raw)
+        let scheme = e.find("://") ?? e.len()
+        if scheme < e.len() { e = e[scheme + 3..].clone() }
+        if matches(e, host) { return true }
+    }
+    false
+}
+
+priv fn matches(entry: str, host: str) -> bool {
+    if entry == "<local>" { return !host.contains(".") && !host.contains(":") }
+    if entry.contains("/") { return in_network(entry, host) }
+    // A port is not compared.
+    let e = if count(entry, ':') == 1 { entry[..entry.find(":") ?? 0].clone() } else { entry.clone() }
+    if e.contains("*") { return glob(e, host) }
+    if e.starts_with(".") { e = e[1..].clone() }
+    e != "" && (host == e || host.ends_with(".$e"))
+}
+
+/// `*` stands for any run of characters.
+priv fn glob(pattern: str, s: str) -> bool {
+    let p = 0u64
+    let i = 0u64
+    let star = pattern.len()
+    let back = 0u64
+    while i < s.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' { star = p; back = i; p += 1; continue }
+        if p < pattern.len() && pattern.byte(p) == s.byte(i) { p += 1; i += 1; continue }
+        if star == pattern.len() { return false }
+        back += 1
+        i = back
+        p = star + 1
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' { p += 1 }
+    p == pattern.len()
+}
+
+/// `10.0.0.0/8`, and `169.254/16` as macOS writes it. IPv4 only.
+priv fn in_network(entry: str, host: str) -> bool {
+    let slash = entry.find("/") ?? return false
+    let bits = std.num.parse_u64(entry[slash + 1..]) ?? return false
+    let .Some(ip) = ipv4(host, 4) else { return false }
+    let .Some(net_) = ipv4(entry[..slash], 1) else { return false }
+    if bits > 32 { return false }
+    let shift = 32 - bits
+    ip >> shift == net_ >> shift
+}
+
+/// Four decimal numbers without leading zeros, or at least `parts` of them, zeros following.
+pub fn ipv4(s: str, parts: u64) -> Option<u64> {
+    let all = split_at(s, ".")
+    if all.len() < parts || all.len() > 4 || count(s, '.') + 1 != all.len() { return .None }
+    let out = 0u64
+    for i in 0..4u64 {
+        let n = 0u64
+        if i < all.len() {
+            let p = all[i].clone()
+            if p.len() > 3 || (p.len() > 1 && p.byte(0) == '0') { return .None }
+            for k in 0..p.len() { if p.byte(k) < '0' || p.byte(k) > '9' { return .None }; n = n * 10 + (p.byte(k) - '0').to_u64() }
+        }
+        if n > 255 { return .None }
+        out = out << 8 | n
+    }
+    .Some(out)
+}
+
+/// Windows writes one proxy for all, or `http=a:80;https=b:81;socks=c:1080`.
+priv fn windows_text(proxy: str, bypass: str, script: str) -> Proxies {
+    let p = Proxies { bypass: bypass.clone(), script: script.clone() }
+    let socks = ""
+    for one in split_at(proxy, "; \t") {
+        let at = one.find("=") ?? one.len()
+        if at == one.len() { p.http = one.clone(); p.https = one.clone(); continue }
+        let to = one[at + 1..].clone()
+        let kind = lower_ascii(one[..at])
+        if kind == "http" { p.http = to } else if kind == "https" { p.https = to } else if kind == "socks" { socks = to }
+    }
+    if socks != "" {
+        // Windows speaks version 4 to it; 4a also lets the proxy look up the name.
+        if !socks.contains("://") { socks = "socks4a://$socks" }
+        if p.http == "" { p.http = socks.clone() }
+        if p.https == "" { p.https = socks }
+    }
+    p
+}
+
+priv fn windows_proxies() -> Proxies needs { Curl } {
+    if !(std.os.target() is .Windows) { return Proxies {} }
+    let raw: [u64; 4] = [0; 4]
+    if Curl.user_proxy(mut raw) == 0 { return Proxies {} }
+    let script = take_wide(raw[1])
+    let proxy = take_wide(raw[2])
+    let bypass = take_wide(raw[3])
+    windows_text(proxy, bypass, script)
+}
+
+/// Copies a wide string and frees it.
+priv fn take_wide(p: u64) -> str needs { Curl } {
+    let s = wide_text(p)
+    if p != 0 && std.os.target() is .Windows { let _ = Curl.global_free(p) }
+    s
+}
+
+priv fn wide_text(p: u64) -> str needs { Curl } {
+    if p == 0 || !(std.os.target() is .Windows) { return "" }
+    let n = Curl.wide_len(p).to_u64()
+    let b = Vec.filled<u8>(n * 2, 0)
+    if n > 0 { let _ = Curl.copy(mut b, p, std.ffi.CSize.from_u64(n * 2)) }
+    let w: Vec<u16> = []
+    for i in 0..n { w.push(b[i * 2].to_u16() | b[i * 2 + 1].to_u16() << 8) }
+    std.utf16.utf16_to_utf8_lossy(w)
+}
+
+priv fn mac_proxies() -> Proxies needs { Curl } {
+    if !(std.os.target() is .MacOs) { return Proxies {} }
+    let d = Curl.cf_proxy_settings()
+    if d == 0 { return Proxies {} }
+    defer Curl.cf_release(d)
+    let p = Proxies {}
+    let socks = mac_server(d, "SOCKS")
+    if socks != "" { socks = "socks5h://$socks" }
+    p.http = mac_server(d, "HTTP")
+    p.https = mac_server(d, "HTTPS")
+    if p.http == "" { p.http = socks.clone() }
+    if p.https == "" { p.https = socks }
+    if mac_number(d, "ExcludeSimpleHostnames") == 1 { p.bypass = "<local>" }
+    let list = mac_value(d, "ExceptionsList", Curl.cf_array_type())
+    if list != 0 { for i in 0..Curl.cf_array_len(list) { p.bypass = "${p.bypass};${mac_text(Curl.cf_array_get(list, i))}" } }
+    if mac_number(d, "ProxyAutoConfigEnable") == 1 { p.script = mac_text(mac_value(d, "ProxyAutoConfigURLString", Curl.cf_string_type())) }
+    p
+}
+
+/// `host:port` of the settings `<kind>Enable`, `<kind>Proxy` and `<kind>Port`.
+priv fn mac_server(d: u64, kind: str) -> str needs { Curl } {
+    if !(std.os.target() is .MacOs) || mac_number(d, "${kind}Enable") != 1 { return "" }
+    let host = mac_text(mac_value(d, "${kind}Proxy", Curl.cf_string_type()))
+    let port = mac_number(d, "${kind}Port")
+    if host == "" { "" } else if port > 0 { "$host:$port" } else { host }
+}
+
+/// The value at `key` if it is of this type, else 0. It belongs to the dictionary.
+priv fn mac_value(d: u64, key: str, type_: u64) -> u64 needs { Curl } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let k = Curl.cf_string(0, std.bytes.of_str(key), key.len().to_i64(), CF_UTF8, 0)
+    if k == 0 { return 0 }
+    defer Curl.cf_release(k)
+    let v = Curl.cf_dict_get(d, k)
+    if v != 0 && Curl.cf_type(v) == type_ { v } else { 0 }
+}
+
+priv fn mac_number(d: u64, key: str) -> i64 needs { Curl } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    mac_int(mac_value(d, key, Curl.cf_number_type()))
+}
+
+priv fn mac_int(v: u64) -> i64 needs { Curl } {
+    let n = 0i64
+    if v != 0 && std.os.target() is .MacOs { let _ = Curl.cf_number_get(v, 4, mut n) }
+    n
+}
+
+priv fn mac_text(v: u64) -> str needs { Curl } {
+    if v == 0 || !(std.os.target() is .MacOs) || Curl.cf_type(v) != Curl.cf_string_type() { return "" }
+    let size = Curl.cf_string_len(v).to_u64() * 3 + 1
+    let b = Vec.filled<u8>(size, 0)
+    if Curl.cf_string_get(v, mut b, size.to_i64(), CF_UTF8) == 0 { return "" }
+    let n = 0u64
+    while n < b.len() && b[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(b.view_of()[..n])
+}
+
+priv const CF_UTF8: u32 = 0x08000100
+
+/// What a proxy script answered on macOS for `url`: `None` when it did not work.
+priv fn mac_script(text: str, url: str) -> Option<str> needs { Curl } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let s = Curl.cf_string(0, std.bytes.of_str(text), text.len().to_i64(), CF_UTF8, 0)
+    let u = Curl.cf_url(0, std.bytes.of_str(url), url.len().to_i64(), CF_UTF8, 0)
+    let list = if s != 0 && u != 0 { Curl.cf_run_script(s, u, 0) } else { 0u64 }
+    if s != 0 { Curl.cf_release(s) }
+    if u != 0 { Curl.cf_release(u) }
+    if list == 0 { return .None }
+    defer Curl.cf_release(list)
+    if Curl.cf_array_len(list) < 1 { return .None }
+    let first = Curl.cf_array_get(list, 0)
+    let kind = mac_text(Curl.cf_dict_get(first, held(Curl.key_type())))
+    let host = mac_text(Curl.cf_dict_get(first, held(Curl.key_host())))
+    let port = mac_int(Curl.cf_dict_get(first, held(Curl.key_port())))
+    if host == "" { return .Some("") }
+    .Some("${if kind.contains("SOCKS") { "socks5h://" } else { "" }}$host${if port > 0 { ":$port" } else { "" }}")
+}
+
+/// The reference an exported constant holds.
+priv fn held(p: std.ffi.Ptr<u8>) -> u64 needs { Curl } {
+    let raw: [u8; 8] = [0; 8]
+    let _ = Curl.memcpy(mut raw, p, std.ffi.CSize.from_u64(8))
+    std.bytes.load_u64_le(raw, 0)
+}

@@ -1,0 +1,201 @@
+/// Proxy scripts (PAC): asked in the background, so that the engine never waits for one. The answer
+/// for an origin is kept for a minute. A script in a local file is not run. On macOS a script that
+/// looks up names holds up the engine for as long as that takes. Only the first proxy a script names is used.
+namespace net
+
+/// A script that has not answered by then is ignored: the request goes out without a proxy.
+priv const SCRIPT_WAIT_NS: u64 = 5_000_000_000
+priv const SCRIPT_KEEP_NS: u64 = 60_000_000_000
+priv const SCRIPT_MAX: u64 = 1_048_576
+/// The number of a transfer that belongs to the engine; those of callers start at 1.
+priv const SCRIPT_ID: u64 = 0
+
+/// One question. Windows: WinHTTP loads and runs the script and calls back. macOS: the engine loads
+/// the script like any other request, CFNetwork runs it.
+priv linear struct Question {
+    script: str,
+    origin: str,
+    asked: u64,
+    /// `Some("")`: go directly.
+    answer: Option<str> = .None,
+    session: u64 = 0,
+    resolver: u64 = 0,
+    context: u64 = 0,
+    /// macOS: the script has still to be loaded; the events of that; what came so far.
+    unloaded: bool = false,
+    load: std.sync.Channel<Event>,
+    text: Vec<u8> = [],
+}
+
+/// What WinHTTP's thread reports.
+priv struct Told { multi: u64, done: bool = false }
+
+/// Runs on WinHTTP's thread, once per question, whatever came of it.
+@c_fn("ot_net_on_proxy") @target(os: "windows")
+pub fn on_proxy(_h: u64, context: u64, _status: u32, _info: u64, _len: u32) needs { Curl } {
+    loop {
+        match move std.hot.try_box_claim<Told>(context) {
+            .Claimed { value } => {
+                value.done = true
+                // While the box is claimed the engine cannot end, so `multi` is alive.
+                let _ = Curl.multi_wakeup(value.multi)
+                std.hot.box_put<Told>(context, move value)
+                return
+            }
+            .Busy => {}
+            .Invalid => return
+        }
+    }
+}
+
+priv fn same(q: Question, script: str, origin_: str) -> bool { q.script == script && q.origin == origin_ }
+
+/// The proxy for `origin_`: `Some("")` for none, `None` while the script has not answered.
+priv fn script_says(asked: Vec<Question>, script: str, origin_: str, now: u64) -> Option<str> {
+    for i in 0..asked.len_linear() {
+        if !same(asked[i], script, origin_) { continue }
+        if asked[i].answer is .Some(a) { return .Some(a.clone()) }
+        return if now - asked[i].asked > SCRIPT_WAIT_NS { .Some("") } else { .None }
+    }
+    .Some("")
+}
+
+/// Asks unless there is an answer or a question already.
+priv fn ask(multi: u64, mut asked: Vec<Question>, script: str, origin_: str) needs { Curl } {
+    for i in 0..asked.len_linear() { if same(asked[i], script, origin_) { return } }
+    let q = Question { script: script.clone(), origin: origin_.clone(), asked: std.perf.now_ns(), load: std.sync.Channel.unbounded<Event>() }
+    if std.os.target() is .MacOs { q.unloaded = true }
+    else if !ask_windows(multi, mut q) { q.answer = .Some("") }
+    asked.push_linear(move q)
+}
+
+/// Collects what came in, and drops what is too old.
+priv fn look_at_questions(mut asked: Vec<Question>, mut wait: u64) needs { Curl } {
+    let now = std.perf.now_ns()
+    let i = 0u64
+    while i < asked.len_linear() {
+        if now - asked[i].asked > SCRIPT_KEEP_NS {
+            match move try asked.remove(i) { .Ok(q) => drop_question(move q), .Err(_) => break }
+            continue
+        }
+        if asked[i].answer is .None {
+            if std.os.target() is .MacOs { read_script(mut asked[i]) } else { read_windows(mut asked[i], mut wait) }
+        }
+        i += 1
+    }
+}
+
+priv fn drop_question(move q: Question) needs { Curl } {
+    end_windows(mut q)
+    let Question { load, .. } = move q
+    load.close()
+    std.sync.Channel.release(move load)
+}
+
+/// macOS: starts the downloads that `ask` noted. They go without a proxy, the script decides later.
+priv fn load_scripts(mut desk: Desk, mut asked: Vec<Question>, mut live: Vec<Transfer>) needs { Curl, std.sys.Random } {
+    for i in 0..asked.len_linear() {
+        if !asked[i].unloaded { continue }
+        asked[i].unloaded = false
+        let req = Request { url: asked[i].script.clone(), timeout_ms: SCRIPT_WAIT_NS / 1_000_000, redirects: 4 }
+        let t = Transfer {
+            id: SCRIPT_ID, url: req.url.clone(), out: asked[i].load.sink(),
+            queued: std.sync.Shared.new_atomic<u64>(0)
+        }
+        if begin(mut desk, mut asked, mut t, move req) { live.push_linear(move t) } else { drop_transfer(desk.multi, move t) }
+    }
+}
+
+priv fn read_script(mut q: Question) needs { Curl } {
+    loop {
+        match q.load.try_recv() {
+            .Ok(.Head { status, .. }) => if status != 200 { q.answer = .Some(""); return }
+            .Ok(.Data { bytes }) => if q.text.len() + bytes.len() > SCRIPT_MAX { q.answer = .Some(""); return } else { q.text.push_bytes(bytes) }
+            .Ok(.Done) => { q.answer = .Some(mac_script(std.text.from_utf8_lossy(q.text), "${q.origin}/") ?? ""); return }
+            .Ok(_) => { q.answer = .Some(""); return }
+            .Err(_) => return
+        }
+    }
+}
+
+priv const NO_PROXY: u32 = 1
+priv const ASYNC: u32 = 0x1000_0000
+/// The two reports that end a question: it is answered, or it failed.
+priv const ANSWERED_OR_FAILED: u32 = 0x0120_0000
+priv const CONFIG_URL: u64 = 2
+priv const IO_PENDING: u32 = 997
+priv const SCHEME_SOCKS: u32 = 4
+
+/// False: it cannot be asked.
+priv fn ask_windows(multi: u64, mut q: Question) -> bool needs { Curl } {
+    if !(std.os.target() is .Windows) { return false }
+    q.session = Curl.http_open(0, NO_PROXY, 0, 0, ASYNC)
+    if q.session == 0 { return false }
+    // It answers -1 when it fails.
+    if Curl.http_callback(q.session, Curl.on_proxy_fn(), ANSWERED_OR_FAILED, 0) == -1 { return false }
+    if Curl.resolver_open(q.session, mut q.resolver) != 0 { return false }
+    q.context = std.hot.box_new_shared<Told>(Told { multi })
+    let script = wide(q.script)
+    let url = wide("${q.origin}/")
+    // WINHTTP_AUTOPROXY_OPTIONS { DWORD flags, detect; wchar_t *script; void *; DWORD; BOOL }
+    let options: [u64; 4] = [CONFIG_URL, Curl.address(mut script, [], std.ffi.CSize.from_u64(0)), 0, 0]
+    let rc = Curl.resolver_ask(q.resolver, url, options, q.context)
+    // WinHTTP copied the address of the script before it returned.
+    let _ = script.len()
+    rc == IO_PENDING || rc == 0
+}
+
+priv fn wide(s: str) -> Vec<u16> {
+    let w = std.utf16.utf8_to_utf16(s)
+    w.push(0)
+    w
+}
+
+priv fn read_windows(mut q: Question, mut wait: u64) needs { Curl } {
+    if !(std.os.target() is .Windows) { return }
+    let done = std.hot.try_with_box_mut<Told, bool>(q.context) { mut t => t.done }
+    match done {
+        .Some(true) => q.answer = .Some(windows_answer(q.resolver))
+        .Some(false) => {}
+        // The callback holds it at this moment.
+        .None => wait = 1
+    }
+}
+
+/// The first entry of WINHTTP_PROXY_RESULT { DWORD n; ENTRY *entries } with
+/// ENTRY { BOOL proxy, bypass; int scheme; wchar_t *host; WORD port }.
+priv fn windows_answer(resolver: u64) -> str needs { Curl } {
+    if !(std.os.target() is .Windows) { return "" }
+    let result: [u64; 2] = [0, 0]
+    if Curl.resolver_result(resolver, mut result) != 0 { return "" }
+    defer Curl.result_free(mut result)
+    if result[0] & 0xffff_ffff == 0 || result[1] == 0 { return "" }
+    let raw: [u8; 32] = [0; 32]
+    let _ = Curl.copy(mut raw, result[1], std.ffi.CSize.from_u64(32))
+    let r = std.bytes.Reader.new(raw)
+    let used = r.u32_le() ?? 0
+    let bypass = r.u32_le() ?? 0
+    let scheme = r.u32_le() ?? 0
+    let _ = r.skip(4)
+    let host = wide_text(r.u64_le() ?? 0)
+    let port = r.u16_le() ?? 0
+    if used == 0 || bypass != 0 || host == "" { return "" }
+    "${if scheme == SCHEME_SOCKS { "socks4a://" } else { "" }}$host${if port != 0 { ":$port" } else { "" }}"
+}
+
+priv fn end_windows(mut q: Question) needs { Curl } {
+    if !(std.os.target() is .Windows) { return }
+    if q.resolver != 0 { let _ = Curl.http_close(q.resolver) }
+    if q.session != 0 { let _ = Curl.http_close(q.session) }
+    if q.context == 0 { return }
+    loop {
+        match move std.hot.try_box_claim<Told>(q.context) {
+            .Claimed { value } => {
+                std.hot.box_put<Told>(q.context, move value)
+                if std.hot.try_box_drop<Told>(q.context) { return }
+            }
+            .Busy => {}
+            .Invalid => return
+        }
+    }
+}

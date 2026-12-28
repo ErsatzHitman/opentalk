@@ -7,9 +7,6 @@ lint empty_catch_swallow	linsys.place.data_dir
 lint empty_catch_swallow	macsys.autostart.disable
 lint empty_catch_swallow	macsys.cf.text
 lint empty_catch_swallow	macsys.media.run
-lint empty_catch_swallow	mic.run_recorder
-lint empty_catch_swallow	mic.run_recorder
-lint empty_catch_swallow	mic.run_recorder
 lint empty_catch_swallow	net.drop_at
 lint empty_catch_swallow	net.put
 lint empty_catch_swallow	opentalk.again
@@ -47,7 +44,6 @@ lint silent_catch	macsys.media.run
 lint silent_catch	mic.Capture.CoreAudio
 lint silent_catch	mic.Capture.CoreAudio
 lint silent_catch	mic.Capture.CoreAudio
-lint silent_catch	mic.Capture.OrAlsa
 lint silent_catch	mic.Capture.Pulse
 lint silent_catch	mic.Capture.Pulse
 lint silent_catch	mic.Capture.Wasapi

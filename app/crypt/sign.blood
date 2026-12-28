@@ -12,12 +12,12 @@ pub struct Signed { canonical: str, to_sign: str, signature: str, signed_headers
 
 /// Signs one request. `headers`: `(name, value)` of everything to sign, at least `host` and
 /// `x-amz-date` (and `x-amz-security-token` with temporary credentials). `path` is the path exactly
-/// as sent: every service but S3 encodes it once more. `query`: already canonical (sorted, encoded).
+/// as sent: every service but S3 encodes it once more. `query`: as sent.
 pub fn sigv4(method: str, path: str, query: str, headers: [(str, str)], body: [u8], area: str, service_: str, amz_date: str, access_key: str, secret_key: str) -> Signed needs { Crypt } {
     let hs: Vec<(str, str)> = []
     for h in headers {
         let words: Vec<str> = []
-        for w in h.1.split(" ") { if w != "" { words.push(w.trim()) } }
+        for w in h.1.split(" ") { if w != "" { words.push(w.trim()) } }  // ascii
         hs.push((ascii_lower(h.0), std.text.join(words, " ")))
     }
     hs.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
@@ -26,9 +26,9 @@ pub fn sigv4(method: str, path: str, query: str, headers: [(str, str)], body: [u
     for h in hs { lines.push("${h.0}:${h.1}\n"); names.push(h.0.clone()) }
     let signed_headers = std.text.join(names, ";")
     let parts: Vec<str> = []
-    for p in path.split("/") { parts.push(encode(p)) }
+    for p in path.split("/") { parts.push(percent_encode(p)) }
     let uri = if path == "" { "/" } else { std.text.join(parts, "/") }
-    let canonical = "$method\n$uri\n$query\n$lines\n$signed_headers\n${hex(Crypt.sha256(body))}"
+    let canonical = "$method\n$uri\n${canonical_query(query)}\n$lines\n$signed_headers\n${hex(Crypt.sha256(body))}"
     let day = amz_date[..std.num.min(amz_date.len(), 8)].clone()
     let scope_ = "$day/$area/$service_/aws4_request"
     let to_sign = "AWS4-HMAC-SHA256\n$amz_date\n$scope_\n${hex(Crypt.sha256(canonical))}"
@@ -64,12 +64,41 @@ priv fn ascii_lower(s: str) -> str {
     out.to_str() ?? ""
 }
 
-priv fn encode(s: str) -> str {
+/// Every name and value decoded and encoded again, sorted.
+priv fn canonical_query(query: str) -> str {
+    let all: Vec<(str, str)> = []
+    for p in query.split("&") {
+        if p == "" { continue }
+        let at = p.find("=") ?? p.len()
+        let value = if at < p.len() { p[at + 1..].clone() } else { "" }
+        all.push((percent_encode(percent_decode(p[..at])), percent_encode(percent_decode(value))))
+    }
+    all.sort_by { a, b => let c = std.bytes.cmp(a.0, b.0); if c == .Equal { std.bytes.cmp(a.1, b.1) } else { c } }
+    std.text.join([ "${x.0}=${x.1}" for x in all ], "&")
+}
+
+/// RFC 3986 percent-encoding: only `A-Z a-z 0-9 - _ . ~` stay (also what SigV4 asks for).
+pub fn percent_encode(s: str) -> str {
     let out = std.bytes.Bytes.new()
     for i in 0..s.len() {
         let b = s.byte(i)
-        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~' { out.push_byte(b) }
-        else { out.push_byte('%'); out.push_hex(b.to_u64(), 2, .Upper) }
+        let plain = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if plain { out.push_byte(b) } else { out.push_byte('%'); out.push_hex(b.to_u64(), 2, .Upper) }
     }
     out.to_str() ?? ""
+}
+
+/// The inverse; malformed escapes stay as they are.
+pub fn percent_decode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        let hi = if s.byte(i) == '%' && i + 2 < s.len() { std.enc.hex_nibble(s.byte(i + 1)) } else { Option<u8>.None }
+        let lo = if hi is .Some { std.enc.hex_nibble(s.byte(i + 2)) } else { Option<u8>.None }
+        match (hi, lo) {
+            (.Some(h), .Some(l)) => { out.push_byte(h << 4 | l); i += 3 }
+            _ => { out.push_byte(s.byte(i)); i += 1 }
+        }
+    }
+    std.text.from_utf8_lossy(out)
 }
