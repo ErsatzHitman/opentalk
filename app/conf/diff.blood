@@ -1,4 +1,4 @@
-/// What a settings change means for the running app (`ConfigDiff` in `daemon/app/host.rs`).
+/// What a settings change means for the running app.
 namespace conf
 
 @derive(Copy, Eq, Show)

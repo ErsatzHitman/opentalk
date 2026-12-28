@@ -1,6 +1,6 @@
 #!/bin/bash
 # Screenshots of the pill and the popup on a real macOS desktop, over a colourful desktop picture, in
-# light and dark mode. Uses the hidden demo commands `--pill-demo <state> <seconds>` and
+# light and dark mode. Uses the demo commands `--pill-demo <state> <seconds>` and
 # `--popup-demo <route> <seconds>`. Whole-screen pictures, because the system draws glass only there.
 #
 #   tools/ci/screenshots_mac.sh [executable] [output folder]
@@ -9,8 +9,8 @@
 # light/dark setting are put back at the end.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-exe="${1:-target/debug/opentalk}"
-out="${2:-target/screenshots}"
+exe="${1:-build/macos/OpenTalk.app/Contents/MacOS/OpenTalk}"
+out="${2:-build/screenshots}"
 pill_states="${PILL_STATES:-idle tooltip recording thinking cancel copied error}"
 popup_routes="${POPUP_ROUTES:-home setup settings settings:preferences settings:hotkeys settings:stt stt:cloud stt:local settings:cleanup settings:privacy settings:about history dictionary snippets}"
 mkdir -p "$out"

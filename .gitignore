@@ -1,10 +1,9 @@
+# Left by builds of the Rust app, which this was before version 2
 /target
 *.key
 *.secret
 .env
 .env.*
-/bench/out
-/bench/flac_probe/target
 
 # Android (android/)
 /android/rust/target
