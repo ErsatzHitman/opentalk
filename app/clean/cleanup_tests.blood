@@ -1,0 +1,487 @@
+/// Tables of what was said and what comes out, from the tests of the Rust app, and any text at all.
+namespace clean
+
+priv struct Row { priv said: str, priv clean: str }
+
+/// English, standard mode.
+priv const STANDARD: [Row; 81] = [
+    Row { said: "um", clean: "" }
+    Row { said: "Uh.", clean: "" }
+    Row { said: "Um, uh, hmm.", clean: "" }
+    Row { said: "um hello", clean: "Hello" }
+    Row { said: "Um, hello there.", clean: "Hello there." }
+    Row { said: "So, um, yeah.", clean: "So, yeah." }
+    Row { said: "OK, um, so, uh, yes?", clean: "OK, so, yes?" }
+    Row { said: "Yes. Uh, no.", clean: "Yes. No." }
+    Row { said: "I went to the store, uh, and bought milk.", clean: "I went to the store and bought milk." }
+    Row { said: "We need to, um, talk about it.", clean: "We need to talk about it." }
+    Row { said: "It was umm really good.", clean: "It was really good." }
+    Row { said: "uhh I don't know", clean: "I don't know" }
+    Row { said: "Ummmm, okay.", clean: "Okay." }
+    Row { said: "Hmm, that's interesting.", clean: "That's interesting." }
+    Row { said: "Well, hmm, okay.", clean: "Well, okay." }
+    Row { said: "erm, let me think", clean: "Let me think" }
+    Row { said: "Mm. Okay.", clean: "Okay." }
+    Row { said: "Okay. Hmm. Let me check.", clean: "Okay. Let me check." }
+    Row { said: "so the plan is, um, to ship.", clean: "So the plan is to ship." }
+    Row { said: "I think... uh... we should go.", clean: "I think... we should go." }
+    Row { said: "I think so, um.", clean: "I think so." }
+    Row { said: "ship it, uh", clean: "Ship it" }
+    Row { said: "The thing is uh, we can't.", clean: "The thing is we can't." }
+    Row { said: "UM, HELLO", clean: "HELLO" }
+    Row { said: "um [BLANK_AUDIO] uh", clean: "" }
+    Row { said: "I don't know, uh, maybe Tuesday? Or, um, Wednesday.", clean: "I don't know, maybe Tuesday? Or Wednesday." }
+    Row { said: "\"Um, hello,\" he said. \"Uh, yes?\"", clean: "\"Hello,\" he said. \"Yes?\"" }
+    Row { said: "Is it - uh - working? Yes — um — it is.", clean: "Is it working? Yes it is." }
+    Row { said: "That, uh, was the plan.", clean: "That was the plan." }
+    Row { said: "Version 2.0, uh, is out.", clean: "Version 2.0 is out." }
+    Row { said: "I'll see you at 5, um, 5:30.", clean: "I'll see you at 5, 5:30." }
+    Row { said: "The meeting is on, um, Monday... no wait, Tuesday.", clean: "The meeting is on Monday... no wait, Tuesday." }
+    Row { said: "So yeah, I was gonna, uh, tell you about it, but, um, I forgot.", clean: "So yeah, I was gonna tell you about it, but I forgot." }
+    Row { said: "Total: $$5.00 uh plus tax.", clean: "Total: $$5.00 plus tax." }
+    Row { said: "U.S. officials said, um, that it's fine. Then they left.", clean: "U.S. officials said that it's fine. Then they left." }
+    Row { said: "HELLO UM WORLD", clean: "HELLO WORLD" }
+    Row { said: "Uh-huh, I see.", clean: "Uh-huh, I see." }
+    Row { said: "Mm-hmm. Right.", clean: "Mm-hmm. Right." }
+    Row { said: "Uh oh, that broke.", clean: "Uh oh, that broke." }
+    Row { said: "Uh huh.", clean: "Uh huh." }
+    Row { said: "Mm hmm, okay.", clean: "Mm hmm, okay." }
+    Row { said: "I measured 5 mm and 7 mm.", clean: "I measured 5 mm and 7 mm." }
+    Row { said: "It's, like, really hard.", clean: "It's really hard." }
+    Row { said: "Like, I don't even know.", clean: "I don't even know." }
+    Row { said: "We need to like check the logs.", clean: "We need to check the logs." }
+    Row { said: "it was like totally broken", clean: "It was totally broken" }
+    Row { said: "So, like, what now?", clean: "So, what now?" }
+    Row { said: "You know, it's fine.", clean: "It's fine." }
+    Row { said: "It's hard, you know.", clean: "It's hard." }
+    Row { said: "It's complicated, you know, with the client.", clean: "It's complicated with the client." }
+    Row { said: "Um, like, you know, it's fine.", clean: "It's fine." }
+    Row { said: "The the cat sat.", clean: "The cat sat." }
+    Row { said: "I I I think so.", clean: "I think so." }
+    Row { said: "I- I think so.", clean: "I think so." }
+    Row { said: "wh- what happened?", clean: "What happened?" }
+    Row { said: "We, we, we should go.", clean: "We should go." }
+    Row { said: "it was go- going well", clean: "It was going well" }
+    Row { said: "b-b-but why not", clean: "But why not" }
+    Row { said: "and and then we left", clean: "And then we left" }
+    Row { said: "You know, you know, you know what? Never mind.", clean: "You know what? Never mind." }
+    Row { said: "I've, I've been there. They, they said so.", clean: "I've been there. They said so." }
+    Row { said: "I\u{2019}ve, I\u{2019}ve been there.", clean: "I\u{2019}ve been there." }
+    Row { said: "It was kind of like a, a, a weird day.", clean: "It was kind of like a weird day." }
+    Row { said: "she said she'd uh she'd be there", clean: "She said she'd be there" }
+    Row { said: "I think that, uh, that is, is a good point.", clean: "I think that that is a good point." }
+    Row { said: "to to be honest", clean: "To be honest" }
+    Row { said: "hello world", clean: "Hello world" }
+    Row { said: "hello , world", clean: "Hello, world" }
+    Row { said: "Wait , what ?", clean: "Wait, what?" }
+    Row { said: "hello. how are you? fine! ok", clean: "Hello. How are you? Fine! Ok" }
+    Row { said: "i think i can do it", clean: "I think I can do it" }
+    Row { said: "so i'm sure i'll go", clean: "So I'm sure I'll go" }
+    Row { said: "...um so yeah", clean: "So yeah" }
+    Row { said: "the the the the the", clean: "The" }
+    Row { said: "Okay okay okay okay okay.", clean: "Okay." }
+    Row { said: "Thank you. Thank you. Thank you. Thank you.", clean: "Thank you." }
+    Row { said: "[BLANK_AUDIO]", clean: "" }
+    Row { said: "Hello [Music] world", clean: "Hello world" }
+    Row { said: "(silence)", clean: "" }
+    Row { said: "♪ la la la ♪", clean: "" }
+    Row { said: "*applause* thank you all", clean: "Thank you all" }
+]
+
+/// Well formed already.
+priv const UNCHANGED: [str; 74] = [
+    "Hello world."
+    "I like it."
+    "It looks like rain."
+    "I would like a coffee."
+    "I would like to go home."
+    "She looks like her mother."
+    "Things like this happen."
+    "Use tools like hammers and saws."
+    "Do you like pizza?"
+    "You might like pizza."
+    "I was like, what?"
+    "He's like, so tired."
+    "Do you know where it is?"
+    "Do you know him?"
+    "You know what I mean?"
+    "It's hard, you know?"
+    "As you know, we ship Friday."
+    "You know the answer."
+    "I know you know."
+    "He had had enough."
+    "I know that that works."
+    "It is very very good."
+    "Call 555 555 now."
+    "Wait, wait, wait."
+    "I think, I think we should go."
+    "No no no."
+    "So so."
+    "Hey you, you there."
+    "I measured 5 mm."
+    "Mm-hmm."
+    "Uh-uh, no way."
+    "The re-read of the e-mail was fine."
+    "Pre- and post-war housing."
+    "Version 3.5 costs $$1,000."
+    "Visit example.com or mail me@example.com."
+    "Dr. Smith arrived at 10:30 a.m. and left."
+    "5 5 5 5 5"
+    "OK."
+    "iPhone and eBay are brands."
+    "He said, \"Hello,\" and left."
+    "I said \"um\" and left."
+    "The word \"like\" is overused."
+    "He goes like, no way."
+    "Hello, hello, hello."
+    "It is what it is."
+    "OK so basically what happened is, the server crashed."
+    "I like to move it, move it."
+    "Would you like some tea?"
+    "We'd like to go."
+    "It's just like old times."
+    "He ran like the wind."
+    "She's like her mother."
+    "It's like a dream."
+    "The baby looks like him."
+    "Feel like going out?"
+    "You can like and subscribe."
+    "I'm going to like my new job."
+    "They will like it."
+    "People like you and me."
+    "If you like, we can go."
+    "Let me know."
+    "I know, right?"
+    "You know him, right?"
+    "Wow, you know what, that is great."
+    "I don't know, you know?"
+    "She said she would call back."
+    "Okay, so here is the plan."
+    "Yes, I think so, too."
+    "There, there, it's fine."
+    "Hi, this is a test, and it works."
+    "Is it actually working?"
+    "It is basically done."
+    "It's kind of hard."
+    "I mean it."
+]
+
+/// English, aggressive mode.
+priv const AGGRESSIVE: [Row; 15] = [
+    Row { said: "It is, basically, done.", clean: "It is done." }
+    Row { said: "Actually, I think so.", clean: "I think so." }
+    Row { said: "I mean, it works.", clean: "It works." }
+    Row { said: "It is, literally, the best.", clean: "It is the best." }
+    Row { said: "It's, kind of, hard.", clean: "It's hard." }
+    Row { said: "The test is, sort of, done.", clean: "The test is done." }
+    Row { said: "So, I mean, we go.", clean: "So, we go." }
+    Row { said: "Uh, like, I mean, you know, it's fine.", clean: "It's fine." }
+    Row { said: "Basically, we ship Friday.", clean: "We ship Friday." }
+    Row { said: "It is basically done.", clean: "It is basically done." }
+    Row { said: "I mean it.", clean: "I mean it." }
+    Row { said: "Is it actually working?", clean: "Is it actually working?" }
+    Row { said: "It's kind of hard.", clean: "It's kind of hard." }
+    Row { said: "What kind of dog is it?", clean: "What kind of dog is it?" }
+    Row { said: "I literally laughed.", clean: "I literally laughed." }
+]
+
+/// Loops alone.
+priv const LOOPS: [Row; 5] = [
+    Row { said: "the the the the cat", clean: "the cat" }
+    Row { said: "Thank you. Thank you. Thank you. Thank you.", clean: "Thank you." }
+    Row { said: "go left go left go left go left now", clean: "go left now" }
+    Row { said: "a b c d e f a b c d e f a b c d e f a b c d e f", clean: "a b c d e f" }
+    Row { said: "no no no no no no no no", clean: "no" }
+]
+
+/// Stutters alone.
+priv const STUTTERS: [Row; 16] = [
+    Row { said: "because the the client", clean: "because the client" }
+    Row { said: "I I I think", clean: "I think" }
+    Row { said: "The the cat", clean: "The cat" }
+    Row { said: "we we should go to to the shop", clean: "we should go to the shop" }
+    Row { said: "I, I think so", clean: "I think so" }
+    Row { said: "the, the client", clean: "the client" }
+    Row { said: "I- I think", clean: "I think" }
+    Row { said: "wh- what happened", clean: "what happened" }
+    Row { said: "Wh- what happened", clean: "what happened" }
+    Row { said: "I—I think", clean: "I think" }
+    Row { said: "it was go- going well", clean: "it was going well" }
+    Row { said: "b-b-but why", clean: "but why" }
+    Row { said: "B-b-but why", clean: "But why" }
+    Row { said: "I-I know", clean: "I know" }
+    Row { said: "s-so then", clean: "so then" }
+    Row { said: "Stop. The the end", clean: "Stop. The end" }
+]
+
+/// Punctuation and capitals alone, English.
+priv const REPAIRS: [Row; 21] = [
+    Row { said: ", so we go .", clean: "So we go." }
+    Row { said: "we go , then stop", clean: "We go, then stop" }
+    Row { said: "wait,, what", clean: "Wait, what" }
+    Row { said: "ok , .", clean: "Ok." }
+    Row { said: "hello .. world", clean: "Hello. World" }
+    Row { said: "... so we go", clean: "So we go" }
+    Row { said: "so we go,", clean: "So we go" }
+    Row { said: "hello,world", clean: "Hello, world" }
+    Row { said: "( hello )", clean: "(Hello)" }
+    Row { said: "i think we go ... then", clean: "I think we go then" }
+    Row { said: "hello. how are you? fine! ok", clean: "Hello. How are you? Fine! Ok" }
+    Row { said: "iPhone sales. eBay too", clean: "iPhone sales. eBay too" }
+    Row { said: "see example.com. then go", clean: "See example.com. Then go" }
+    Row { said: "example.com is up", clean: "example.com is up" }
+    Row { said: "ask dr. smith about it", clean: "Ask dr. smith about it" }
+    Row { said: "\"hello,\" she said. \"come in.\"", clean: "\"Hello,\" she said. \"Come in.\"" }
+    Row { said: "(hello) there", clean: "(Hello) there" }
+    Row { said: "3 apples. then 4", clean: "3 apples. Then 4" }
+    Row { said: "so i think i'm right and i'll go", clean: "So I think I'm right and I'll go" }
+    Row { said: "the i key", clean: "The I key" }
+    Row { said: "hello !", clean: "Hello!" }
+]
+
+/// Spoken line breaks alone.
+priv const BREAKS: [Row; 5] = [
+    Row { said: "Hello. New line. How are you?", clean: "Hello.\nHow are you?" }
+    Row { said: "Dear John, new line, thanks for the note", clean: "Dear John,\nThanks for the note" }
+    Row { said: "First point. New paragraph. Second point.", clean: "First point.\n\nSecond point." }
+    Row { said: "done new line", clean: "done\n" }
+    Row { said: "x new line new line y", clean: "x\n\nY" }
+]
+
+/// No stutters.
+priv const DOUBLES: [str; 13] = ["he had had enough", "I know that that is true", "it is very very good", "call 555 555", "no no no", "so so", "re-read the e-mail", "a mm-hmm and uh-huh", "pre- and post-war", "the one- or two-year plan", "there, there", "bye-bye now", "Hey you, you there"]
+
+/// No commands.
+priv const LINES_OF_THINGS: [str; 4] = ["I added a new line of products", "start the new line of code", "this new line is long", "new line of work"]
+
+/// By language: hesitations of other languages, "um" and "er" where they are words, French blanks, hardly any speech.
+priv struct InLanguage { priv language: str, priv speech_ms: u64, priv said: str, priv clean: str }
+priv const LANGUAGES: [InLanguage; 27] = [
+    InLanguage { language: "de", speech_ms: 5000, said: "Ähm, ich glaube, äh, wir gehen um fünf Uhr.", clean: "Ich glaube wir gehen um fünf Uhr." }
+    InLanguage { language: "de", speech_ms: 5000, said: "Er sagt, um drei sind wir da.", clean: "Er sagt, um drei sind wir da." }
+    InLanguage { language: "de", speech_ms: 5000, said: "Um, hallo.", clean: "Um, hallo." }
+    InLanguage { language: "fr", speech_ms: 5000, said: "Euh, je pense, euh, que oui.", clean: "Je pense que oui." }
+    InLanguage { language: "it", speech_ms: 5000, said: "Ehm, allora andiamo.", clean: "Allora andiamo." }
+    InLanguage { language: "ja", speech_ms: 5000, said: "えーと、今日は晴れです。", clean: "今日は晴れです。" }
+    InLanguage { language: "ja", speech_ms: 5000, said: "今日はえっと晴れです。", clean: "今日は晴れです。" }
+    InLanguage { language: "zh", speech_ms: 5000, said: "呃，我觉得可以。", clean: "我觉得可以。" }
+    InLanguage { language: "pt", speech_ms: 5000, said: "Um dia eu vou.", clean: "Um dia eu vou." }
+    InLanguage { language: "en-US", speech_ms: 5000, said: "Um, send it.", clean: "Send it." }
+    InLanguage { language: "en_GB", speech_ms: 5000, said: "Er, send it.", clean: "Send it." }
+    InLanguage { language: "tr", speech_ms: 5000, said: "istanbul güzel. iyi", clean: "İstanbul güzel. İyi" }
+    InLanguage { language: "auto", speech_ms: 5000, said: "Um fünf Uhr gehen wir.", clean: "Um fünf Uhr gehen wir." }
+    InLanguage { language: "auto", speech_ms: 5000, said: "Um dia não foi suficiente.", clean: "Um dia não foi suficiente." }
+    InLanguage { language: "auto", speech_ms: 5000, said: "Um, send it to John.", clean: "Send it to John." }
+    InLanguage { language: "auto", speech_ms: 5000, said: "Äh, wir gehen.", clean: "Wir gehen." }
+    InLanguage { language: "auto", speech_ms: 5000, said: "Mama i tata.", clean: "Mama i tata." }
+    InLanguage { language: "auto", speech_ms: 5000, said: "well i think the plan is good", clean: "Well I think the plan is good" }
+    InLanguage { language: "fr", speech_ms: 5000, said: "Bonjour !", clean: "Bonjour !" }
+    InLanguage { language: "fr", speech_ms: 5000, said: "Bonjour\u{202F}!", clean: "Bonjour\u{202F}!" }
+    InLanguage { language: "auto", speech_ms: 5000, said: "Merci beaucoup , vous ?", clean: "Merci beaucoup, vous ?" }
+    InLanguage { language: "en", speech_ms: 599, said: "Thank you for watching!", clean: "" }
+    InLanguage { language: "en", speech_ms: 600, said: "Thank you for watching!", clean: "Thank you for watching!" }
+    InLanguage { language: "en", speech_ms: 0, said: "Продолжение следует...", clean: "" }
+    InLanguage { language: "en", speech_ms: 0, said: "Thank you for watching. Please subscribe.", clean: "" }
+    InLanguage { language: "en", speech_ms: 100, said: "Thank you.", clean: "Thank you." }
+    InLanguage { language: "en", speech_ms: 100, said: "Thank you for watching the kids.", clean: "Thank you for watching the kids." }
+]
+
+priv fn english(mode: conf.FillerMode) -> Context {
+    Context { filler_mode: mode, fuzzy_dictionary: true, spoken_line_breaks: false, dictionary: [], language: "en", speech_ms: 60_000 }
+}
+
+/// The rows of a table that come out differently.
+priv fn wrong(table: [Row], make: |str| -> str) -> str {
+    let report = ""
+    for row in table {
+        let got = make(row.said)
+        if got != row.clean { report.push("\n${row.said}\n    gives $got\n    not   ${row.clean}") }
+    }
+    report
+}
+priv fn changed(texts: [str], make: |str| -> str) -> str {
+    let report = ""
+    for s in texts {
+        let got = make(s)
+        if got != s { report.push("\n$s\n    gives $got") }
+    }
+    report
+}
+
+test "standard mode cleans what the Rust app cleans" {
+    let cx = english(.Standard)
+    assert wrong(STANDARD, { s => before_ai(s, cx) }) == ""
+    assert changed(UNCHANGED, { s => before_ai(s, cx) }) == ""
+    // Another time makes no difference
+    assert wrong(STANDARD, { s => before_ai(before_ai(s, cx), cx) }) == ""
+}
+
+test "aggressive mode also drops extras between commas, the other modes do not" {
+    let cx = english(.Aggressive)
+    assert wrong(AGGRESSIVE, { s => before_ai(s, cx) }) == ""
+    assert changed(["It is, basically, done.", "I mean, it works.", "It's, kind of, hard."], { s => before_ai(s, english(.Standard)) }) == ""
+}
+
+test "with fillers off only what the recognizer made up goes" {
+    let cx = english(.Off)
+    assert changed(["Um, so I think, uh, we go", "hello world", "the the cat", "i think so", "It was, like, hard"], { s => before_ai(s, cx) }) == ""
+    assert before_ai("hello [BLANK_AUDIO] world", cx) == "hello world"
+    assert before_ai("[BLANK_AUDIO]", cx) == ""
+    assert before_ai("go go go go go go", cx) == "go"
+    assert before_ai("hello\nworld ", cx) == "hello world"
+}
+
+/// The language of a transcript for a setting and what the recognizer heard.
+priv fn language_of(set: str, heard: Option<str>) -> str {
+    Context.of(conf.Config { language: set.clone(), ..conf.Config {} }, heard, 5000).language.clone()
+}
+
+test "the language that was heard counts only if none is set" {
+    assert language_of("auto", .Some("de")) == "de"
+    // Somebody may write the settings by hand
+    assert language_of(" Auto ", .Some("de")) == "de"
+    assert language_of("AUTO", .None) == "AUTO"
+    assert language_of("fr", .Some("de")) == "fr"
+    let c = Context.of(conf.Config { filler_mode: .Aggressive, fuzzy_dictionary: false, spoken_line_breaks: true, dictionary: ["Rune"], ..conf.Config {} }, .None, 7)
+    assert c == Context { filler_mode: .Aggressive, fuzzy_dictionary: false, spoken_line_breaks: true, dictionary: ["Rune"], language: "auto", speech_ms: 7 }
+}
+
+test "every language keeps its words" {
+    for row in LANGUAGES {
+        let cx = Context { language: row.language.clone(), speech_ms: row.speech_ms, ..english(.Standard) }
+        assert before_ai(row.said, cx) == row.clean
+    }
+}
+
+test "each step alone does what it does in the Rust app" {
+    assert wrong(LOOPS, { s =>
+        let d = tokenize(s)
+        collapse_loops(mut d)
+        render(d)
+    }) == ""
+    assert changed(["the the the cat", "very very very good", "five five five five five five", "0 0 0 0", "ha ha ha"], { s =>
+        let d = tokenize(s)
+        collapse_loops(mut d)
+        render(d)
+    }) == ""
+    assert wrong(STUTTERS, { s => without_stutters(s) }) == ""
+    assert changed(DOUBLES, { s => without_stutters(s) }) == ""
+    assert wrong(REPAIRS, { s =>
+        let d = tokenize(s)
+        repair(mut d, repair_rules("en"))
+        render(d)
+    }) == ""
+    assert wrong(BREAKS, { s => with_lines(s) }) == ""
+    assert changed(LINES_OF_THINGS, { s => with_lines(s) }) == ""
+}
+
+priv fn without_stutters(s: str) -> str {
+    let d = tokenize(s)
+    collapse_stutters(mut d)
+    render(d)
+}
+
+priv fn with_lines(s: str) -> str {
+    let d = tokenize(s)
+    break_lines(mut d, false)
+    render(d)
+}
+
+test "spoken line breaks are made only when they are wanted" {
+    let cx = english(.Standard)
+    assert before_ai("Hello. New line. How are you?", cx) == "Hello. New line. How are you?"
+    cx.spoken_line_breaks = true
+    assert before_ai("Dear John, new line, um thanks for the note", cx) == "Dear John,\nThanks for the note"
+    assert before_ai("Point one. New paragraph. Point two.", cx) == "Point one.\n\nPoint two."
+    assert before_ai("I added a new line of products.", cx) == "I added a new line of products."
+}
+
+test "a hesitation that the dictionary holds is a word" {
+    let cx = Context { dictionary: [" HMM "], fuzzy_dictionary: false, ..english(.Standard) }
+    let d = tokenize("we love Hmm the band, um")
+    remove_fillers(mut d, filler_rules(d, cx, "en"))
+    assert render(d) == "we love Hmm the band"
+}
+
+test "nothing said is no text" {
+    let cx = english(.Standard)
+    for s in ["", " ", "\n\t", "...", ",", ". . .", "um, uh, er", "[BLANK_AUDIO] [Music]", "—", "\"\""] { assert before_ai(s, cx) == "" }
+    assert before_ai("a", cx) == "A"
+    assert before_ai("42", cx) == "42"
+}
+
+/// Pieces that the steps look at, in several scripts, with marks that combine and characters of every length.
+priv const PIECES_OF_TEXT: [str; 92] = [
+    "um", "uh", "Uhm", "er", "hmm", "mm", "ähm", "эм", "呃", "えーと", "あのー", "like", "you", "know", "y'know", "y’know", "basically", "I", "i",
+    "i'm", "i’m", "mean", "kind", "sort", "of", "the", "The", "a", "to", "should", "ship", "is", "was", "totally", "so", "and", "well", "maybe",
+    "wh-", "what", "b-b-but", "I-I", "new", "New", "line", "paragraph", "five", "5", "10:30", "1,000", "$3.50", "dr", "e.g.", "example.com/a?x=1,2",
+    "me@example.com", "@", "ich", "não", "vous", ",", ".", "..", "...", "…", "?", "!", ":", ";", "-", "--", "—", "\"", "'", "’", "“", "”", "«", "»",
+    "(", ")", "[Music]", "[", "*", "♪", "日本語", "。", "、", "İmza", "cafe\u{301}", "\u{A0}", "\u{202F}", "👩‍🚀",
+]
+priv const BLANKS: [str; 8] = [" ", " ", " ", "", "", "\n", "\t ", "\u{3000}"]
+
+/// The next number of a fixed random row.
+priv fn random(mut state: u64, below: u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    (state >> 11) % below
+}
+
+priv fn random_text(mut state: u64) -> str {
+    let out = ""
+    for _ in 0..random(mut state, 16) {
+        if random(mut state, 8) == 0 {
+            // Any character there is; U+0000 for the numbers that are none
+            out.push_char(std.text.Char.check(random(mut state, 0x11_0000).to_u32()) ?? std.text.Char(0))
+        } else { out.push(PIECES_OF_TEXT[random(mut state, 92)]) }
+        out.push(BLANKS[random(mut state, 8)])
+    }
+    out
+}
+
+test "no text stops the cleanup or keeps blanks at its ends" {
+    let state: u64 = 0x9E37_79B9_7F4A_7C15
+    let words: Vec<str> = ["OpenWhispr", "Kubernetes", "日本語", "C++", "Hmm"]
+    for _ in 0..100_000 {
+        let s = random_text(mut state)
+        let cx = Context {
+            filler_mode: match random(mut state, 3) { 0 => .Off, 1 => .Standard, _ => .Aggressive }
+            fuzzy_dictionary: random(mut state, 2) == 0, spoken_line_breaks: random(mut state, 2) == 0
+            dictionary: if random(mut state, 4) == 0 { words.clone() } else { [] }
+            language: match random(mut state, 7) { 0 => "de", 1 => "ja", 2 => "tr", 3 => "fr", 4 => "auto", _ => "en" }
+            speech_ms: random(mut state, 1500)
+        }
+        let out = before_ai(s, cx)
+        assert !out.starts_with(" ") && !out.ends_with(" ") && !out.ends_with("\t")
+    }
+}
+
+/// Runs of the same thing over and over, which must not cost the square of their length.
+@timeout(ms: 60_000)
+test "long runs of one thing stay fast" {
+    let cx = Context { spoken_line_breaks: true, ..english(.Aggressive) }
+    for piece in ["um like ", "Um. ", "um, ", "word, um, ", "like, ", "you know ", "five ", "word ", "(", "( like, ", "\"", ".", ",", "a-", "- um - ", "[", "*x ", "♪", "@a,", "a/b,", "new line ", "b-", "."] {
+        let said = piece.repeat(20_000)
+        assert before_ai(said, cx).len() <= said.len()
+    }
+}
+
+/// About 1,000 words, which is five minutes of speech, with every option on.
+test "five minutes of speech are cleaned in no time" {
+    let sentences = "Um, so I think, uh, we should like ship the new release on Friday, you know, because the the client is waiting. I- I mean, the open whisper team said that the build is, basically, done and we can deploy to cuberneties. Hmm, it was, like, really hard to test. Thank you for the update, new line, see you at five p.m. "
+    let said = sentences.repeat(17)
+    assert kit.words(said).len() >= 1000
+    let cx = Context { spoken_line_breaks: true, ..english(.Aggressive) }
+    let clean = before_ai(said, cx)
+    assert clean.starts_with("So I think we should ship the new release on Friday because the client is waiting. I mean, the open")
+    assert clean.contains("update,\nSee you at five p.m. so I think") && !clean.contains("Um") && !clean.contains(" uh")
+    // The best of many, so that a busy machine does not matter. A release build takes about 0.4 ms, this one 2 ms.
+    let best = std.u64.MAX
+    for _ in 0..20 {
+        let start = std.perf.now_ns()
+        before_ai(said, cx).len().black_box()
+        best = std.num.min(best, std.perf.now_ns() - start)
+    }
+    assert best < 10_000_000
+}
