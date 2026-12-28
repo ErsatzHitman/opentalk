@@ -41,7 +41,7 @@ priv fn part(move t: Team) {
     let _ = bell.into_vec()
 }
 
-pub layer MacPlayers(): plat.Players needs { std.sys.ProcSys, std.sys.Threads, os.Libc } {
+pub layer MacPlayers(): plat.Players needs { child.Spawn, std.sys.Threads, os.Libc } {
     let team: Team = gather("/usr/bin/osascript")
     defer part(move team)
     fn warm() { let _ = team.post(.Warm) }
@@ -50,7 +50,7 @@ pub layer MacPlayers(): plat.Players needs { std.sys.ProcSys, std.sys.Threads, o
     fn resume() { let _ = team.ask(false, os.now_ms() + BUDGET_MS) }
 }
 /// The same with a stand-in for `osascript`, for tests.
-pub layer PlayersThrough(program: str): plat.Players needs { std.sys.ProcSys, std.sys.Threads, os.Libc } {
+pub layer PlayersThrough(program: str): plat.Players needs { child.Spawn, std.sys.Threads, os.Libc } {
     let team: Team = gather(program)
     defer part(move team)
     fn warm() { let _ = team.post(.Warm) }
@@ -59,7 +59,7 @@ pub layer PlayersThrough(program: str): plat.Players needs { std.sys.ProcSys, st
 }
 
 /// False: there is no thread for it.
-priv fn Team.post(t: Team, w: Wish) -> bool needs { std.sys.ProcSys, std.sys.Threads, os.Libc } {
+priv fn Team.post(t: Team, w: Wish) -> bool needs { child.Spawn, std.sys.Threads, os.Libc } {
     t.line.with { mut l =>
         if l.is_empty() {
             let wishes: std.sync.Channel<Wish> = std.sync.Channel.new(0)
@@ -72,12 +72,12 @@ priv fn Team.post(t: Team, w: Wish) -> bool needs { std.sys.ProcSys, std.sys.Thr
     }
 }
 /// While a player is stuck, further pauses give up at once.
-priv fn Team.pause(t: Team) -> bool needs { std.sys.ProcSys, std.sys.Threads, os.Libc } {
+priv fn Team.pause(t: Team) -> bool needs { child.Spawn, std.sys.Threads, os.Libc } {
     let stuck = t.desk.with_mutex { mut d => let was = d.stuck; d.stuck = true; was }
     if stuck { return false }
     t.ask(true, os.now_ms() + BUDGET_MS)
 }
-priv fn Team.ask(t: Team, pause: bool, until: u64) -> bool needs { std.sys.ProcSys, std.sys.Threads, os.Libc } {
+priv fn Team.ask(t: Team, pause: bool, until: u64) -> bool needs { child.Spawn, std.sys.Threads, os.Libc } {
     let id = t.desk.with_mutex { mut d => d.id += 1; d.waiting = true; d.answer = false; d.id }
     if !t.post(if pause { .Pause { id, until } } else { .Resume { id } }) { t.desk.with_mutex { mut d => d.stuck = false }; return false }
     while true {
@@ -96,7 +96,7 @@ priv fn Shift.tell(j: Shift, id: u64, answer: bool) -> bool {
     let _ = j.bell.send(id)
     heard
 }
-priv fn work(move job: Shift) needs { std.sys.ProcSys, os.Libc } {
+priv fn work(move job: Shift) needs { child.Spawn, os.Libc } {
     let paused: Option<media.Owner> = .None
     while (try job.wishes.recv()) is .Ok(w) {
         match w {

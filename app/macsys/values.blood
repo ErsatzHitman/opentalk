@@ -26,14 +26,6 @@ pub fn blob(path: str, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
 priv fn decode(b64: str) -> Option<Vec<u8>> {
     match try std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard) { .Ok(b) => .Some(b), .Err(_) => .None }
 }
-/// Everything saved, to try a key on.
-pub fn blobs(path: str) -> Vec<Vec<u8>> needs { std.sys.Fs } {
-    let out: Vec<Vec<u8>> = []
-    if read_store(path) is .Some(store) {
-        for v in store.values_view() { if decode(v) is .Some(b) { out.push(b) } }
-    }
-    out
-}
 pub fn names(path: str) -> Vec<str> needs { std.sys.Fs } { match read_store(path) { .Some(s) => sorted(s), .None => [] } }
 priv fn sorted(store: Map<str, str>) -> Vec<str> {
     let names: Vec<str> = []
@@ -76,7 +68,7 @@ test "put, read, list, remove" {
         put(p, "groq", .Some([4]))?
         assert std.sys.Fs.read_text(p)? == "{\n  \"groq\": \"BA==\",\n  \"openai\": \"AQID\"\n}"
         assert blob(p, "openai") == Option.Some([1, 2, 3])
-        assert names(p) == ["groq", "openai"] && blobs(p).len() == 2
+        assert names(p) == ["groq", "openai"]
         put(p, "groq", .None)?
         put(p, "openai", .None)?
         assert std.sys.Fs.read_text(p)? == "{}"

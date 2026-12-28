@@ -94,7 +94,7 @@ priv const GO_ON: str = "-l JavaScript - resume const OWNER = {\"pid\":42,\"bund
 
 @timeout(ms: 30000)
 test "only what was seen to stop goes on, and only once" {
-    provide { bench.C, os.Libc, std.sys.Host, std.sys.Threads.Live, std.sys.ProcSys } {
+    provide { bench.C, os.Libc, std.sys.Host, std.sys.Threads.Live, child.Spawn } {
         let dir = bench.home(true)?
         provide { PlayersThrough(stand_in(dir)?) } {
             plat.Players.warm()
@@ -115,7 +115,7 @@ test "only what was seen to stop goes on, and only once" {
 
 @timeout(ms: 30000)
 test "a pause that comes too late is undone" {
-    provide { bench.C, os.Libc, std.sys.Host, std.sys.Threads.Live, std.sys.ProcSys } {
+    provide { bench.C, os.Libc, std.sys.Host, std.sys.Threads.Live, child.Spawn } {
         let dir = bench.home(true)?
         provide { PlayersThrough(stand_in(dir)?) } {
             says(dir, "1.2", "done", 42)
@@ -135,7 +135,7 @@ test "a pause that comes too late is undone" {
 
 @timeout(ms: 30000)
 test "a script that hangs is ended after three seconds, and quitting completes a resume" {
-    provide { bench.C, os.Libc, std.sys.Host, std.sys.Threads.Live, std.sys.ProcSys } {
+    provide { bench.C, os.Libc, std.sys.Host, std.sys.Threads.Live, child.Spawn } {
         let dir = bench.home(true)?
         let program = stand_in(dir)?
         let t: u64 = 0

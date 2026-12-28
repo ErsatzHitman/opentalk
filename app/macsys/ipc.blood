@@ -21,12 +21,10 @@ pub shareable extern service Entry { @c_symbol("ot_mac_port") priv fn on_message
 /// `info`: one word of memory, the phase the app shows now. The reply must be a CFData of our own; the port
 /// releases it. Everything but the question for the phase goes to the reader of the news, which knows what is an
 /// order.
-@target(os: "macos") @c_fn("ot_mac_port") pub fn on_message(_port: u64, id: i32, data: u64, info: u64) -> u64 {
-    provide { macsys.os.Libc, macsys.cf.C } {
-        if id == QUERY { return macsys.cf.data(word_bytes(macsys.cf.word_at(info))) }
-        if id > 0x8000 && id < 0x9000 { macsys.news.post(id.to_u32(), word_of(macsys.cf.bytes(data)) ?? 0) }
-        0
-    }
+@target(os: "macos") @c_fn("ot_mac_port") pub fn on_message(_port: u64, id: i32, data: u64, info: u64) -> u64 needs { macsys.os.Libc, macsys.cf.C } {
+    if id == QUERY { return macsys.cf.data(word_bytes(macsys.cf.word_at(info))) }
+    if id > 0x8000 && id < 0x9000 { macsys.news.post(id.to_u32(), word_of(macsys.cf.bytes(data)) ?? 0) }
+    0
 }
 pub fn word_bytes(w: u64) -> Vec<u8> { let b: Vec<u8> = []; b.push_u64_le(w); b }
 pub fn word_of(b: [u8]) -> Option<u64> { if b.len() == 8 { .Some(std.bytes.load_u64_le(b, 0)) } else { .None } }

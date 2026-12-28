@@ -20,32 +20,26 @@ pub shareable extern service Entry {
 }
 
 /// The center never looks into `observer`, so it carries the code.
-@target(os: "macos") @c_fn("ot_mac_all") pub fn on_all(_center: u64, observer: u64, _name: u64, _object: u64, _info: u64) {
-    provide { macsys.os.Libc } { macsys.news.post(observer.to_u32(), 0) }
+@target(os: "macos") @c_fn("ot_mac_all") pub fn on_all(_center: u64, observer: u64, _name: u64, _object: u64, _info: u64) needs { macsys.os.Libc } {
+    macsys.news.post(observer.to_u32(), 0)
 }
 /// The one block for all notes of NSWorkspace: which it is, only its name tells.
-@target(os: "macos") @c_fn("ot_mac_note") pub fn on_note(_block: u64, note: macsys.oc.Obj) {
-    provide { macsys.os.Libc, macsys.cf.C, macsys.oc.O } {
-        let name = macsys.oc.pooled() { => macsys.cf.text(macsys.oc.O.name_of(note)) }
-        for (n, code) in macsys.news.OF_WORKSPACE { if n == name { macsys.news.post(code, 0) } }
-    }
+@target(os: "macos") @c_fn("ot_mac_note") pub fn on_note(_block: u64, note: macsys.oc.Obj) needs { macsys.os.Libc, macsys.cf.C, macsys.oc.O } {
+    let name = macsys.oc.pooled() { => macsys.cf.text(macsys.oc.O.name_of(note)) }
+    for (n, code) in macsys.news.OF_WORKSPACE { if n == name { macsys.news.post(code, 0) } }
 }
 /// On a thread of Core Audio. `addresses`: `n` times selector, scope, element.
-@target(os: "macos") @c_fn("ot_mac_devices") pub fn on_devices(_object: u32, n: u32, addresses: u64, _client: u64) -> i32 {
-    provide { macsys.os.Libc, macsys.cf.C } {
-        let restarted = false
-        for i in 0..n.to_u64() { if (macsys.cf.word_at(addresses + i * 12) & 0xFFFFFFFF).to_u32() == RESTARTED { restarted = true } }
-        macsys.news.post(if restarted { macsys.news.SOUND_RESTARTED } else { macsys.news.DEVICES }, 0)
-    }
+@target(os: "macos") @c_fn("ot_mac_devices") pub fn on_devices(_object: u32, n: u32, addresses: u64, _client: u64) -> i32 needs { macsys.os.Libc, macsys.cf.C } {
+    let restarted = false
+    for i in 0..n.to_u64() { if (macsys.cf.word_at(addresses + i * 12) & 0xFFFFFFFF).to_u32() == RESTARTED { restarted = true } }
+    macsys.news.post(if restarted { macsys.news.SOUND_RESTARTED } else { macsys.news.DEVICES }, 0)
     0
 }
 /// SIGTERM and SIGINT. A handler may do nothing but write.
 @target(os: "macos") @c_fn("ot_mac_signal", signal_safe: true) pub fn on_signal(_sig: i32) needs { macsys.os.Libc } {
     let _ = macsys.os.Libc.write(macsys.news.FD, b"\x07\x90\0\0\0\0\0\0\0\0\0\0", std.ffi.CSize.from_u64(12)) // ENDING
 }
-@target(os: "macos") @c_fn("ot_mac_main") pub fn on_main(_context: u64) {
-    provide { N, Entry, macsys.cf.C, macsys.oc.O } { register() }
-}
+@target(os: "macos") @c_fn("ot_mac_main") pub fn on_main(_context: u64) needs { N, Entry, macsys.cf.C, macsys.oc.O } { register() }
 
 /// Listen from now on, for as long as the process lives. The registering itself waits for the main run loop,
 /// because that is where the notes arrive.

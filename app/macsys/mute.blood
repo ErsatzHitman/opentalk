@@ -142,8 +142,7 @@ pub fn unmute(token: str) -> bool needs { Devices } {
 priv fn parts(line: str) -> (str, str) {
     match try line.find("\t") { .Ok(i) => (line[0..i].clone(), line[i + 1..line.len()].clone()), .Err(_) => (line.clone(), "") }
 }
-/// The shortest numbers that read back as the same `f32`.
-/// As the Rust app writes them: a whole number has no point.
+/// The shortest numbers that read back as the same `f32`, as the Rust app writes them: a whole number has no point.
 priv fn volumes_text(v: Vec<f32>) -> str {
     let out: Vec<str> = []
     for x in v { out.push(if x == 0.0 { "0" } else if x == 1.0 { "1" } else { "$x" }) }

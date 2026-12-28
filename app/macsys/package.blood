@@ -1,6 +1,7 @@
 /// macOS: Keychain, launch agent, message port, mute, media, permissions, system events, app icons.
 Package {
     name: "macsys"
+    entry: "macsys.main.main"
     test_caps: [.Env, .Process, .Scheduler]
     deps: [
         Dep { name: "kit" }
@@ -11,9 +12,9 @@ Package {
     ]
     ffi: Ffi {
         symbols: [
-            "ot_*", "dlsym", "memmove", "calloc",
+            "ot_*", "dlsym", "memmove", "calloc", "free",
             "getenv", "getpid", "dup2", "close", "fcntl", "open", "flock", "write", "read", "signal", "pipe", "poll",
-            "removexattr", "statvfs", "sysctlbyname",
+            "posix_spawn*", "kill", "waitpid", "removexattr", "statvfs", "sysctlbyname",
             "CF*", "SecItemCopyMatching", "SecItemAdd", "SecKeychainSetUserInteractionAllowed",
             "AudioObject*", "notify_register_file_descriptor", "notify_cancel", "dispatch_async_f",
             "AXIsProcessTrusted", "AXIsProcessTrustedWithOptions", "CGEventTapCreate", "LSOpenCFURLRef",

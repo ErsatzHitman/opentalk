@@ -14,11 +14,9 @@ pub shareable extern service Entry {
     @c_symbol("ot_mac_tap") priv fn on_tap() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
     @c_symbol("ot_mac_mic") priv fn on_mic() -> std.ffi.CFn<fn(u64, u8)>
 }
-@target(os: "macos") @c_fn("ot_mac_tap") pub fn on_tap(_proxy: u64, _kind: u32, event: u64, _user: u64) -> u64 { event }
+@target(os: "macos") @c_fn("ot_mac_tap") pub fn on_tap(_proxy: u64, _kind: u32, event: u64, _user: u64) -> u64 needs { P } { event }
 /// The user answered the question about the microphone: look again.
-@target(os: "macos") @c_fn("ot_mac_mic") pub fn on_mic(_block: u64, _granted: u8) {
-    provide { macsys.os.Libc } { macsys.news.post(macsys.news.PERMISSIONS, 0) }
-}
+@target(os: "macos") @c_fn("ot_mac_mic") pub fn on_mic(_block: u64, _granted: u8) needs { macsys.os.Libc } { macsys.news.post(macsys.news.PERMISSIONS, 0) }
 
 /// (27, 3); (0, 0) when the system does not tell.
 pub fn version() -> (u32, u32) needs { P } {

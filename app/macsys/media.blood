@@ -15,14 +15,14 @@ pub struct Owner { pid: i64, bundle: str, title: str }
 priv const LIMIT_MS: u64 = 3000
 
 /// Pauses what plays; `Some` only when it was seen to stop. At most 3 s.
-pub fn pause(program: str) -> Option<Owner> needs { std.sys.ProcSys, macsys.os.Libc } { stopped(run(program, "pause", .None)) }
+pub fn pause(program: str) -> Option<Owner> needs { macsys.child.Spawn, macsys.os.Libc } { stopped(run(program, "pause", .None)) }
 /// Resumes `o` if it is still the current player and still paused.
-pub fn resume(program: str, o: Owner) needs { std.sys.ProcSys, macsys.os.Libc } { let _ = run(program, "resume", .Some(o.clone())) }
+pub fn resume(program: str, o: Owner) needs { macsys.child.Spawn, macsys.os.Libc } { let _ = run(program, "resume", .Some(o.clone())) }
 /// Asks and changes nothing: the next run starts faster.
-pub fn warm(program: str) needs { std.sys.ProcSys, macsys.os.Libc } { let _ = run(program, "get", .None) }
+pub fn warm(program: str) needs { macsys.child.Spawn, macsys.os.Libc } { let _ = run(program, "get", .None) }
 
 /// The line that the script answers with; empty when there was none in time.
-priv fn run(program: str, action: str, owner: Option<Owner>) -> str needs { std.sys.ProcSys, macsys.os.Libc } {
+priv fn run(program: str, action: str, owner: Option<Owner>) -> str needs { macsys.child.Spawn, macsys.os.Libc } {
     macsys.child.output(program, ["-l", "JavaScript", "-", action.clone()], source(owner), LIMIT_MS)
 }
 /// The owner goes in on stdin with the script: arguments, and so a title, show up in `ps`.

@@ -142,3 +142,21 @@ priv fn compare(mut seen: Seen, told: bool, out: std.sync.Sink<plat.HostEvent>) 
     if now.control != seen.control || now.mic != seen.mic { let _ = out.send(.PermissionsChanged) }
     seen = now
 }
+
+/// Every service of C and macOS that the layers of this package need, and the two layers below them.
+/// `main` provides these first.
+pub layer Mac = { os.Libc, child.Spawn, cf.C, oc.O, ipc.M, ipc.Entry, events.N, events.Entry, perms.P, perms.Entry, mute.A, keychain.S, autostart.X, apps.G, shell.L, mute.CoreAudio, KeychainLook }
+
+/// `main` contains `if false { macsys.keep_callbacks() }`: a program leaves out the C functions of another package
+/// that nothing calls, and only macOS calls these.
+pub fn keep_callbacks() needs { os.Libc, cf.C, oc.O, events.N, events.Entry, perms.P } {
+    if !(std.os.target() is .MacOs) { return }
+    let _ = ipc.on_message(0, 0, 0, 0)
+    events.on_all(0, 0, 0, 0, 0)
+    events.on_note(0, oc.O.workspace(oc.O.ns_workspace()))
+    let _ = events.on_devices(0, 0, 0, 0)
+    events.on_signal(0)
+    events.on_main(0)
+    let _ = perms.on_tap(0, 0, 0, 0)
+    perms.on_mic(0, 0)
+}
