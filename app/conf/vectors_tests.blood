@@ -1,0 +1,44 @@
+namespace conf
+
+/// The settings of a case, a document with the fields that differ from the default; read by the derived decoder
+/// alone, so that a mistake in `read` cannot hide on both sides.
+priv fn of(json: str) -> Config fails { std.json.Bad } { std.json.decode<Config>(json)? }
+
+test "settings files load as in the Rust app" {
+    provide { std.sys.Host } {
+        let lenient: Vec<str> = []
+        for case in golden.cases("core/core.config.load.json")? {
+            let file = golden.text(std.json.decode<std.json.Value>(case.given)?, "file")?
+            if case.want.starts_with("{\"ok\":") {
+                let (c, notes) = read(file)?
+                assert notes.is_empty() && c == of(case.want[6..case.want.len() - 1])?
+            } else if (try read(file)) is .Ok((_, notes)) {
+                // On purpose: Rust gives up the file, here one value is lost and named
+                assert notes.len() == 1
+                lenient.push(file)
+            }
+        }
+        assert std.text.join(lenient, "\n") == r#"{"theme":"purple"}
+{"mic_warm_hold_secs":-1}
+{"stt":{"provider":"nope"}}
+{"snippets":[{"trigger":"a","replacement":"b"},{"trigger":"c"}]}"#
+    }
+}
+
+test "the default settings are those of the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("core/core.config.default.json", { _ => std.json.encode(Config {}) })? == ""
+    }
+}
+
+test "a saved file has the bytes that the Rust app writes" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("core/core.config.save.json", { x => std.json.encode(write(read(golden.text(x, "file")?)?.0, "")) })? == ""
+    }
+}
+
+test "the limit of a rewrite is that of the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("llm/llm.rewrite_timeout_ms.json", { x => std.json.encode(of(x.get("cfg")?.encode())?.rewrite_timeout_ms()) })? == ""
+    }
+}

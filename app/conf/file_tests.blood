@@ -1,0 +1,197 @@
+namespace conf
+
+/// Numbers that look random and are the same on every run.
+struct Draw { state: u64 }
+@overflow(wrap)
+fn Draw.below(mut d: Draw, n: u64) -> u64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    (d.state >> 33) % n
+}
+fn Draw.coin(mut d: Draw) -> bool { d.below(2) == 0 }
+fn Draw.text(mut d: Draw) -> str {
+    let parts: [str; 20] = ["a", "Model/x-1", " ", "\"", "\\", "\n", "\t", "\u{0}", "\u{8}", "\u{1f}", "\u{7f}", "é", "İ", "中", "😀", "\u{2028}", "\u{feff}", "$$", "{", "null"]
+    let out = ""
+    for _ in 0..d.below(6) { out.push(parts[d.below(20)]) }
+    out
+}
+fn Draw.maybe(mut d: Draw) -> Option<str> { if d.coin() { .Some(d.text()) } else { .None } }
+fn Draw.count(mut d: Draw) -> u32 { let n: [u32; 5] = [0, 7, 300, 10_000, 0xFFFF_FFFF]; n[d.below(5)] }
+fn Draw.ms(mut d: Draw) -> u64 { let n: [u64; 5] = [0, 1, 10_000, 9_007_199_254_740_993, 0xFFFF_FFFF_FFFF_FFFF]; n[d.below(5)] }
+fn Draw.stt_models(mut d: Draw) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for _ in 0..d.below(5) { let id = STT_PROVIDERS[d.below(11)].id(); out.insert(move id, d.text()) }
+    out
+}
+fn Draw.llm_models(mut d: Draw) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for _ in 0..d.below(5) { let id = LLM_PROVIDERS[d.below(9)].id(); out.insert(move id, d.text()) }
+    out
+}
+fn Draw.stt(mut d: Draw) -> SttConfig {
+    SttConfig {
+        engine: if d.coin() { .Cloud } else { .Local }, local_model: d.text(), provider: STT_PROVIDERS[d.below(11)], models: d.stt_models()
+        prefer_streaming: d.coin(), custom_base_url: d.text(), custom_model: d.text(), corti_environment: d.text(), corti_tenant: d.text(), timeout_ms: d.ms()
+    }
+}
+fn Draw.ai(mut d: Draw) -> AiConfig {
+    AiConfig {
+        enabled: d.coin(), provider: LLM_PROVIDERS[d.below(9)], models: d.llm_models(), rewrite_models: d.llm_models(), rewrite_azure_deployment: d.text()
+        custom_base_url: d.text(), custom_prompt: d.text(), timeout_ms: d.ms(), rewrite_enabled: d.coin(), rewrite_timeout_ms: d.ms()
+        azure_endpoint: d.text(), azure_deployment: d.text(), azure_api_version: d.text(), azure_model: d.text()
+        bedrock_region: d.text(), vertex_project: d.text(), vertex_location: d.text()
+    }
+}
+fn Draw.config(mut d: Draw) -> Config {
+    let themes: [Theme; 3] = [.Auto, .Light, .Dark]
+    let places: [PanelPosition; 3] = [.BottomRight, .BottomCenter, .BottomLeft]
+    let fillers: [FillerMode; 3] = [.Off, .Standard, .Aggressive]
+    let words: Vec<str> = []
+    for _ in 0..d.below(4) { words.push(d.text()) }
+    let snippets: Vec<Snippet> = []
+    for _ in 0..d.below(4) { snippets.push(Snippet { trigger: d.text(), replacement: d.text() }) }
+    Config {
+        version: 3 + d.below(3).to_u32(), theme: themes[d.below(3)], audio_cues: d.coin(), pause_media: d.coin(), mute_system_audio: d.coin()
+        auto_paste: d.coin(), keep_in_clipboard: d.coin(), smart_spacing: d.coin(), floating_icon_auto_hide: d.coin(), panel_position: places[d.below(3)]
+        show_app_bubble: d.coin(), language: d.text(), start_minimized: d.coin(), mic_device_id: d.maybe(), mic_device_label: d.maybe()
+        mic_warm_hold_secs: d.count(), hotkey: d.text(), activation_mode: if d.coin() { .Tap } else { .Hold }, suppress_start_menu: d.coin()
+        stt: d.stt(), filler_mode: fillers[d.below(3)], fuzzy_dictionary: d.coin(), spoken_line_breaks: d.coin(), ai_cleanup: d.ai()
+        rewrite_trigger: d.text(), dictionary: move words, snippets: move snippets, history_enabled: d.coin(), history_retention_days: d.count()
+        keep_failed_audio: d.coin(), save_discarded: d.coin()
+    }
+}
+
+/// "stt.engine" and so on: every field, and the lists and maps as a whole.
+fn paths() -> Vec<str> {
+    let out: Vec<str> = []
+    let doc = value(std.json.encode(Config {}))
+    for key in keys(doc) {
+        out.push(key.clone())
+        if key == "stt" || key == "ai_cleanup" { for inner in keys(at(doc, key)) { out.push("$key.$inner") } }
+    }
+    out
+}
+fn value(json: str) -> std.json.Value { std.json.decode<std.json.Value>(json) ?? .Null }
+fn keys(v: std.json.Value) -> Vec<str> { if v is .Object { keys, .. } { [k.clone() for k in keys.view_of()] } else { [] } }
+/// What stands at "ai_cleanup.models"; `Null` if nothing.
+fn at(v: std.json.Value, path: str) -> std.json.Value {
+    let here = v.clone()
+    for key in path.split(".") { here = here.get(key) ?? .Null }
+    here
+}
+
+test "a thousand drawn settings come back as they were saved" {
+    let d = Draw { state: 1 }
+    let old = ""
+    let changed: std.Set<str> = std.Set.new()
+    let plain = value(std.json.encode(Config {}))
+    for _ in 0..1000 {
+        let c = d.config()
+        let text = write(c, "")
+        let (back, notes) = read(text)?
+        assert back == c && notes.is_empty() && write(back, "") == text
+        // Over the file of the settings before it nothing of those stays behind
+        assert write(c, old) == text && write(c, text) == text
+        let doc = value(text)
+        for p in paths() { if at(doc, p) != at(plain, p) { changed.insert(p.clone()) } }
+        old = text
+    }
+    for p in paths() { assert changed.contains(p) }
+}
+
+test "a value of the wrong type costs one field, and a note says which" {
+    for p in paths() {
+        let bad = if at(value(std.json.encode(Config {})), p).is_bool() { "7" } else { "true" }
+        let parts = p.split(".")
+        let text = if parts.len() == 1 { "{\"hotkey\":\"F8\",\"$p\":$bad}" } else { "{\"hotkey\":\"F8\",\"${parts[0]}\":{\"${parts[1]}\":$bad}}" }
+        let (c, notes) = read(text)?
+        assert notes == [unused(p)]
+        assert c == Config { hotkey: if p == "hotkey" { "Control+Super" } else { "F8" } }
+    }
+    let (c, notes) = read(r#"{"dictionary":["a",1,"b",null],"snippets":[{"trigger":"t"},{"trigger":"a","replacement":"b"}],"ai_cleanup":{"models":{"openai":5,"groq":"m"}},"stt":{"provider":"nope","timeout_ms":1.5}}"#)?
+    assert c.dictionary == ["a", "b"] && c.snippets == [Snippet { trigger: "a", replacement: "b" }]
+    assert c.ai_cleanup.models.len() == 1 && (c.ai_cleanup.models.get("groq")?) == "m"
+    assert notes == [unused("dictionary[1]"), unused("dictionary[3]"), unused("snippets[0]"), unused("ai_cleanup.models.openai"), unused("stt.provider"), unused("stt.timeout_ms")]
+}
+
+test "what is no settings file is refused without a word of its content" {
+    for text in ["", " ", "not json", "{\"hotkey\":\"secret\"", "\u{feff}{}", "[1]", "3", "\"secret\"", "null", "{} {}"] {
+        match try read(text) {
+            .Ok(_) => { assert false }
+            .Err(b) => { assert b.why.len() > 5 && !b.why.contains("secret") }
+        }
+    }
+    assert read("[]")?.0 == Config {}
+}
+
+test "keys of another version survive a save at any depth" {
+    let old = r#"{"version":7,"future":{"b":[1.50,1e3,{"x":null}],"a":18446744073709551616},"hotkey":"F8","stt":{"engine":"cloud","turbo":true,"models":{"openai":"m","newcorp":"n1"}},
+        "ai_cleanup":{"nested":{"deep":[{}]},"models":{"groq":"g","newcorp":7},"rewrite_models":{"groq":"r"}},"snippets":[{"trigger":"a","replacement":"1","color":"red"},{"trigger":"b","replacement":"2","color":"blue"},{"trigger":"c","color":"none"}]}"#
+    let (c, notes) = read(old)?
+    assert notes == [unused("ai_cleanup.models.newcorp"), unused("snippets[2]")]
+    c.hotkey = "F9"
+    // Back to the default model; the other list keeps its entry
+    let _ = c.ai_cleanup.models.shift_remove("groq")
+    // One snippet gets another trigger, one another text, and they change places
+    c.snippets = [Snippet { trigger: "b", replacement: "22" }, Snippet { trigger: "aa", replacement: "1" }, Snippet { trigger: "new", replacement: "3" }]
+    let text = write(c, old)
+    let doc = value(text)
+    assert at(doc, "version").encode() == "7" && at(doc, "hotkey").encode() == "\"F9\""
+    assert at(doc, "future").encode() == r#"{"b":[1.50,1e3,{"x":null}],"a":18446744073709551616}"#
+    assert at(doc, "stt.turbo").encode() == "true" && at(doc, "stt.models").encode() == r#"{"openai":"m","newcorp":"n1"}"#
+    assert at(doc, "ai_cleanup.nested").encode() == r#"{"deep":[{}]}"# && at(doc, "ai_cleanup.models").encode() == r#"{"newcorp":7}"#
+    assert at(doc, "ai_cleanup.rewrite_models").encode() == r#"{"groq":"r"}"#
+    assert at(doc, "snippets").encode() == r#"[{"trigger":"b","replacement":"22","color":"blue"},{"trigger":"aa","replacement":"1","color":"red"},{"trigger":"new","replacement":"3"}]"#
+    // Known keys first and in their order, then the others; a second save changes nothing
+    assert keys(doc)[0] == "version" && keys(doc)[keys(doc).len() - 1] == "future"
+    assert write(read(text)?.0, text) == text
+}
+
+test "a key that stands there twice is written once" {
+    let old = r#"{"hotkey":"F8","x":1,"hotkey":"F9","x":2,"stt":{"provider":"xai"},"stt":{"provider":"groq"}}"#
+    let (c, _) = read(old)?
+    assert c.hotkey == "F9" && c.stt.provider == .Groq
+    let doc = value(write(c, old))
+    assert at(doc, "x").encode() == "2"
+    for k in keys(doc) { let n: u64 = 0; for other in keys(doc) { if other == k { n += 1 } }; assert n == 1 }
+}
+
+test "an old file that is damaged does not stop a save" {
+    for old in ["", "not json", "[]", "5", "{\"stt\":5,\"snippets\":{},\"dictionary\":7,\"ai_cleanup\":[]}"] { assert write(Config {}, old) == write(Config {}, "") }
+}
+
+test "a file cut or changed anywhere is read or refused, never a trap" {
+    let d = Draw { state: 9 }
+    let text = write(d.config(), "")
+    for (i, _) in text.char_indices() {
+        assert (try read(text[..i])).is_err()
+        let next = i + text.decode_char(i).len
+        for other in ["", "\"", "{", "}", "0", "-"] { if (try read("${text[..i]}$other${text[next..]}")) is .Ok((c, _)) { assert write(c, text).len() > 1000 } }
+    }
+}
+
+test "versions 1 and 2 are carried over, once" {
+    let (one, _) = read(r#"{"version":1,"ai_cleanup":{"models":{"openrouter":"x/old"},"azure_deployment":"dep","rewrite_timeout_ms":10000}}"#)?
+    assert one.version == 3 && (one.ai_cleanup.rewrite_models.get("openrouter")?) == "x/old" && one.ai_cleanup.rewrite_azure_deployment == "dep"
+    assert one.ai_cleanup.rewrite_timeout_ms == 0 && one.rewrite_timeout_ms() == 30_000
+    let (two, _) = read(r#"{"version":2,"ai_cleanup":{"models":{"openrouter":"x/old"},"rewrite_timeout_ms":3000}}"#)?
+    assert two.version == 3 && two.ai_cleanup.rewrite_models.is_empty() && two.ai_cleanup.rewrite_timeout_ms == 3000
+    // As in the Rust app a file without a version counts as one of today
+    assert read(r#"{"ai_cleanup":{"rewrite_timeout_ms":10000}}"#)?.0.ai_cleanup.rewrite_timeout_ms == 10_000
+}
+
+test "the trigger phrase is off when it is blank or switched off" {
+    assert (Config {}).rewrite_trigger_effective() == .Some("rewrite this concisely")
+    assert Config { rewrite_trigger: "\u{a0} make it short " }.rewrite_trigger_effective() == .Some("make it short")
+    assert Config { rewrite_trigger: "\u{3000}" }.rewrite_trigger_effective() is .None
+    assert Config { ai_cleanup: AiConfig { rewrite_enabled: false } }.rewrite_trigger_effective() is .None
+}
+
+test "a provider is called the same in the maps of models and in its own field" {
+    for p in STT_PROVIDERS { assert std.json.encode(p) == "\"${p.id()}\"" }
+    for p in LLM_PROVIDERS { assert std.json.encode(p) == "\"${p.id()}\"" }
+}
+
+test "zero is the default limit of a cleanup" {
+    assert (Config {}).cleanup_timeout_ms() == 4000 && Config { ai_cleanup: AiConfig { timeout_ms: 0 } }.cleanup_timeout_ms() == 4000
+    assert Config { ai_cleanup: AiConfig { timeout_ms: 90_000 } }.cleanup_timeout_ms() == 90_000
+}

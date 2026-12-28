@@ -2,7 +2,11 @@
 Package {
     name: "conf"
     caps: []
+    test_caps: [.Fs, .Env]
     deps: [
         Dep { name: "kit" }
+    ]
+    test_deps: [
+        Dep { name: "golden", caps: [.Fs, .Env] }
     ]
 }
