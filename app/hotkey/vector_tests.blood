@@ -41,7 +41,7 @@ test "stamps keep every bit" {
             let word = encode_stamp(std.json.decode<f64>(c.given)?)
             let digits = hex((word & 0xFFFF_FFFF).to_u32())
             let high = hex((word >> 32).to_u32())
-            assert "${pad8(high)}${pad8(digits)}" == want.word_hex.upper()
+            assert "${pad8(high)}${pad8(digits)}" == want.word_hex.upper() // ascii
             assert decode_stamp(word) == want.decoded
         }
     }
