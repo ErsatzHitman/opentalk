@@ -1,0 +1,39 @@
+/// Lists are virtual: the frame asks for the rows on screen at every scroll step, so a row must not cost more in
+/// a long list.
+namespace datapages
+
+/// One row takes about 10,000 steps, most of them for its text, however long the list is. More end the test; a
+/// single look at 2,000 entries is more.
+@budget(max_steps: 13000)
+priv fn counted(p: Page, i: u32, c: conf.Config, d: page.Data) -> page.Row { p.row(i, c, d) }
+
+/// A row that also copies nothing long: a copied list counts as few steps.
+priv fn cheap(p: Page, i: u32, c: conf.Config, d: page.Data) -> page.Row {
+    let before = std.perf.heap_bytes()
+    let r = counted(p, i, c, d)
+    assert std.perf.heap_bytes() - before < 10_000
+    r
+}
+
+test "a row of 10,000 entries costs no more than one of ten" {
+    for n in [10i64, 10_000] {
+        let c = conf.Config { dictionary: ["word$i" for i in 0..n], snippets: [sn("trigger $i", "text $i") for i in 0..n] }
+        let last = n.to_u32() - 1
+        let words = world(.Dictionary, c, [])
+        assert words.body().rows == n.to_u32() && cheap(words.p, last, words.c, words.d).primary == "word$last"
+        words.edit(datapages.dictionary.FILTER, "word")
+        assert words.body().rows == n.to_u32() && cheap(words.p, last, words.c, words.d).primary == "word$last"
+        let list = world(.Snippets, c, [])
+        assert list.body().rows == n.to_u32() && cheap(list.p, last, list.c, list.d).secondary == "text $last"
+        // The list never shows as many; the answer to a search is taken as it comes
+        let h = world(.History, c, many(n))
+        h.d.history = hist.Recent { entries: h.file.clone(), more: true }
+        h.d.query = "body"
+        h.d.history_limit = 10_000
+        h.edit(datapages.history.SEARCH, "body")
+        let _ = h.p.fresh(mut h.c, h.d)
+        let shown = h.body().rows
+        assert shown == std.num.min(n, 2000).to_u32()
+        assert cheap(h.p, shown - 1, h.c, h.d).secondary == "note${four(n - shown.to_i64() + 1)} body"
+    }
+}
