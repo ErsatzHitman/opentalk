@@ -1,133 +1,315 @@
-/// The keyboard layout, and synthetic keys.
+/// `plat.Keys` for macOS: one thread with the event tap. It also watches the permission, because the
+/// tap must go the moment that is gone, and comes back when it is given again.
 namespace macin
 
-/// What the current layout says. Text input sources belong to the main thread: read this there, at
-/// the start and on kTISNotifySelectedKeyboardInputSourceChanged, and send it to the other threads.
-@derive(Copy)
-pub struct Layout {
-    vk: [u8; 128]
-    /// The key that gives "v" with Cmd held (Dvorak-QWERTY changes with Cmd).
-    v_key: u32
-    /// A composing input method (Japanese, Chinese...) is on: typed text would go through it.
-    input_method: bool
+priv const NO_PERMISSION: str = "macOS has not allowed OpenTalk to control this Mac"
+
+/// What goes to the app, and lines for its log.
+priv enum News { Event { e: plat.KeyEvent }, Log { note: Note } }
+
+priv enum KeysOrder { Start { spec: hotkey.Spec, allow_injected: bool }, Tell { c: plat.KeyCommand }, Stop }
+
+/// Wakes the thread. A signal stays, so nothing is lost while the thread is busy or has not begun.
+priv fn new_bell() -> u64 needs { Os } {
+    Os.new_loop_source(0, 0, SourceContext { version: 0, info: 0, retain: 0, release: 0, describe: 0, equal: 0, hash: 0, schedule: 0, cancel: 0, perform: Os.woken_proc() })
+}
+/// `run_loop`: known, and held, once the thread runs.
+priv fn ring(bell: u64, run_loop: Shared<Atomic<u64>>) needs { Os } {
+    if bell != 0 { Os.signal(bell) }
+    let rl = run_loop.with() { a => a.load(.Acquire) }
+    if rl != 0 { Os.wake_loop(rl) }
+}
+/// After the thread has ended.
+priv fn drop_bell(bell: u64, move run_loop: Shared<Atomic<u64>>) needs { Os } {
+    let rl = run_loop.with() { a => a.load(.Acquire) }
+    if rl != 0 { Os.cf_release(rl) }
+    if bell != 0 { Os.cf_release(bell) }
+    Shared.release_atomic(move run_loop)
 }
 
-/// The character of each key with `mods` (0 = none, 1 = Cmd), 0 where there is none or a dead key.
-priv fn characters(source: u64, mods: u32) -> Option<[u32; 128]> needs { Os } {
-    if source == 0 { return .None }
-    let data = Os.source_property(source, constant(c"kTISPropertyUnicodeKeyLayoutData"))
-    if data == 0 { return .None }
-    let layout = Os.data_ptr(data)
-    let kind = Os.keyboard_type().to_u32()
-    let t: [u32; 128] = [0u32; 128]
-    for kc in 0..128 {
-        let dead: u32 = 0
-        let n: u64 = 0
-        let out: [u16; 4] = [0u16; 4]
-        // 3 = kUCKeyActionDisplay, 1 = kUCKeyTranslateNoDeadKeysMask
-        if Os.translate(layout, kc.to_u16(), 3, mods, kind, 1, mut dead, 4, mut n, mut out) == 0 && n == 1 { t[kc] = out[0].to_u32() }
-    }
-    .Some(t)
+/// The work of the bell's source: it only has to end the sleep.
+@target(os: "macos") @c_fn("otk_woken") pub fn woken(_info: u64) needs { Os } {}
+
+/// The thread's part.
+priv linear struct KeysJob { orders: std.sync.Channel<KeysOrder>, out: std.sync.Sink<News>, source: u64, run_loop: Shared<Atomic<u64>> }
+pub fn KeysJob.close(move j: KeysJob) {
+    let KeysJob { orders, out, run_loop, .. } = move j
+    std.sync.Channel.release(move orders)
+    std.sync.Sink.release(move out)
+    Shared.release_atomic(move run_loop)
 }
 
-pub fn Layout.read() -> Layout needs { Os } {
-    let now = Os.layout_now()
-    let ascii = Os.layout_ascii()
-    // Input methods and layouts without Latin letters answer nothing usable: take the ASCII one.
-    let plain = characters(now, 0) ?? characters(ascii, 0) ?? [0u32; 128]
-    let v_key: u32 = 0xFFFF
-    for src in [now, ascii] {
-        if characters(src, 1) is .Some(t) { for kc in 0u32..128u32 { if v_key == 0xFFFF && t[kc.to_u64()] == 'v' { v_key = kc } } }
-    }
-    let source = Os.source_now()
-    let kind = if source == 0 { 0 } else { Os.source_property(source, constant(c"kTISPropertyInputSourceType")) }
-    // Interned constants: the same object when equal.
-    let input_method = kind != 0 && kind != constant(c"kTISTypeKeyboardLayout")
-    for s in [now, ascii, source] { if s != 0 { Os.cf_release(s) } }
-    Layout { vk: hotkey.mac_layout(plain), v_key: if v_key == 0xFFFF { 9 } else { v_key }, input_method }
-}
-
-/// Is Cmd, Shift, Ctrl, Option or Fn down?
-pub fn modifiers_held() -> bool needs { Os } { Os.source_flags(1) & 0x9E0000 != 0 }
-
-/// A private source: the user's own modifiers do not leak into our events, and no input is held up.
-priv fn source() -> u64 needs { Os } {
-    let s = Os.new_source(-1)
-    if s != 0 { Os.source_suppression(s, 0.0) }
-    s
-}
-
-/// Cmd+V. `whole`: with the Cmd key itself, which remote desktops and virtual machines need.
-pub fn send_paste(v_key: u32, whole: bool) -> bool needs { Os } {
-    let src = source()
-    if src == 0 { return false }
-    let cmd: u64 = 0x100008
-    let keys: Vec<(u32, bool, u64)> = [(v_key, true, cmd), (v_key, false, cmd)]
-    if whole { keys = [(0x37u32, true, cmd), (v_key, true, cmd), (v_key, false, cmd), (0x37u32, false, 0u64)] }
-    let events: Vec<u64> = []
-    for (key, down, flags) in keys {
-        let e = Os.new_key_event(src, key.to_u16(), down)
-        if e == 0 { continue }
-        Os.set_flags(e, flags)
-        Os.set_field(e, 42, PASTE_MARK)
-        events.push(e)
-    }
-    // All or nothing: half a chord would leave Cmd down.
-    let ok = events.len() == keys.len()
-    for i in 0..events.len() {
-        if ok {
-            if i > 0 { let _ = Os.usleep(8000) }
-            Os.post(1, events[i])
-        }
-        Os.cf_release(events[i])
-    }
-    Os.cf_release(src)
-    ok
-}
-
-/// Short text without control characters can be typed instead of pasted.
-pub fn typeable(text: str) -> bool {
-    let n: u64 = 0
-    for c: u32 in text.chars() { if c < 32 || c == 127 { return false }; n += if c > 0xFFFF { 2 } else { 1 } }
-    n <= 2000
-}
-
-/// Cut into pieces of at most 20 UTF-16 units (more is dropped by the system), never inside a
-/// surrogate pair, a combining sequence or a joined emoji.
-pub fn pieces(text: str) -> Vec<Vec<u16>> {
-    let out: Vec<Vec<u16>> = []
-    let cur: Vec<u16> = []
-    let at: u64 = 0
-    while at < text.len() {
-        let end = std.text.next_grapheme(text, at)
-        let u = std.utf16.utf8_to_utf16(text[at..end])
-        at = end
-        if cur.len() > 0 && cur.len() + u.len() > 20 { out.push(move cur); cur = [] }
-        for x in u {
-            // One character longer than an event: at least keep its pairs whole.
-            if cur.len() >= 20 || (cur.len() == 19 && x >= 0xD800 && x < 0xDC00) { out.push(move cur); cur = [] }
-            cur.push(x)
+/// Needs a main thread that runs its loop: the keyboard layout and the news of the front app come from
+/// there. The hotkey works before that, with the places of a US keyboard.
+pub layer MacKeys(): plat.Keys needs { std.sys.Threads, store.Log, Os } {
+    let bell: u64 = new_bell()
+    let run_loop: Shared<Atomic<u64>> = Shared.new_atomic(0u64)
+    defer drop_bell(bell, move run_loop)
+    let over: Shared<Atomic<bool>> = Shared.new_atomic(false)
+    defer drop_flag(move over)
+    let last: Shared<Mutex<Option<plat.Target>>> = no_target()
+    defer drop_target(move last)
+    let out: std.sync.Channel<News> = std.sync.Channel.unbounded()
+    defer drop_news(move out)
+    let observer: Observer = watch_front(last, out)
+    defer Observer.close(observer)
+    let crew: std.sync.Channel<std.sys.Thread<()>> = std.sync.Channel.new(1)
+    defer join_all(move crew)
+    let orders: std.sync.Sink<KeysOrder> = start_keys(bell, run_loop, out, crew)
+    defer end_keys(move orders, bell, run_loop)
+    fn start(spec: hotkey.Spec, allow_injected: bool) { let _ = orders.send(.Start { spec, allow_injected }); ring(bell, run_loop) }
+    fn tell(c: plat.KeyCommand) { let _ = orders.send(.Tell { c: c.clone() }); ring(bell, run_loop) }
+    fn next(wait_ms: u64) -> Option<plat.KeyEvent> {
+        let end = std.perf.now_ns() + std.num.min(wait_ms, 86400000) * 1000000
+        loop {
+            // Only the log is of interest after the end. The caller's loop must not spin meanwhile.
+            if (over.with() { a => a.load(.Acquire) }) {
+                let _ = Os.usleep(std.num.min(wait_ms, 50).to_u32() * 1000)
+                while out.try_recv() is .Ok(n) { if n is .Log { note } { note.write() } }
+                return .None
+            }
+            let now = std.perf.now_ns()
+            match out.recv_timeout(if end > now { end - now } else { 0 }) {
+                .Ok(n) => match n { .Event { e } => return .Some(e), .Log { note } => note.write() }
+                .Err(_) => return .None
+            }
         }
     }
-    if cur.len() > 0 { out.push(move cur) }
-    out
+    fn front() -> Option<plat.Target> {
+        let known = last.with_mutex() { mut t => t.clone() }
+        resolve(front_app(), known, own_pid())
+    }
+    fn route() -> plat.KeyRoute { .Direct }
+    fn stop() { over.with() { a => a.store(true, .Release) }; let _ = orders.send(.Stop); ring(bell, run_loop) }
 }
 
-pub fn type_text(pid: i32, text: str) -> bool needs { Os } {
-    let src = source()
-    if src == 0 { return false }
-    for p in pieces(text) {
-        for down in [true, false] {
-            let e = Os.new_key_event(src, 0, down)
-            if e == 0 { Os.cf_release(src); return false }
-            Os.set_flags(e, 0)
-            Os.set_field(e, 42, PASTE_MARK)
-            Os.set_text(e, p.len(), p)
-            Os.post_to(pid, e)
-            Os.cf_release(e)
+priv fn watch_front(last: Shared<Mutex<Option<plat.Target>>>, out: std.sync.Channel<News>) -> Observer needs { Os } {
+    Observer.open(Watch { last: last.share(), out: out.sink(), own_pid: own_pid() })
+}
+priv fn no_target() -> Shared<Mutex<Option<plat.Target>>> { let none: Option<plat.Target> = .None; Shared.new_mutex(move none) }
+priv fn drop_target(move t: Shared<Mutex<Option<plat.Target>>>) { Shared.release_mutex(move t) }
+priv fn drop_flag(move f: Shared<Atomic<bool>>) { Shared.release_atomic(move f) }
+priv fn drop_news(move c: std.sync.Channel<News>) { std.sync.Channel.release(move c) }
+
+/// A thread of ours. The handle lies in a channel because a layer's state must be something that
+/// several threads may look at.
+priv fn start_thread<A: ?Discard + std.Portable>(name: str, crew: std.sync.Channel<std.sys.Thread<()>>, move job: A, entry: (move A) -> ()) -> Option<A> needs { std.sys.Threads } {
+    match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some(name.clone()) }, entry) {
+        .Ok(t) => {
+            // The channel has room for it and is open.
+            match move crew.send(move t) { .Ok(_) => (), .Err(e) => match move e { .Full { item } | .Closed { item } => std.sys.Thread.join(move item) } }
+            .None
         }
-        let _ = Os.usleep(2000)
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; .Some(move arg) }
     }
-    Os.cf_release(src)
-    true
+}
+priv fn join_all(move crew: std.sync.Channel<std.sys.Thread<()>>) { std.sync.Channel.close_drain(move crew) { move t => std.sys.Thread.join(move t) } }
+
+priv fn start_keys(bell: u64, run_loop: Shared<Atomic<u64>>, out: std.sync.Channel<News>, crew: std.sync.Channel<std.sys.Thread<()>>) -> std.sync.Sink<KeysOrder> needs { std.sys.Threads, Os } {
+    let orders: std.sync.Channel<KeysOrder> = std.sync.Channel.unbounded()
+    let to = orders.sink()
+    let job = KeysJob { orders: move orders, out: out.sink(), source: bell, run_loop: run_loop.share() }
+    if move start_thread("keys", crew, move job, { move j => run_keys(move j) }) is .Some(j) {
+        j.send(.Lost { why: "The system gave no thread for the hotkey" })
+        j.close()
+    }
+    to
+}
+priv fn end_keys(move orders: std.sync.Sink<KeysOrder>, bell: u64, run_loop: Shared<Atomic<u64>>) needs { Os } {
+    let _ = orders.send(.Stop)
+    ring(bell, run_loop)
+    std.sync.Sink.release(move orders)
+}
+
+pub fn KeysJob.send(j: KeysJob, e: plat.KeyEvent) { let _ = j.out.send(.Event { e: e.clone() }) }
+pub fn KeysJob.say(j: KeysJob, line: str) { let _ = j.out.send(.Log { note: Note { warning: false, line: line.clone() } }) }
+pub fn KeysJob.warn(j: KeysJob, line: str) { let _ = j.out.send(.Log { note: Note { warning: true, line: line.clone() } }) }
+
+// --- the thread
+
+/// QOS_CLASS_USER_INTERACTIVE: every key press on the Mac waits for this thread.
+priv const TOP_PRIORITY: u32 = 0x21
+/// A missing permission is looked for this often; that costs next to nothing.
+priv const POLL_NS: u64 = 2000000000
+/// The window server may learn of a change a moment after the notification: look twice.
+priv const SETTLE_NS: u64 = 500000000
+/// macOS says yes and still gives no tap: try again, but not for ever.
+priv const RETRY_NS: u64 = 5000000000
+priv const RETRIES: u32 = 12
+priv const NEVER: u64 = std.u64.MAX
+
+/// When to look at the permission, and what the app was told last.
+@derive(Copy, Eq, Show)
+pub struct Pulse { look_at: u64 = 0, again_at: u64 = NEVER, tries: u32 = 0, told: Told = .Nothing }
+@derive(Copy, Eq, Show) pub enum Told { Nothing, Live, Lost }
+
+/// A privacy setting changed: look now and once more a moment later.
+pub fn Pulse.stir(mut p: Pulse, now: u64) { p.look_at = now; p.again_at = now + SETTLE_NS; p.tries = 0 }
+pub fn Pulse.due(p: Pulse, now: u64) -> bool { now >= p.look_at || now >= p.again_at }
+/// The outcome of a look: when is the next one?
+pub fn Pulse.looked(mut p: Pulse, now: u64, allowed: bool, open: bool) {
+    if now >= p.again_at { p.again_at = NEVER }
+    p.look_at = if open { p.tries = 0; NEVER }
+        else if !allowed { p.tries = 0; now + POLL_NS }
+        else if p.tries < RETRIES { p.tries += 1; now + RETRY_NS }
+        else { NEVER }
+}
+/// Seconds to sleep.
+pub fn Pulse.sleep(p: Pulse, now: u64) -> f64 {
+    let at = std.num.min(p.look_at, p.again_at)
+    if at == NEVER { 86400.0 } else if at <= now { 0.0 } else { (at - now).to_f64() / 1000000000.0 }
+}
+
+priv fn run_keys(move j: KeysJob) needs { Os } {
+    let _ = Os.set_qos(TOP_PRIORITY, 0)
+    let rl = Os.run_loop()
+    j.run_loop.with() { a => a.store(Os.cf_retain(rl), .Release) }
+    let mode = constant(c"kCFRunLoopDefaultMode")
+    if j.source != 0 { Os.add_source(rl, j.source, mode) }
+    let home: std.sync.Channel<Report> = std.sync.Channel.unbounded()
+    // A channel closes with its last sink, and those of the errands go one by one.
+    let open = home.sink()
+    match std.hot.try_box_new_shared<State>(State.new(hotkey.Spec {}, us_layout().vk)) {
+        .Ok(cell) => { j.serve(home, cell); std.hot.box_drop<State>(cell) }
+        .Err(_) => j.send(.Lost { why: "There is no memory for the hotkey" })
+    }
+    std.sync.Sink.release(move open)
+    std.sync.Channel.release(move home)
+    if j.source != 0 { Os.remove_source(rl, j.source, mode) }
+    j.close()
+}
+
+/// Sleeps until something happened on this run loop, `seconds` at most.
+priv fn sleep(mode: u64, seconds: f64) needs { Os } {
+    // 1 = kCFRunLoopRunFinished: there is nothing to wait for, which must not become a spin.
+    if Os.run_mode(mode, seconds, true) == 1 { let _ = Os.usleep(50000) }
+}
+
+/// `Renew`: the tap must be made again.
+@derive(Copy) priv enum Next { GoOn, Renew, Stop }
+
+priv fn KeysJob.serve(j: KeysJob, home: std.sync.Channel<Report>, cell: u64) needs { Os } {
+    let mode = constant(c"kCFRunLoopDefaultMode")
+    let started = false
+    let pulse = Pulse {}
+    while !started {
+        match j.obey(home, cell, mut started, mut pulse) { .Stop => return, .GoOn | .Renew => () }
+        if !started { sleep(mode, 86400.0) }
+    }
+    let privacy = Privacy.open(cell)
+    defer Privacy.close(privacy)
+    if privacy.token < 0 { j.warn("hotkey: cannot listen for privacy changes") }
+    let tap = Tap {}
+    loop {
+        let found = std.hot.with_box_mut<State, Found>(cell, { mut s => s.collect() })
+        j.report(cell, found)
+        let now = std.perf.now_ns()
+        if found.privacy { pulse.stir(now) }
+        // macOS switches a tap off that kept a key waiting, but says so only with the next key, which is
+        // then lost: so look after every key.
+        let off = tap.port != 0 && (found.disabled || !Os.tap_is_enabled(tap.port))
+        if off || pulse.due(now) {
+            let allowed = !(control() is .None)
+            if tap.port != 0 && !allowed {
+                tap.close()
+                tap = Tap {}
+                j.warn("hotkey off: macOS no longer lets OpenTalk watch the keyboard")
+                j.reset(cell)
+            } else if off {
+                j.warn("hotkey: macOS had switched the keyboard tap off; it is on again")
+                j.reset(cell)
+                Os.tap_enable(tap.port, true)
+            } else if tap.port == 0 && allowed {
+                j.reset(cell)
+                tap = Tap.open(cell)
+            }
+            pulse.looked(now, allowed, tap.port != 0)
+            let told = if tap.port != 0 { Told.Live } else { Told.Lost }
+            if told != pulse.told {
+                pulse.told = told
+                j.send(if told is .Live { .Live } else { .Lost { why: NO_PERMISSION } })
+            }
+        }
+        while home.try_recv() is .Ok(r) { j.hear(cell, r) }
+        match j.obey(home, cell, mut started, mut pulse) {
+            .Stop => break
+            .GoOn => ()
+            // It can be dead after sleep without a word, and still say that it is on.
+            .Renew => if tap.port != 0 { tap.close(); tap = Tap {}; j.say("hotkey hook reinstalled") }
+        }
+        sleep(mode, pulse.sleep(std.perf.now_ns()))
+    }
+    tap.close()
+    j.reset(cell)
+    let injected = std.hot.with_box<State, u64>(cell, { s => s.injected })
+    if injected > 0 { j.say("hotkey: $injected key events came from other programs, not from a keyboard") }
+}
+
+/// What the main thread answered.
+priv fn KeysJob.hear(j: KeysJob, cell: u64, r: Report) {
+    match r {
+        .Layout { l } => std.hot.with_box_mut<State, ()>(cell, { mut s => s.vk = l.vk })
+        .SecureInput { owner: .Some(app) } => j.warn("secure keyboard entry is on in $app: macOS hides Esc from us, so it cannot cancel this dictation")
+        _ => ()
+    }
+}
+
+priv fn held() -> hotkey.Held needs { Os } { hotkey.Held { mods: hotkey.mac_mods(Os.source_flags(SESSION)) } }
+
+/// Changes the matcher; a press that was cut short still gets its end.
+priv fn KeysJob.edit(j: KeysJob, cell: u64, f: |mut State| -> Option<hotkey.Event>) {
+    if std.hot.with_box_mut<State, Option<hotkey.Event>>(cell, f) is .Some(event) { j.send(.Key { event, at_ns: std.perf.now_ns() }) }
+}
+/// Events were missed, so what the matcher remembers is stale.
+priv fn KeysJob.reset(j: KeysJob, cell: u64) needs { Os } { let h = held(); j.edit(cell, { mut s => s.m.reset(h) }) }
+
+/// Sends on what the callback noted.
+priv fn KeysJob.report(j: KeysJob, cell: u64, f: Found) {
+    for i in 0..f.n {
+        let (code, at_ns) = f.ring[i]
+        let .Some(event) = hotkey.Event.from_code(code) else { continue }
+        j.send(match event {
+            .CaptureUpdate => .Captured { accel: std.hot.with_box<State, str>(cell, { s => s.m.capture_preview() }), done: false }
+            .CaptureDone => .Captured { accel: std.hot.with_box<State, str>(cell, { s => s.m.capture_result() ?? "" }), done: true }
+            .CaptureCancel => .CaptureCancelled
+            _ => .Key { event, at_ns }
+        })
+    }
+}
+
+priv fn KeysJob.obey(j: KeysJob, home: std.sync.Channel<Report>, cell: u64, mut started: bool, mut pulse: Pulse) -> Next needs { Os } {
+    let next = Next.GoOn
+    while j.orders.try_recv() is .Ok(o) {
+        let h = held()
+        let ms = std.perf.now_ns().to_f64() / 1000000.0
+        match o {
+            .Stop => return .Stop
+            .Start { spec, allow_injected } => {
+                j.edit(cell, { mut s => { s.m.allow_injected = allow_injected; s.m.set_spec(spec, h) } })
+                j.ask(home, .ReadLayout)
+                started = true
+            }
+            .Tell { c } => match c {
+                .SetHotkey { spec } => j.edit(cell, { mut s => s.m.set_spec(spec, h) })
+                .EscCapture { on } => {
+                    let was_on = std.hot.with_box_mut<State, bool>(cell, { mut s => let was = s.m.esc_capture; s.m.esc_capture = on; was })
+                    if on && !was_on { j.ask(home, .AskSecureInput) }
+                }
+                .BeginCapture => j.edit(cell, { mut s => s.m.begin_capture(h, ms) })
+                .EndCapture => j.edit(cell, { mut s => s.m.end_capture(h) })
+                .RearmCapture => j.edit(cell, { mut s => { s.m.capture_rearm(); .None } })
+                .Reset => { j.reset(cell); j.ask(home, .ReadLayout); pulse.look_at = 0; pulse.tries = 0; next = .Renew }
+                // macOS has no Start menu.
+                .MaskStartMenu { .. } => ()
+            }
+        }
+    }
+    next
+}
+
+/// The main thread answers into `home` and wakes this one: a key must never wait for the UI.
+priv fn KeysJob.ask(j: KeysJob, home: std.sync.Channel<Report>, move what: Errand) needs { Os } {
+    let to = home.sink()
+    send_to_main(move what, to, if j.source == 0 { Ring {} } else { Ring.of(j.source, Os.run_loop()) })
+    std.sync.Sink.release(move to)
 }

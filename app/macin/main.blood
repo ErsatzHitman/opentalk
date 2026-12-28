@@ -1,0 +1,103 @@
+/// A program for trying the layers on a Mac: they are driven by lines on standard input, with one line
+/// on standard output for everything that happens. The main thread runs its loop, as in the app.
+///
+/// macOS gives the permission to whoever is responsible for the process: the terminal, or the CI runner
+/// that runs the tests.
+namespace macin.main
+
+/// Log lines go where the events go.
+priv layer Lines: store.Log needs { macin.Os, std.sys.Stdio } {
+    fn say(area: str, text: str) { say("log $area $text") }
+    fn warn(area: str, text: str) { say("warning $area $text") }
+    fn flush() {}
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Threads } fails { std.sys.IoError } {
+    if !(std.os.target() is .MacOs) { std.sys.Stdio.write_out("this program is for macOS\n")?; return }
+    provide { std.tasks.PoolTasks, macin.Os } {
+        // Never runs. Without these calls the callbacks of another package are left out of the program.
+        if false { macin.keep_callbacks() }
+        provide { Lines } { provide { macin.MacKeys(), macin.MacBoard() } { drive() } }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+priv fn drive() needs { std.tasks.Tasks, std.sys.Stdio, macin.Os, plat.Keys, plat.Board } {
+    let pastes: std.sync.Channel<plat.PasteJob> = std.sync.Channel.new(16)
+    let over = Shared.new_atomic(false)
+    let main_loop = macin.Os.run_loop()
+    scope {
+        let events = fork { while !(over.with() { a => a.load(.Acquire) }) { if plat.Keys.next(100) is .Some(e) { say(event(e)) } } }
+        let lane = fork { while (try pastes.recv()) is .Ok(job) { let o = plat.Board.paste(job); say("pasted ${job.seq} ${o}") } }
+        let orders = fork {
+            let input = std.io.StdinLineReader.new(.{})
+            let aim: Option<plat.Target> = .None
+            loop {
+                let line: Option<Option<str>> = try input.next_line()
+                let .Some(.Some(l)) = line else { break }
+                if !obey(l, pastes, mut aim) { break }
+            }
+            over.with() { a => a.store(true, .Release) }
+            macin.Os.stop_loop(main_loop)
+        }
+        while !(over.with() { a => a.load(.Acquire) }) { macin.run_main_loop() }
+        std.tasks.Task.join_ok(move orders)
+        std.sync.Channel.close(pastes)
+        std.tasks.Task.join_ok(move lane)
+        std.tasks.Task.join_ok(move events)
+    }
+    std.sync.Channel.release(move pastes)
+    Shared.release_atomic(move over)
+}
+
+priv fn event(e: plat.KeyEvent) -> str {
+    match e {
+        .Key { event, .. } => "key ${event}"
+        .Captured { accel, done } => if done { "captured $accel" } else { "capturing $accel" }
+        .Front { target } => "front ${target_line(target)}"
+        .CaptureCancelled => "capture cancelled"
+        .NotSwallowed => "not swallowed"
+        .Assigned { label } => "assigned $label"
+        .Lost { why } => "lost $why"
+        .Live => "live"
+    }
+}
+priv fn target_line(t: plat.Target) -> str { "id=${t.class_name} exe=${t.exe} pid=${t.pid} path=${t.path}" }
+
+/// `aim`: the app that `aim` found in front, for `pasteto`. False: the end.
+priv fn obey(line: str, pastes: std.sync.Channel<plat.PasteJob>, mut aim: Option<plat.Target>) -> bool needs { std.sys.Stdio, plat.Keys, plat.Board } {
+    let words = line.split(" ")
+    let first = if words.len() > 1 { words[1].clone() } else { "" }
+    let rest = if first.is_empty() { "" } else { line[words[0].len() + 1..].clone() }
+    match words[0] {
+        "start" => plat.Keys.start(spec(first), true)
+        "hotkey" => plat.Keys.tell(.SetHotkey { spec: spec(first) })
+        "esc" => plat.Keys.tell(.EscCapture { on: first == "on" })
+        "capture" => plat.Keys.tell(.BeginCapture)
+        "endcapture" => plat.Keys.tell(.EndCapture)
+        "rearm" => plat.Keys.tell(.RearmCapture)
+        "reset" => plat.Keys.tell(.Reset)
+        "stop" => plat.Keys.stop()
+        "front" => match plat.Keys.front() { .Some(t) => say("is front ${target_line(t)}"), .None => say("is front nothing") }
+        "prepare" => plat.Board.prepare()
+        "discard" => plat.Board.discard()
+        "aim" => { aim = plat.Keys.front(); say("aimed") }
+        // paste <seq> <restore|keep> <text>, into the app in front; \n in it is a line break
+        "paste" | "pasteto" => if words.len() > 3 {
+            let at = words[0].len() + first.len() + words[2].len() + 3
+            let text = line[at..].clone().replace("\\n", "\n")
+            let target = if words[0] == "paste" { plat.Keys.front() } else { aim.clone() }
+            let _ = pastes.send(plat.PasteJob { seq: std.num.parse_u64(first) ?? 0, text, spacing: false, restore: words[2] == "restore", target })
+        } else { say("${words[0]} <seq> <restore|keep> <text>") }
+        "cancel" => plat.Board.cancel(std.num.parse_u64(first) ?? 0)
+        "copy" => say("copied ${plat.Board.copy(rest)}")
+        "read" => match plat.Board.read() { .Some(t) => say("read $t"), .None => say("read nothing") }
+        "finish" => { plat.Board.finish(); say("finished") }
+        "quit" => return false
+        _ => say("unknown ${words[0]}")
+    }
+    true
+}
+
+priv fn spec(accel: str) -> hotkey.Spec { hotkey.parse(accel, .Mac) ?? hotkey.Spec {} }

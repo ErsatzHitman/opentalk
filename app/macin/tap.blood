@@ -1,0 +1,184 @@
+/// The global hotkey: an active session event tap.
+///
+/// An active tap holds up ALL input of the session until its callback answers. So: the callback never
+/// waits; it has a thread of its own with high priority; and when the permission is withdrawn the tap
+/// is taken down at once, because macOS then leaves it installed but unanswered and the Mac seems
+/// frozen.
+namespace macin
+
+/// Shared by the callbacks and the loop, all on the tap's thread.
+pub struct State {
+    m: hotkey.Matcher
+    vk: [u8; 128]
+    /// Events waiting for the loop: (code, time). The callback must not allocate or wait, and the loop
+    /// takes them after every key.
+    ring: [(u32, u64); 16]
+    n: u64 = 0
+    /// The last press of Fn was swallowed, so the Globe action that follows it must be too.
+    fn_swallowed: bool = false
+    /// macOS switched the tap off: it was too slow, or the user did.
+    disabled: bool = false
+    /// Some privacy setting changed.
+    privacy: bool = false
+    /// Key events that other programs posted: they explain a hotkey that is dead under a remote control.
+    injected: u64 = 0
+}
+
+pub fn State.new(spec: hotkey.Spec, vk: [u8; 128]) -> State { State { m: hotkey.Matcher.new(.Mac, spec), vk, ring: [(0u32, 0u64); 16] } }
+
+pub fn State.note(mut s: State, code: u32, at: u64) {
+    if code != 0 && s.n < 16 { s.ring[s.n] = (code, at); s.n += 1 }
+}
+
+/// Decides one event; true = keep it from the apps. Pure, so all of the decoding is tested everywhere.
+/// `main`: is the hotkey's main key down? Not asked about a modifier.
+pub fn State.decide(mut s: State, ty: u32, kc: u32, flags: u64, repeat: bool, injected: bool, main: bool, now: u64) -> bool {
+    let ms = now.to_f64() / 1000000.0
+    if injected { s.injected += 1 }
+    let held = hotkey.Held { mods: hotkey.mac_mods(flags), main: modifier_down(s.m.main_key(), flags) ?? main }
+    let vk: u32 = 0
+    let down = ty == KEY_DOWN
+    if ty == FLAGS_CHANGED {
+        if kc == hotkey.KC_CAPS_LOCK {
+            // It only toggles: one event per press, no release.
+            for d in [true, false] {
+                let o = s.m.step(hotkey.VK_CAPITAL, d, injected, held, ms)
+                s.note(o.first, now)
+                s.note(o.second, now)
+            }
+            return false
+        }
+        let .Some(edge) = hotkey.mac_flags_edge(kc, flags) else { return false }
+        vk = edge.0
+        down = edge.1
+    } else {
+        if kc == hotkey.KC_GLOBE_ACTION { return s.fn_swallowed || s.m.claims_fn(injected) }
+        vk = if kc < 128 { s.vk[kc.to_u64()].to_u32() } else { hotkey.VK_UNMAPPED }
+        if down && !repeat { if s.m.new_press(vk) is .Some(e) { s.note(e.code(), now) } }
+    }
+    let o = s.m.step(vk, down, injected, held, ms)
+    s.note(o.first, now)
+    s.note(o.second, now)
+    if vk == hotkey.VK_FN && down { s.fn_swallowed = o.swallow }
+    o.swallow
+}
+
+/// A modifier (or Fn) is in the flags of every event. `.None`: another key, about which only the system knows.
+priv fn modifier_down(vk: u32, flags: u64) -> Option<bool> {
+    if vk == hotkey.VK_FN { return .Some(flags & hotkey.F_FN != 0) }
+    let bit = hotkey.mod_bit(vk)
+    if bit == 0 { .None } else { .Some(hotkey.mac_mods(flags) & bit != 0) }
+}
+
+priv const KEY_DOWN: u32 = 10
+priv const KEY_UP: u32 = 11
+priv const FLAGS_CHANGED: u32 = 12
+/// kCGKeyboardEventAutorepeat, kCGKeyboardEventKeycode, kCGEventSourceUnixProcessID, kCGEventSourceUserData
+priv const REPEAT: u32 = 8
+priv const KEYCODE: u32 = 9
+priv const FROM_PID: u32 = 41
+priv const USER_DATA: u32 = 42
+/// kCGEventSourceStateCombinedSessionState
+priv const SESSION: i32 = 0
+
+@target(os: "macos") @c_fn("otk_tap")
+pub fn tap_proc(_proxy: u64, ty: u32, event: u64, cell: u64) -> u64 needs { Os } {
+    if ty >= 0xFFFFFFFE {
+        // kCGEventTapDisabledByTimeout, ...ByUserInput: the loop switches it on again.
+        let _ = std.hot.try_with_box_mut<State, ()>(cell, { mut s => s.disabled = true })
+        return event
+    }
+    if ty != KEY_DOWN && ty != KEY_UP && ty != FLAGS_CHANGED { return event }
+    if Os.event_field(event, USER_DATA) == PASTE_MARK { return event }
+    let kc = (Os.event_field(event, KEYCODE) & 0xFFFF).to_u32()
+    let flags = Os.event_flags(event)
+    let repeat = Os.event_field(event, REPEAT) != 0
+    // The keyboard has no process.
+    let injected = Os.event_field(event, FROM_PID) != 0
+    let keys = std.hot.try_with_box<State, [bool; 128]>(cell, { s => s.main_keys() }) ?? [false; 128]
+    let main = false
+    for i in 0..128 { if keys[i] && Os.source_key(SESSION, i.to_u16()) { main = true } }
+    let now = std.perf.now_ns()
+    let swallow = std.hot.try_with_box_mut<State, bool>(cell, { mut s => s.decide(ty, kc, flags, repeat, injected, main, now) }) ?? false
+    if swallow { 0 } else { event }
+}
+
+/// "com.apple.tcc.access.changed" came in: a privacy setting of some app changed.
+@target(os: "macos") @c_fn("otk_privacy")
+pub fn privacy_changed(_port: u64, _msg: u64, _size: i64, cell: u64) needs { Os } {
+    let _ = std.hot.try_with_box_mut<State, ()>(cell, { mut s => s.privacy = true })
+}
+
+/// Which keys of this layout are the hotkey's main key; none for a modifier (see [[modifier_down]]).
+pub fn State.main_keys(s: State) -> [bool; 128] {
+    let main = s.m.main_key()
+    let out: [bool; 128] = [false; 128]
+    if main != 0 && main != hotkey.VK_FN { for i in 0..128 { out[i] = s.vk[i].to_u32() == main } }
+    out
+}
+
+/// What the loop finds after each sleep.
+@derive(Copy) pub struct Found { ring: [(u32, u64); 16], n: u64, disabled: bool, privacy: bool }
+pub fn State.collect(mut s: State) -> Found {
+    let f = Found { ring: s.ring, n: s.n, disabled: s.disabled, privacy: s.privacy }
+    s.n = 0
+    s.disabled = false
+    s.privacy = false
+    f
+}
+
+/// The tap and its place in the run loop; 0 = none.
+@derive(Copy) pub struct Tap { port: u64 = 0, source: u64 = 0 }
+
+/// On the thread that will run the loop. macOS 27.3 refuses a tap on the hardware level when only some
+/// apps are allowed, so it is one of the session.
+pub fn Tap.open(cell: u64) -> Tap needs { Os } {
+    // Session tap, before the others, active.
+    let port = Os.tap_create(1, 0, 0, 1u64 << KEY_DOWN.to_u64() | 1u64 << KEY_UP.to_u64() | 1u64 << FLAGS_CHANGED.to_u64(), Os.tap_proc(), cell)
+    if port == 0 { return Tap {} }
+    let source = Os.port_source(0, port, 0)
+    if source == 0 {
+        Os.port_invalidate(port)
+        Os.cf_release(port)
+        return Tap {}
+    }
+    Os.add_source(Os.run_loop(), source, constant(c"kCFRunLoopDefaultMode"))
+    Os.tap_enable(port, true)
+    Tap { port, source }
+}
+pub fn Tap.close(t: Tap) needs { Os } {
+    if t.port == 0 { return }
+    // First of all: from here on no key waits for us.
+    Os.tap_enable(t.port, false)
+    Os.remove_source(Os.run_loop(), t.source, constant(c"kCFRunLoopDefaultMode"))
+    Os.port_invalidate(t.port)
+    Os.cf_release(t.source)
+    Os.cf_release(t.port)
+}
+
+/// Listens for changes of the privacy settings, on the run loop of this thread.
+@derive(Copy) pub struct Privacy { token: i32 = -1, port: u64 = 0, source: u64 = 0 }
+pub fn Privacy.open(cell: u64) -> Privacy needs { Os } {
+    let mach: u32 = 0
+    let token: i32 = -1
+    if Os.notify_port(c"com.apple.tcc.access.changed", mut mach, 0, mut token) != 0 { return Privacy {} }
+    let context = PortContext { version: 0, info: cell, retain: 0, release: 0, describe: 0 }
+    let port = Os.port_with(0, mach, Os.privacy_proc(), context, 0)
+    let source = if port == 0 { 0 } else { Os.port_source(0, port, 0) }
+    if source == 0 {
+        if port != 0 { Os.cf_release(port) }
+        let _ = Os.notify_cancel(token)
+        return Privacy {}
+    }
+    Os.add_source(Os.run_loop(), source, constant(c"kCFRunLoopDefaultMode"))
+    Privacy { token, port, source }
+}
+pub fn Privacy.close(p: Privacy) needs { Os } {
+    if p.token < 0 { return }
+    Os.remove_source(Os.run_loop(), p.source, constant(c"kCFRunLoopDefaultMode"))
+    Os.port_invalidate(p.port)
+    Os.cf_release(p.source)
+    Os.cf_release(p.port)
+    // Also gives the Mach port back.
+    let _ = Os.notify_cancel(p.token)
+}

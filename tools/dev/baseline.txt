@@ -1,16 +1,11 @@
 crypto	app/net/ws.blood	let digest = std.crypto.sha1("$key$WS_GUID")
 lint assertless_test	work.stop ends a lane that waits for a packet
 lint empty_catch_swallow	linsys.keyring.file_key
-lint empty_catch_swallow	macsys.autostart.disable
-lint empty_catch_swallow	macsys.cf.text
-lint empty_catch_swallow	macsys.media.run
 lint empty_catch_swallow	net.drop_at
 lint empty_catch_swallow	net.put
 lint empty_catch_swallow	opentalk.again
 lint redundant_self_copy	runner.App.carry_out
 lint silent_catch	hotkey.label
-lint silent_catch	macsys.autostart.sync
-lint silent_catch	macsys.media.run
 lint silent_catch	mic.Capture.CoreAudio
 lint silent_catch	mic.Capture.CoreAudio
 lint silent_catch	mic.Capture.CoreAudio
@@ -30,7 +25,6 @@ lint silent_catch	winsys.media.resume
 lint silent_catch	work.Sessions.Live
 lint unused_local	mic.Capture.CoreAudio
 text	app/crypt/crypt.blood	for line in pem.lines() { if !line.starts_with("-----") { text.push_str(line.trim()) } }
-text	app/macsys/media.blood	let line = (std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) catch { _ => "" }).trim().clone()
 text	app/tearkit/host.blood	let r = std.num.parse_u64(parts[0].trim()) ?? 0
 text	app/tearkit/host.blood	let w = std.num.parse_u64(parts[1].trim()) ?? 0
 text	app/tearkit/pbt.blood	if line.trim().is_empty() { continue }

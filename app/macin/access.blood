@@ -1,0 +1,86 @@
+/// May we control this Mac? Hotkey and paste both hang on it.
+namespace macin
+
+@derive(Copy, Eq, Show)
+pub enum Control {
+    Full
+    /// macOS 27.3+: the user allowed only some apps; in the others hotkey and paste fail.
+    ChosenAppsOnly
+    None
+}
+
+/// "15.4.1" as (15, 4).
+priv fn version_of(s: str) -> (u32, u32) {
+    let parts = s.split(".")
+    let major = std.num.parse_u32(parts[0]) ?? 0
+    (major, if parts.len() > 1 { std.num.parse_u32(parts[1]) ?? 0 } else { 0 })
+}
+priv fn at_least(v: (u32, u32), major: u32, minor: u32) -> bool { v.0 > major || (v.0 == major && v.1 >= minor) }
+
+priv fn os_version() -> (u32, u32) needs { Os } {
+    let b: [u8; 32] = [0u8; 32]
+    let n: u64 = 32
+    if Os.sysctl(c"kern.osproductversion", mut b, mut n, 0, 0) != 0 { return (0, 0) }
+    // The length counts the zero at the end.
+    version_of(std.text.from_utf8_lossy(b[0..if n > 0 && n <= 32 { n - 1 } else { 0 }]))
+}
+/// macOS 27.3 split the permission by app ("Choose Apps").
+priv fn by_app() -> bool needs { Os } { at_least(os_version(), 27, 3) }
+
+/// What the pane is called where the permission is given.
+priv fn pane(v: (u32, u32)) -> str {
+    if at_least(v, 27, 3) { "System & App Protection Override" } else if at_least(v, 27, 0) { "Device Control and Data Access" } else { "Accessibility" }
+}
+
+/// macOS 27.3+: may we control the app with this bundle id ("*" = every app)? Never asks the user.
+priv fn trusted_for(bundle_id: str) -> bool needs { Os } {
+    pooled(|| { Os.is_trusted_with(Os.dictionary(Os.ns_dictionary(), ns(bundle_id), ns("AXTrustedCheckOptionTargetBundleIdentifier"))) != 0 })
+}
+
+/// Does the window server let us have an active tap right now? `AXIsProcessTrusted` can go on saying
+/// yes for a while after the permission was taken away. The mask matches the null event only, which is
+/// never delivered, so this tap cannot hold up any input.
+priv fn may_tap() -> bool needs { Os } {
+    let tap = Os.tap_create(1, 1, 0, 1, Os.tap_proc(), 0)
+    if tap == 0 { return false }
+    Os.port_invalidate(tap)
+    Os.cf_release(tap)
+    true
+}
+
+/// The live answer, on any thread. Never asks the user.
+pub fn control() -> Control needs { Os } {
+    if Os.is_trusted() == 0 || !may_tap() { .None }
+    else if !by_app() || trusted_for("*") { .Full }
+    // The general question is answered with yes as soon as one app is allowed.
+    else { .ChosenAppsOnly }
+}
+
+/// Why the system would drop our keys, in the user's words.
+priv fn blocked_text(c: Control, v: (u32, u32), this_app_allowed: bool) -> Option<str> {
+    match c {
+        .Full => .None
+        .None => .Some("Text copied — turn on ${pane(v)} for OpenTalk")
+        .ChosenAppsOnly => if this_app_allowed { .None } else { .Some("Text copied — macOS does not let OpenTalk paste into this app") }
+    }
+}
+
+/// `bundle_id`: of the target, empty when unknown.
+priv fn blocked(bundle_id: str) -> Option<str> needs { Os } {
+    let c = control()
+    blocked_text(c, os_version(), !(c is .ChosenAppsOnly) || bundle_id.is_empty() || trusted_for(bundle_id))
+}
+
+/// The app that turned on secure keyboard entry (a password field, Terminal's menu item); `.None`
+/// when it is off. Main thread. The name is a best guess of macOS.
+priv fn secure_input_owner() -> Option<str> needs { Os } {
+    if Os.secure_input() == 0 { return .None }
+    let name = pooled(|| {
+        let .Some(session) = Os.session_info() else { return "" }
+        defer Os.release(session)
+        let .Some(pid) = Os.entry(session, ns("kCGSSessionSecureInputPID")) else { return "" }
+        let .Some(app) = Os.app_with_pid(Os.ns_app(), Os.int_value(pid)) else { return "" }
+        text_or_empty(Os.localized_name(app))
+    })
+    .Some(if name.is_empty() { "another app" } else { name })
+}
