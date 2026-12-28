@@ -49,9 +49,17 @@ bridge() {
       export RUSTFLAGS="-Ctarget-feature=+crt-static"
       "${cargo[@]}" --target x86_64-pc-windows-msvc
       cp "$CARGO_TARGET_DIR/x86_64-pc-windows-msvc/ship/runebridge.dll" "$out/"
-      cp "$CARGO_TARGET_DIR/x86_64-pc-windows-msvc/ship/runebridge.dll.lib" "$out/runebridge.lib" ;;
+      cp "$CARGO_TARGET_DIR/x86_64-pc-windows-msvc/ship/runebridge.dll.lib" "$out/runebridge.lib"
+      import_library "$out/runebridge.lib" runebridge ;;
   esac
   unset CARGO_TARGET_DIR RUSTFLAGS
+}
+
+# $1 .lib, $2 NAME of the DLL. Beside the import library of a DLL a build also leaves static libraries with names like
+# it; with one of those the program would hold a copy of the DLL's code, or not link at all.
+import_library() {
+  # Microsoft's linker and LLVM's name the DLL in the first of these symbols, MinGW's dlltool in the second
+  LC_ALL=C grep -qaE "__IMPORT_DESCRIPTOR_$2([^A-Za-z0-9_]|\$)|_head_([A-Za-z0-9_]*_)?$2_dll" "$1" || { echo "$1 is not the import library of $2.dll" >&2; return 1; }
 }
 
 # Runs a command and shows what it says only when it fails
@@ -99,8 +107,10 @@ curl_dll() {
   if grep -A9 'Manually-specified variables were not used' "$work/curl.log" >&2; then echo "curl $CURL_VERSION does not know these options" >&2; return 1; fi
   grep -qx 'supported_protocols="HTTP HTTPS"' "$build/libcurl.pc" || { grep supported_protocols "$build/libcurl.pc" >&2; echo "libcurl has more than HTTP and HTTPS" >&2; return 1; }
   cmake --build "$build" --config MinSizeRel --parallel "$jobs"
-  cp "$(find "$build/lib" -name libcurl.dll | head -n 1)" "$out/libcurl.dll"
-  cp "$(find "$build/lib" -name 'libcurl*.lib' -o -name libcurl.dll.a | head -n 1)" "$out/libcurl.lib"
+  # Not `libcurl*.lib`: Visual Studio also leaves libcurl_object.lib, all of curl as a static library
+  local made="$build/lib/MinSizeRel" lib=libcurl_imp.lib; [ $os = win ] || { made="$build/lib"; lib=libcurl.dll.a; }
+  import_library "$made/$lib" libcurl
+  cp "$made/libcurl.dll" "$out/libcurl.dll"; cp "$made/$lib" "$out/libcurl.lib"
 }
 
 tear() {
