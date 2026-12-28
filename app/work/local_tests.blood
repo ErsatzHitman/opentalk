@@ -1,24 +1,58 @@
 /// The whole way with the real engine, where one is installed: `OPENTALK_LOCAL_DIR` names its folder, with
-/// `moonshine-tiny` in it, and `OPENTALK_LOOPBACK` the library that confines it (see `local/testdata/real.sh`).
+/// `moonshine-tiny` or the streaming model in it, and `OPENTALK_LOOPBACK` the library that confines it (see `local/testdata/real.sh`).
 namespace work
 
-test "a real model on this computer hears a recording" {
+priv fn spoken() -> mic.Audio needs { std.sys.Fs } { mic.Audio.from_wav(std.sys.Fs.read("../tests/fixtures/tts_clean.wav") ?? []) ?? mic.Audio.empty() }
+/// A part of it in packets of 20 ms, faster than anybody speaks.
+priv fn say(seq: u64, a: mic.Audio, part: f64) needs { stt.Speech } {
+    let n = (a.samples.len().to_f64() * part).to_u64() / 320
+    for i in 0..n { stt.Speech.feed(seq, a.samples[i * 320..(i + 1) * 320].to_vec()) }
+}
+
+/// A dictation with a model that takes a recording in one piece.
+priv fn hears_whole() needs { stt.Speech, plat.Board, plat.Apps, plat.Keys, Net, fake.BoardCtl, net.Mock, std.sys.Fs, std.test.Asserts } {
+    let c = offline("moonshine-tiny")
+    assert !stt.Speech.begin(1, c)
+    let done = run(Job { audio: spoken(), ..whole_way(c) })
+    let text = done.entry.map({ move e => e.text }) ?? ""
+    assert text.contains("quarterly report") && fake.BoardCtl.pasted().len() == 1 && net.Mock.asked().is_empty()
+    assert done.latency.contains(" streamed=0 provider=local model=moonshine-tiny")
+}
+/// Cancelled, begun again, saved.
+priv fn hears_streams() needs { stt.Speech, api.Cancels, Written, std.sys.Fs, std.sys.Clock, std.test.Asserts } {
+    let (c, sound) = (offline(STREAMS), spoken())
+    assert stt.Speech.begin(11, c)
+    say(11, sound, 0.5)
+    nap(1_000)
+    // Cancelled while the server still works on it, and the next one begins at once
+    api.Cancels.cancel(11)
+    stt.Speech.drop(11)
+    assert stt.Speech.begin(12, c)
+    say(12, sound, 1.0)
+    stt.Speech.feed(12, [])
+    let whole = result(try stt.Speech.finish(12, c, sound))
+    assert whole.contains("quarterly report") && whole.contains("end of day") && whole.ends_with(" true")
+    // Its end never comes: the saved sound goes in one piece
+    assert stt.Speech.begin(13, c)
+    say(13, sound, 0.5)
+    stt.Speech.drop(13)
+    let saved = result(try stt.Speech.finish(13, c, sound))
+    assert saved.contains("quarterly report") && saved.contains("end of day") && saved.ends_with(" false")
+    for l in Written.lines() { assert !l.contains("quarterly") }
+}
+
+/// One test for both: a second program with the same folder would end the server of the first.
+test "real models on this computer hear a recording" {
     provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, crypt.Crypt.Live, local.Os, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live(), api.Tokens.Live(), Sessions.Live(), Keyring
         Lines(), fake.Board(), fake.Apps(), fake.Keys(), Beside, local.EngineLive("/nowhere"), SpeechLive() } {
-        if local.Engine.installed().contains("moonshine-tiny") {
-            let sound = mic.Audio.from_wav(std.sys.Fs.read("../tests/fixtures/tts_clean.wav")?) ?? mic.Audio.empty()
-            scope {
-                let wire = fork { on_wire({ _ => [] }) }
-                let c = offline("moonshine-tiny")
-                assert !stt.Speech.begin(1, c)
-                let done = run(Job { audio: sound, ..whole_way(c) })
-                let text = done.entry.map({ move e => e.text }) ?? ""
-                assert text.contains("quarterly report") && fake.BoardCtl.pasted().len() == 1 && net.Mock.asked().is_empty()
-                assert done.latency.contains(" streamed=0 provider=local model=moonshine-tiny")
-                local.Engine.shutdown()
-                stt.Speech.stop()
-                std.tasks.Task.join_ok(move wire)
-            }
+        let here = local.Engine.installed()
+        scope {
+            let wire = fork { on_wire({ _ => [] }) }
+            if here.contains("moonshine-tiny") { hears_whole() }
+            if here.contains(STREAMS) { hears_streams() }
+            local.Engine.shutdown()
+            stt.Speech.stop()
+            std.tasks.Task.join_ok(move wire)
         }
     }
 }
