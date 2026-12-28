@@ -1,0 +1,253 @@
+namespace popup
+
+const REPLY: str = "Send the revised budget to Priya before the end of the week"
+const DOMAIN: str = "Remind me to renew the domain\nand check the certificate"
+
+/// The rows of Home as text, one a line.
+priv fn rows_of(p: Popup) -> str {
+    let v: Vec<str> = []
+    for r in p.home() {
+        v.push(match r {
+            .Header { status } => "[$status]"
+            .Main { label, enabled } => if enabled { "$label ${std.text.join(look.caps_of(p.c.hotkey, p.d.os), "+")}" } else { "$label -" }
+            .Go { label, .. } => label.clone()
+            .Rule => "--"
+            .Section { text } => "# $text"
+            .Text { line, .. } => "> $line"
+        })
+    }
+    std.text.join(v, "|")
+}
+priv fn full() -> page.Data {
+    let d = data()
+    let failed = entry(1, "Not this one")
+    failed.status = .Failed
+    d.history = hist.Recent { entries: [failed, entry(2, REPLY), entry(3, " \n "), entry(4, DOMAIN), entry(5, "Too old")] }
+    d
+}
+const RECORDING: core.Phase = core.Phase.Recording { hold: false }
+
+// The states of tests/ref/tray/home*.png.
+test "home has the texts of the reference in their order" {
+    let plain = "[Ready]|Start dictation Ctrl+Win|History|Dictionary|Settings|--|Hide floating pill|Quit OpenTalk"
+    let x = Desk.at(.Home)
+    assert rows_of(x.p) == plain
+    assert draws(x.p, ["OpenTalk", "Ready", "Start dictation", "Ctrl", "Win", "History", "Dictionary", "Settings", "Hide floating pill", "Quit OpenTalk"])
+    // _focus and _hover change no text
+    let _ = x.key("Down")
+    assert rows_of(x.p) == plain
+    x.d.pill_hidden = true
+    let _ = x.fresh(conf.Config {})
+    assert rows_of(x.p) == "[Ready]|Start dictation Ctrl+Win|History|Dictionary|Settings|--|Show floating pill|Quit OpenTalk"
+    let _ = x.fresh(conf.Config {}, .Thinking)
+    assert rows_of(x.p) == "[Transcribing]|Transcribing... -|History|Dictionary|Settings|--|Show floating pill|Quit OpenTalk"
+    assert !draws(x.p, ["Ctrl"])
+
+    let y = Desk.with(.Home, conf.Config {}, full())
+    let recent = "# Recent|> $REPLY|> Remind me to renew the domain and check the certificate|--|Hide floating pill"
+    assert rows_of(y.p) == "[Ready]|Start dictation Ctrl+Win|History|Dictionary|Settings|--|$recent|Quit OpenTalk"
+    let _ = y.fresh(conf.Config {}, RECORDING)
+    assert rows_of(y.p) == "[Recording]|Stop dictation Ctrl+Win|History|Dictionary|Settings|--|$recent|Quit OpenTalk"
+    assert draws(y.p, ["OpenTalk", "Recording", "Stop dictation", "Ctrl", "Win", "History", "Dictionary", "Settings", "Recent", REPLY, "Remind me to renew the domain and check the certificate", "Hide floating pill", "Quit OpenTalk"])
+    y.d.can_retry = true
+    let z = Desk.with(.Home, conf.Config {}, y.d)
+    assert rows_of(z.p) == "[Ready]|Start dictation Ctrl+Win|History|Dictionary|Settings|--|$recent|Retry last dictation|Quit OpenTalk"
+    // home_full_light.png is 320 x 444 points, with a margin of 16 around the card; home_light.png 320 x 311
+    assert z.p.size() == (320.0, 444.0)
+    assert x.p.size() == (320.0, 311.0)
+}
+
+test "macOS asks to finish the setup while a permission is missing" {
+    let d = data_on(.Mac)
+    d.permissions = .Some(plat.Permissions { microphone: .Granted, control: .NotAsked, pane: "Accessibility" })
+    let x = Desk.with(.Home, conf.Config {}, d)
+    assert rows_of(x.p).contains("|Finish setup|History|")
+    assert x.choose(.Setup).len() > 0 && x.p.route() == .Setup
+    d.permissions = .Some(plat.Permissions { microphone: .Granted, control: .Granted, pane: "Accessibility" })
+    assert !rows_of(Desk.with(.Home, conf.Config {}, d).p).contains("Finish setup")
+}
+
+pub fn Desk.choose(mut x: Desk, t: Target) -> Vec<Out> { x.ui(.Press { win: 1, token: look.token(number(t), .Frame), clicks: 1 }) }
+
+/// What a press on `t` in Home leads to.
+pub fn chosen(d: page.Data, t: Target) -> Vec<Out> { let x = Desk.with(.Home, conf.Config {}, d); x.choose(t) }
+
+test "every row of home does what it says, after closing unless it is a page" {
+    let d = full()
+    d.can_retry = true
+    for (t, route) in [(Target.History, nav.Route.History), (.Dictionary, .Dictionary), (.Settings, .SettingsIndex)] {
+        let x = Desk.with(.Home, conf.Config {}, d)
+        let out = x.choose(t)
+        assert !hides(out) && x.p.route() == route
+        assert out.any({ o => o is .Resize { .. } }) && out.any({ o => o is .Draw })
+    }
+    let cases: Vec<(Target, page.Effect)> = [(.Retry, .Retry), (.Recent { index: 0 }, .CopyText { text: REPLY }), (.Recent { index: 1 }, .CopyText { text: DOMAIN })]
+    for (t, want) in cases {
+        let x = Desk.with(.Home, conf.Config {}, d)
+        let out = x.choose(t)
+        assert out[0] is .Hide && effects(out) == [want.clone()] && !x.p.is_open()
+    }
+    let x = Desk.with(.Home, conf.Config {}, d)
+    let out = x.choose(.Dictation)
+    assert out[0] is .Hide && out[1] is .Dictate
+    let y = Desk.with(.Home, conf.Config {}, d)
+    let _ = y.fresh(conf.Config {}, RECORDING)
+    assert y.choose(.Dictation)[1] is .StopDictation
+    assert chosen(data(), .Quit)[1] is .Quit
+    assert chosen(data(), .Pill)[1] is .ShowPill { on: false }
+    d.pill_hidden = true
+    assert chosen(d, .Pill)[1] is .ShowPill { on: true }
+}
+
+test "the button is off while a dictation is transcribed" {
+    let x = Desk.at(.Home)
+    let _ = x.key("Down")
+    assert x.p.menu.marked == Option<Target>.Some(.Dictation)
+    let _ = x.fresh(conf.Config {}, .Thinking)
+    assert x.p.menu.marked is .None && x.p.is_open()
+    assert x.choose(.Dictation).is_empty()
+    let _ = x.key("Down")
+    assert x.p.menu.marked == Option<Target>.Some(.History)
+}
+
+test "keys walk through home, round at both ends" {
+    let x = Desk.at(.Home)
+    let marked = [Target.Dictation, .History, .Dictionary, .Settings, .Pill, .Quit, .Dictation]
+    for t in marked {
+        let out = x.key("Down")
+        assert x.p.menu == (Menu { marked: .Some(t), by_keys: true }) && focus_of(out) == home_key(t)
+    }
+    for (k, t) in [("Up", Target.Quit), ("Home", .Dictation), ("End", .Quit), ("Tab", .Dictation), ("Tab", .History)] {
+        let _ = x.key(k)
+        assert x.p.menu.marked == Option<Target>.Some(t)
+    }
+    let _ = x.key("Tab", SHIFT)
+    assert x.p.menu.marked == Option<Target>.Some(.Dictation)
+    let _ = x.key("Tab", SHIFT)
+    assert x.p.menu.marked == Option<Target>.Some(.Quit)
+    // From nothing Up begins at the end; Enter and Space only mark
+    let y = Desk.at(.Home)
+    let _ = y.key("Up")
+    assert y.p.menu.marked == Option<Target>.Some(.Quit)
+    for k in ["Enter", " "] {
+        let z = Desk.at(.Home)
+        assert !hides(z.key(k)) && z.p.menu.marked == Option<Target>.Some(.Dictation)
+        assert z.key(k)[1] is .Dictate
+        let _ = z
+    }
+    let e = Desk.at(.Home)
+    assert hides(e.key("Escape")) && !e.p.is_open()
+    let f = Desk.at(.Home)
+    let _ = f.key("Down")
+    assert hides(f.key("Escape"))
+}
+
+test "pointer and keys share one mark" {
+    let x = Desk.at(.Home)
+    let history = look.token(number(.History), .Frame)
+    let _ = x.ui(.Hover { win: 1, token: history, on: true })
+    assert x.p.menu == (Menu { marked: .Some(.History) })
+    let _ = x.key("Down")
+    assert x.p.menu == (Menu { marked: .Some(.Dictionary), by_keys: true })
+    // The pointer leaves a row that is not marked any more
+    let _ = x.ui(.Hover { win: 1, token: history, on: false })
+    assert x.p.menu.marked == Option<Target>.Some(.Dictionary)
+    let _ = x.ui(.Hover { win: 1, token: history, on: true })
+    let _ = x.ui(.Hover { win: 1, token: history, on: false })
+    assert x.p.menu == Menu {}
+}
+
+test "home closes when rows come or go, but not right after it opened" {
+    let x = Desk.at(.Home)
+    x.d.can_retry = true
+    assert hides(x.fresh(conf.Config {}))
+    let y = Desk.new(conf.Config {}, data())
+    let _ = y.order(.Toggle)
+    y.now += 249
+    y.d.can_retry = true
+    assert !hides(y.fresh(conf.Config {})) && y.p.is_open()
+    // Another state with the same rows changes in place
+    y.now += 5000
+    assert !hides(y.fresh(conf.Config {}, RECORDING)) && y.p.is_open()
+}
+
+test "an answer that home waits for does not close it, however late it is" {
+    // Back from a search: Home still shows the dictations from before
+    let d = with_history(3)
+    d.history.more = true
+    let x = Desk.with(.Home, conf.Config {}, d)
+    let _ = x.choose(.History)
+    let _ = x.typed(1, "zzz")
+    let _ = x.enter(1, "zzz")
+    x.d.query = "zzz"
+    x.d.history = hist.Recent {}
+    let _ = x.fresh(conf.Config {})
+    let out = x.back()
+    assert x.p.route() == .Home && effects(out) == [NEWEST]
+    x.now += 2000
+    x.d.query = ""
+    assert !hides(x.fresh(conf.Config {})) && x.p.is_open() && x.p.recent.is_empty()
+    // It has come: from now on a change of the rows closes it
+    x.d.can_retry = true
+    assert hides(x.fresh(conf.Config {}))
+    // Home that has just come into sight, long after the popup opened
+    let y = Desk.at(.SettingsIndex)
+    y.now += 60000
+    let _ = y.key("Escape")
+    y.now += 100
+    y.d.can_retry = true
+    assert !hides(y.fresh(conf.Config {})) && y.p.is_open()
+}
+
+test "home asks for the dictations whichever way it comes into sight" {
+    let d = data()
+    d.history_limit = 0
+    let x = Desk.new(conf.Config {}, d)
+    assert effects(x.order(.Open { route: .Home })) == [NEWEST]
+    let y = Desk.new(conf.Config {}, d)
+    let _ = y.order(.Open { route: .SettingsIndex })
+    assert effects(y.key("Escape")) == [NEWEST]
+    let z = Desk.new(conf.Config { history_enabled: false }, d)
+    assert effects(z.order(.Toggle)) == []
+}
+
+test "home forgets its mark when it comes back" {
+    let x = Desk.at(.Home)
+    for _ in 0..4 { let _ = x.key("Down") }
+    let _ = x.key("Enter")
+    assert x.p.route() == .SettingsIndex
+    let out = x.order(.Open { route: .Home })
+    assert x.p.route() == .Home && x.p.menu == Menu {} && focus_of(out) == "f7"
+}
+
+test "a permission that is given takes its row away in place" {
+    let d = data_on(.Mac)
+    d.permissions = .Some(plat.Permissions { microphone: .Granted, control: .Denied, pane: "Accessibility" })
+    let x = Desk.with(.Home, conf.Config {}, d)
+    let _ = x.key("Down")
+    x.d.permissions = .Some(plat.Permissions { microphone: .Granted, control: .Granted, pane: "Accessibility" })
+    let out = x.fresh(conf.Config {})
+    assert !hides(out) && x.p.is_open() && x.p.menu == Menu {} && !rows_of(x.p).contains("Finish setup")
+    // Another row at the same time closes it as ever
+    x.d.permissions = d.permissions.clone()
+    x.d.can_retry = true
+    assert hides(x.fresh(conf.Config {}))
+}
+
+test "recent dictations stay out of sight when history is off, and searches do not change them" {
+    let c = conf.Config { history_enabled: false }
+    assert !rows_of(Desk.with(.Home, c, full()).p).contains("Recent")
+    let x = Desk.with(.History, conf.Config {}, full())
+    x.d.query = "old"
+    x.d.history = hist.Recent { entries: [entry(9, "old")] }
+    let _ = x.fresh(conf.Config {})
+    assert x.p.recent == [REPLY, DOMAIN]
+    // Nothing is known yet: ask, and take the answer even if it comes late
+    let d = data()
+    d.history_limit = 0
+    let y = Desk.new(conf.Config {}, d)
+    assert effects(y.order(.Toggle)) == [NEWEST]
+    y.now += 3000
+    y.d = full()
+    assert !hides(y.fresh(conf.Config {})) && y.p.recent.len() == 2
+}

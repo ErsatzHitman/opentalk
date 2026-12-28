@@ -1,0 +1,103 @@
+/// Nothing that comes in any order may end the app, lose the keys or change settings by itself.
+namespace popup
+
+/// The next number of a fixed random row.
+priv fn random(mut state: u64, below: u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    (state >> 11) % below
+}
+const NAMES: [str; 20] = ["Tab", "Up", "Down", "Home", "End", "Left", "Right", "Enter", " ", "Delete", "Backspace", "PageDown", "w", ".", ",", "[", "x", "Escape", "Down", "Down"]
+const TEXTS: [str; 6] = ["", "a", "rewrite", "https://example.com/v1", "Ünï\u{0301} 語\n\n", "sk-or-v1-0123456789abcdef"]
+const ROUTES: [nav.Route; 12] = [.Home, .History, .Dictionary, .Snippets, .SettingsIndex, .Settings { section: .Cleanup }, .Settings { section: .Hotkeys }, .Settings { section: .Privacy }, .SttCloud, .SttLocal, .Pick { picker: .Language }, .SnippetEdit { index: .Some(0) }]
+const ACCELS: [str; 4] = ["", "A", "Control+Alt+F9", "Control+Super"]
+
+priv fn any_token(mut s: u64, p: Popup) -> u64 {
+    // Mostly something that is there
+    if random(mut s, 4) > 0 {
+        if p.stack.is_empty() { return look.token(FIRST_ROW + random(mut s, 11).to_u32(), .Frame) }
+        let stops = p.stops()
+        if stops.count() > 0 && stops.at(random(mut s, stops.count())) is .Some(id) { return look.token(id, if random(mut s, 6) == 0 { .Delete } else { .Main }) }
+    }
+    match random(mut s, 4) {
+        0 => look.token(random(mut s, 10).to_u32(), .Frame)
+        1 => look.token(random(mut s, 140).to_u32(), .Option { index: random(mut s, 4).to_u32() })
+        2 => look.token(100 + random(mut s, 300).to_u32(), .Copy)
+        _ => s
+    }
+}
+priv fn any_event(mut s: u64, p: Popup) -> tree.Event {
+    let token = any_token(mut s, p)
+    let on = random(mut s, 3) > 0
+    match random(mut s, 16) {
+        0 | 1 => .Hover { win: 1, token, on }
+        2 | 3 => .Focus { win: 1, token, on }
+        4 | 5 => .Press { win: 1, token, clicks: 1 }
+        6 | 7 => .Key { win: 1, token: if on { token_of(p.keys_at()) } else { token }, mods: if on { 0 } else { random(mut s, 16).to_u8() }, name: NAMES[random(mut s, NAMES.len())].clone() }
+        8 | 9 => .Key { win: 1, token: look.token(if p.ask is .Some(_) { look.DISMISS } else { look.PAGE }, .Frame), mods: 0, name: NAMES[random(mut s, NAMES.len())].clone() }
+        10 | 11 => .Edit { win: 1, token, text: TEXTS[random(mut s, TEXTS.len())].clone() }
+        12 => .Submit { win: 1, token, text: TEXTS[random(mut s, TEXTS.len())].clone() }
+        13 => .Visible { win: 1, token: look.token(look.ROWS, .Frame), from: random(mut s, 300).to_u32(), to: random(mut s, 300).to_u32() }
+        14 => if on { .Escape { win: 1, token: look.token(look.PAGE, .Frame) } } else { .Dismiss { win: 1, token } }
+        _ => match random(mut s, 6) {
+            0 => .Window { win: 1, state: random(mut s, 6).to_u8() }
+            1 => .Geometry { win: 1, w: 412.0, h: random(mut s, 700).to_f32(), scale: 1.0 }
+            2 => .Displays { req: random(mut s, 2).to_u32(), json: "[]" }
+            3 => .TrayActivate
+            _ => .Woken
+        }
+    }
+}
+priv fn any_in(mut s: u64, p: Popup, d: page.Data) -> In {
+    match random(mut s, 24) {
+        0 => .Order { order: match random(mut s, 3) { 0 => .Toggle, 1 => .ToggleByKeys, _ => .Close } }
+        1 => .Order { order: .Open { route: ROUTES[random(mut s, ROUTES.len())] } }
+        2 | 3 => {
+            let c = p.c.clone()
+            if random(mut s, 2) == 0 { c.dictionary = ["w$i" for i in 0..random(mut s, 80)] }
+            if random(mut s, 4) == 0 { c.ai_cleanup.enabled = !c.ai_cleanup.enabled }
+            if random(mut s, 4) == 0 { c.snippets = [conf.Snippet { trigger: "t$i", replacement: "r" } for i in 0..random(mut s, 4)] }
+            let new = d.clone()
+            new.history.entries = [entry(i.to_i64(), "Dictation $i") for i in 1..random(mut s, 60)]
+            new.can_retry = random(mut s, 2) == 0
+            .Data { cfg: c, data: move new, phase: match random(mut s, 4) { 0 => .Thinking, 1 => .Recording { hold: false }, _ => .Idle }, dark: random(mut s, 2) == 0 }
+        }
+        4 => .Captured { accel: ACCELS[random(mut s, 4)].clone(), done: random(mut s, 2) == 0 }
+        5 => .Tick
+        _ => .Ui { event: any_event(mut s, p) }
+    }
+}
+
+/// Exactly one node has the keys, and it is in the tree.
+priv fn has_one_focus(p: Popup) -> bool {
+    let at = p.keys_at()
+    if p.ask is .Some(_) { return at == "f2" || at == "f3" }
+    if p.stack.is_empty() { return match p.menu.marked { .Some(m) => p.choices().contains(m) && at == home_key(m), .None => at == "f7" } }
+    match p.spot() { .Item { id } => p.exists(id), _ => true } && (p.edit_at() is .None || p.edit_at() == p.item_at())
+}
+priv fn Popup.edit_at(p: Popup) -> Option<u32> { if p.stack[p.stack.len() - 1].edit is .Some(e) { .Some(e.id) } else { .None } }
+priv fn Popup.item_at(p: Popup) -> Option<u32> { if p.spot() is .Item { id } { .Some(id) } else { .None } }
+
+test "ten thousand random events: no trap, one focus, no edit lost" {
+    let s: u64 = 88172645463325252
+    let d = with_history(20)
+    let x = Desk.new(conf.Config {}, d)
+    let u = tree.Ui.new()
+    let (opened, edits) = (0u32, 0u32)
+    for i in 0..10000 {
+        x.now += random(mut s, 400)
+        let before = x.p.editing()
+        let i_in = any_in(mut s, x.p, d)
+        let out = x.on(move i_in)
+        if x.p.is_open() { opened += 1; assert has_one_focus(x.p) }
+        else { assert x.p.stack.is_empty() && x.p.ask is .None && x.p.capture is .None && x.p.toast is .None }
+        if before { edits += 1 }
+        // At most one of each at the end, and nothing for a window that is closed
+        assert [1u8 for o in out if o is .Hide].len() < 3
+        if i % 7 == 0 { u.clear(); let _ = x.p.send(mut u, 1, out) }
+        // The bridge says some time later that the window is closed
+        if x.p.win.closing > 0 && random(mut s, 3) == 0 { let _ = x.ui(.Window { win: 1, state: 0 }) }
+    }
+    assert opened > 3000 && edits > 200
+}

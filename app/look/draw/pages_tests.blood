@@ -1,0 +1,227 @@
+/// Pages and states that `tests/ref` has as well: lists, tools, toast, question, focus, pointer.
+namespace lookdraw
+
+/// Row `i` of the page `gallery-list`.
+priv fn entry(i: u32) -> page.Row {
+    let minute = i * 7 % 60
+    let r = plain(100 + i, "${9 + i % 12}:${if minute < 10 { "0" } else { "" }}$minute \u{b7} Notepad", 58.0, .Copy)
+    r.meta = "OpenRouter \u{b7} 640 ms"
+    match i % 4 {
+        0 => { r.secondary = "Send the revised budget to Priya before the Thursday review and remind her about the vendor contract."; r.chips = [("AI", .Info)] }
+        1 => { r.secondary = "Remind me to renew the domain and check the DNS records."; r.chips = [("Failed", .Err)] }
+        2 => { r.secondary = "Okay."; r.chips = [("Discarded", .Warn)] }
+        _ => {
+            r.secondary = "The meeting moved to three o'clock, so please move the deadline for the draft accordingly and tell the team."
+            r.chips = [("Rewritten", .Ok), ("AI", .Info)]
+        }
+    }
+    r
+}
+priv const LIST: u32 = 3
+
+/// Sends the rows that the bridge asked for.
+priv fn fill(mut d: Desk, rows: |u32| -> page.Row, now: look.Now) needs { ui.Raw } {
+    let p = d.p
+    let asked: Vec<(u32, u32)> = []
+    for e in d.seen { if e is .Visible { token: t, from, to, .. } && t == look.token(look.ROWS, .Frame) { asked.push((from, to)) } }
+    d.seen.clear()
+    for (from, to) in asked { for i in from..to { look.put_row(mut d.u, p, LIST, i, rows(i), now) } }
+    d.step(0.5)
+}
+/// Draws a page of the popup as its window does; the first rows go ahead of it.
+priv fn page_of(mut d: Desk, title: str, b: page.Body, rows: |u32| -> page.Row, now: look.Now, f: |mut tree.Ui, look.Palette| -> ()) needs { ui.Raw } {
+    if b.rows > 0 {
+        d.u.rows_reset(LIST, b.rows)
+        for i in 0..std.num.min(b.rows, 12) { look.put_row(mut d.u, d.p, LIST, i, rows(i), now) }
+    }
+    d.show() { mut u, p => look.card(mut u, p, title, look.PAGE_W, look.PAGE_LEAST, look.PAGE_MOST) { mut u => look.header(mut u, p, now, title); look.body(mut u, p, b, now, LIST); f(mut u, p) } }
+}
+pub fn tools(id: u32, label: str, sub: str, all: [(assets.Icon, str, page.ToolTone, bool)]) -> page.Item {
+    let list: Vec<page.Tool> = []
+    for (icon, tip, tone, enabled) in all { list.push(page.Tool { id: id + list.len().to_u32(), icon, tip: tip.clone(), tone, enabled }) }
+    .Tools { label: label.clone(), sub: sub.clone(), tools: list }
+}
+
+test "a long list, scrolled, with rows made only as they come into sight" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let ended = with_rune() {
+            let d = Desk.new(412.0, 632.0, true, at)
+            let b = page.Body {
+                head: [text_field(1, "", "Search dictations", "", .Text, .None, 0), .Note { text: "500 dictations \u{b7} 12,480 words" }]
+                rows: 500, row_h: 58.0, tail: [.Press { id: 2, label: "Load older", style: .Outline, enabled: true }]
+            }
+            page_of(mut d, "History", b, { i => entry(i) }, look.Now {}, { mut _u, _p => () })
+            fill(mut d, { i => entry(i) }, look.Now {})
+            whole(load("${REF}page_gallery-list_dark.png"), d.picture())
+            expect(!d.dump().contains("\"key\":\"i160\""))
+            let n = d.next()
+            // Row 60 begins 3480 points below the first.
+            d.u.t_wheel(n, 1, look.key(look.BODY, .Frame), -3480.0); let _ = d.wait()
+            d.step(1.0); fill(mut d, { i => entry(i) }, look.Now {})
+            expect(d.dump().contains("\"key\":\"i160\""))
+        }
+        assert ended
+    }
+}
+
+test "a toast under a page with tools" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let ended = with_rune() {
+            let d = Desk.new(412.0, 502.0, false, at)
+            let b = page.Body {
+                head: [
+                    .Choice { id: 1, label: "Snippets", value: "2 snippets" }
+                    text_field(2, "Add words", "Type a word and press Enter", "", .Text, .None, 0)
+                    tools(3, "5 words", "70 characters in the speech prompt", [(.Plus, "Add", .Primary, false)])
+                ]
+                rows: 5, row_h: 32.0
+                tail: [.Divider, tools(5, "Import / export", "", [(.Download, "Import", .Plain, true), (.Copy, "Copy all", .Plain, true), (.Trash, "Remove all", .Danger, true)])]
+            }
+            let words = ["OpenTalk", "Kubernetes", "PostgreSQL", "Anomaly", "Wayland"]
+            page_of(mut d, "Dictionary", b, { i => plain(20 + i, words[i.to_u64()], 32.0, .Delete) }, look.Now {}, { mut u, p => look.strip(mut u, p, "Added 3 words") })
+            whole(load("${REF}page_toast_light.png"), d.picture())
+        }
+        assert ended
+    }
+}
+
+test "a question over a page" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let ended = with_rune() {
+            let d = Desk.new(412.0, 378.0, false, at)
+            let about = page.Body { head: [
+                .Group { text: "OpenTalk" }
+                .Line { row: plain(1, "Version", 40.0, .Badge { text: "v1.0.0", tone: .Info }) }
+                .Group { text: "Folders" }
+                tools(2, "Data folder", "/home/someone/.local/share/OpenTalk", [(.Link, "Open", .Plain, true)])
+                tools(3, "Logs", "Never contain API keys or your text", [(.Link, "Open", .Plain, true)])
+                .Group { text: "Reset" }
+                tools(4, "Reset app data", "Settings, history and API keys", [(.Trash, "Reset", .Danger, true)])
+            ] }
+            let now = look.Now { ring: true, frame: .Some(look.CANCEL) }
+            for dark in [false, true] {
+                d.turn(412.0, 378.0, dark)
+                page_of(mut d, "About", about, { _ => plain(0, "", 44.0, .None) }, now) { mut u, p =>
+                    look.dialog(mut u, p, now, "Delete this entry?", "It is removed from this computer and cannot be recovered.", "Delete", true)
+                }
+                let (want, got) = (load(if dark { "${REF}page_confirm_dark.png" } else { "${REF}page_confirm_light.png" }), d.picture())
+                // Without the button "Open": the Rust app loses parts of its icon.
+                matches(want, got, (32, 32), (700, want.h - 34), 2)
+                matches(want, got, (600, 560), (792, want.h - 34), 2)
+            }
+        }
+        assert ended
+    }
+}
+
+/// The pointer has come over item `id`.
+priv fn pointed(d: Desk, id: u32) -> bool { d.seen.any({ e => e is .Hover { token: t, on: true, .. } && look.from_token(t) == (id, look.Part.Main) }) }
+priv fn dictation(i: u32) -> page.Row {
+    let app = ["slack.exe", "outlook.exe", "notepad.exe", "code.exe", ""][i.to_u64()].clone()
+    let r = plain(20 + i, ["05:54", "05:09", "02:59", "Yesterday 03:59", "Dec 24, 21:59"][i.to_u64()].clone(), 58.0, if i == 2 { .Chevron } else { .Copy })
+    r.lead = .App { target: plat.Target { id: 0, exe: app.clone() }, name: app }
+    r.meta = ["820 ms", "930 ms", "", "1.1 s", "1.4 s"][i.to_u64()].clone()
+    r.secondary = [
+        "Let's move the design review to Thursday afternoon and invite the platform team."
+        "The migration is done. Please check the dashboards before you leave today."
+        "The provider did not answer in time.", "Ship the release on Friday."
+        "Remember to update the change log and tag the build."
+    ][i.to_u64()].clone()
+    if i > 0 { r.chips = [[("AI", page.Tone.Info), ("Failed", .Err), ("Rewritten", .Info), ("STT fallback", .Warn)][i.to_u64() - 1].clone()] }
+    r
+}
+
+test "a row under the pointer shows its button" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let ended = with_rune() {
+            let d = Desk.new(412.0, 554.0, false, at)
+            let b = page.Body {
+                head: [
+                    .Note { text: "4 dictations \u{b7} 40 words \u{b7} avg 1.1 s \u{b7} 1 failed" }
+                    text_field(1, "", "Search", "", .Search, .None, 0)
+                    .Toggle { id: 2, label: "Show discarded", desc: "", on: false }
+                ]
+                rows: 5, row_h: 58.0
+                tail: [.Space { h: 4.0 }, tools(3, "Clear history", "", [(.Trash, "Clear all", .Danger, true)])]
+            }
+            let now = look.Now { hovered: .Some((20, .Main)) }
+            page_of(mut d, "History", b, { i => dictation(i) }, now, { mut _u, _p => () })
+            d.hover(look.key(20, .Main))
+            expect(pointed(d, 20))
+            whole(load("${REF}page_hover_row.png"), d.picture())
+        }
+        assert ended
+    }
+}
+
+test "a field that records a hotkey" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let ended = with_rune() {
+            let d = Desk.new(412.0, 482.0, false, at)
+            let b = page.Body { head: [
+                .Group { text: "Dictation hotkey" }
+                .Note { text: "Works anywhere in Windows" }
+                text_field(1, "Hotkey", "Click, then press your shortcut (Esc cancels)", "Control+Super", .Hotkey, .None, 0)
+                .Press { id: 2, label: "Reset to Ctrl + Win", style: .Link, enabled: false }
+                .Group { text: "Activation" }
+                .Radio { id: 3, label: "Tap to talk", desc: "Press once to start, again to stop", on: true }
+                .Radio { id: 4, label: "Push to talk", desc: "Hold while you speak", on: false }
+                .Group { text: "Behaviour" }
+                .Toggle { id: 5, label: "Suppress the Start menu", desc: "When the hotkey uses the Windows key", on: true }
+                .Note { text: "Esc discards a dictation" }
+            ] }
+            page_of(mut d, "Hotkeys", b, { _ => plain(0, "", 44.0, .None) }, look.Now { hotkey: .Some((1, "")) }, { mut _u, _p => () })
+            whole(load("${REF}page_capture.png"), d.picture())
+        }
+        assert ended
+    }
+}
+
+priv fn toggle(id: u32, label: str, desc: str, on: bool) -> page.Item { .Toggle { id, label: label.clone(), desc: desc.clone(), on } }
+
+test "the control that has the keys has a ring" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let ended = with_rune() {
+            let d = Desk.new(412.0, 632.0, false, at)
+            let b = page.Body { head: [
+                .Group { text: "Appearance" }
+                .Segmented { id: 1, label: "Theme", options: ["Light", "Dark", "Auto"], selected: 2 }
+                .Group { text: "Dictation" }
+                toggle(2, "Dictation sounds", "A short cue on start and stop", true)
+                toggle(3, "Pause media while dictating", "Resumes afterwards", false)
+                toggle(4, "Mute system audio while dictating", "Speakers are silent while you record", true)
+                toggle(5, "Automatic pasting", "Into the app you were using", true)
+                toggle(6, "Keep transcription in clipboard", "Instead of restoring what you had copied", false)
+                toggle(7, "Smart spacing", "Add a space when continuing a sentence", true)
+                .Group { text: "Floating icon" }
+                toggle(8, "Auto-hide when idle", "Only while recording or transcribing", false)
+            ] }
+            // The arrow keys bring the focus with a command: the page draws the ring.
+            page_of(mut d, "Preferences", b, { _ => plain(0, "", 44.0, .None) }, look.Now { focused: .Some(2), ring: true }, { mut _u, _p => () })
+            whole(load("${REF}page_kbfocus.png"), d.picture())
+            // Tab: Rune draws it, at the same place. Back, theme, sounds.
+            page_of(mut d, "Preferences", b, { _ => plain(0, "", 44.0, .None) }, look.Now {}, { mut _u, _p => () })
+            for _ in 0..3u32 { d.key("Tab") }
+            whole(load("${REF}page_kbfocus.png"), d.picture())
+        }
+        assert ended
+    }
+}

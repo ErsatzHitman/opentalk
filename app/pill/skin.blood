@@ -1,0 +1,59 @@
+/// Colours, 0xRRGGBBAA. On Windows and Linux nothing shows through: the faces are what the frosted
+/// glass looks like over a neutral desktop.
+namespace pill
+
+@derive(Copy, Eq, Show)
+priv struct Shade { y: f32, blur: f32, spread: f32, color: u32 }
+
+@derive(Copy, Eq, Show)
+priv struct Skin {
+    /// From top to bottom.
+    face: (u32, u32), face_hot: (u32, u32)
+    line: u32, line_dim: u32
+    /// Light on the edge, one point wide: along the top, all round, along the bottom.
+    rim_top: u32, rim: u32, rim_bottom: u32
+    shade: Shade, shade_hot: Shade
+    text: u32, muted: u32, divider: u32, err: u32
+    tip: u32, tip_line: u32
+    /// The faces lie on the system's glass.
+    glass: bool
+}
+
+/// `glass`: of macOS, for faces that lie on it.
+priv fn skin(dark: bool, glass: bool) -> Skin {
+    let desk: u32 = if dark { 0x30333AFF } else { 0xD9DCE3FF }
+    // On the system's glass only a thin tint is left of the frost.
+    let frost: u32 = if dark { fade(0x0E0F13FF, if glass { 0.15 } else { 0.69 }) } else { fade(0xFFFFFFFF, if glass { 0.10 } else { 0.56 }) }
+    let under = if glass { frost } else { over(desk, frost) }
+    let line: u32 = if dark { fade(0xFFFFFFFF, 0.08) } else { fade(0x1E212DFF, 0.12) }
+    Skin {
+        face: lit(under, 0.06), face_hot: lit(under, 0.11), line, line_dim: fade(line, 0.6)
+        rim_top: fade(0xFFFFFFFF, if dark { 0.50 } else { 0.55 }), rim: fade(0xFFFFFFFF, if dark { 0.10 } else { 0.12 }), rim_bottom: fade(0xFFFFFFFF, 0.06)
+        shade: if dark { black(4.0, 10.0, 0.0, 0.32) } else { black(3.0, 9.0, 0.0, 0.13) }
+        shade_hot: if dark { black(6.0, 13.0, -1.0, 0.36) } else { black(5.0, 12.0, -1.0, 0.16) }
+        text: if dark { 0xE8E8E8FF } else { 0x171717FF }, muted: if dark { 0x8F8F8FFF } else { 0x525252FF }
+        divider: if dark { 0x383B3EFF } else { 0xE5E5E5FF }, err: if dark { 0xF87171FF } else { 0xDC2626FF }
+        tip: over(desk, fade(if dark { 0x16161BFF } else { 0xF6F7F9FF }, 0.74)), tip_line: line
+        glass
+    }
+}
+/// White to grey over `under`, as light falls on it.
+priv fn lit(under: u32, part: f32) -> (u32, u32) { (over(under, fade(0xFFFFFFFF, part)), over(under, fade(0xB3B3B3FF, part))) }
+priv fn black(y: f32, blur: f32, spread: f32, part: f32) -> Shade { Shade { y, blur, spread, color: fade(0x000000FF, part) } }
+
+/// `c` with only `part` of its opacity.
+priv fn fade(c: u32, part: f32) -> u32 { c & 0xFFFFFF00 | ((c & 0xFF).to_f32() * part + 0.5).to_u32() }
+
+/// What is seen when `top` lies on `under`.
+priv fn over(under: u32, top: u32) -> u32 {
+    let a = (top & 0xFF).to_f32() / 255.0
+    let b = (under & 0xFF).to_f32() / 255.0 * (1.0 - a)
+    let all = a + b
+    if all <= 0.0 { return 0 }
+    let out: u32 = (all * 255.0 + 0.5).to_u32()
+    for shift in [8u32, 16, 24] {
+        let v = ((top >> shift & 0xFF).to_f32() * a + (under >> shift & 0xFF).to_f32() * b) / all
+        out = out | (v + 0.5).to_u32() << shift
+    }
+    out
+}

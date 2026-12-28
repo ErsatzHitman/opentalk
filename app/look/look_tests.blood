@@ -1,0 +1,108 @@
+/// What needs no window; the pictures and the events of a real one are in `draw`.
+namespace look
+
+test "a token comes back as the id and the part that it was made of" {
+    let r = std.rand.seeded(7)
+    let ids: Vec<u32> = [0, 1, 0xFFFF, 0x7FFF_FFFF, 0x8000_0000, std.u32.MAX]
+    for _ in 0..20000u32 { ids.push(r.next().to_u32()) }
+    let at: Vec<u32> = [0, 1, OPTIONS - 1]
+    for id in ids {
+        for p in [Part.Main, .Delete, .Copy, .Frame, .Option { index: at[r.below(3)] }, .Option { index: r.below(OPTIONS.to_u64()).to_u32() }] {
+            assert from_token(token(id, p)) == (id, p)
+        }
+    }
+    // Two different ones never share a token, and any number is read as something.
+    assert token(5, .Main) == 5 && token(5, .Frame) != token(5, .Main) && token(5, .Option { index: 0 }) != token(5, .Main)
+    for _ in 0..1000u32 { let _ = from_token(r.next()) }
+    // More options than a token can tell apart end at the last one.
+    assert from_token(token(1, .Option { index: std.u32.MAX })) == (1, .Option { index: OPTIONS - 1 })
+}
+
+test "colours" {
+    assert fade(0x11223380, 0.5) == 0x11223340 && fade(0x112233FF, 0.0) == 0x11223300
+    assert over(0xFFFFFFFF, 0x00000080) == 0x7F7F7FFF && over(0x112233FF, 0x445566FF) == 0x445566FF && over(0, 0) == 0
+    assert over(0, 0x11223380) == 0x11223380
+    for os in [hotkey.Os.Windows, .Linux, .Mac] {
+        let (light, dark) = (palette(false, os), palette(true, os))
+        assert light.accent == 0x4577E9FF && dark.accent == 0x3E89FFFF && light.text == 0x171717FF && dark.text == 0xE8E8E8FF
+        // Only macOS draws the window's surface itself.
+        assert light.glass == (os is .Mac) && dark.glass == (os is .Mac) && glass(true, os).material == (os is .Mac)
+        assert light.os == os && !light.dark && dark.dark
+    }
+    assert tone(palette(false, .Linux), .Err) == 0xDC2626FF && tone(palette(true, .Linux), .Ok) == 0x45BA50FF
+}
+
+test "the faces of the pill are the frosted glass over a plain desktop" {
+    for (dark, middle) in [(false, (0xECu32, 0xEDu32, 0xF0u32)), (true, (0x21, 0x23, 0x28))] {
+        let g = glass(dark, .Linux)
+        for face in [g.face, g.face_hot] {
+            for c in [face.0, face.1] {
+                assert c & 0xFF == 0xFF
+                for (s, want) in [(24u32, middle.0), (16, middle.1), (8, middle.2)] {
+                    let is = c >> s & 0xFF
+                    // The light on it makes the top lighter and the bottom darker, by a tenth at most.
+                    assert std.i32.abs(is.to_i32() - want.to_i32()) <= 26
+                }
+            }
+            assert face.0 >> 24 >= face.1 >> 24
+        }
+        assert glass(dark, .Mac).face.0 & 0xFF < 0x80
+    }
+}
+
+test "arrows, Home and End go round the controls" {
+    let items: Vec<page.Item> = [
+        .Group { text: "g" }, .Toggle { id: 1, label: "a", desc: "", on: false }, .Press { id: 2, label: "b", style: .Link, enabled: false }
+        .Tools { label: "c", sub: "", tools: [page.Tool { id: 3, icon: .Copy, tip: "d", tone: .Plain, enabled: false }, page.Tool { id: 4, icon: .Copy, tip: "e", tone: .Plain, enabled: true }] }
+        .Line { row: page.Row { id: 5, primary: "f" } }
+    ]
+    assert stops(items) == ["i1", "i4", "i5"]
+    assert walk(3, .None, "Down") == .Some(0) && walk(3, .Some(2), "Down") == .Some(0) && walk(3, .Some(0), "Down") == .Some(1)
+    assert walk(3, .None, "Up") == .Some(2) && walk(3, .Some(0), "Up") == .Some(2) && walk(3, .Some(2), "Up") == .Some(1)
+    assert walk(3, .Some(1), "Home") == .Some(0) && walk(3, .Some(1), "End") == .Some(2)
+    // A page that has become shorter, another key, nothing to go to.
+    assert walk(3, .Some(9), "Up") == .Some(2) && walk(3, .Some(9), "Down") == .Some(0) && walk(3, .Some(1), "Left") == .None && walk(0, .None, "Down") == .None
+}
+
+priv fn pressing(t: u64) -> tree.Event { .Press { win: 1, token: t, clicks: 1 } }
+priv fn entering(mods: u8) -> tree.Event { .Key { win: 1, token: token(1, .Main), mods, name: "Enter" } }
+
+test "what is not for an item means nothing to it" {
+    let toggle = page.Item.Toggle { id: 1, label: "a", desc: "", on: false }
+    assert answer(toggle, pressing(token(1, .Main))) == .Some((1, .Toggled { on: true }))
+    for t in [token(2, .Main), token(1, .Delete), token(1, .Frame), token(1, .Option { index: 0 })] { assert answer(toggle, pressing(t)) == .None }
+    assert answer(toggle, entering(0)) == .Some((1, .Toggled { on: true })) && answer(toggle, entering(2)) == .None
+    assert answer(.Press { id: 1, label: "", style: .Link, enabled: false }, pressing(1)) == .None
+    let three = page.Item.Segmented { id: 1, label: "", options: ["a", "b", "c"], selected: 2 }
+    assert answer(three, pressing(token(1, .Option { index: 7 }))) == .None && answer(three, pressing(token(1, .Option { index: 2 }))) == .None
+    assert answer(three, pressing(1)) == .Some((1, .Picked { index: 0 }))
+    let field = page.Item.Field { id: 1, label: "", hint: "", value: "", rev: 0, kind: .Text, error: .None, max: 0 }
+    assert answer(field, pressing(1)) == .None
+    let row = page.Row { id: 1, primary: "a", trailing: .Delete }
+    assert answer_row(row, pressing(token(1, .Delete))) == .Some((1, .Deleted)) && answer_row(row, pressing(token(2, .Delete))) == .None
+    assert pressed(pressing(token(PAGE, .Frame))) == .None && pressed(pressing(token(BACK, .Frame))) == .Some((BACK, .Frame))
+}
+
+test "keys and letters in small boxes" {
+    assert caps_of("Control+Super", .Windows) == ["Ctrl", "Win"] && caps_of("Control+Super", .Mac) == ["Ctrl", "Cmd"] && caps_of("", .Linux) == []
+    assert monogram("slack.exe") == "S" && monogram("  \u{e9}diteur") == "\u{c9}" && monogram("") == "?" && monogram("...") == "?" && monogram("7zip") == "7"
+}
+
+test "a very long word may break between its letters, and nothing else changes" {
+    let z = "\u{200b}"
+    let short = "Usual words, \u{1f469}\u{200d}\u{1f4bb} and\n${"x".repeat(LONG_WORD)} end "
+    assert breakable(short) == short && breakable("") == ""
+    let long = "e\u{301}".repeat(LONG_WORD + 1)
+    let broken = breakable("a $long b")
+    assert broken.starts_with("a e\u{301}${z}e\u{301}$z") && broken.ends_with("e\u{301} b") && broken.replace(z, "") == "a $long b"
+    // Lines may break beside every letter here, except where the script forbids it.
+    let wide = "\u{4f1a}\u{8b70}".repeat(40)
+    assert breakable(wide) == wide
+}
+
+priv fn t(id: u32, tone: page.ToolTone, enabled: bool) -> page.Tool { page.Tool { id, icon: .Copy, tip: "", tone, enabled } }
+test "the button that a press on a line of tools means" {
+    assert first_tool([t(1, .Danger, true), t(2, .Plain, true), t(3, .Primary, true)]) == .Some(3)
+    assert first_tool([t(1, .Danger, true), t(2, .Plain, true), t(3, .Primary, false)]) == .Some(2)
+    assert first_tool([t(1, .Danger, true), t(2, .Plain, false)]) == .Some(1) && first_tool([t(1, .Plain, false)]) == .None && first_tool([]) == .None
+}

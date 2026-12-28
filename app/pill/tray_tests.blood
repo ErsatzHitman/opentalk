@@ -1,0 +1,34 @@
+namespace pill
+
+priv fn alpha(icon: [u8], x: u64, y: u64) -> u8 { icon[(y * 32 + x) * 4 + 3] }
+
+test "the tray says in words and shape what the pill does" {
+    let c = conf.Config {}
+    let (idle, words) = tray(.Idle, c, .Windows)
+    assert idle.len() == 32 * 32 * 4 && words == "OpenTalk - Voice Dictation"
+    let (rec, rec_words) = tray(.Recording { hold: false }, c, .Windows)
+    let (think, think_words) = tray(.Thinking, c, .Windows)
+    assert rec_words == "OpenTalk - Recording..." && think_words == "OpenTalk - Processing..."
+    assert tray(.Arming, c, .Windows) == (idle.clone(), words)
+    // The ring, the space in it and the middle bar.
+    assert alpha(idle, 16, 2) == 255 && alpha(idle, 16, 6) == 0 && alpha(idle, 16, 16) == 255 && alpha(idle, 0, 0) == 0
+    assert alpha(rec, 16, 6) == 255 && alpha(rec, 16, 16) == 0 && alpha(rec, 0, 0) == 0
+    // A dot, where the bar is higher.
+    assert alpha(think, 16, 16) == 255 && alpha(think, 16, 11) == 0 && alpha(idle, 16, 11) == 255
+}
+priv fn ink(c: conf.Config, os: hotkey.Os) -> u8 { tray(.Idle, c, os).0[0] }
+test "on Linux the icon is light, and dark for the light theme" {
+    assert ink(conf.Config {}, .Linux) == 255 && ink(conf.Config { theme: .Dark }, .Linux) == 255 && ink(conf.Config { theme: .Light }, .Linux) == 0
+    assert ink(conf.Config {}, .Mac) == 0 && ink(conf.Config { theme: .Dark }, .Windows) == 0
+    assert tray_on(.Idle, true).0[0] == 255 && tray_on(.Idle, false).0[0] == 0
+}
+test "colours lie on each other as light does" {
+    assert over(0x000000FF, 0xFFFFFF80) == 0x808080FF && over(0x12345678, 0x00000000) == 0x12345678 && over(0, 0) == 0
+    assert fade(0x11223380, 0.5) == 0x11223340
+    // Opaque where nothing shows through, thin on the glass of macOS.
+    for dark in [false, true] {
+        assert skin(dark, false).face.0 & 0xFF == 0xFF && !skin(dark, false).glass
+        assert skin(dark, true).glass && skin(dark, true).face.0 & 0xFF < 0x60
+        assert skin(dark, false).face != skin(dark, false).face_hot
+    }
+}

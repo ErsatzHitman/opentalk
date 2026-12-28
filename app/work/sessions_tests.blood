@@ -57,6 +57,21 @@ test "a cancelled session neither keeps the lane nor leaks into the next" {
     }
 }
 
+test "a job that still waits for a cancelled session leaves the answer of the next to its job" {
+    provide { Sessions.Live(), std.tasks.PoolTasks, std.sys.Clock.Live } {
+        scope {
+            let _ = Sessions.open(1, conf.Config {})
+            let old = fork { Sessions.wait(1, 5_000) }
+            nap(20)
+            let _ = Sessions.open(2, conf.Config {})
+            Sessions.answer(2, .Text { t: stt.Transcript { text: "two" } })
+            nap(20)
+            assert text(Sessions.wait(2, 1_000)) == "two"
+            assert std.tasks.Task.join_ok(move old) is .Nothing
+        }
+    }
+}
+
 test "stop ends a lane that waits for a packet" {
     provide { Sessions.Live(), std.tasks.PoolTasks } {
         scope {
@@ -65,6 +80,7 @@ test "stop ends a lane that waits for a packet" {
             Sessions.feed(1, [1])
             Sessions.stop()
             std.tasks.Task.join_ok(move lane)
+            assert Sessions.wait(1, 1000) is .Nothing
         }
     }
 }

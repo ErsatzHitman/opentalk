@@ -1,0 +1,17 @@
+/// Tests only: the popup in a real Rune without a screen, with its keys, pointer and fields.
+/// A package of its own, because one that `runner` leads to cannot have C code in its tests.
+Package {
+    name: "popupscreen"
+    deps: [
+        Dep { name: "assets" }
+        Dep { name: "conf" }
+        Dep { name: "core" }
+        Dep { name: "hist" }
+        Dep { name: "look" }
+        Dep { name: "nav" }
+        Dep { name: "page" }
+        Dep { name: "popup" }
+        Dep { name: "tree" }
+        Dep { name: "ui", allow_ffi: true }
+    ]
+}

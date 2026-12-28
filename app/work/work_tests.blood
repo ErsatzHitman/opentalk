@@ -1,0 +1,429 @@
+/// A job from its sound to its end, with a speech engine, a model and an app that do as the test says. These are the
+/// branches of `run_job` in the Rust app.
+namespace work
+
+/// What happens during the job, and at which step the user presses Esc.
+priv struct Plot {
+    text: str = ""
+    language: Option<str> = .None
+    streamed: bool = false
+    fault: Option<api.Fault> = .None
+    /// The app that is in front before the paste.
+    front: Option<plat.Target> = .None
+    /// "key 1": before the speech engine is asked; "speech"; "key 2": the call to the model; "front": before the paste;
+    /// "name": after it.
+    cancel_at: str = ""
+}
+priv shareable service Scene {
+    fn play(p: Plot)
+    /// "drop 1", "finish 1 2300 ms", "front", "name notepad.exe", in order.
+    fn calls() -> Vec<str>
+    fn step(name: str, call: str) -> Plot
+    fn key() -> u64
+}
+priv struct SceneState { plot: Plot = Plot {}, calls: Vec<str> = [], keys: u64 = 0 }
+
+priv layer OnStage(): Scene needs { api.Cancels, plat.Board } {
+    let state: std.sync.Mutex<SceneState> = std.sync.Mutex.new(SceneState {})
+    fn play(p: Plot) { state.with { mut s => s.plot = p.clone(); s.calls = []; s.keys = 0 } }
+    fn calls() -> Vec<str> { state.with { mut s => s.calls.clone() } }
+    fn step(name: str, call: str) -> Plot {
+        let p = state.with { mut s => if call != "" { s.calls.push(call.clone()) }; s.plot.clone() }
+        // What the app does for `CancelJob`
+        if p.cancel_at == name { api.Cancels.cancel(1); plat.Board.cancel(1) }
+        p
+    }
+    fn key() -> u64 { state.with { mut s => s.keys += 1; s.keys } }
+}
+priv layer PlotSpeech: stt.Speech needs { Scene, std.sys.Clock } {
+    fn begin(seq: u64, c: conf.Config) -> bool { false }
+    fn feed(seq: u64, move pcm: Vec<i16>) {}
+    fn finish(seq: u64, c: conf.Config, audio: mic.Audio) -> (stt.Transcript, bool) fails { api.Fault } {
+        std.sys.Clock.sleep(std.time.millis(600))
+        let p = Scene.step("speech", "finish $seq ${audio.duration_ms()} ms")
+        if p.fault is .Some(f) { fail f.clone() }
+        (stt.Transcript { text: p.text.clone(), language: p.language.clone() }, p.streamed)
+    }
+    fn drop(seq: u64) { let _ = Scene.step("drop", "drop $seq") }
+    fn warm(c: conf.Config) {}
+    fn run() {}
+    fn stop() {}
+}
+priv layer PlotKeys: plat.Keys needs { Scene, std.sys.Clock } {
+    fn start(spec: hotkey.Spec, allow_injected: bool) {}
+    fn tell(c: plat.KeyCommand) {}
+    fn next(wait_ms: u64) -> Option<plat.KeyEvent> { .None }
+    fn front() -> Option<plat.Target> { let p = Scene.step("front", "front"); p.front.clone() }
+    fn route() -> plat.KeyRoute { .Direct }
+    fn stop() {}
+}
+priv layer PlotApps: plat.Apps needs { Scene } {
+    fn icon(target: plat.Target, size: u32) -> Option<plat.Icon> {
+        let _ = Scene.step("name", "name ${target.exe}")
+        if target.exe == "code.exe" { .Some(plat.Icon { name: "Visual Studio Code", size, rgba: [] }) } else { .None }
+    }
+}
+/// Has a key for every provider.
+priv layer PlotSecrets: plat.Secrets needs { Scene } {
+    fn get(name: str) -> Option<str> { let _ = Scene.step("key ${Scene.key()}", ""); .Some("wombat-correct-horse") }
+    fn set(name: str, value: Option<str>) {}
+    fn stored() -> Vec<str> { [] }
+    fn from_env(name: str) -> bool { false }
+    fn state() -> plat.KeyState { .Ready }
+    fn ask() {}
+    fn changed(wait_ms: u64) -> bool { false }
+}
+
+/// One job and what it left behind.
+priv struct Play {
+    plot: Plot = Plot {}
+    /// The model's answers, one after the other; "!429" is an error status.
+    replies: Vec<str> = []
+    cfg: conf.Config = conf.Config {}
+    job: Option<Job> = .None
+    audio: mic.Audio = tone(1000)
+    /// How the paste ends.
+    paste: Option<flow.Outcome> = .None
+    locked: bool = false
+}
+priv struct Seen {
+    done: Done
+    calls: Vec<str>
+    /// Texts the model was asked about, and all it was told.
+    asked: Vec<str>
+    told: Vec<str>
+    pasted: Vec<fake.Pasted>
+    clipboard: Option<str>
+    log: Vec<str>
+    /// Connections opened ahead.
+    warmed: Vec<str>
+}
+priv const SECRET: str = "wombat-correct-horse"
+
+priv fn answer_of(r: str) -> net.Reply { if r.starts_with("!") { net.answer((std.num.parse_u64(r[1..]) ?? 500).to_u32(), "{\"error\":{\"message\":\"no $SECRET\"}}") } else { net.answer(200, chat(r)) } }
+
+/// What the user said, out of a request to a chat model.
+priv fn question(r: net.Request) -> str {
+    let v = std.json.Value.parse(std.text.from_utf8_lossy(r.body)) ?? { return "not JSON" }
+    let all = v.get("messages") ?? { return "no messages" }
+    let last = all.at_view(all.len() - 1)
+    if last is .Some(m) { (m.get("content") ?? std.json.Value.Null).as_str() ?? "" } else { "" }
+}
+
+priv fn play(p: Play) -> Seen needs { std.sys.Host, crypt.Crypt } {
+    let replies: Vec<net.Reply> = [answer_of(r) for r in p.replies]
+    provide { std.sys.Clock.Test, net.Http.Scripted(replies), api.Cancels.Live(), api.Tokens.Live(), fake.Board(), Lines(), Servers.At("", "", "") } {
+        provide { OnStage() } {
+            provide { PlotSpeech, PlotKeys, PlotApps, PlotSecrets } {
+                std.sys.Clock.sleep(std.time.millis(5_000))
+                fake.BoardCtl.user_copies("mine")
+                fake.BoardCtl.answers(p.paste)
+                fake.BoardCtl.locked(p.locked)
+                Scene.play(p.plot)
+                let job = p.job.clone() ?? job_of(p.cfg, p.audio)
+                job.stopped_at_ns = std.sys.Clock.now() - 40_000_000
+                let done = run(move job)
+                Seen {
+                    done, calls: Scene.calls(), pasted: fake.BoardCtl.pasted(), clipboard: fake.BoardCtl.holds().0, log: Written.lines()
+                    asked: [question(s.request) for s in net.Script.sent() if s.what == .Request], told: [std.text.from_utf8_lossy(s.request.body) for s in net.Script.sent() if s.what == .Request]
+                    warmed: [s.request.url.clone() for s in net.Script.sent() if s.what == .Prewarm]
+                }
+            }
+        }
+    }
+}
+
+priv fn all_kept() -> core.Ticket { core.Ticket { history: true, audio: true, history_epoch: 0, audio_epoch: 0 } }
+priv fn job_of(c: conf.Config, audio: mic.Audio) -> Job { Job { seq: 1, audio: audio.clone(), cfg: c.clone(), ticket: all_kept(), target: .Some(notepad()), pill_ms: 12.5, sound_ms: 80.25 } }
+priv fn notepad() -> plat.Target { plat.Target { id: 7, exe: "notepad.exe", path: "C:\\Windows\\notepad.exe" } }
+priv fn code() -> plat.Target { plat.Target { id: 8, exe: "code.exe", path: "C:\\Code\\code.exe" } }
+
+/// The settings of a new user, without the bubble.
+priv fn plain() -> conf.Config { conf.Config { show_app_bubble: false } }
+priv fn with_ai() -> conf.Config { let c = plain(); c.ai_cleanup.enabled = true; own_ai(mut c, "https://ai.example.com/v1"); c }
+priv fn says(text: str) -> Plot { Plot { text: text.clone() } }
+priv fn title(d: Done) -> str {
+    match d.outcome {
+        .Done { card: .Some(c), .. } => c.title.clone()
+        .Failed { card, .. } => card.title.clone()
+        _ => ""
+    }
+}
+priv fn body(d: Done) -> str {
+    match d.outcome {
+        .Done { card: .Some(c), .. } => c.body.clone()
+        .Failed { card, .. } => card.body.clone()
+        _ => ""
+    }
+}
+priv fn text_of(s: Seen) -> str { if s.pasted.len() == 1 { s.pasted[0].text.clone() } else { "${s.pasted.len()} pastes" } }
+priv fn entry(s: Seen) -> hist.Entry { s.done.entry.clone() ?? hist.Entry { text: "no entry" } }
+
+priv const WORDY: str = "so I was thinking that maybe we could move the meeting from Thursday to Friday afternoon if that works for everyone"
+priv const BODY: str = "So I was thinking that maybe we could move the meeting from Thursday to Friday afternoon if that works for everyone"
+priv const SHORT: str = "Can we move the meeting from Thursday to Friday afternoon, if that works for everyone?"
+
+test "said, cleaned, pasted, remembered, measured" {
+    provide { std.sys.Host, crypt.Crypt.Live } {
+        let s = play(Play { cfg: plain(), plot: Plot { text: "um hello there", language: .Some("en") }, audio: joined([hush(2000), tone(1000), hush(2000)]) })
+        assert s.done.outcome == .Done { card: .None, copied: false }
+        // Trimmed to the speech and a little around it
+        assert s.calls == ["finish 1 1300 ms"]
+        assert text_of(s) == "Hello there " && s.pasted[0].into == .Some(notepad()) && s.clipboard == .Some("mine")
+        assert s.asked.is_empty() && s.done.keep is .None
+        let e = entry(s)
+        assert e.ts == 5_600 && e.status is .Ok && e.error is .None
+        assert hist.Entry { ts: 0, ..e } == hist.Entry {
+            text: "Hello there", raw: "um hello there", app_name: .Some("Notepad"), app_exe: .Some("notepad.exe"), app_path: .Some("C:\\Windows\\notepad.exe")
+            provider: "openai", model: catalog.stt_model(plain()), duration_ms: 1000, latency_ms: 640
+        }
+        assert s.done.latency == "latency seq=1 hotkey_pill=12.5 hotkey_audio=80.2 prep=40.0 stt=600.0 cleanup=0.0 paste=0.0 total=640.0 audio_ms=1300 bytes=41644 streamed=0 provider=openai model=${catalog.stt_model(plain())}"
+        for l in s.log { assert !l.contains("ello") }
+    }
+}
+
+test "a live session answers without an upload" {
+    provide { std.sys.Host, crypt.Crypt.Live } {
+        let s = play(Play { cfg: plain(), plot: Plot { text: "Hello there.", streamed: true } })
+        assert text_of(s) == "Hello there. " && s.done.latency.contains(" bytes=0 streamed=1 ")
+    }
+}
+
+test "silence goes no further" {
+    provide { std.sys.Host, crypt.Crypt.Live } {
+        // The second has 100 ms of speech, too little for a word
+        for a in [hush(3000), joined([hush(1000), tone(100), hush(1000)]), mic.Audio.empty()] {
+            let s = play(Play { cfg: plain(), audio: a.clone(), plot: says("Thank you.") })
+            assert s.done.outcome == .Nothing && s.done.entry is .None && s.calls == ["drop 1"] && s.pasted.is_empty() && s.warmed.is_empty()
+            let c = plain()
+            c.save_discarded = true
+            let e = entry(play(Play { cfg: c.clone(), audio: a.clone() }))
+            assert e.status is .Discarded && e.text == "" && e.raw == "" && e.app_name == .Some("Notepad") && e.latency_ms == 0 && e.duration_ms <= 100
+        }
+        // The system says why there was no sound at all
+        let j = job_of(plain(), hush(3000))
+        j.silence = "The microphone is muted."
+        let s = play(Play { job: .Some(j) })
+        assert s.done.outcome == .Failed { card: core.Card { title: "No sound from the microphone", body: "The microphone is muted." }, kept: false }
+    }
+}
+
+test "nothing usable was heard" {
+    provide { std.sys.Host, crypt.Crypt.Live } {
+        let c = plain()
+        c.save_discarded = true
+        let none = play(Play { cfg: c.clone(), plot: Plot { fault: .Some(api.no_speech()) } })
+        assert none.done.outcome == .Nothing && entry(none).status is .Discarded && entry(none).raw == "" && entry(none).duration_ms == 1000
+        let fillers = play(Play { cfg: c.clone(), plot: says("um uh") })
+        assert fillers.done.outcome == .Nothing && entry(fillers).status is .Discarded && entry(fillers).raw == "um uh" && fillers.pasted.is_empty()
+        // What a recognizer makes up for a click; the same words after three seconds of speech are the user's
+        assert play(Play { cfg: plain(), audio: tone(200), plot: says("Thank you for watching!") }).done.outcome == .Nothing
+        assert text_of(play(Play { cfg: plain(), audio: tone(3000), plot: says("Thank you for watching!") })) == "Thank you for watching! "
+        assert play(Play { cfg: plain(), plot: says("um uh") }).done.entry is .None
+    }
+}
+
+test "a failed transcription is kept and sent again" {
+    provide { std.sys.Host, crypt.Crypt.Live } {
+        let f = api.Fault { code: .Timeout, message: "OpenRouter took too long to respond.", detail: "timeout" }
+        let s = play(Play { cfg: plain(), audio: joined([hush(500), tone(1000), hush(130), tone(330), hush(900)]), plot: Plot { fault: .Some(f) } })
+        assert s.done.outcome == .Failed { card: core.Card { title: "Connection problem", body: "OpenRouter took too long to respond." }, kept: true }
+        let e = entry(s)
+        assert e.status is .Failed && e.error == .Some("OpenRouter took too long to respond.") && e.text == "" && s.done.vad.map({ move v => v.speech_ms }) == .Some(e.duration_ms)
+        let sound = s.done.keep.clone() ?? mic.Audio.empty()
+        // The same sound and the same measure of speech, whatever the cut did to the frames
+        let j = Job { again: true, vad: s.done.vad, ..job_of(plain(), sound) }
+        let again = play(Play { job: .Some(j), plot: says("Hello there.") })
+        assert again.calls == ["finish 1 ${sound.duration_ms()} ms"] && text_of(again) == "Hello there. " && entry(again).duration_ms == e.duration_ms
+        // Even a recording that would pass for silence: it was not one the first time
+        let quiet = play(Play { job: .Some(Job { again: true, ..job_of(plain(), hush(300)) }), plot: says("Hello there.") })
+        assert text_of(quiet) == "Hello there. "
+    }
+}
+
+test "every failure has its title" {
+    provide { std.sys.Host, crypt.Crypt.Live } {
+        let all: Vec<(api.Code, str)> = [
+            (.AuthFailed, "Check your API key"), (.QuotaExhausted, "Out of credits"), (.RateLimited, "Rate limited"), (.AccessDenied, "Access denied")
+            (.ModelNotFound, "Model not found"), (.PayloadTooLarge, "Recording too long"), (.Timeout, "Connection problem"), (.Unavailable, "Connection problem")
+            (.Unreachable, "Connection problem"), (.NotConfigured, "Set up speech-to-text"), (.BadRequest, "Transcription failed"), (.StreamingOnly, "Transcription failed"), (.Other, "Transcription failed")
+        ]
+        for (code, want) in all {
+            let s = play(Play { cfg: plain(), plot: Plot { fault: .Some(api.Fault { code, message: "Words for the user.", detail: "for the log" }) } })
+            assert title(s.done) == want && body(s.done) == "Words for the user." && s.done.keep.is_some() && s.pasted.is_empty()
+            assert s.log.any({ l => l.contains("for the log") })
+        }
+    }
+}
+
+test "the model cleans, and its failure costs nothing" {
+    provide { std.sys.Host, crypt.Crypt.Live } {
+        let good = play(Play { cfg: with_ai(), plot: says("um hello there my friend"), replies: ["Hello there, my friend!"] })
+        assert text_of(good) == "Hello there, my friend! " && entry(good).ai_cleaned && !entry(good).cleanup_failed && good.asked.len() == 1
+        assert good.warmed == ["https://ai.example.com/v1"]
+        for r in ["!500", "!401", "!429", "$BODY. $BODY."] {
+            let s = play(Play { cfg: with_ai(), plot: says("um $WORDY"), replies: [r.clone()] })
+            assert text_of(s) == "$BODY " && !entry(s).ai_cleaned && entry(s).cleanup_failed
+            assert s.done.outcome == .Done { card: .None, copied: false }
+            for l in s.log { assert !l.contains("Friday") && !l.contains(SECRET) }
+        }
+    }
+}
+
+test "the spoken rewrite" {
+    provide { std.sys.Host, crypt.Crypt.Live } {
+        // Works without the AI cleanup, and takes its place
+        for on in [true, false] {
+            let c = with_ai()
+            c.ai_cleanup.enabled = on
+            let s = play(Play { cfg: c.clone(), plot: says("$WORDY rewrite this concisely"), replies: [SHORT] })
+            assert text_of(s) == "$SHORT " && s.asked.len() == 1 && s.done.outcome == .Done { card: .None, copied: false }
+            let e = entry(s)
+            assert e.rewritten && !e.ai_cleaned && e.original == .Some(BODY) && e.raw == "$WORDY rewrite this concisely"
+        }
+        // Words after the phrase say how, and then a short text is worth the trip
+        let how = play(Play { cfg: with_ai(), plot: says("Hello team, rewrite this concisely translate it to Spanish"), replies: ["Hola equipo."] })
+        assert text_of(how) == "Hola equipo. " && how.told.len() == 1 && how.told[0].contains("translate it to Spanish") && !how.asked[0].contains("Spanish")
+        let phrase = play(Play { cfg: with_ai(), plot: says("Rewrite this concisely.") })
+        assert phrase.done.outcome == .Failed { card: core.Card { title: "Nothing to rewrite", body: "Say your message first, then \"rewrite this concisely\"." }, kept: false }
+        assert phrase.asked.is_empty() && phrase.done.entry is .None && phrase.pasted.is_empty()
+        let few = play(Play { cfg: with_ai(), plot: says("Send it Friday, rewrite this concisely.") })
+        assert text_of(few) == "Send it Friday " && few.asked.is_empty() && !entry(few).rewritten && few.done.outcome == .Done { card: .None, copied: false }
+    }
+}
+
+test "a rewrite that fails gives the text as dictated, and says so" {
+    provide { std.sys.Host, crypt.Crypt.Live } {
+        for (reply, want) in [("!401", "Check your AI key"), ("!403", "Check your AI key"), ("!429", "AI provider rate limited"), ("!500", "AI provider unreachable"), ("  ", "Rewrite didn't look right")] {
+            let s = play(Play { cfg: with_ai(), plot: says("$WORDY rewrite this concisely"), replies: [reply.clone()] })
+            assert text_of(s) == "$BODY " && title(s.done) == want && body(s.done) == "Pasted your text as dictated."
+            assert s.asked.len() == 1 && !entry(s).rewritten && entry(s).original is .None && !entry(s).cleanup_failed
+        }
+        let no_model = plain()
+        no_model.ai_cleanup.provider = .Custom
+        let s = play(Play { cfg: no_model, plot: says("$WORDY rewrite this concisely") })
+        assert text_of(s) == "$BODY " && title(s.done) == "Add an AI key to rewrite" && body(s.done) == "Pasted your text as dictated. Add a key in Settings." && s.warmed.is_empty()
+        // A key would not help here
+        let open = with_ai()
+        open.ai_cleanup.custom_base_url = "http://ai.example.com/v1"
+        let t = play(Play { cfg: open, plot: says("$WORDY rewrite this concisely") })
+        assert title(t.done) == "Check your AI server address" && body(t.done).starts_with("Pasted your text as dictated. The address of your AI server cannot be used.") && t.asked.is_empty()
+    }
+}
+
+test "snippets come last" {
+    provide { std.sys.Host, crypt.Crypt.Live } {
+        let c = with_ai()
+        c.snippets = [conf.Snippet { trigger: "my sig", replacement: "Best regards, Sam" }]
+        let s = play(Play { cfg: c.clone(), plot: says("thanks a lot my sig"), replies: ["Thanks a lot, my sig"] })
+        assert text_of(s) == "Thanks a lot, Best regards, Sam " && !s.asked[0].contains("Sam") && entry(s).text == "Thanks a lot, Best regards, Sam"
+    }
+}
+
+test "a paste that did not work" {
+    provide { std.sys.Host, crypt.Crypt.Live } {
+        // The problem of the paste is told before the one of the rewrite
+        let held = play(Play { cfg: with_ai(), plot: says("$WORDY rewrite this concisely"), replies: ["!500"], paste: .Some(.CopiedOnly { reason: flow.HELD }) })
+        assert held.done.outcome == .Done { card: .Some(core.Card { title: "Couldn't paste", body: "Release the hotkey to paste" }), copied: false }
+        assert entry(held).status is .Ok && held.clipboard == .Some("$BODY ")
+        let desktop = play(Play { cfg: plain(), plot: says("Hello there."), paste: .Some(.NoTextField) })
+        assert desktop.done.outcome == .Done { card: .None, copied: true } && entry(desktop).text == "Hello there."
+        assert desktop.log.any({ l => l.contains("no text field") })
+        let both = play(Play { cfg: with_ai(), plot: says("$WORDY rewrite this concisely"), replies: ["!500"], paste: .Some(.NoTextField) })
+        assert both.done.outcome == .Done { card: .Some(core.Card { title: "AI provider unreachable", body: "Pasted your text as dictated." }), copied: true }
+        let full = play(Play { cfg: plain(), plot: says("Hello there."), paste: .Some(.ClipboardPreserved) })
+        assert title(full.done) == "Couldn't paste" && body(full.done).starts_with("Your clipboard could not be backed up safely") && full.done.outcome is .Failed { kept: true, .. }
+        assert full.done.keep.is_some() && full.done.vad.is_some() && full.done.latency == ""
+        let e = entry(full)
+        assert e.status is .Failed && e.text == "Hello there." && e.error == .Some("Clipboard could not be backed up safely") && e.latency_ms == 0
+        assert full.clipboard == .Some("mine")
+    }
+}
+
+test "without automatic pasting the text waits on the clipboard" {
+    provide { std.sys.Host, crypt.Crypt.Live } {
+        let c = conf.Config { auto_paste: false }
+        let s = play(Play { cfg: c.clone(), plot: Plot { text: "Hello there.", front: .Some(code()) } })
+        assert s.done.outcome == .Done { card: .None, copied: false } && s.pasted.is_empty() && s.clipboard == .Some("Hello there.")
+        // Nobody asks what is in front
+        assert !s.calls.contains("front") && entry(s).app_exe == .Some("notepad.exe")
+        let locked = play(Play { cfg: c.clone(), plot: says("Hello there."), locked: true })
+        assert title(locked.done) == "Couldn't paste" && body(locked.done) == "Text could not be placed on the clipboard" && entry(locked).text == "Hello there."
+    }
+}
+
+test "the text goes to the app that the bubble shows" {
+    provide { std.sys.Host, crypt.Crypt.Live } {
+        let s = play(Play { plot: Plot { text: "Hello there.", front: .Some(code()) } })
+        assert s.pasted[0].into == .Some(code()) && entry(s).app_name == .Some("Visual Studio Code") && entry(s).app_path == .Some(code().path)
+        let nobody = play(Play { plot: says("Hello there.") })
+        assert nobody.pasted[0].into == .Some(notepad()) && entry(nobody).app_name == .Some("Notepad")
+        // Without the bubble it is the app in which the recording began
+        let off = play(Play { cfg: plain(), plot: Plot { text: "Hello there.", front: .Some(code()) } })
+        assert off.pasted[0].into == .Some(notepad()) && off.calls.len() == 1
+        // The clipboard keeps the text when the user wants that
+        let c = plain()
+        c.keep_in_clipboard = true
+        c.smart_spacing = false
+        assert play(Play { cfg: c.clone(), plot: says("Hello there.") }).clipboard == .Some("Hello there.")
+        let nowhere = play(Play { job: .Some(Job { target: .None, ..job_of(plain(), tone(1000)) }), plot: says("Hello there.") })
+        assert nowhere.pasted[0].into is .None && entry(nowhere).app_name is .None && entry(nowhere).app_exe is .None
+    }
+}
+
+test "a cancel between any two steps" {
+    provide { std.sys.Host, crypt.Crypt.Live } {
+        let c = with_ai()
+        c.save_discarded = true
+        c.show_app_bubble = true
+        for (at, asked) in [("key 1", 0u64), ("speech", 0), ("key 2", 0), ("front", 1)] {
+            let s = play(Play { cfg: c.clone(), plot: Plot { text: "um hello there my friend", cancel_at: at.clone() }, replies: ["Hello there, my friend!"] })
+            assert s.done == Done { outcome: .Cancelled } && s.pasted.is_empty() && s.clipboard == .Some("mine")
+            assert s.asked.len() == asked
+        }
+        // Nor does it reach the clipboard where nothing is pasted
+        let copy = Plot { text: "um hello there my friend", cancel_at: "key 2" }
+        c.auto_paste = false
+        let s = play(Play { cfg: c.clone(), plot: copy, replies: ["Hello there, my friend!"] })
+        assert s.done == Done { outcome: .Cancelled } && s.clipboard == .Some("mine")
+        c.auto_paste = true
+        // Nor does what the engine says then come out as a failure, or as nothing said
+        for f in [api.live_cancelled(), api.no_speech(), api.Fault { code: .Timeout, message: "slow" }] {
+            assert play(Play { cfg: c.clone(), plot: Plot { fault: .Some(f.clone()), cancel_at: "speech" } }).done == Done { outcome: .Cancelled }
+        }
+        assert play(Play { cfg: c.clone(), plot: Plot { text: "um", cancel_at: "speech" } }).done == Done { outcome: .Cancelled }
+        assert play(Play { cfg: c.clone(), plot: Plot { fault: .Some(api.live_cancelled()) } }).done == Done { outcome: .Cancelled }
+        // The text had arrived: it belongs in the history
+        let late = play(Play { cfg: c.clone(), plot: Plot { text: "um hello there my friend", cancel_at: "name" }, replies: ["Hello there, my friend!"] })
+        assert text_of(late) == "Hello there, my friend! " && entry(late).text == "Hello there, my friend!" && late.done.outcome is .Done { .. }
+    }
+}
+
+test "a cancel before the job began, and one during the paste" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Http.Scripted([]), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live, fake.Board(), Lines(), Servers.At("", "", "") } {
+        provide { OnStage() } { provide { PlotSpeech, PlotKeys, PlotApps, PlotSecrets } {
+            api.Cancels.cancel(1)
+            assert run(job_of(conf.Config {}, tone(1000))) == Done { outcome: .Cancelled }
+            assert Scene.calls() == ["drop 1"]
+            Scene.play(says("Hello there."))
+            fake.BoardCtl.takes_ms(5_000)
+            let done = scope {
+                let job = fork { run(Job { seq: 2, ..job_of(conf.Config {}, tone(1000)) }) }
+                assert soon({ || Scene.calls().contains("front") })
+                nap(20)
+                api.Cancels.cancel(2)
+                plat.Board.cancel(2)
+                std.tasks.Task.join_ok(move job)
+            }
+            assert done == Done { outcome: .Cancelled } && fake.BoardCtl.pasted().is_empty()
+        } }
+    }
+}
+
+test "names of apps" {
+    assert friendly_name(plat.Target { id: 1, exe: "notepad.exe" }) == "Notepad" && friendly_name(plat.Target { id: 1, exe: "chrome.EXE" }) == "Chrome"
+    assert friendly_name(plat.Target { id: 1 }) == "" && friendly_name(plat.Target { id: 1, exe: "iTerm.app" }) == "iTerm" && friendly_name(plat.Target { id: 1, exe: "gedit", path: "/usr/bin/gedit" }) == "Gedit"
+    for (path, want) in [("/Applications/Visual Studio Code.app", "Visual Studio Code"), ("/Applications/iTerm.app/", "iTerm"), ("/System/Applications/Notes.app", "Notes")] {
+        assert friendly_name(plat.Target { id: 1, exe: "x.app", path: path.clone() }) == want
+    }
+}

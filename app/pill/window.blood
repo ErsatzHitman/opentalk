@@ -1,0 +1,191 @@
+/// Where the pill's window is, and what kind of window it is.
+namespace pill
+
+priv const HEIGHT: f32 = 120.0
+/// Without toast or tooltip, for a window that takes every press in it.
+priv const LOW_HEIGHT: f32 = 64.0
+/// `Placed` comes this soon after a move.
+priv const ANSWER_MS: u64 = 500
+/// From the edges of the display's free area to the window, whose own rim is 12 points.
+priv const EDGE: f32 = 4.0
+
+pub struct Win {
+    open: bool = false
+    shown: bool = false
+    shown_at: u64 = 0
+    /// Only the resting pill was drawn since it is shown: what moves begins from there.
+    first: bool = false
+    /// No overlay: an ordinary window, placed by the desktop or the user.
+    plain: bool = false
+    /// The system has no glass for it.
+    solid: bool = false
+    /// As the bridge was told.
+    w: f32 = 0.0, h: f32 = 0.0
+    serial: u32 = 0
+    /// Orders that `draw` gives next.
+    close: bool = false
+    go: Option<(tree.Place, tree.Display)> = .None
+    /// Windows closed by us of which the bridge has not told yet.
+    closing: u32 = 0
+    /// Where the user has dragged it.
+    home: Option<Home> = .None
+    /// How many displays there are, 0 before the bridge has said.
+    displays: u64 = 0
+    /// The displays as the bridge listed them, without what panels take of them.
+    desk: str = ""
+    /// The display it is on.
+    on: Option<u32> = .None
+    /// It went to its place on the pointer's display then, and stays there when that is the display of `home`.
+    asks: Option<u64> = .None
+}
+@derive(Copy, Eq, Show)
+priv struct Home { display: u32, x: f32, y: f32 }
+
+/// Wide enough for bubble, capsule and cancel button. It grows away from the screen's edge.
+pub fn Pill.width(p: Pill) -> f32 { match p.cfg.panel_position { .BottomRight => 208.0, .BottomLeft => 212.0, .BottomCenter => 264.0 } }
+pub fn Pill.size(p: Pill) -> (f32, f32) {
+    let tall = !p.win.plain || p.toast is .Some(_) || p.now < p.tuck_until || p.tip() is .Some(_)
+    (p.width(), if tall { HEIGHT } else { LOW_HEIGHT })
+}
+priv fn Pill.edge(p: Pill) -> tree.Place {
+    let align: tree.At = match p.cfg.panel_position { .BottomRight => .End, .BottomLeft => .Start, .BottomCenter => .Center }
+    .Edge { bottom: true, margin: EDGE, align, inset: EDGE }
+}
+
+/// The position in the settings counts again.
+pub fn Win.at_edge(mut w: Win) { w.home = .None; w.asks = .None; w.go = .Some((.Center, .Pointer)) }
+
+/// A dictation begins: to the display of the pointer. There a dragged pill is at the edge again,
+/// unless it was on that display already, and then it must not move at all. Nobody says which
+/// display that is, so it goes to the same place there, and `Placed` tells whether that is another.
+pub fn Pill.follow(mut p: Pill) -> bool {
+    if !p.win.open || (p.win.home is .Some(_) && p.win.displays == 1) { return false }
+    p.win.asks = if p.win.home is .Some(_) { .Some(p.now) } else { .None }
+    p.win.go = .Some((if p.win.home is .Some(at) { .Point { x: at.x, y: at.y } } else { .Center }, .Pointer))
+    true
+}
+pub fn Pill.placed(mut p: Pill, display: u32, x: f32, y: f32, dragged: bool) -> bool {
+    p.win.on = .Some(display)
+    if dragged { p.win.home = .Some(Home { display, x, y }); p.win.asks = .None; return false }
+    let .Some(asked) = p.win.asks else { return false }
+    p.win.asks = .None
+    // Nothing answers when it did not have to move: this comes from something else.
+    if p.now > asked + ANSWER_MS { return false }
+    let .Some(home) = p.win.home else { return false }
+    if home.display == display { return false }
+    p.win.at_edge()
+    true
+}
+pub fn Pill.displays(mut p: Pill, req: u32, json: str) -> bool {
+    if req != 0 && req != ASKS_DISPLAYS { return false }
+    // Quotes in a name are escaped, so this is once in each.
+    p.win.displays = json.split("\"primary\":").len() - 1
+    let desk = without_work(json)
+    let same = desk == p.win.desk
+    p.win.desk = desk
+    if req != 0 || !p.win.open { return false }
+    if !same { p.win.at_edge(); return true }
+    // Only a panel came, went or moved: the pill stays on its display, and where it was dragged to.
+    if p.win.home is .Some(_) { return false }
+    p.win.go = .Some((.Center, if p.win.on is .Some(n) && n <= 200 { .Nth { n: n.to_u8() } } else { .Pointer }))
+    true
+}
+priv fn without_work(json: str) -> str {
+    let out: Vec<str> = []
+    // What follows the bracket at the end of each.
+    for part in json.split("\"work\":[") {
+        let end = if out.is_empty() { 0 } else { (part.find("]") ?? part.len()) }
+        out.push(part[end..part.len()].clone())
+    }
+    std.text.join(out, "")
+}
+
+/// What works for the window: the bridge has opened an ordinary one where there are no overlays.
+pub fn Pill.able(mut p: Pill, overlay: tree.Can, blur: tree.Can) -> bool {
+    let solid = blur is .No
+    let changed = solid != p.win.solid && p.os is .Mac
+    p.win.solid = solid
+    (overlay is .No && p.be_plain()) || changed
+}
+pub fn Pill.be_plain(mut p: Pill) -> bool {
+    if p.win.plain { return false }
+    p.win.plain = true
+    p.forget_pointer()
+    true
+}
+/// There is an overlay, but it cannot be shown.
+pub fn Pill.replace_overlay(mut p: Pill) -> bool {
+    if p.win.plain { return false }
+    p.win.plain = true
+    p.win.close = p.win.open
+    p.win.shown = false
+    p.forget_pointer()
+    true
+}
+/// Somebody else than `draw` has closed it: that is the wish not to see it.
+pub fn Pill.window(mut p: Pill, state: u8, mut out: Vec<Out>) -> bool {
+    if state != 0 { return false }
+    if p.win.closing > 0 { p.win.closing -= 1; return false }
+    p.win = Win { plain: p.win.plain, solid: p.win.solid, displays: p.win.displays, desk: p.win.desk.clone(), serial: p.win.serial }
+    // Not to be opened again before the app has taken the wish.
+    p.mode = .Hidden
+    p.toast = .None
+    p.tuck_until = 0
+    if !(p.menu is .Closed) { let _ = p.close_menu() }
+    p.forget_pointer()
+    out.push(.Hide)
+    false
+}
+
+priv const FLAGS: u32 = tree.HIDDEN | tree.TRANSPARENT | tree.BORDERLESS | tree.TOP | tree.NO_TASKBAR | tree.NO_CAPTURE
+
+/// Opens, moves and sizes the window, but does not show it.
+priv fn Pill.place_window(mut p: Pill, mut u: tree.Ui) {
+    if p.win.close { u.close(WINDOW); p.win.closing += 1; p.win.close = false; p.win.open = false }
+    let size = p.size()
+    if !p.win.open {
+        u.icon_def(CROSS, CROSS_SVG); u.icon_def(CHECK, CHECK_SVG); u.icon_def(ALERT, ALERT_SVG)
+        u.open(tree.Open { win: WINDOW, overlay: !p.win.plain, title: "OpenTalk", w: size.0, h: size.1, flags: FLAGS, place: p.edge(), display: .Pointer })
+        if p.win.displays == 0 { u.displays(ASKS_DISPLAYS) }
+        p.win.open = true
+        p.win.go = .None
+    } else if size != (p.win.w, p.win.h) { u.resize(WINDOW, size.0, size.1) }
+    p.win.w = size.0; p.win.h = size.1
+    if p.win.go is .Some((place, display)) { u.move_on(WINDOW, if place is .Center { p.edge() } else { place }, display) }
+    p.win.go = .None
+}
+
+/// Writes what the bridge must do so that the user sees the pill as it is now.
+pub fn Pill.draw(mut p: Pill, mut u: tree.Ui) {
+    p.draw_menu(mut u)
+    let seen = p.visible()
+    if !seen && !p.win.shown { return }
+    p.place_window(mut u)
+    if !seen {
+        // The next time it comes back at rest.
+        p.forget_pointer()
+        p.write(mut u, true, true)
+        u.hide(WINDOW)
+        p.win.shown = false
+        p.win.first = false
+        p.says.clear()
+        return
+    }
+    if !p.win.shown {
+        p.write(mut u, true, true)
+        u.show(WINDOW, false)
+        p.win.shown = true
+        p.win.shown_at = p.now
+        p.win.first = !p.still
+        if p.win.first { return }
+    }
+    p.win.first = false
+    p.write(mut u, false, p.still)
+    for text in p.says { u.announce(WINDOW, text) }
+    p.says.clear()
+}
+priv fn Pill.write(mut p: Pill, mut u: tree.Ui, rest: bool, at_once: bool) {
+    p.win.serial = p.win.serial % 1000000000 + 1
+    let s = p.scene(rest)
+    if at_once { u.tree_at_once(WINDOW, p.win.serial) { mut u => s.draw(mut u) } } else { u.tree(WINDOW, p.win.serial) { mut u => s.draw(mut u) } }
+}
