@@ -1,0 +1,189 @@
+/// A provider's key: it is taken, saved, replaced and removed, and never shown.
+namespace setpages.keys_test
+
+const KEY: str = "sk-test-1234567890"
+
+priv fn cloud(saved: Vec<str>) -> setpages.desk.Desk {
+    let d = setpages.desk.data(.Windows)
+    d.secrets = saved.clone()
+    setpages.desk.Desk.open(.SttCloud, conf.Config {}, d)
+}
+priv fn at(what: u32) -> u32 { setpages.cloud.KEY_A + what }
+priv fn enabled(x: setpages.desk.Desk) -> bool { x.enabled(at(setpages.keyfield.SAVE)) }
+
+test "without a key there is a field, a link and a save button that waits for text" {
+    let x = cloud([])
+    assert x.has("tools API key [Get a key] [Save key (disabled)]") && x.has("field #100  [secret] = \"\" (hint \"Paste your API key\")")
+    assert !enabled(x) && x.press(at(setpages.keyfield.SAVE)) == []
+    let _ = x.edit(at(setpages.keyfield.FIELD), "   ")
+    assert !enabled(x) && x.press(at(setpages.keyfield.SAVE)) == []
+    assert x.press(at(setpages.keyfield.GET)) == [.Open { target: "https://platform.openai.com/api-keys" }]
+}
+
+test "a typed key is saved without blanks around it and never stands in an item" {
+    let x = cloud([])
+    assert x.edit(at(setpages.keyfield.FIELD), "  $KEY  ") == []
+    assert enabled(x) && !x.has(KEY)
+    let (_, before) = x.field(at(setpages.keyfield.FIELD))
+    assert x.press(at(setpages.keyfield.SAVE)) == [.SetSecret { name: "openai", value: .Some(KEY) }, .Toast { text: "API key saved" }]
+    assert x.has("tools API key -- Saved [Replace key] [Remove key]") && !x.has(KEY)
+    // The field is emptied, should it ever show again
+    let _ = x.press(at(setpages.keyfield.REPLACE))
+    let (value, after) = x.field(at(setpages.keyfield.FIELD))
+    assert value == "" && after > before
+}
+
+test "a saved key stays shown as saved while the app still writes it" {
+    let x = cloud([])
+    let _ = x.commit(at(setpages.keyfield.FIELD), KEY)
+    let _ = x.press(at(setpages.keyfield.SAVE))
+    x.d.version = "news about something else"
+    let _ = x.fresh()
+    assert x.has("Saved")
+    x.d.secrets = ["openai"]
+    let _ = x.fresh()
+    assert x.has("Saved")
+    // Afterwards the app's word counts again
+    x.d.secrets = []
+    let _ = x.fresh()
+    assert !x.has("Saved")
+}
+
+test "a key that could not be saved is not claimed to be there" {
+    let x = cloud([])
+    let _ = x.edit(at(setpages.keyfield.FIELD), KEY)
+    let _ = x.press(at(setpages.keyfield.SAVE))
+    x.d.secrets_failed = ["openai"]
+    let _ = x.fresh()
+    assert !x.has("Saved") && !x.enabled(setpages.cloud.TEST)
+}
+
+test "replacing a key can be cancelled, and the half-typed one is gone" {
+    let x = cloud(["openai"])
+    assert x.press(at(setpages.keyfield.REPLACE)) == [.Focus { id: at(setpages.keyfield.FIELD) }]
+    assert x.has("[Get a key] [Cancel] [Save key (disabled)]")
+    let _ = x.edit(at(setpages.keyfield.FIELD), "half typed")
+    assert enabled(x) && x.press(at(setpages.keyfield.CANCEL)) == []
+    assert x.has("-- Saved")
+    let _ = x.press(at(setpages.keyfield.REPLACE))
+    assert !enabled(x)
+}
+
+test "text of a field that is gone does not wait unseen behind the next one" {
+    let x = cloud([])
+    let _ = x.edit(at(setpages.keyfield.FIELD), KEY)
+    let _ = x.press(at(setpages.keyfield.SAVE))
+    // The field reports what it held when it lost the focus
+    let _ = x.commit(at(setpages.keyfield.FIELD), KEY)
+    x.d.secrets_failed = ["openai"]
+    let _ = x.fresh()
+    assert x.has("[secret]") && !enabled(x)
+    // Saved from another place while something stands in the field
+    let _ = x.edit(at(setpages.keyfield.FIELD), "half typed")
+    x.d.secrets = ["openai"]
+    let _ = x.fresh()
+    x.d.secrets = []
+    let _ = x.fresh()
+    assert x.has("[secret]") && !enabled(x)
+}
+
+test "a key is removed only after the question" {
+    let x = cloud(["openai"])
+    assert x.press(at(setpages.keyfield.REMOVE)) == [.Ask {
+        title: "Remove the key?", body: "The saved key is deleted from this PC. Features that use it stop working until you add it again.", action: "Remove"
+        destructive: true, then: .RemoveKey { id: setpages.cloud.KEY_A }
+    }]
+    assert x.has("-- Saved")
+    assert x.agree(.RemoveKey { id: setpages.cloud.KEY_A }) == [.SetSecret { name: "openai", value: .None }, .Toast { text: "API key removed" }]
+    assert x.has("[secret]") && !x.enabled(setpages.cloud.TEST)
+    assert x.press(at(setpages.keyfield.REMOVE)) == [] && x.agree(.RemoveKey { id: 999 }) == []
+}
+
+test "a key from the environment cannot be changed here" {
+    let x = cloud(["openai"])
+    x.d.secrets_from_env = ["openai"]
+    x.d.key_state = .Refused { say: "no" }
+    let _ = x.fresh()
+    assert x.has("row #104 API key [From environment:info] -- Saved") && x.has("Set by OPENTALK_SECRET_OPENAI. Remove the variable to manage this key here.")
+    assert x.press(at(setpages.keyfield.ROW)) == [] && x.press(at(setpages.keyfield.REPLACE)) == [] && x.press(at(setpages.keyfield.REMOVE)) == []
+    assert x.enabled(setpages.cloud.TEST) && !x.has("banner")
+}
+
+test "a key removed elsewhere ends the replacing" {
+    let x = cloud(["openai"])
+    let _ = x.press(at(setpages.keyfield.REPLACE))
+    x.d.secrets = []
+    let _ = x.fresh()
+    assert x.has("tools API key [Get a key] [Save key (disabled)]") && !x.has("Cancel")
+}
+
+test "messages name the kind of key" {
+    let d = setpages.desk.data(.Windows)
+    let x = setpages.desk.Desk.open(.SttCloud, conf.Config { stt: conf.SttConfig { provider: .Corti, ..conf.SttConfig {} }, ..conf.Config {} }, d)
+    let _ = x.edit(setpages.cloud.KEY_A, "abcdefghijkl")
+    let _ = x.edit(setpages.cloud.KEY_B, "mnopqrstuvwx")
+    assert x.press(setpages.cloud.KEY_A + setpages.keyfield.SAVE) == [.SetSecret { name: "corti_client_id", value: .Some("abcdefghijkl") }, .Toast { text: "Client ID saved" }]
+    assert !x.enabled(setpages.cloud.TEST) && x.has("Save the client ID and secret first")
+    assert x.press(setpages.cloud.KEY_B + setpages.keyfield.SAVE) == [.SetSecret { name: "corti_client_secret", value: .Some("mnopqrstuvwx") }, .Toast { text: "Client secret saved" }]
+    assert x.enabled(setpages.cloud.TEST)
+    assert x.agree(.RemoveKey { id: setpages.cloud.KEY_B }) == [.SetSecret { name: "corti_client_secret", value: .None }, .Toast { text: "Client secret removed" }]
+}
+
+test "every provider's key stays out of all items, also while it is typed" {
+    for p in conf.STT_PROVIDERS {
+        let c = conf.Config {}
+        c.stt.provider = p
+        let x = setpages.desk.Desk.open(.SttCloud, c, setpages.desk.data(.Linux))
+        for base in [setpages.cloud.KEY_A, setpages.cloud.KEY_B] {
+            let _ = x.edit(base, KEY)
+            let _ = x.commit(base, KEY)
+            assert !x.has(KEY)
+            let _ = x.press(base + setpages.keyfield.SAVE)
+            assert !x.has(KEY)
+        }
+    }
+    for p in conf.LLM_PROVIDERS {
+        let c = conf.Config {}
+        c.ai_cleanup.provider = p
+        let x = setpages.desk.Desk.open(.Settings { section: .Cleanup }, c, setpages.desk.data(.Linux))
+        for base in [setpages.cleanup.KEY_A, setpages.cleanup.KEY_B] {
+            let _ = x.commit(base, KEY)
+            assert !x.has(KEY) && !x.has(KEY[0..7])
+            let _ = x.press(base + setpages.keyfield.SAVE)
+            assert !x.has(KEY) && !x.has(KEY[0..7])
+        }
+    }
+}
+
+test "opening a list drops a key that was typed and not saved" {
+    let x = cloud([])
+    let _ = x.edit(at(setpages.keyfield.FIELD), KEY)
+    let (_, before) = x.field(at(setpages.keyfield.FIELD))
+    assert x.press(setpages.cloud.PROVIDER) == [.Go { route: .Pick { picker: .SttProvider } }]
+    let (_, after) = x.field(at(setpages.keyfield.FIELD))
+    assert !enabled(x) && after > before
+    let y = setpages.desk.Desk.at(.Settings { section: .Cleanup })
+    let _ = y.edit(setpages.cleanup.KEY_A, KEY)
+    let _ = y.press(setpages.cleanup.REWRITE_SUGGEST)
+    assert !y.enabled(setpages.cleanup.KEY_A + setpages.keyfield.SAVE)
+}
+
+test "what stands between the app and its keys is said, with a button that asks again" {
+    let states = [
+        (plat.KeyState.Ready, hotkey.Os.Linux, "", false)
+        (plat.KeyState.Asking { say: "your desktop asks for the keyring password" }, hotkey.Os.Linux, "banner[info]: Your desktop asks for the keyring password.", false)
+        (plat.KeyState.Refused { say: "The keyring is locked." }, hotkey.Os.Linux, "banner[warn]: The keyring is locked.\n  button #120 Unlock the keyring", true)
+        (plat.KeyState.Refused { say: "macOS wants you to confirm access" }, hotkey.Os.Mac, "banner[warn]: macOS wants you to confirm access.\n  button #120 Allow keychain access", true)
+        (plat.KeyState.Broken { say: "the file is damaged" }, hotkey.Os.Windows, "banner[error]: Saved keys cannot be read: the file is damaged.\n  button #120 Try again", true)
+        (plat.KeyState.FileOnly, hotkey.Os.Linux, "note: Keys are kept in a file that only you can read, not in a keyring.", false)
+    ]
+    for (state, os, text, button) in states {
+        for r in [nav.Route.SttCloud, nav.Route.Settings { section: .Cleanup }] {
+            let d = setpages.desk.data(os)
+            d.key_state = state.clone()
+            let x = setpages.desk.Desk.open(r, conf.Config {}, d)
+            assert x.has(text) && x.has("#120 ") == button
+            assert x.press(setpages.keyfield.UNLOCK) == [.AskForKeys]
+        }
+    }
+}

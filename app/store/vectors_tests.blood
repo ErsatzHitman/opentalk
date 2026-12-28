@@ -1,0 +1,111 @@
+namespace store
+
+priv fn json_of(entries: Vec<hist.Entry>) -> str { "[${std.text.join([hist.line(e) for e in entries], ",")}]" }
+priv fn json_of_recent(r: hist.Recent) -> str { "{\"entries\":${json_of(r.entries)},\"more\":${r.more}}" }
+/// The Rust app says "none" where we say 0, and does not count discarded ones.
+priv fn json_of_totals(t: hist.Totals) -> str {
+    let avg = if t.avg_latency_ms == 0 { "null" } else { "${t.avg_latency_ms}" }
+    "{\"avg_latency_ms\":$avg,\"dictations\":${t.count},\"failed\":${t.failed},\"words\":${t.words}}"
+}
+priv fn content(dir: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(history_file(dir))
+    std.json.encode(text)
+}
+
+/// What an operation gives, or leaves in the file, in the words of the vectors.
+priv fn answer(dir: str, x: std.json.Value) -> str needs { std.sys.Fs, Guard } fails { std.sys.IoError, std.NotFound, std.json.Bad } {
+    std.sys.Fs.write(history_file(dir), std.bytes.of_str(golden.text(x, "file")?))?
+    let op = golden.text(x, "op")?
+    let arg = x.get("arg")?
+    if op == "load" { return json_of(recent(dir, 1000).entries) }
+    if op == "load_recent" { return json_of_recent(recent(dir, golden.uint(x, "arg")?)) }
+    if op == "recent_ok" { return json_of(recent_ok(dir, golden.uint(x, "arg")?)) }
+    if op == "search_view_cap2" { return json_of_recent(search(dir, golden.text(x, "arg")?, 2)) }
+    if op == "summary" { return json_of_totals(totals(dir)) }
+    if op == "find" { return if find(dir, golden.int(x, "arg")?) is .Some(e) { hist.line(e) } else { "null" } }
+    if op == "delete" { delete(dir, golden.int(x, "arg")?)?; return content(dir) }
+    if op == "clear" { clear(dir)?; return content(dir) }
+    if op == "prune" {
+        let removed = prune(dir, golden.uint(arg, "days")?.to_u32(), golden.int(arg, "now_ms")?)?
+        return "{\"file\":${content(dir)},\"removed\":$removed}"
+    }
+    // The case is about the line that is added. Its id is given, and is no new one: that is the work of `append`
+    if op == "append" { add_line(dir, hist.line(std.json.decode<hist.Entry>(arg.encode())?))?; return content(dir) }
+    "unknown operation $op"
+}
+
+test "every operation on the file does what the Rust app does" {
+    provide { std.sys.Host, MemoryGuard(true) } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert golden.cases("core/core.history.file_ops.json")?.len() == 140
+        assert golden.mismatches("core/core.history.file_ops.json", { x => answer(dir.path(), x)? })? == ""
+        assert GuardLog.paired() && GuardLog.enters() > 0
+    }
+}
+
+test "the settings file is read as in the Rust app" {
+    provide { std.sys.Host, MemoryGuard(true) } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bad = std.path.join(dir.path(), "config.json.bad")
+        let broken = 0u64
+        for case in golden.cases("core/core.config.load.json")? {
+            let text = golden.text(std.json.decode<std.json.Value>(case.given)?, "file")?
+            write_file(config_file(dir.path()), std.bytes.of_str(text).view_of())?
+            let (c, notes) = load_config(dir.path())
+            if case.want.starts_with("{\"ok\":") {
+                assert notes.is_empty() && c == std.json.decode<conf.Config>(case.want[6..case.want.len() - 1])?
+            } else if (try conf.read(text)) is .Err(_) {
+                assert notes.len() == 1 && c == conf.Config {}
+                assert std.sys.Fs.read_text(bad)? == text && !std.sys.Fs.exists(config_file(dir.path()))?
+                broken += 1
+            } else {
+                // One value that cannot be used costs that value, not the file: `conf` tests which
+                assert notes.len() == 1 && !std.sys.Fs.exists(bad)?
+            }
+            remove_if_there(bad)?
+        }
+        assert broken == 2
+    }
+}
+
+/// The lines of the vectors that the Rust app wrote itself: only its own have all fields.
+priv fn rust_history() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } {
+    let out = ""
+    for case in golden.cases("core/core.history.parse_line.json")? {
+        let given = std.json.decode<std.json.Value>(case.given)?
+        let bytes = std.json.decode<Vec<u8>>(given.get("line")?.encode())?
+        let text: Option<str> = try std.text.from_utf8(bytes)
+        let .Some(line) = text else { continue }
+        if !line.starts_with("{") || line.ends_with("\r") || !line.contains("\"ai_cleaned\":") || !line.contains("\"rewritten\":") { continue }
+        if hist.parse_line(line) is .Some(_) { out.push(line); out.push("\n") }
+    }
+    out
+}
+
+test "a data folder of the Rust app is read and written back unchanged" {
+    provide { std.sys.Host, MemoryGuard(true) } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let lines = rust_history()?
+        write_file(history_file(dir.path()), std.bytes.of_str(lines).view_of())?
+        let count = std.text.count(lines, "\n")
+        assert count > 100 && recent(dir.path(), 10_000).entries.len() == count
+        for case in golden.cases("core/core.config.save.json")? {
+            // The Rust app's bytes for the settings of this case
+            let text = std.json.decode<str>(case.want)?
+            write_file(config_file(dir.path()), std.bytes.of_str(text).view_of())?
+            let (c, notes) = load_config(dir.path())
+            assert notes.is_empty()
+            save_config(dir.path(), c)?
+            assert std.sys.Fs.read_text(config_file(dir.path()))? == text
+        }
+        // Deleting the new entry writes every other line again
+        let e = append(dir.path(), hist.Entry { ts: 1, text: "new" })?
+        assert std.sys.Fs.read_text(history_file(dir.path()))? == "$lines${hist.line(e)}\n"
+        delete(dir.path(), e.id)?
+        assert std.sys.Fs.read_text(history_file(dir.path()))? == lines
+        assert [f.name.clone() for f in std.sys.Fs.list(dir.path())?].len() == 2
+    }
+}

@@ -1,0 +1,34 @@
+namespace store
+
+/// How often `enter` was called, and whether every `leave` came from somebody who was in.
+priv shareable service GuardLog { fn enters() -> u64
+    fn paired() -> bool }
+
+priv struct GuardState { inside: bool = false, enters: u64 = 0, wrong: bool = false }
+
+/// In memory; `open` false: another process never lets go.
+priv layer MemoryGuard(open: bool): Guard, GuardLog {
+    let state: std.sync.Mutex<GuardState> = std.sync.Mutex.new(GuardState {})
+    fn enter() -> bool {
+        state.with { mut s => s.enters += 1; if s.inside { s.wrong = true }; s.inside = open }
+        open
+    }
+    fn leave() { state.with { mut s => if !s.inside { s.wrong = true }; s.inside = false } }
+    fn enters() -> u64 { state.with { mut s => s.enters } }
+    fn paired() -> bool { state.with { mut s => !s.inside && !s.wrong } }
+}
+
+/// Between processes on every system: whoever makes the file is in. The real layers are in the system packages.
+priv layer FileGuard(dir: str): Guard needs { std.sys.Fs, std.sys.Clock } {
+    fn enter() -> bool {
+        for _ in 0..10_000 {
+            match move try std.sys.Fs.open(std.path.join(dir, "test.lock"), .CreateNew) {
+                .Ok(fd) => { std.sys.Fs.close_quiet(move fd); return true }
+                .Err(_) => ()
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        false
+    }
+    fn leave() { std.sys.Fs.remove(std.path.join(dir, "test.lock")) ?? () }
+}

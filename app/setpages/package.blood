@@ -2,6 +2,7 @@
 Package {
     name: "setpages"
     caps: []
+    test_caps: [.Fs, .Env]
     deps: [
         Dep { name: "assets" }
         Dep { name: "catalog" }

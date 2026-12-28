@@ -1,0 +1,104 @@
+/// For the tests of this package: one open page with its settings and data, and its items as text.
+namespace setpages.desk
+
+pub struct Desk { pub p: setpages.Page, pub c: conf.Config, pub d: page.Data, pub first: Vec<page.Effect> }
+
+pub fn data(os: hotkey.Os) -> page.Data {
+    page.Data {
+        os, version: "9.8.7", now_ms: 0, utc_offset: 0, engine_mb: 27, cleanup_prompt: "DEFAULT PROMPT"
+        paths: page.Paths { data: "/home/me/opentalk", config: "", history: "", logs: "/home/me/opentalk/logs", models: "" }
+    }
+}
+
+pub fn Desk.open(r: nav.Route, c: conf.Config, d: page.Data) -> Desk {
+    let (p, first) = setpages.open(r, c, d) ?? (setpages.Page.Index, [.Toast { text: "no such page" }])
+    Desk { p, c: c.clone(), d: d.clone(), first }
+}
+pub fn Desk.at(r: nav.Route) -> Desk { Desk.open(r, conf.Config {}, data(.Windows)) }
+
+pub fn Desk.on(mut x: Desk, id: u32, e: page.Event) -> Vec<page.Effect> { x.p.on(mut x.c, x.d, id, e) }
+pub fn Desk.press(mut x: Desk, id: u32) -> Vec<page.Effect> { x.on(id, .Pressed) }
+pub fn Desk.turn(mut x: Desk, id: u32, on: bool) -> Vec<page.Effect> { x.on(id, .Toggled { on }) }
+pub fn Desk.pick(mut x: Desk, id: u32, index: u32) -> Vec<page.Effect> { x.on(id, .Picked { index }) }
+pub fn Desk.commit(mut x: Desk, id: u32, text: str) -> Vec<page.Effect> { x.on(id, .Committed { text: text.clone() }) }
+pub fn Desk.edit(mut x: Desk, id: u32, text: str) -> Vec<page.Effect> { x.on(id, .Edited { text: text.clone() }) }
+pub fn Desk.agree(mut x: Desk, what: page.Confirm) -> Vec<page.Effect> { x.p.confirmed(mut x.c, x.d, what) }
+/// The app has new data.
+pub fn Desk.fresh(mut x: Desk) -> Vec<page.Effect> { x.p.fresh(mut x.c, x.d) }
+pub fn Desk.items(x: Desk) -> Vec<page.Item> { x.p.body(x.c, x.d).head }
+pub fn Desk.text(x: Desk) -> str { "# ${x.p.title()}\n${print(x.items())}" }
+pub fn Desk.has(x: Desk, part: str) -> bool { x.text().contains(part) }
+
+/// The numbers of one item.
+pub fn ids(i: page.Item) -> Vec<u32> {
+    match i {
+        .Toggle { id, .. } | .Segmented { id, .. } | .Choice { id, .. } | .Radio { id, .. } | .Field { id, .. } | .Press { id, .. } => [id]
+        .Tools { tools, .. } => [t.id for t in tools]
+        .Line { row } => [row.id]
+        _ => []
+    }
+}
+pub fn Desk.ids(x: Desk) -> Vec<u32> { let v: Vec<u32> = []; for i in x.items() { v.append_move(ids(i)) }; v }
+
+/// The one tool with this number.
+pub fn Desk.tool(x: Desk, id: u32) -> Option<page.Tool> {
+    for i in x.items() { if i is .Tools { tools, .. } { for t in tools { if t.id == id { return .Some(t.clone()) } } } }
+    .None
+}
+pub fn Desk.enabled(x: Desk, id: u32) -> bool { x.tool(id) is .Some(t) && t.enabled }
+pub fn Desk.row(x: Desk, id: u32) -> Option<page.Row> {
+    for i in x.items() { if i is .Line { row } && row.id == id { return .Some(row.clone()) } }
+    .None
+}
+/// Text and `rev` of a field.
+pub fn Desk.field(x: Desk, want: u32) -> (str, u32) {
+    for i in x.items() { if i is .Field { id, value, rev, .. } && id == want { return (value.clone(), rev) } }
+    ("no field", 0)
+}
+/// The chosen ones of the radio buttons.
+pub fn Desk.radios(x: Desk) -> Vec<u32> { let v: Vec<u32> = []; for i in x.items() { if i is .Radio { id, on: true, .. } { v.push(id) } }; v }
+
+priv fn tone(t: page.Tone) -> str { match t { .Info => "info", .Warn => "warn", .Ok => "ok", .Err => "error" } }
+priv fn tail(desc: str) -> str { if desc.is_empty() { "" } else { " -- $desc" } }
+priv fn off(enabled: bool) -> str { if enabled { "" } else { " (disabled)" } }
+
+/// One line per item, as the Rust app prints them for its snapshots, except that `tools` has no number: every
+/// button has one of its own.
+pub fn print(items: Vec<page.Item>) -> str {
+    let out = ""
+    for i in items { if !(i is .Space { .. }) { out.push(line(i)); out.push("\n") } }
+    out
+}
+
+priv fn line(i: page.Item) -> str {
+    match i {
+        .Group { text } => "\n## $text"
+        .Note { text } => "  note: $text"
+        .Text { text } => "  text: $text"
+        .Banner { tone: t, text } => "  banner[${tone(t)}]: $text"
+        .Toggle { id, label, desc, on } => "  [${if on { "x" } else { " " }}] #$id $label${tail(desc)}"
+        .Segmented { id, label, options, selected } => {
+            let shown = [if n == selected.to_u64() { "(${options[n]})" } else { options[n].clone() } for n in 0..options.len()]
+            "  seg #$id $label: ${std.text.join(shown, " | ")}"
+        }
+        .Choice { id, label, value } => "  choice #$id $label > $value"
+        .Radio { id, label, desc, on } => "  (${if on { "*" } else { " " }}) #$id $label${tail(desc)}"
+        .Field { id, label, hint, value, kind, error, max, .. } => {
+            let k = match kind { .Text => "text", .Secret => "secret", .Multiline { rows } => "multiline x$rows", .Hotkey => "hotkey", .Search => "search" }
+            let limit = if max > 0 { ", max $max" } else { "" }
+            let why = if error is .Some(e) { "\n    error: $e" } else { "" }
+            "  field #$id $label [$k] = \"$value\" (hint \"$hint\"$limit)$why"
+        }
+        .Press { id, label, style, enabled } => "  button #$id $label <${match style { .Primary => "Primary", .Outline => "Outline", .Destructive => "Destructive", .Link => "Link" }}>${off(enabled)}"
+        .Tools { label, sub, tools } => "  tools $label${tail(sub)} ${std.text.join(["[${t.tip}${off(t.enabled)}]" for t in tools], " ")}"
+        .Result { ok, badge, text } => "  result[${if ok { "ok" } else { "error" }}] $badge: $text"
+        .Line { row } => {
+            let end = match row.trailing {
+                .None => "", .Chevron => " >", .Value { text } => " $text >", .Badge { text, tone: t } => " [$text:${tone(t)}]", .Delete => " (x)", .Copy => " (copy)"
+            }
+            "  row #${row.id} ${row.primary}$end${tail(row.secondary)}"
+        }
+        .Divider => "  ---"
+        .Space { .. } => ""
+    }
+}

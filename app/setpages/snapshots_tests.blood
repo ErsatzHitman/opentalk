@@ -1,0 +1,133 @@
+/// `snapshots/*.txt` are the Rust app's files, unchanged. Every place where our pages differ stands here.
+namespace setpages.snapshots
+
+/// What differs on every system, and why.
+priv const DIFFERENT: [(str, str); 7] = [
+    // A key is not shown, not even its ends
+    ("sk-or-...abcd", "Saved")
+    ("sk-...wxyz", "Saved")
+    // The Rust app gave wrong sizes for these two
+    ("2.3 GB · 52", "4.2 GB · 52")
+    ("650 MB · 15", "453 MB · 15")
+    // Placeholders for what differs per computer
+    ("(<n> MB)", "(27 MB)")
+    ("<data folder>", "/home/me/opentalk")
+    ("v<version>", "v9.8.7")
+]
+/// The licences of what the app is made of can be read in the app.
+priv const LICENCES: str = "\n\n## Licences\n  button #5 Show licences <Link>"
+
+/// The Rust app's own list for macOS.
+priv const ON_MAC: [(str, str); 6] = [
+    ("this PC", "this Mac")
+    ("Ctrl + Win", "Ctrl + Cmd")
+    ("Works anywhere in Windows", "Works in every app")
+    ("  [x] #5 Suppress the Start menu -- When the hotkey uses the Windows key\n", "")
+    ("in the tray when you sign in to Windows", "in the menu bar when you log in")
+    ("the Windows default input device", "the Mac's default input device")
+]
+/// New: there was no Linux app.
+priv const ON_LINUX: [(str, str); 6] = [
+    ("this PC", "this computer")
+    ("Ctrl + Win", "Ctrl + Super")
+    ("Works anywhere in Windows", "Works in every app")
+    ("  [x] #5 Suppress the Start menu -- When the hotkey uses the Windows key\n", "")
+    ("in the tray when you sign in to Windows", "in the tray when you log in")
+    ("the Windows default input device", "the system's default input device")
+]
+
+/// Our buttons have numbers of their own, so a line of them has none: "tools #42 Run" is "tools Run".
+priv fn without_line_numbers(text: str) -> str {
+    let out: Vec<str> = []
+    for l in text.split("\n") {
+        let rest = l.strip_prefix("  tools #") ?? ""
+        out.push(if rest.is_empty() { l.clone() } else { "  tools ${rest[(rest.find(" ") ?? 0) + 1..]}" })
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn wanted(name: str, os: hotkey.Os) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = without_line_numbers(std.sys.Fs.read_text("setpages/snapshots/$name.txt")?)
+    for (rust, ours) in DIFFERENT { text = text.replace(rust, ours) }
+    if name == "about" { text.push(LICENCES) }
+    match os {
+        .Windows => ()
+        .Mac => for (win, mac) in ON_MAC { text = text.replace(win, mac) }
+        .Linux => for (win, lin) in ON_LINUX { text = text.replace(win, lin) }
+    }
+    kit.trim_end(text).clone()
+}
+
+priv fn settings(section: nav.Section) -> nav.Route { .Settings { section } }
+priv fn picker(picker: nav.Picker) -> nav.Route { .Pick { picker } }
+
+/// The page as the Rust test of that name sets it up.
+priv fn scene(name: str, os: hotkey.Os) -> setpages.desk.Desk {
+    let c = conf.Config {}
+    let d = setpages.desk.data(os)
+    let route = match name {
+        "about" => settings(.About)
+        "cleanup_default" => settings(.Cleanup)
+        "cleanup_ai_on_key_saved" => { c.ai_cleanup.enabled = true; d.secrets = ["openrouter"]; settings(.Cleanup) }
+        "cleanup_azure" => { c.ai_cleanup.enabled = true; c.ai_cleanup.provider = .AzureOpenai; settings(.Cleanup) }
+        "cleanup_everything_off" => { c.ai_cleanup.rewrite_enabled = false; c.ai_cleanup.provider = .AzureOpenai; settings(.Cleanup) }
+        "hotkeys" => settings(.Hotkeys)
+        "index" => nav.Route.SettingsIndex
+        "index_rewrite_off" => { c.ai_cleanup.rewrite_enabled = false; c.hotkey = "F8"; c.stt.provider = .Groq; nav.Route.SettingsIndex }
+        "local_models" => nav.Route.SttLocal
+        "picker_devices" => {
+            d.devices = .Some([page.Device { id: "{0.0.1}.a", name: "Headset Microphone", is_default: true }, page.Device { id: "{0.0.1}.b", name: "Studio USB", is_default: false }])
+            picker(.InputDevice)
+        }
+        "picker_language_head" => picker(.Language)
+        "picker_llm_model" => picker(.LlmModel)
+        "picker_llm_provider" => picker(.LlmProvider)
+        "picker_retention" => picker(.Retention)
+        "picker_stt_provider" => picker(.SttProvider)
+        "picker_warm" => picker(.MicWarm)
+        "prefs" => settings(.Preferences)
+        "privacy" => settings(.Privacy)
+        "stt_corti" => { c.stt.provider = .Corti; nav.Route.SttCloud }
+        "stt_custom" => { c.stt.provider = .Custom; nav.Route.SttCloud }
+        "stt_home_cloud" => settings(.SpeechToText)
+        "stt_openai_key_saved" => { d.secrets = ["openai"]; nav.Route.SttCloud }
+        "stt_openai_no_key" => nav.Route.SttCloud
+        _ => nav.Route.Home
+    }
+    setpages.desk.Desk.open(route, c, d)
+}
+
+/// The first lines of a long page.
+priv fn head(text: str, lines: u64) -> str {
+    let all = text.split("\n")
+    std.text.join([all[i].clone() for i in 0..std.num.min(lines, all.len())], "\n")
+}
+
+/// The difference in a few lines, or nothing.
+priv fn differs(name: str, os: hotkey.Os) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = scene(name, os).text()
+    let got = kit.trim_end(if name.ends_with("_head") { head(text, 6) } else { text }).clone()
+    let want = wanted(name, os)?
+    if got == want { return "" }
+    let (a, b) = (got.split("\n"), want.split("\n"))
+    for i in 0..std.num.max(a.len(), b.len()) {
+        let x = if i < a.len() { a[i].clone() } else { "(end)" }
+        let y = if i < b.len() { b[i].clone() } else { "(end)" }
+        if x != y { return "\n$name on $os, line ${i + 1}\n  is     $x\n  not    $y" }
+    }
+    "\n$name on $os"
+}
+
+test "every page of the Rust snapshots has the same items and words here, on each system" {
+    provide { std.sys.Host } {
+        let report = ""
+        let count: u64 = 0
+        for e in std.sys.Fs.list("setpages/snapshots")? {
+            let name = e.name.strip_suffix(".txt") ?? continue
+            count += 1
+            for os in [hotkey.Os.Windows, hotkey.Os.Mac, hotkey.Os.Linux] { report.push(differs(name, os)?) }
+        }
+        assert count == 23
+        assert report == ""
+    }
+}
