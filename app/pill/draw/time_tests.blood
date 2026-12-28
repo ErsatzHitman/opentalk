@@ -1,0 +1,56 @@
+/// What moves, against the pictures that the Rust app drew of the same moments.
+namespace pilldraw
+
+priv const MOMENTS: [u64; 11] = [0, 40, 80, 120, 160, 200, 260, 320, 400, 500, 600]
+
+/// The least box around everything light, in pixels.
+priv fn light(p: Picture) -> Part {
+    let b = Part { x0: p.w, y0: p.h, x1: 0, y1: 0 }
+    for y in 0..p.h { for x in 0..p.w {
+        let c = p.on(y * p.w + x, 0)
+        if std.num.min(std.num.min(channel(c, 16), channel(c, 8)), channel(c, 0)) < 170 { continue }
+        b = Part { x0: std.num.min(b.x0, x), y0: std.num.min(b.y0, y), x1: std.num.max(b.x1, x + 1), y1: std.num.max(b.y1, y + 1) }
+    } }
+    b
+}
+/// What the farthest of the two sides, or of top and bottom, is away.
+priv fn apart(a: u64, b: u64, c: u64, d: u64) -> u64 { std.num.max(std.num.max(a, b) - std.num.min(a, b), std.num.max(c, d) - std.num.min(c, d)) }
+
+/// Everything that is out is where it was in the Rust app at that moment, `reach` pixels off at most.
+/// The Rust app let the parts flow into each other on the way; here they do not, so the places count
+/// and not the shape in between.
+priv fn follows(dir: str, state: str, reach: u64) needs { ui.Raw, std.sys.Fs, std.sys.Stdio } {
+    let d = Desk.new(settings(), false, .Windows)
+    d.go(100)
+    bring(mut d, state)
+    let begun = d.now
+    for t in MOMENTS {
+        d.until(begun + t)
+        d.save(pill.WINDOW, "$dir/drawn.png")
+        let n = "000$t"
+        let (want, got) = (light(read("../tests/ref/pill-timeline/${state}_t${n[n.len() - 4..n.len()]}.png")), light(read("$dir/drawn.png")))
+        let (across, down) = (apart(want.x0, got.x0, want.x1, got.x1), apart(want.y0, got.y0, want.y1, got.y1))
+        // A long toast is narrow at first in the Rust app, as part of the drop it grows from.
+        let most = if state == "error" && t < 160 { 44 } else { reach }
+        if across > most || down > 4 { std.sys.Stdio.eprintln("$state at $t ms: $want, but $got") }
+        assert across <= most && down <= 4
+    }
+    d.leave()
+}
+
+test "the pill opens, closes and thinks at the pace of the Rust app" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        assert with_rune() { follows(at, "preparing", 0); follows(at, "recording", 4); follows(at, "thinking", 11) }
+    }
+}
+test "the cancel button and the toasts slide at the pace of the Rust app" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        assert with_rune() { follows(at, "cancel", 7); follows(at, "cancel-out", 7); follows(at, "error", 6); follows(at, "copied", 11) }
+    }
+}
