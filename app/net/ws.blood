@@ -38,7 +38,6 @@ priv struct Ws {
 priv fn ws_new(req: Request, agent: str) -> Ws needs { std.sys.Random } {
     let nonce = std.sys.Random.bytes(16) ?? Vec.filled<u8>(16, 7)
     let key = std.enc.base64_str(nonce, .Standard)
-    let digest = std.crypto.sha1("$key$WS_GUID")
     let url = http_url(req.url)
     let host = authority(url)
     let default = if has_prefix(url, "https://") { ":443" } else { ":80" }
@@ -52,7 +51,13 @@ priv fn ws_new(req: Request, agent: str) -> Ws needs { std.sys.Random } {
     if find_header(req.headers, "User-Agent") is .None { tx.push_str("User-Agent: $agent\r\n") }
     for h in req.headers { tx.push_str("${h.name}: ${h.value}\r\n") }
     tx.push_str("\r\n")
-    Ws { tx, accept: std.enc.base64_str(digest, .Standard), deadline: if req.timeout_ms == 0 { 0 } else { std.perf.now_ns() + req.timeout_ms * 1_000_000 } }
+    Ws { tx, accept: ws_accept(key), deadline: if req.timeout_ms == 0 { 0 } else { std.perf.now_ns() + req.timeout_ms * 1_000_000 } }
+}
+
+/// What a server answers to `Sec-WebSocket-Key`.
+priv fn ws_accept(key: str) -> str {
+    let digest = std.crypto.sha1("$key$WS_GUID")
+    std.enc.base64_str(digest, .Standard)
 }
 
 /// Appends one masked frame (a client masks everything it sends).
@@ -110,7 +115,7 @@ priv fn pump_ws(mut t: Transfer, mut fds: Vec<u64>, mut wait: u64) -> bool needs
 
 priv fn ws_round(t: Transfer, mut w: Ws, mut fds: Vec<u64>, mut wait: u64) -> Step needs { Curl, std.sys.Random } {
     let now = std.perf.now_ns()
-    if t.result is .Some(code) && code != E_OK { return .End { e: .Failed { why: explain(t.h, code) } } }
+    if t.result is .Some(code) && code != E_OK { return .End { e: .Failed { why: explain(t.h, code, c_text(t.note)) } } }
     if w.phase == .Connecting && t.result is .Some { w.phase = .Upgrading; w.progress = now }
     if w.deadline != 0 && now >= w.deadline {
         return .End { e: if w.bye_sent { .Closed { code: 1006, reason: "" } } else { .Failed { why: .Timeout } } }
@@ -124,11 +129,12 @@ priv fn ws_round(t: Transfer, mut w: Ws, mut fds: Vec<u64>, mut wait: u64) -> St
     let eof = false
     let lost: Option<NetError> = .None
     let total = 0u64
-    loop {
+    let room = has_room(t)
+    while room {
         let n: u64 = 0
         let rc = Curl.easy_recv(t.h, mut buf, mut n)
         if rc == E_AGAIN { break }
-        if rc != E_OK { lost = .Some(explain(t.h, rc)); break }
+        if rc != E_OK { lost = .Some(explain(t.h, rc, c_text(t.note))); break }
         if n == 0 { eof = true; break }
         w.rx.push_bytes(buf[..n])
         total += n
@@ -154,7 +160,7 @@ priv fn ws_round(t: Transfer, mut w: Ws, mut fds: Vec<u64>, mut wait: u64) -> St
         let n: u64 = 0
         let rc = Curl.easy_send(t.h, w.tx.view_of()[w.sent..], mut n)
         if rc == E_AGAIN { break }
-        if rc != E_OK { return .End { e: .Failed { why: explain(t.h, rc) } } }
+        if rc != E_OK { return .End { e: .Failed { why: explain(t.h, rc, c_text(t.note)) } } }
         w.sent += n
         w.progress = now
     }
@@ -167,9 +173,11 @@ priv fn ws_round(t: Transfer, mut w: Ws, mut fds: Vec<u64>, mut wait: u64) -> St
 
     let fd: i64 = 0
     let _ = Curl.info_i64(t.h, INFO_ACTIVESOCKET, mut fd)
-    let events = if blocked { POLL_IN | POLL_OUT } else { POLL_IN }
+    let events = (if room { POLL_IN } else { 0 }) | (if blocked { POLL_OUT } else { 0 })
     // struct curl_waitfd { curl_socket_t fd; short events; short revents; }: `curl_socket_t` is an
     // int, but an 8-byte SOCKET on Windows.
+    // With nothing to wait for it stays out: a peer that hung up would wake the engine again and again.
+    if events == 0 { return .More }
     if std.os.target_os() == 2 { fds.push(fd.to_u64()); fds.push(events) }
     else { fds.push((fd.to_u64() & 0xffff_ffff) | (events << 32)) }
     .More
@@ -218,6 +226,7 @@ priv fn ws_frames(t: Transfer, mut w: Ws) -> Step needs { std.sys.Random } {
             if op == 9 { ws_queue(mut w, 10, p) }
             if op == 8 {
                 let code = if p.len() >= 2 { p[0].to_u16() << 8 | p[1].to_u16() } else { 1005u16 }
+                if p.len() == 1 || (p.len() >= 2 && !sendable(code)) { out = ws_break(mut w, 1002, "protocol error"); break }
                 let reason = if p.len() > 2 { std.text.from_utf8_lossy(p[2..]) } else { "" }
                 if !w.bye_sent { ws_queue(mut w, 8, p[..std.num.min(p.len(), 2)]) }
                 w.over = true
@@ -233,12 +242,18 @@ priv fn ws_frames(t: Transfer, mut w: Ws) -> Step needs { std.sys.Random } {
         w.inside = !fin
         if fin {
             let whole = std.mem.take(mut w.parts)
-            emit(t, if w.text { .Text { text: std.text.from_utf8_lossy(whole) } } else { .Binary { bytes: move whole } })
+            if w.text {
+                let text = std.text.from_utf8(whole) ?? { out = ws_break(mut w, 1007, "text that is not UTF-8"); break }
+                emit(t, .Text { text })
+            } else { emit(t, .Binary { bytes: move whole }) }
         }
     }
     w.rx.consume(at)
     move out
 }
+
+/// Codes a server may put into a close frame (RFC 6455, 7.4): 1004 to 1006 and 1015 never travel.
+priv fn sendable(code: u16) -> bool { (code >= 1000 && code <= 1014 && !(code >= 1004 && code <= 1006)) || (code >= 3000 && code < 5000) }
 
 priv fn ws_break(mut w: Ws, code: u16, why: str) -> Step needs { std.sys.Random } {
     ws_bye(mut w, code, why)

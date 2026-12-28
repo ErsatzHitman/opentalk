@@ -1,0 +1,46 @@
+/// The Rust app's own results for text that goes into requests.
+namespace net
+
+@derive(std.Json) priv struct In { s: str }
+@derive(std.Json) priv struct Url { url: str }
+@derive(std.Json) priv struct Parts { boundary: str, parts: Vec<Vec<str>> }
+@derive(std.Json) priv struct Form { body: str, content_type: str }
+
+priv fn check(file: str, f: fn(str) -> str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let all = golden.cases(file)?
+    assert all.len() > 200
+    for c in all { assert f(std.json.decode<In>(c.given)?.s) == std.json.decode<str>(c.want)? }
+}
+
+test "percent encoding as in rust" {
+    provide { std.sys.Host } {
+        check("stt/stt.streaming.util.percent_encode.json", percent_encode)?
+        check("llm/llm.enterprise.uri_encode.json", percent_encode)?
+        check("stt/stt.providers.percent_encode.json", percent_encode_query)?
+        check("stt/stt.streaming.util.percent_decode.json", percent_decode)?
+    }
+}
+
+test "multipart as in rust" {
+    provide { std.sys.Host } {
+        for c in golden.cases("core/core.http.multipart.json")? {
+            let i = std.json.decode<Parts>(c.given)?
+            let o = std.json.decode<Form>(c.want)?
+            let m = Multipart { boundary: i.boundary, buf: [] }
+            for p in i.parts {
+                if p[0] == "text" { m.text(p[1], p[2]) } else { m.file(p[1], p[2], p[3], p[4]) }
+            }
+            let (ct, body) = m.finish()
+            assert ct == o.content_type
+            assert std.text.from_utf8_lossy(body) == o.body
+        }
+    }
+}
+
+test "origins as in rust" {
+    provide { std.sys.Host } {
+        let all = golden.cases("core/core.http.origin_of.json")?
+        assert all.len() > 50
+        for c in all { assert origin(std.json.decode<Url>(c.given)?.url) == std.json.decode<str>(c.want)? }
+    }
+}

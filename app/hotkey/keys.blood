@@ -149,6 +149,11 @@ priv fn mac_label(vk: u32) -> Option<str> {
     else { .None }
 }
 
+/// The side keys carry the word that [[win_label]] uses.
+priv fn linux_label(vk: u32) -> Option<str> {
+    if vk == VK_LWIN { .Some("Left Super") } else if vk == VK_RWIN { .Some("Right Super") } else { .None }
+}
+
 @derive(Copy, Eq, Show)
 pub struct Spec {
     ctrl: bool = false
@@ -176,6 +181,39 @@ priv fn lower(s: str) -> str {
     out.to_str() ?? s.clone()
 }
 
+/// Unicode's white space, which `str.trim` does not know.
+priv fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) ||
+        c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+priv fn trim(s: str) -> str {
+    let start = s.len()
+    let end = s.len()
+    for (at, c) in s.char_indices() {
+        let code: u32 = c
+        if is_space(code) {
+            if start < at && end == s.len() { end = at }
+        } else {
+            if start == s.len() { start = at }
+            end = s.len()
+        }
+    }
+    s[start..end].clone()
+}
+
+/// Upper-case hexadecimal, at least two digits.
+priv fn hex(v: u32) -> str {
+    let out = ""
+    let shift: u32 = 28
+    loop {
+        let d = (v >> shift) & 15
+        if out.len() > 0 || shift <= 4 || d != 0 { out.push_byte(if d < 10 { '0' + d.to_u8() } else { 'A' + (d - 10).to_u8() }) }
+        if shift == 0 { return out }
+        shift -= 4
+    }
+}
+
 priv fn has_word(words: str, w: str) -> bool {
     for x in words.split(" ") { if x == w && x.len() > 0 { return true } }
     false
@@ -186,13 +224,14 @@ priv fn digits(s: str) -> bool {
     s.len() > 0
 }
 
+/// Leading zeros are fine; what grows past the last key is not one.
 priv fn hex_vk(h: str) -> Option<u32> {
-    if h.len() == 0 || h.len() > 4 { return .None }
     let v: u32 = 0
     for i in 0..h.len() {
         let b = h.byte(i)
         let d = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { return .None }
         v = v * 16 + d.to_u32()
+        if v > 0xFE { return .None }
     }
     if v >= 1 && v <= 0xFE { .Some(v) } else { .None }
 }
@@ -226,7 +265,7 @@ pub fn key_by_name(name: str, os: Os) -> Option<u32> {
 
 /// Read an Electron-style accelerator. Unknown keys are an error.
 pub fn parse(spec: str, os: Os) -> Spec fails { BadHotkey } {
-    let s = spec.trim()
+    let s = trim(spec)
     if s.is_empty() { fail BadHotkey { reason: "empty hotkey" } }
     // A trailing "+" key ("Ctrl++") would otherwise read as an empty token.
     let plus = s == "+" || s.ends_with("++")
@@ -234,7 +273,7 @@ pub fn parse(spec: str, os: Os) -> Spec fails { BadHotkey } {
     let out = Spec { vk: if plus { VK_OEM_PLUS } else { 0 } }
     if head.is_empty() { return out }
     for tok in head.split("+") {
-        let t = tok.trim()
+        let t = trim(tok)
         if t.is_empty() { fail BadHotkey { reason: "empty key in hotkey '$s'" } }
         let l = lower(t)
         if has_word("commandorcontrol cmdorctrl control ctrl", l) { out.ctrl = true }
@@ -283,17 +322,17 @@ pub fn win_label(os: Os) -> str { match os { .Mac => "Cmd", .Windows => "Win", .
 
 /// "Ctrl + Win", "Ctrl + Cmd", "Ctrl + Super", "Ctrl + Shift + Space".
 pub fn label(accel: str, os: Os) -> str {
-    let p = parse(accel, os) catch { _ => { return accel.trim() } }
+    let p = parse(accel, os) catch { _ => { return trim(accel) } }
     let parts: Vec<str> = []
     if p.ctrl { parts.push("Ctrl") }
     if p.alt { parts.push(alt_label(os)) }
     if p.shift { parts.push("Shift") }
     if p.win { parts.push(win_label(os)) }
     if p.vk != 0 {
-        let name: Option<str> = if os is .Mac { mac_label(p.vk) } else { .None }
+        let name: Option<str> = match os { .Mac => mac_label(p.vk), .Linux => linux_label(p.vk), .Windows => .None }
         if name is .None { name = plain_name(p.vk, "Num ") }
         for row in KEY_ROWS { if name is .None && row.vk == p.vk { name = .Some(row.label.clone()) } }
-        parts.push(name ?? "key ${p.vk}")
+        parts.push(name ?? "0x${hex(p.vk)}")
     }
     std.text.join(parts, " + ")
 }
