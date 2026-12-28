@@ -7,10 +7,13 @@ Package {
             "lstrlenW", "CreateEventW", "WaitForSingleObject", "CloseHandle", "AvSetMmThreadCharacteristicsW",
             "AvRevertMmThreadCharacteristics", "PlaySoundW", "AudioObject*", "AudioDevice*", "AudioQueue*", "CF*",
             "IO*", "objc_*", "sel_registerName", "pthread_set_qos_class_self_np", "memcpy", "calloc", "strlen",
-            "free", "pa_*", "snd_*", "mic_*",
+            "free", "pa_*", "snd_*", "mic_*", "setenv",
         ]
         windows: Link { libs: ["ole32", "avrt", "winmm"] }
         macos: Link { c_sources: ["native/ring.c"], frameworks: ["CoreAudio", "AudioToolbox", "AVFoundation", "Foundation", "CoreFoundation", "IOKit"] }
         linux: Link { libs: ["pulse", "asound"] }
     }
+    test_deps: [
+        Dep { name: "golden", caps: [.Env, .Fs] }
+    ]
 }
