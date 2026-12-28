@@ -1,0 +1,148 @@
+/// What holds for every page here.
+namespace setpages.all_test
+
+priv fn routes() -> Vec<nav.Route> {
+    let v: Vec<nav.Route> = [.SettingsIndex, .SttCloud, .SttLocal]
+    for section in nav.SECTIONS { v.push(.Settings { section }) }
+    for picker in nav.PICKERS { v.push(.Pick { picker }) }
+    v
+}
+
+priv fn twice(ids: Vec<u32>) -> Option<u32> {
+    for i in 0..ids.len() { for k in 0..i { if ids[i] == ids[k] { return .Some(ids[i]) } } }
+    .None
+}
+
+test "no page uses a number twice, with every provider and on every system" {
+    for os in [hotkey.Os.Windows, hotkey.Os.Mac, hotkey.Os.Linux] {
+        let d = setpages.desk.data(os)
+        d.key_state = .Refused { say: "no" }
+        d.login = .SwitchedOff
+        d.permissions = .Some(plat.Permissions { microphone: .Denied, control: .Denied, pane: "Accessibility" })
+        let c = conf.Config {}
+        c.ai_cleanup.enabled = true
+        c.stt.custom_base_url = "http://x"
+        for r in routes() { assert twice(setpages.desk.Desk.open(r, c, d).ids()) is .None }
+        if os is .Mac { assert twice(setpages.desk.Desk.open(.Setup, c, d).ids()) is .None }
+        for p in conf.STT_PROVIDERS { c.stt.provider = p; assert twice(setpages.desk.Desk.open(.SttCloud, c, d).ids()) is .None }
+        for p in conf.LLM_PROVIDERS { c.ai_cleanup.provider = p; assert twice(setpages.desk.Desk.open(.Settings { section: .Cleanup }, c, d).ids()) is .None }
+    }
+}
+
+test "events for items that are not there change nothing" {
+    let events: Vec<page.Event> = [
+        .Pressed, .Toggled { on: true }, .Picked { index: 7 }, .Edited { text: "x" }, .Committed { text: "x" }, .Deleted, .Copy, .Captured { accel: "F8", done: true }
+    ]
+    for r in routes() {
+        let x = setpages.desk.Desk.at(r)
+        let before = x.text()
+        for e in events { for id in [0u32, 60000u32, 4_294_967_295u32] { assert x.on(id, e) == [] } }
+        for what in [page.Confirm.ClearDictionary, page.Confirm.DeleteEntry { id: 1 }, page.Confirm.RemoveKey { id: 7 }, page.Confirm.StopDownload { index: 4_000_000_000 }] { assert x.agree(what) == [] }
+        assert x.c == conf.Config {} && x.text() == before
+    }
+}
+
+test "every event on every item is safe, and only what saves changes the settings" {
+    let events: Vec<page.Event> = [
+        .Pressed, .Toggled { on: true }, .Toggled { on: false }, .Picked { index: 0 }, .Picked { index: 4_294_967_295 }, .Edited { text: "" }, .Committed { text: "" }, .Committed { text: "ä" }, .Deleted, .Copy
+        .Captured { accel: "", done: true }
+    ]
+    for r in routes() {
+        let first = setpages.desk.Desk.at(r)
+        for id in first.ids() {
+            for e in events {
+                let x = setpages.desk.Desk.at(r)
+                let effects = x.on(id, e)
+                if x.c != (conf.Config {}) { assert effects.contains(.Saved) }
+                for f in effects { if f is .Go { route } { assert setpages.open(route, x.c, x.d) is .Some(_) } }
+                assert !x.p.title().is_empty() && !x.items().is_empty() && x.p.body(x.c, x.d).rows == 0
+            }
+        }
+    }
+}
+
+test "routes of other pages are not ours, and the permissions exist on macOS only" {
+    for r in [nav.Route.Home, nav.Route.History, nav.Route.Dictionary, nav.Route.Snippets, nav.Route.SnippetEdit { index: .None }, nav.Route.Setup] {
+        assert setpages.open(r, conf.Config {}, setpages.desk.data(.Linux)) is .None
+    }
+    assert setpages.open(.Setup, conf.Config {}, setpages.desk.data(.Mac)) is .Some(_)
+}
+
+test "pages that show keys ask how the keys are" {
+    assert setpages.desk.Desk.at(.SttCloud).first == [.Fetch { need: .KeyState }]
+    assert setpages.desk.Desk.at(.Settings { section: .Cleanup }).first == [.Fetch { need: .KeyState }]
+}
+
+/// Events on one page after another, with the settings carried along.
+priv struct Tour { c: conf.Config = conf.Config {} }
+priv fn Tour.go(mut t: Tour, r: nav.Route, does: Vec<(u32, page.Event)>) {
+    let d = setpages.desk.data(.Windows)
+    d.devices = .Some([page.Device { id: "usb", name: "USB", is_default: false }])
+    d.installed = [catalog.local_models()[0].id.clone()]
+    let x = setpages.desk.Desk.open(r, t.c, d)
+    for (id, e) in does {
+        // Only what stands on the page can be used
+        assert x.ids().contains(id) && x.on(id, e).contains(.Saved)
+    }
+    t.c = x.c.clone()
+}
+priv fn put(id: u32) -> (u32, page.Event) { (id, .Committed { text: "other $id" }) }
+priv fn turn(id: u32, on: bool) -> (u32, page.Event) { (id, .Toggled { on }) }
+priv fn pick(id: u32, index: u32) -> (u32, page.Event) { (id, .Picked { index }) }
+
+/// Names of the settings that still have their first value.
+priv fn untouched(c: conf.Config) -> Vec<str> fails { std.json.Bad } {
+    let v: Vec<str> = []
+    same(mut v, "", std.json.Value.parse(std.json.encode(c))?, std.json.Value.parse(std.json.encode(conf.Config {}))?)
+    v
+}
+priv fn same(mut v: Vec<str>, under: str, now: std.json.Value, first: std.json.Value) {
+    let .Object { keys, values } = now else { return }
+    for i in 0..keys.len() {
+        let name = keys[i].clone()
+        let .Some(was) = first.get_view(name) else { continue }
+        if name == "stt" || name == "ai_cleanup" { same(mut v, "$name.", values[i], was) } else if values[i] == was { v.push("$under$name") }
+    }
+}
+
+test "every setting that the Rust app lets the user change can be changed here" {
+    let t = Tour {}
+    t.go(.Settings { section: .Preferences }, [
+        pick(setpages.prefs.THEME, 1), turn(setpages.prefs.SOUNDS, false), turn(setpages.prefs.PAUSE, true), turn(setpages.prefs.MUTE, false)
+        turn(setpages.prefs.PASTE, false), turn(setpages.prefs.KEEP, true), turn(setpages.prefs.SPACING, false), turn(setpages.prefs.AUTO_HIDE, true)
+        pick(setpages.prefs.POSITION, 1), turn(setpages.prefs.BUBBLE, false)
+    ])
+    t.go(.Pick { picker: .Language }, [(setpages.pickers.FIRST + 3, .Pressed)])
+    t.go(.Pick { picker: .InputDevice }, [(setpages.pickers.FIRST + 1, .Pressed)])
+    t.go(.Pick { picker: .MicWarm }, [(setpages.pickers.FIRST, .Pressed)])
+    t.go(.Settings { section: .Hotkeys }, [
+        (setpages.hotkeys.HOTKEY, .Captured { accel: "F8", done: true }), turn(setpages.hotkeys.HOLD, true), turn(setpages.hotkeys.START_MENU, false)
+    ])
+    t.go(.SttCloud, [(setpages.cloud.MODEL + 1, .Pressed), turn(setpages.cloud.STREAMING, true)])
+    t.go(.Pick { picker: .SttProvider }, [(setpages.pickers.FIRST + 7, .Pressed)])
+    t.go(.SttCloud, [pick(setpages.cloud.REGION, 1), put(setpages.cloud.TENANT)])
+    t.go(.Pick { picker: .SttProvider }, [(setpages.pickers.FIRST + 10, .Pressed)])
+    t.go(.SttCloud, [put(setpages.cloud.CUSTOM_URL), put(setpages.cloud.CUSTOM_MODEL)])
+    t.go(.SttLocal, [(setpages.local.FIRST, .Pressed)])
+    t.go(.Settings { section: .Cleanup }, [
+        turn(setpages.cleanup.ENABLE, true), put(setpages.cleanup.MODEL), put(setpages.cleanup.REWRITE_MODEL), put(setpages.cleanup.PROMPT)
+        // Any other phrase is judged by the text rules
+        (setpages.cleanup.TRIGGER, .Committed { text: "" })
+        pick(setpages.cleanup.FILLER, 2), turn(setpages.cleanup.FUZZY, false), turn(setpages.cleanup.LINE_BREAKS, true)
+    ])
+    let fields: Vec<(u32, Vec<u32>)> = [
+        (5, [setpages.cleanup.BASE_URL])
+        (6, [setpages.cleanup.AZURE_ENDPOINT, setpages.cleanup.AZURE_VERSION, setpages.cleanup.AZURE_MODEL, setpages.cleanup.AZURE_DEPLOYMENT, setpages.cleanup.REWRITE_DEPLOYMENT])
+        (7, [setpages.cleanup.BEDROCK_REGION])
+        (8, [setpages.cleanup.VERTEX_PROJECT, setpages.cleanup.VERTEX_LOCATION])
+    ]
+    for (place, ids) in fields {
+        t.go(.Pick { picker: .LlmProvider }, [(setpages.pickers.FIRST + place, .Pressed)])
+        t.go(.Settings { section: .Cleanup }, [put(id) for id in ids])
+    }
+    t.go(.Settings { section: .Cleanup }, [turn(setpages.cleanup.REWRITE, false)])
+    t.go(.Settings { section: .Privacy }, [turn(setpages.privacy.HISTORY, false), turn(setpages.privacy.KEEP_FAILED, false), turn(setpages.privacy.KEEP_DISCARDED, true)])
+    t.go(.Pick { picker: .Retention }, [(setpages.pickers.FIRST + 2, .Pressed)])
+    // The first two and the times are in the file only, as in the Rust app; words and snippets have pages of their own
+    assert untouched(t.c)? == ["version", "start_minimized", "stt.timeout_ms", "ai_cleanup.timeout_ms", "ai_cleanup.rewrite_timeout_ms", "dictionary", "snippets"]
+}

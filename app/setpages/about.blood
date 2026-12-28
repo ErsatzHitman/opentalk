@@ -28,15 +28,17 @@ pub fn State.items(s: State, d: page.Data) -> Vec<page.Item> {
     v
 }
 
-/// The notices are written with Markdown: headings, paragraphs of hard-wrapped lines, fences around licences.
+/// The notices are written with Markdown: headings, paragraphs of hard-wrapped lines, fences around licences, links.
 pub fn licence_items(text: str) -> Vec<page.Item> {
     let v: Vec<page.Item> = []
     let open = ""
-    for line in text.split("\n") {
+    for marked in text.split("\n") {
+        let line = marked.replace("`", "")
+        if line.contains("](") { line = line.replace("](", " (").replace("[", "") }
         if line.starts_with("#") {
             flush(mut v, mut open)
             v.push(setpages.build.group(kit.trim(line.replace("#", "")).clone()))
-        } else if kit.trim(line).is_empty() || line.starts_with("```") {
+        } else if kit.trim(line).is_empty() {
             flush(mut v, mut open)
         } else {
             let own_line = line.starts_with("- ") || line.starts_with("* ") || line.starts_with("|")

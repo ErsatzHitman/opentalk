@@ -3,7 +3,7 @@ namespace setpages.probe
 
 pub struct Probe {
     kind: core.TestKind
-    /// Started here, and no answer yet.
+    /// No answer yet.
     pub busy: bool = false
     /// The app says that it runs.
     priv runs: bool = false
@@ -12,7 +12,11 @@ pub struct Probe {
     pub result: Option<core.TestResult> = .None
 }
 
-pub fn Probe.new(kind: core.TestKind, d: page.Data) -> Probe { Probe { kind, known: d.result.clone() } }
+pub fn Probe.new(kind: core.TestKind, d: page.Data) -> Probe {
+    // A test goes on when the popup closes, and opens again with it
+    let runs = d.testing == .Some(kind)
+    Probe { kind, busy: runs, runs, known: d.result.clone() }
+}
 
 /// Saved first: the test runs with the settings the app holds, which must be these.
 pub fn Probe.start(mut p: Probe) -> Vec<page.Effect> {
@@ -30,15 +34,16 @@ pub fn Probe.forget(mut p: Probe) {
 }
 
 pub fn Probe.fresh(mut p: Probe, d: page.Data) {
-    let ours = d.result is .Some(r) && r.kind == p.kind
-    if ours && d.result != p.known {
-        p.busy = false
-        p.result = d.result.clone()
-    }
-    p.known = d.result.clone()
     let runs = d.testing == .Some(p.kind)
+    let ended = p.runs && !runs
+    // The same words again are an answer too, once we saw the test run
+    if p.busy && !runs && (ended || d.result != p.known) && d.result is .Some(r) && r.kind == p.kind {
+        p.result = .Some(r.clone())
+        p.busy = false
+    }
     // It ended without an answer: the settings changed meanwhile
-    if p.runs && !runs { p.busy = false }
+    if ended { p.busy = false }
+    p.known = d.result.clone()
     p.runs = runs
 }
 

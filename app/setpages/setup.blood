@@ -15,8 +15,11 @@ priv const PANE_BY_HAND: str = "System & App Protection Override"
 priv fn speech_ready(c: conf.Config, d: page.Data) -> bool {
     if c.stt.engine is .Local { return d.installed.any() { m => m == c.stt.local_model } }
     if c.stt.provider is .Custom { return !kit.trim(c.stt.custom_base_url).is_empty() }
-    let name = catalog.stt(c.stt.provider).secret
-    d.secrets.any() { s => s == name } || d.secrets_from_env.any() { s => s == name }
+    // The keychain has not answered yet: do not send the user after a key that may be there
+    if d.key_state is .Asking { .. } { return true }
+    let need: Vec<str> = [catalog.stt(c.stt.provider).secret]
+    if c.stt.provider is .Corti { need.push("corti_client_secret") }
+    need.all() { n => d.secrets.any({ s => s == n }) || d.secrets_from_env.any({ s => s == n }) }
 }
 
 priv fn row(id: u32, icon: assets.Icon, primary: str, secondary: str, badge: str, tone: page.Tone) -> page.Item {

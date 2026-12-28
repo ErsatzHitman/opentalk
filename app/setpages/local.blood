@@ -71,8 +71,7 @@ pub fn State.items(s: State, c: conf.Config, d: page.Data) -> Vec<page.Item> {
         v.push(setpages.build.note("The first download also fetches the local engine (${d.engine_mb} MB)."))
     }
     if c.stt.engine is .Local && is_here(d, c.stt.local_model) {
-        let sub = if s.probe.busy { "Transcribing a short sample…" } else { "Transcribes a short sample with the model in use" }
-        v.append_move(s.probe.items(TEST, "Test transcription", sub, true))
+        v.append_move(s.probe.items(TEST, "Test transcription", "Transcribes a short sample with the model in use", true))
     }
     let all = catalog.local_models()
     v.push(setpages.build.group("Recommended"))

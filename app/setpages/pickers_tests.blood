@@ -1,0 +1,91 @@
+/// The lists to choose from.
+namespace setpages.pickers_test
+
+const FIRST: u32 = setpages.pickers.FIRST
+
+priv fn devices() -> Vec<page.Device> {
+    [page.Device { id: "{0.0.1}.a", name: "Headset Microphone", is_default: true }, page.Device { id: "{0.0.1}.b", name: "Studio USB", is_default: false }]
+}
+priv fn list(picker: nav.Picker, c: conf.Config) -> setpages.desk.Desk {
+    let d = setpages.desk.data(.Windows)
+    d.devices = .Some(devices())
+    setpages.desk.Desk.open(.Pick { picker }, c, d)
+}
+
+test "a choice is saved and goes back, in every list" {
+    let c = conf.Config {}
+    for (picker, at) in [(nav.Picker.Language, 15u32), (nav.Picker.MicWarm, 3u32), (nav.Picker.Retention, 2u32), (nav.Picker.SttProvider, 1u32), (nav.Picker.LlmProvider, 4u32), (nav.Picker.LlmModel, 1u32)] {
+        let x = list(picker, c)
+        assert x.press(FIRST + at) == [.Saved, .Back] && x.radios() == [FIRST + at]
+        c = x.c.clone()
+    }
+    assert c.language == "en-US" && c.mic_warm_hold_secs == 300 && c.history_retention_days == 30 && c.stt.provider is .Groq && c.ai_cleanup.provider is .Openrouter
+    assert catalog.llm_model(c, .Cleanup) == catalog.llm(.Openrouter).models[1]
+}
+
+test "the rewrite model leaves the cleanup model alone" {
+    let models = catalog.llm(.Openrouter).models
+    let x = list(.LlmRewriteModel, conf.Config {})
+    assert x.press(FIRST + 1) == [.Saved, .Back]
+    assert catalog.llm_model(x.c, .Rewrite) == models[1] && catalog.llm_model(x.c, .Cleanup) == models[0]
+    assert x.radios() == [FIRST + 1] && list(.LlmModel, x.c).radios() == [FIRST] && x.has("# AI rewrite model")
+}
+
+test "the present value is marked, an unusual one as the closest" {
+    let c = conf.Config { language: "de", mic_warm_hold_secs: 100, history_retention_days: 45, ..conf.Config {} }
+    let german = (catalog.languages().find_index() { l => l.code == "de" } ?? 0).to_u32()
+    assert list(.Language, c).radios() == [FIRST + german] && list(.MicWarm, c).radios() == [FIRST + 2] && list(.Retention, c).radios() == [FIRST + 3]
+    assert list(.SttProvider, c).radios() == [FIRST] && list(.LlmModel, c).radios() == [FIRST]
+}
+
+test "each warm time and each retention belongs to the entry that is shown" {
+    for (secs, want) in [(0u32, 0u64), (14u32, 0u64), (16u32, 1u64), (44u32, 1u64), (46u32, 2u64), (100u32, 2u64), (300u32, 3u64), (700u32, 4u64), (4_000_000_000u32, 4u64)] {
+        assert setpages.pickers.warm_index(secs) == want
+    }
+    for (days, want) in [(0u32, 0u64), (1u32, 1u64), (7u32, 1u64), (8u32, 2u64), (45u32, 3u64), (365u32, 4u64), (366u32, 0u64)] {
+        assert setpages.pickers.retention_index(days) == want
+    }
+}
+
+test "the language filter keeps the place of a language in the whole list" {
+    let x = list(.Language, conf.Config {})
+    assert x.edit(setpages.pickers.FILTER, "ger") == []
+    let left: Vec<(u32, str)> = []
+    for i in x.items() { if i is .Radio { id, label, .. } { left.push((id, label.clone())) } }
+    assert left.len() == 1 && left[0].1 == "German"
+    assert x.press(left[0].0) == [.Saved, .Back] && x.c.language == "de"
+    let _ = x.edit(setpages.pickers.FILTER, "zzzz")
+    assert x.has("No language matches the filter.")
+    let _ = x.edit(setpages.pickers.FILTER, " EN-us ")
+    assert x.items().count({ i => i is .Radio { .. } }) == 1
+    let _ = x.edit(setpages.pickers.FILTER, "")
+    assert x.items().count({ i => i is .Radio { .. } }) == 61
+}
+
+test "microphones: the system's, a certain one, and one that is gone" {
+    let x = list(.InputDevice, conf.Config {})
+    assert x.radios() == [FIRST] && x.press(FIRST + 2) == [.Saved, .Back]
+    assert x.c.mic_device_id == .Some("{0.0.1}.b") && x.c.mic_device_label == .Some("Studio USB") && x.radios() == [FIRST + 2]
+    x.c.mic_device_id = .Some("{unplugged}")
+    x.c.mic_device_label = .Some("Old Headset")
+    assert x.has("(*) #103 Old Headset (not connected) -- Dictation uses the system default until it is back.")
+    // Choosing it again keeps it
+    assert x.press(FIRST + 3) == [] && x.c.mic_device_id == .Some("{unplugged}")
+    assert x.press(FIRST) == [.Saved, .Back] && x.c.mic_device_id is .None && x.c.mic_device_label is .None
+    assert x.press(FIRST + 9) == []
+}
+
+test "the microphones are asked for when the list opens and on request" {
+    let x = setpages.desk.Desk.at(.Pick { picker: .InputDevice })
+    assert x.first == [.Fetch { need: .Devices }] && x.has("button #2 Looking for microphones... <Outline> (disabled)") && x.press(setpages.pickers.REFRESH) == []
+    x.d.devices = .Some(devices())
+    assert x.has("button #2 Refresh devices <Outline>") && x.has("Studio USB")
+    assert x.press(setpages.pickers.REFRESH) == [.Fetch { need: .Devices }]
+    assert setpages.desk.Desk.at(.Pick { picker: .MicWarm }).first == []
+}
+
+test "a provider without suggestions says so" {
+    let c = conf.Config {}
+    c.ai_cleanup.provider = .Custom
+    assert list(.LlmModel, c).has("This provider has no suggestions.")
+}

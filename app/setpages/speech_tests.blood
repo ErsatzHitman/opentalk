@@ -1,0 +1,312 @@
+/// Speech to text: the choice, the cloud provider with its test, and the local models.
+namespace setpages.speech_test
+
+priv fn cloud(p: conf.SttProvider, saved: Vec<str>) -> setpages.desk.Desk {
+    let d = setpages.desk.data(.Windows)
+    d.secrets = saved.clone()
+    let c = conf.Config {}
+    c.stt.provider = p
+    setpages.desk.Desk.open(.SttCloud, c, d)
+}
+
+priv fn chips(x: setpages.desk.Desk, id: u32) -> u64 { if x.row(id) is .Some(r) { r.chips.len() } else { 99 } }
+
+test "the way in use is marked, and opening the other switches nothing" {
+    let x = setpages.desk.Desk.at(.Settings { section: .SpeechToText })
+    assert chips(x, setpages.stt_home.CLOUD) == 1 && chips(x, setpages.stt_home.LOCAL) == 0
+    assert x.press(setpages.stt_home.LOCAL) == [.Go { route: .SttLocal }] && x.press(setpages.stt_home.CLOUD) == [.Go { route: .SttCloud }]
+    assert x.c.stt.engine is .Cloud
+    x.d.installed = ["moonshine-tiny", "unknown"]
+    assert x.has("1 downloaded · no API key")
+    x.c.stt.engine = .Local
+    x.c.stt.local_model = "parakeet-tdt-0.6b-v3"
+    assert chips(x, setpages.stt_home.CLOUD) == 0 && chips(x, setpages.stt_home.LOCAL) == 1
+    assert x.has("NVIDIA Parakeet TDT 0.6B v3 · on this PC")
+}
+
+test "a local model in use offers the way back to the cloud" {
+    let x = cloud(.Openai, ["openai"])
+    assert !x.ids().contains(setpages.cloud.USE_CLOUD) && x.press(setpages.cloud.USE_CLOUD) == []
+    x.c.stt.engine = .Local
+    x.c.stt.local_model = "moonshine-tiny"
+    let _ = x.fresh()
+    assert x.has("tools A local model is in use -- Moonshine Tiny (local) [Use the cloud provider]") && x.has("Switch to the cloud provider first")
+    assert x.press(setpages.cloud.TEST) == []
+    assert x.press(setpages.cloud.USE_CLOUD) == [.Saved] && x.c.stt.engine is .Cloud && x.c.stt.local_model == "moonshine-tiny"
+}
+
+test "one model is chosen at a time" {
+    let x = cloud(.Openai, [])
+    assert x.press(setpages.cloud.PROVIDER) == [.Go { route: .Pick { picker: .SttProvider } }]
+    assert x.radios() == [setpages.cloud.MODEL]
+    assert x.turn(setpages.cloud.MODEL + 3, true) == [.Saved] && x.c.stt.models.get_cloned("openai") == .Some("whisper-1")
+    assert x.radios() == [setpages.cloud.MODEL + 3]
+    assert x.press(setpages.cloud.MODEL + 3) == [] && x.press(setpages.cloud.MODEL + 15) == []
+}
+
+test "streaming is offered where a model streams" {
+    let x = cloud(.Openai, [])
+    assert x.turn(setpages.cloud.STREAMING, true) == [.Saved] && x.c.stt.prefer_streaming && x.has("[x] #30 Prefer streaming")
+    assert !cloud(.Custom, []).has("Prefer streaming")
+}
+
+test "Corti has two keys, a region and a tenant" {
+    let x = cloud(.Corti, [])
+    let secrets = x.items().count() { i => i is .Field { kind: .Secret, .. } }
+    assert secrets == 2
+    assert x.pick(setpages.cloud.REGION, 1) == [.Saved] && x.c.stt.corti_environment == "eu" && x.has("US | (EU)")
+    assert x.pick(setpages.cloud.REGION, 0) == [.Saved] && x.c.stt.corti_environment == "us"
+    assert x.commit(setpages.cloud.TENANT, "  acme ") == [.Saved] && x.c.stt.corti_tenant == "acme"
+}
+
+test "the address and model of a custom server are saved without blanks, and the field shows it" {
+    let x = cloud(.Custom, [])
+    assert !x.enabled(setpages.cloud.TEST) && x.has("Enter the base URL first")
+    assert x.edit(setpages.cloud.CUSTOM_URL, "http://x") == [] && x.c.stt.custom_base_url == ""
+    let (_, before) = x.field(setpages.cloud.CUSTOM_URL)
+    assert x.commit(setpages.cloud.CUSTOM_URL, " http://localhost:8000/v1 ") == [.Saved] && x.c.stt.custom_base_url == "http://localhost:8000/v1"
+    let (value, after) = x.field(setpages.cloud.CUSTOM_URL)
+    assert value == "http://localhost:8000/v1" && after > before
+    assert x.commit(setpages.cloud.CUSTOM_MODEL, "whisper-large") == [.Saved] && x.c.stt.custom_model == "whisper-large"
+    let (_, typed) = x.field(setpages.cloud.CUSTOM_MODEL)
+    assert typed == after
+    // The key is optional
+    assert x.enabled(setpages.cloud.TEST)
+}
+
+priv fn answer(ok: bool, badge: str) -> Option<core.TestResult> { .Some(core.TestResult { kind: .Speech, ok, badge: badge.clone(), text: "Hey, can you send the report?" }) }
+
+test "the test runs with a key, once at a time, on saved settings, and shows its answer" {
+    let x = cloud(.Openai, [])
+    assert !x.enabled(setpages.cloud.TEST) && x.press(setpages.cloud.TEST) == []
+    let _ = x.edit(setpages.cloud.KEY_A, "sk-test-abcdefghij")
+    let _ = x.press(setpages.cloud.KEY_A + setpages.keyfield.SAVE)
+    assert x.enabled(setpages.cloud.TEST) && x.press(setpages.cloud.TEST) == [.Saved, .Test { kind: .Speech }]
+    assert !x.enabled(setpages.cloud.TEST) && x.press(setpages.cloud.TEST) == [] && x.has("Testing…")
+    x.d.testing = .Some(.Speech)
+    let _ = x.fresh()
+    assert x.has("Testing…")
+    x.d.testing = .None
+    x.d.result = answer(true, "Transcribed in 840 ms")
+    let _ = x.fresh()
+    assert x.enabled(setpages.cloud.TEST) && x.has("result[ok] Transcribed in 840 ms: Hey, can you send the report?")
+    // The same answer to the next test is an answer too
+    let _ = x.press(setpages.cloud.TEST)
+    assert !x.has("result[")
+    x.d.testing = .Some(.Speech)
+    let _ = x.fresh()
+    assert !x.has("result[")
+    x.d.testing = .None
+    let _ = x.fresh()
+    assert x.has("result[ok] Transcribed in 840 ms")
+}
+
+test "a change makes the old answer worthless, also one that comes later" {
+    let x = cloud(.Openai, ["openai"])
+    let _ = x.press(setpages.cloud.TEST)
+    assert x.press(setpages.cloud.MODEL + 1) == [.Saved] && x.enabled(setpages.cloud.TEST)
+    x.d.result = answer(false, "Error")
+    let _ = x.fresh()
+    assert !x.has("result[") && x.enabled(setpages.cloud.TEST)
+    // The app dropped a running test
+    let _ = x.press(setpages.cloud.TEST)
+    x.d.testing = .Some(.Speech)
+    let _ = x.fresh()
+    x.d.testing = .None
+    x.d.result = .None
+    let _ = x.fresh()
+    assert x.enabled(setpages.cloud.TEST) && !x.has("result[")
+}
+
+test "a test that runs when the page opens is shown as running, an old answer is not shown" {
+    let d = setpages.desk.data(.Windows)
+    d.secrets = ["openai"]
+    d.result = answer(true, "Old")
+    let x = setpages.desk.Desk.open(.SttCloud, conf.Config {}, d)
+    assert !x.has("result[") && x.enabled(setpages.cloud.TEST)
+    x.d.version = "other"
+    let _ = x.fresh()
+    assert !x.has("result[")
+    d.result = .None
+    d.testing = .Some(.Speech)
+    let y = setpages.desk.Desk.open(.SttCloud, conf.Config {}, d)
+    assert y.has("Testing…")
+    y.d.testing = .None
+    y.d.result = answer(true, "New")
+    let _ = y.fresh()
+    assert y.has("result[ok] New")
+}
+
+test "the answer of an AI test is not shown with the speech provider" {
+    let x = cloud(.Openai, ["openai"])
+    let _ = x.press(setpages.cloud.TEST)
+    x.d.result = .Some(core.TestResult { kind: .Ai, ok: true, badge: "x", text: "y" })
+    let _ = x.fresh()
+    assert !x.has("result[") && x.has("Testing…")
+}
+
+test "another provider brings its own key and no answer of the old one" {
+    let x = cloud(.Openai, ["openai"])
+    let _ = x.press(setpages.cloud.TEST)
+    x.d.result = answer(true, "Fine")
+    let _ = x.fresh()
+    assert x.has("result[ok] Fine")
+    x.c.stt.provider = .Groq
+    // Already before the page heard of it
+    assert x.has("Provider > Groq") && x.has("[secret]") && !x.has("result[")
+    let _ = x.fresh()
+    assert x.has("Provider > Groq") && x.has("[secret]") && !x.has("result[")
+}
+
+// --- local models
+
+priv fn local() -> setpages.desk.Desk { setpages.desk.Desk.at(.SttLocal) }
+priv fn place(id: str) -> u32 { (catalog.local_models().find_index() { m => m.id == id } ?? 0).to_u32() }
+priv fn row_of(x: setpages.desk.Desk, id: str) -> str {
+    let r = x.row(setpages.local.FIRST + place(id)) ?? page.Row { id: 0, primary: "" }
+    setpages.desk.print([.Line { row: r }])
+}
+priv fn state(id: str, stage: catalog.Stage) -> catalog.Progress { catalog.Progress { model: id.clone(), stage } }
+
+test "recommended models come first with their badges" {
+    let x = local()
+    let rows: Vec<page.Row> = []
+    let first: u64 = 0
+    for i in x.items() {
+        if i is .Line { row } { rows.push(row.clone()) }
+        if i == (page.Item.Group { text: "More models" }) { first = rows.len() }
+    }
+    assert rows.len() == 15 && rows[0].primary == "NVIDIA Parakeet TDT 0.6B v3" && rows[0].secondary == "465 MB · 25 European languages"
+    assert rows[0].chips == [("Best overall", page.Tone.Ok)]
+    let qwen = rows.find() { r => r.primary == "Qwen3-ASR 1.7B" } ?? rows[0].clone()
+    assert qwen.chips == [("Most accurate", page.Tone.Info), ("Community build", page.Tone.Warn)]
+    for r in rows[first..] { assert !r.chips.any({ chip => chip.1 != page.Tone.Warn }) }
+}
+
+test "the badge for slow computers is worded for each system" {
+    for (os, want) in [(hotkey.Os.Windows, "Low-end PCs"), (hotkey.Os.Mac, "Low-end Macs"), (hotkey.Os.Linux, "Low-end computers")] {
+        let x = setpages.desk.Desk.open(.SttLocal, conf.Config {}, setpages.desk.data(os))
+        let seen: Vec<str> = []
+        for i in x.items() { if i is .Line { row } { for chip in row.chips { if chip.0.starts_with("Low-end ") && chip.0 != "Low-end · English" { seen.push(chip.0.clone()) } } } }
+        assert !seen.is_empty() && !seen.any({ s => s != want })
+    }
+}
+
+test "a download is asked for with its size and switches nothing yet" {
+    let x = local()
+    let at = place("moonshine-tiny")
+    assert x.press(setpages.local.FIRST + at) == [.Ask {
+        title: "Download Moonshine Tiny?"
+        body: "About 103 MB plus the 27 MB local engine. It runs on this PC, and OpenTalk switches to it when the download finishes."
+        action: "Download", destructive: false, then: .Download { index: at }
+    }]
+    x.d.engine_mb = 0
+    let community = place("qwen3-asr-1.7b")
+    assert x.press(setpages.local.FIRST + community) == [.Ask {
+        title: "Download Qwen3-ASR 1.7B?"
+        body: "About 4.2 GB. It runs on this PC, and OpenTalk switches to it when the download finishes. It is a community build, not packaged by sherpa-onnx itself."
+        action: "Download", destructive: false, then: .Download { index: community }
+    }]
+    assert !x.has("also fetches")
+    assert x.press(setpages.local.FIRST + 99) == [] && x.agree(.Download { index: 99 }) == [] && x.c == conf.Config {}
+}
+
+test "a download shows its progress and is used when it is done" {
+    let x = local()
+    let id = "moonshine-base"
+    assert x.agree(.Download { index: place(id) }) == [.Install { model: id.clone() }] && x.fresh() == []
+    for (p, want) in [
+        (state(id, .Runtime), "Preparing the local engine…")
+        (catalog.Progress { done: 195_000_000, total: .Some(465_000_000), ..state(id, .Downloading) }, "Downloading 41 % · 195 MB of 465 MB")
+        (catalog.Progress { done: 2_000_000, ..state(id, .Downloading) }, "Downloading · 2 MB")
+        (state(id, .Unpacking), "Unpacking…")
+    ] {
+        x.d.progress = [p.clone()]
+        assert x.fresh() == [] && x.c.stt.engine is .Cloud
+        assert row_of(x, id).contains(want) && !x.has("also fetches")
+    }
+    x.d.progress = []
+    x.d.installed = [id.clone()]
+    assert x.fresh() == [.Saved] && x.c.stt.engine is .Local && x.c.stt.local_model == id
+    assert row_of(x, id).contains("[In use:ok] -- In use · ") && x.fresh() == []
+}
+
+test "a download goes on without the page, which then waits for it again" {
+    let d = setpages.desk.data(.Windows)
+    d.progress = [state("moonshine-tiny", .Downloading)]
+    let x = setpages.desk.Desk.open(.SttLocal, conf.Config {}, d)
+    x.d.progress = []
+    x.d.installed = ["moonshine-tiny"]
+    assert x.fresh() == [.Saved] && x.c.stt.local_model == "moonshine-tiny"
+}
+
+test "a download can be stopped, and what is there afterwards is not switched to" {
+    let x = local()
+    let at = place("moonshine-tiny")
+    let _ = x.agree(.Download { index: at })
+    x.d.progress = [state("moonshine-tiny", .Downloading)]
+    assert x.press(setpages.local.FIRST + at) == [.Ask {
+        title: "Stop downloading Moonshine Tiny?", body: "What was downloaded so far is deleted.", action: "Stop", destructive: true, then: .StopDownload { index: at }
+    }]
+    assert x.agree(.StopDownload { index: at }) == [.CancelInstall { model: "moonshine-tiny" }]
+    x.d.progress = []
+    x.d.installed = ["moonshine-tiny"]
+    assert x.fresh() == [] && x.c.stt.engine is .Cloud
+}
+
+test "a failed download says why and can be tried again" {
+    let x = local()
+    let at = place("moonshine-tiny")
+    let _ = x.agree(.Download { index: at })
+    x.d.progress = [catalog.Progress { why: "no space left", ..state("moonshine-tiny", .Failed) }]
+    assert x.fresh() == [] && row_of(x, "moonshine-tiny").contains("Download failed: no space left")
+    assert x.press(setpages.local.FIRST + at)[0] is .Ask { then: .Download { .. }, .. }
+}
+
+test "a downloaded model is chosen with a click" {
+    let x = local()
+    x.d.installed = ["moonshine-tiny", "moonshine-base"]
+    assert row_of(x, "moonshine-base").contains("(x) -- Downloaded · ")
+    let id = setpages.local.FIRST + place("moonshine-base")
+    assert x.press(id) == [.Saved, .Toast { text: "Using Moonshine Base" }] && x.c.stt.engine is .Local && x.c.stt.local_model == "moonshine-base"
+    assert x.press(id) == [] && x.has("Transcribes a short sample with the model in use")
+    assert x.press(setpages.local.TEST) == [.Saved, .Test { kind: .Speech }] && x.has("Test transcription -- Testing… [Testing… (disabled)]")
+    let y = local()
+    assert y.press(setpages.local.TEST) == []
+}
+
+test "a model is deleted after the question, with the space it frees" {
+    let x = local()
+    x.d.installed = ["moonshine-tiny", "moonshine-base"]
+    x.d.installed_mb = [111, 222]
+    let at = place("moonshine-base")
+    let id = setpages.local.FIRST + at
+    assert x.on(id, .Deleted) == [.Ask {
+        title: "Delete Moonshine Base?", body: "Frees about 222 MB. You can download it again later.", action: "Delete", destructive: true, then: .RemoveModel { index: at }
+    }]
+    x.d.installed_mb = []
+    assert x.on(id, .Deleted)[0] is .Ask { .. }
+    assert x.agree(.RemoveModel { index: at }) == [.RemoveModel { model: "moonshine-base" }] && x.fresh() == []
+    x.d.installed = ["moonshine-tiny"]
+    assert x.fresh() == [.Toast { text: "Deleted Moonshine Base" }] && x.fresh() == []
+    assert x.on(id, .Deleted) == [] && x.agree(.RemoveModel { index: at }) == []
+}
+
+test "deleting the model in use goes back to the cloud first" {
+    let x = local()
+    x.d.installed = ["moonshine-tiny"]
+    let at = place("moonshine-tiny")
+    let _ = x.press(setpages.local.FIRST + at)
+    assert x.agree(.RemoveModel { index: at }) == [.Saved, .RemoveModel { model: "moonshine-tiny" }] && x.c.stt.engine is .Cloud
+    x.d.progress = [catalog.Progress { why: "a file is in use", ..state("moonshine-tiny", .Failed) }]
+    assert x.fresh() == [.Toast { text: "Could not delete Moonshine Tiny: a file is in use" }] && x.fresh() == []
+    let _ = x.agree(.RemoveModel { index: at })
+    x.d.progress = []
+    x.d.installed = []
+    assert x.fresh() == [.Toast { text: "Deleted Moonshine Tiny" }]
+    x.d.installed = ["moonshine-tiny"]
+    let _ = x.press(setpages.local.FIRST + at)
+    let _ = x.agree(.RemoveModel { index: at })
+    x.d.installed = []
+    assert x.fresh() == [.Toast { text: "Deleted Moonshine Tiny; using the cloud provider" }]
+}

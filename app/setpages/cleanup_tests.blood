@@ -1,0 +1,183 @@
+/// Cleanup & AI: both features, their provider with its fields, models, prompt and test.
+namespace setpages.cleanup_test
+
+priv fn with(c: conf.Config, saved: Vec<str>) -> setpages.desk.Desk {
+    let d = setpages.desk.data(.Windows)
+    d.secrets = saved.clone()
+    setpages.desk.Desk.open(.Settings { section: .Cleanup }, c, d)
+}
+priv fn page_now() -> setpages.desk.Desk { with(conf.Config {}, []) }
+priv fn provider(p: conf.LlmProvider) -> conf.Config { let c = conf.Config {}; c.ai_cleanup.provider = p; c.ai_cleanup.enabled = true; c }
+priv fn can_test(x: setpages.desk.Desk) -> bool { x.enabled(setpages.cleanup.TEST) }
+
+test "the rewrite comes first; its switch hides the phrase and keeps it" {
+    let x = page_now()
+    assert x.items()[0] == .Group { text: "AI rewrite" } && x.ids()[0] == setpages.cleanup.REWRITE
+    assert x.ids().contains(setpages.cleanup.TRIGGER)
+    assert x.turn(setpages.cleanup.REWRITE, false) == [.Saved] && !x.c.ai_cleanup.rewrite_enabled
+    assert !x.ids().contains(setpages.cleanup.TRIGGER) && x.c.rewrite_trigger == conf.DEFAULT_REWRITE_TRIGGER
+}
+
+test "an empty phrase turns the rewrite off and stays as written; the reset brings the usual one back" {
+    let x = page_now()
+    assert !x.enabled(setpages.cleanup.TRIGGER_RESET)
+    let (_, before) = x.field(setpages.cleanup.TRIGGER)
+    assert x.commit(setpages.cleanup.TRIGGER, "   ") == [.Saved] && x.c.rewrite_trigger == "" && x.c.rewrite_trigger_effective() is .None
+    let (shown, after) = x.field(setpages.cleanup.TRIGGER)
+    assert shown == "" && after > before && !x.has("error:") && x.enabled(setpages.cleanup.TRIGGER_RESET)
+    assert x.press(setpages.cleanup.TRIGGER_RESET) == [.Saved] && x.c.rewrite_trigger == conf.DEFAULT_REWRITE_TRIGGER
+    let (again, last) = x.field(setpages.cleanup.TRIGGER)
+    assert again == conf.DEFAULT_REWRITE_TRIGGER && last > after && !x.enabled(setpages.cleanup.TRIGGER_RESET)
+}
+
+test "a phrase loses control characters and extra blanks" {
+    assert setpages.cleanup.normalize_trigger("  a\u{0}b \n c\t") == "a b c" && setpages.cleanup.normalize_trigger("") == ""
+    assert setpages.cleanup.trigger_error("", .Standard, "auto") is .None
+}
+
+test "the banner says what the provider still needs" {
+    let x = page_now()
+    assert x.has("banner[warn]: No API key is saved for the AI provider.") && !can_test(x)
+    let y = with(conf.Config {}, ["openrouter"])
+    assert !y.has("banner") && can_test(y)
+    // An address and a rewrite model, but the model is blank
+    let c = provider(.Custom)
+    c.ai_cleanup.enabled = false
+    c.ai_cleanup.custom_base_url = "http://localhost:11434/v1"
+    c.ai_cleanup.rewrite_models.insert("custom", "  ")
+    assert with(c, []).has("banner[warn]: The AI provider is not fully set up")
+    let off = conf.Config {}
+    off.ai_cleanup.rewrite_enabled = false
+    assert !with(off, []).has("banner")
+}
+
+test "the provider is shown while one of the two features needs it" {
+    let x = page_now()
+    assert x.has("## AI provider")
+    x.c.ai_cleanup.rewrite_enabled = false
+    assert !x.has("## AI provider")
+    x.c.ai_cleanup.enabled = true
+    assert x.has("## AI provider")
+}
+
+test "what each provider needs before it can run" {
+    let custom = provider(.Custom)
+    assert !can_test(with(custom, []))
+    custom.ai_cleanup.custom_base_url = "http://localhost:11434/v1"
+    custom.ai_cleanup.models.insert("custom", "llama")
+    assert !can_test(with(custom, ["custom_llm"]))
+    custom.ai_cleanup.rewrite_models.insert("custom", "qwen")
+    // The key is optional
+    assert can_test(with(custom, []))
+    custom.ai_cleanup.rewrite_models = Map.new()
+    custom.ai_cleanup.rewrite_enabled = false
+    assert can_test(with(custom, []))
+
+    let azure = provider(.AzureOpenai)
+    assert !can_test(with(azure, ["azure_openai"]))
+    azure.ai_cleanup.azure_endpoint = "https://x.openai.azure.com"
+    azure.ai_cleanup.azure_deployment = "dep"
+    assert can_test(with(azure, ["azure_openai"])) && !can_test(with(azure, []))
+
+    let bedrock = provider(.Bedrock)
+    assert !can_test(with(bedrock, ["aws_access_key_id"])) && can_test(with(bedrock, ["aws_access_key_id", "aws_secret_access_key"]))
+    bedrock.ai_cleanup.bedrock_region = " "
+    assert !can_test(with(bedrock, ["aws_access_key_id", "aws_secret_access_key"]))
+
+    let vertex = provider(.Vertex)
+    assert !can_test(with(vertex, ["vertex_service_account_json"]))
+    vertex.ai_cleanup.vertex_project = "p"
+    assert can_test(with(vertex, ["vertex_service_account_json"]))
+}
+
+test "each feature has its own model" {
+    let c = conf.Config {}
+    c.ai_cleanup.enabled = true
+    let x = with(c, [])
+    assert x.commit(setpages.cleanup.REWRITE_MODEL, " r/model ") == [.Saved] && x.commit(setpages.cleanup.MODEL, "c/model") == [.Saved]
+    assert catalog.llm_model(x.c, .Rewrite) == "r/model" && catalog.llm_model(x.c, .Cleanup) == "c/model"
+    assert x.commit(setpages.cleanup.MODEL, "c/other") == [.Saved] && catalog.llm_model(x.c, .Rewrite) == "r/model"
+    let (rewrite, _) = x.field(setpages.cleanup.REWRITE_MODEL)
+    let (cleanup, before) = x.field(setpages.cleanup.MODEL)
+    assert rewrite == "r/model" && cleanup == "c/other"
+    // An empty one is the provider's own again, and the field shows it
+    assert x.commit(setpages.cleanup.MODEL, "") == [.Saved]
+    let (usual, after) = x.field(setpages.cleanup.MODEL)
+    assert usual == catalog.llm(.Openrouter).models[0] && after > before
+    assert x.press(setpages.cleanup.REWRITE_SUGGEST) == [.Go { route: .Pick { picker: .LlmRewriteModel } }]
+    assert x.press(setpages.cleanup.SUGGEST) == [.Go { route: .Pick { picker: .LlmModel } }]
+    assert x.press(setpages.cleanup.PROVIDER) == [.Go { route: .Pick { picker: .LlmProvider } }]
+    // Azure: a deployment for each
+    let y = with(provider(.AzureOpenai), [])
+    assert y.commit(setpages.cleanup.AZURE_DEPLOYMENT, "clean") == [.Saved] && y.commit(setpages.cleanup.REWRITE_DEPLOYMENT, "short") == [.Saved]
+    assert catalog.azure_deployment(y.c, .Rewrite) == "short" && catalog.azure_deployment(y.c, .Cleanup) == "clean"
+    assert !y.has("Suggested models")
+}
+
+test "filler words have three settings, the switches one each" {
+    let x = page_now()
+    for (i, mode, shown) in [(0u32, conf.FillerMode.Off, "(Off)"), (1u32, conf.FillerMode.Standard, "(Standard)"), (2u32, conf.FillerMode.Aggressive, "(Aggressive)")] {
+        assert x.pick(setpages.cleanup.FILLER, i) == [.Saved] && x.c.filler_mode == mode && x.has(shown)
+    }
+    assert x.turn(setpages.cleanup.FUZZY, false) == [.Saved] && x.turn(setpages.cleanup.LINE_BREAKS, true) == [.Saved] && x.turn(setpages.cleanup.ENABLE, true) == [.Saved]
+    assert !x.c.fuzzy_dictionary && x.c.spoken_line_breaks && x.c.ai_cleanup.enabled
+}
+
+test "only a prompt that differs from the built-in one is kept" {
+    let c = conf.Config {}
+    c.ai_cleanup.enabled = true
+    let x = with(c, [])
+    let (built_in, _) = x.field(setpages.cleanup.PROMPT)
+    assert built_in == "DEFAULT PROMPT" && x.has("Cleanup prompt -- Built-in [Reset to default (disabled)]")
+    assert x.commit(setpages.cleanup.PROMPT, "DEFAULT PROMPT\n") == [] && x.c.ai_cleanup.custom_prompt == ""
+    assert x.commit(setpages.cleanup.PROMPT, "Be terse.") == [.Saved] && x.c.ai_cleanup.custom_prompt == "Be terse."
+    let (own, before) = x.field(setpages.cleanup.PROMPT)
+    assert own == "Be terse." && x.has("Cleanup prompt -- Custom [Reset to default]")
+    assert x.press(setpages.cleanup.PROMPT_RESET) == [.Saved] && x.c.ai_cleanup.custom_prompt == ""
+    let (back, after) = x.field(setpages.cleanup.PROMPT)
+    assert back == "DEFAULT PROMPT" && after > before
+    // Emptied: the built-in text stands there again
+    assert x.commit(setpages.cleanup.PROMPT, " \n") == []
+    let (_, last) = x.field(setpages.cleanup.PROMPT)
+    assert last > after
+}
+
+test "each provider field is saved in its own place, without blanks" {
+    let ids = [
+        setpages.cleanup.BASE_URL, setpages.cleanup.AZURE_ENDPOINT, setpages.cleanup.AZURE_DEPLOYMENT, setpages.cleanup.AZURE_VERSION
+        setpages.cleanup.AZURE_MODEL, setpages.cleanup.BEDROCK_REGION, setpages.cleanup.VERTEX_PROJECT, setpages.cleanup.VERTEX_LOCATION
+    ]
+    let x = page_now()
+    for id in ids { assert x.commit(id, "  v$id  ") == [.Saved] }
+    let a = x.c.ai_cleanup.clone()
+    assert [a.custom_base_url, a.azure_endpoint, a.azure_deployment, a.azure_api_version, a.azure_model, a.bedrock_region, a.vertex_project, a.vertex_location] == ["v$id" for id in ids]
+}
+
+test "the sample runs on saved settings and shows its answer until the key goes" {
+    let c = conf.Config {}
+    c.ai_cleanup.enabled = true
+    let x = with(c, ["openrouter"])
+    assert x.press(setpages.cleanup.TEST) == [.Saved, .Test { kind: .Ai }] && x.press(setpages.cleanup.TEST) == []
+    x.d.result = .Some(core.TestResult { kind: .Speech, ok: true, badge: "x", text: "ignored" })
+    let _ = x.fresh()
+    assert !can_test(x)
+    x.d.result = .Some(core.TestResult { kind: .Ai, ok: true, badge: "420 ms", text: "Ship the release on Friday." })
+    let _ = x.fresh()
+    assert can_test(x) && x.has("result[ok] 420 ms: Ship the release on Friday.")
+    assert x.press(setpages.cleanup.KEY_A + setpages.keyfield.REMOVE)[0] is .Ask { .. }
+    assert x.agree(.RemoveKey { id: setpages.cleanup.KEY_A })[0] == .SetSecret { name: "openrouter", value: .None }
+    assert !x.has("result[")
+}
+
+test "settings changed elsewhere are set in the fields, those typed here are not" {
+    let x = with(provider(.Bedrock), [])
+    assert x.commit(setpages.cleanup.REWRITE, "nothing") == []
+    let (_, before) = x.field(setpages.cleanup.BEDROCK_REGION)
+    let _ = x.fresh()
+    let (_, same) = x.field(setpages.cleanup.BEDROCK_REGION)
+    assert same == before
+    x.c.ai_cleanup.bedrock_region = "eu-west-1"
+    let _ = x.fresh()
+    let (value, after) = x.field(setpages.cleanup.BEDROCK_REGION)
+    assert value == "eu-west-1" && after > before
+}
