@@ -15,6 +15,7 @@ pub struct Assembly {
     priv finalize_sent: bool = false
     priv flushed: bool = false
     priv terminated: bool = false
+    priv spoken: Spoken = Spoken {}
     priv fault: Option<api.Fault> = .None
 }
 /// A turn comes twice, as heard and with capitals and commas. Where a number is missing, `plain` tells
@@ -63,7 +64,11 @@ priv fn Assembly.turn(mut a: Assembly, v: std.json.Value) -> bool {
     // The formatted copy of an earlier turn says nothing about the one that is being spoken.
     let earlier = if order is .Some(n) && a.partial_order is .Some(open) { n < open } else { false }
     if !earlier { a.partial = ""; a.partial_order = .None }
-    if a.finalize_sent && formatted && a.partial == "" { a.flushed = true }
+    // Counted once, for its first copy.
+    let new = !a.turns.any({ t => t.order == order && (order is .Some || t.plain == words) })
+    if new { a.spoken.turn_over(a.finalize_sent) }
+    // The formatted copy comes last.
+    if a.finalize_sent && a.partial == "" { if formatted { a.flushed = true } else if new { a.flushed = false } }
     a.keep_turn(order, words, text, formatted)
 }
 
@@ -102,7 +107,7 @@ impl Protocol for Assembly {
     }
     fn request(x: Self) -> net.Request { net.Request.get("${x.server}/v3/ws?${assembly_query(x.token, x.model, x.hints)}") }
     fn ready(x: Self) -> bool { x.began }
-    fn frame(mut x: Self, pcm: [i16]) -> Act { .SendBytes { bytes: pcm_bytes(pcm) } }
+    fn frame(mut x: Self, pcm: [i16]) -> Act { let _ = x.spoken.sent(pcm); .SendBytes { bytes: pcm_bytes(pcm) } }
     // Less than 50 ms in a frame closes the session.
     fn pads(x: Self) -> bool { true }
     fn heard(mut x: Self, v: std.json.Value, mut out: Vec<Act>) -> bool {
@@ -122,6 +127,7 @@ impl Protocol for Assembly {
     fn finalize(mut x: Self) -> Act { x.finalize_sent = true; .Send { text: r#"{"type":"ForceEndpoint"}"# } }
     fn finalized(x: Self) -> bool { x.finalize_sent }
     fn done(x: Self) -> bool { x.flushed || x.terminated }
+    fn doubtful(x: Self) -> bool { !x.terminated && x.spoken.unanswered() }
     fn pending(x: Self) -> bool { x.partial != "" }
     fn text(x: Self) -> str { if x.turns.is_empty() { x.partial.clone() } else { std.text.join([t.text.clone() for t in x.turns], " ") } }
     fn goodbye(x: Self) -> Option<str> { .Some(r#"{"type":"Terminate"}"#) }

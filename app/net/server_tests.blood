@@ -367,6 +367,32 @@ test "a script that names the proxy" {
     }
 }
 
+/// The start of the app does not wait for the answer, and the first request does.
+test "a desktop that is slow to name its proxy" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl, Mock.Live(0) } {
+        let program = std.path.join(std.sys.temp_dir(), "opentalk-settings-${std.sys.Process.pid()}")
+        let port = Mock.url()["http://127.0.0.1:".len()..].clone()
+        std.sys.write_text(program, "#!/bin/sh\nsleep 1\necho \"org.gnome.system.proxy mode 'manual'\norg.gnome.system.proxy.http host '127.0.0.1'\norg.gnome.system.proxy.http port $port\"\n")?
+        let _ = std.sys.Process.run(std.sys.Command { args: ["755", program.clone()], ..std.sys.command("chmod") })?
+        let begin = std.sys.Clock.now()
+        provide { Http.Desktop(Config {}, Desktop { program: program.clone() }) } {
+            scope {
+                let engine = fork { Http.run() }
+                let server = fork { serve(answers) }
+                Http.prewarm("http://api.example.test/zero")
+                assert std.sys.Clock.now() - begin < 900_000_000
+                if !in_environment() { assert said_by(Request.get("http://api.example.test/one").timeout(9_000)) == "404 ?" }
+                Http.stop()
+                Mock.stop()
+                std.tasks.Task.join_ok(move engine)
+                std.tasks.Task.join_ok(move server)
+            }
+        }
+        std.sys.Fs.remove(program)?
+    }
+}
+
 priv fn next_word(c: Call) -> str needs { Http } {
     match Http.next(c, 5_000) ?? return "nothing" {
         .Open { headers } => "open ${find_header(headers, "Sec-WebSocket-Protocol") ?? ""}"
