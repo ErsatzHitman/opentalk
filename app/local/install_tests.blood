@@ -1,0 +1,311 @@
+/// Installing for real, from a server on 127.0.0.1 with the archives of `testdata`.
+namespace local
+
+priv const DATA: str = "local/testdata"
+
+/// What the server has, and how it behaves.
+priv struct Serving {
+    files: Vec<(str, Vec<u8>)>
+    /// Hangs up in the middle of whatever is asked for from its start.
+    cut: bool = false
+    /// Sends the second half of each file this much later.
+    slow_ms: u64 = 0
+    /// Answers each request like this instead.
+    status: u32 = 200
+}
+priv fn number_of(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+priv fn answer(s: Serving, a: net.Asked) -> Vec<net.Act> {
+    if a.what != .Request { return [] }
+    if s.status != 200 { return [net.reply(s.status, "")] }
+    let name = leaf(a.target)
+    let f = s.files.find() { f => f.0 == name } ?? { return [net.reply(404, "")] }
+    let range = a.header("Range")
+    let from = if range == "" { 0u64 } else { number_of(range[6..range.len() - 1]) }
+    let all = f.1.len()
+    let status = if from > 0 { "206 Partial\r\nContent-Range: bytes $from-${all - 1}/$all" } else { "200 OK" }
+    let head = "HTTP/1.1 $status\r\nETag: \"v1\"\r\nContent-Length: ${all - from}\r\n\r\n"
+    let half = from + (all - from) / 2
+    let out: Vec<net.Act> = [.Raw { bytes: std.bytes.of_str(head) }, .Raw { bytes: std.slice.to_vec(f.1[from..half]) }]
+    if s.cut && from == 0 { out.push(.Cut); return out }
+    if s.slow_ms > 0 { out.push(.Wait { ms: s.slow_ms }) }
+    out.push(.Raw { bytes: std.slice.to_vec(f.1[half..]) })
+    out
+}
+
+/// What the tests know of a file of `testdata`.
+@derive(std.Json)
+priv struct Known { sha256: str, size: u64, files: Option<Map<str, str>> = .None, plain_size: u64 = 0, plain_sha256: str = "" }
+priv fn known(name: str) -> Known needs { std.sys.Fs } {
+    let all = std.json.decode<Map<str, Known>>(std.sys.Fs.read_text("$DATA/cases.json") ?? "") ?? Map.new()
+    all.get_cloned(name) ?? Known { sha256: "", size: 0 }
+}
+priv fn data(name: str) -> Vec<u8> needs { std.sys.Fs } { std.sys.Fs.read("$DATA/$name") ?? [] }
+priv fn have_files(names: Vec<str>) -> Serving needs { std.sys.Fs } { Serving { files: [(n.clone(), data(n)) for n in names] } }
+
+priv fn packed(id: str, archive: str) -> catalog.LocalModel needs { std.sys.Fs } {
+    let k = known(archive)
+    catalog.LocalModel {
+        id: id.clone(), name: "Model $id", kind: .Moonshine, size_mb: 1, languages: "English", tags: [], recommended: false, community: false
+        source: .Release { archive: archive.clone(), dir: "sherpa-onnx-moonshine-test", sha256: k.sha256.clone(), size: k.size }
+    }
+}
+priv fn pack(name: str, members: Vec<(str, str)>) -> Package needs { std.sys.Fs } {
+    let k = known(name)
+    Package { url: "https://example.org/a/$name", sha256: k.sha256.clone(), size: k.size, members: members.clone() }
+}
+/// An engine whose servers are shell scripts.
+priv fn small_engine() -> Runtime needs { std.sys.Fs } {
+    Runtime {
+        dir: "runtime-test", note: plain_note(), lib: "ot-net.so", exe: "", size: 30_000, system: .Linux
+        packages: [pack("engine.whl", servers("bin", "")), pack("engine.tgz", [("package/libonnxruntime.so", "libonnxruntime.so")])]
+    }
+}
+priv fn shop_in(dir: str, models: Vec<catalog.LocalModel>) -> Shop needs { std.sys.Fs } {
+    std.sys.Fs.write("$dir/ot-net.so", std.bytes.of_str("a library")) ?? ()
+    Shop { root: "$dir/local", models: models.clone(), runtime: small_engine(), lib: "$dir/ot-net.so", pauses: [10, 10] }
+}
+
+/// What a round of installations looked like.
+priv struct Round {
+    /// Each stage of each model, in the order in which the page saw them.
+    stages: Vec<str> = []
+    end: Vec<catalog.Progress> = []
+    /// Path and `Range` of each request.
+    asked: Vec<str> = []
+}
+priv fn Round.why(r: Round, model: str) -> str { for p in r.end { if p.model == model { return p.why.clone() } }; "?" }
+
+/// Installs `ids` one after the other. `cancel`: when a model is at this stage, it is cancelled; ` now` behind it: when
+/// some bytes are there. `leave`: then the app ends instead.
+priv fn round(shop: Shop, s: Serving, ids: Vec<str>, cancel: str, leave: bool) -> Round needs { Alone, std.tasks.Tasks } {
+    provide { net.Http.Live(net.Config {}), net.Mock.Live(0) } {
+        // Unless the test has a mirror of its own
+        let shop = if shop.mirror == "" { Shop { mirror: net.Mock.url(), ..shop.clone() } } else { shop.clone() }
+        watched(shop, s, ids, cancel, leave)
+    }
+}
+/// What the installer needs, apart from the network that each round has for itself.
+priv bundle Alone = { Os, net.Curl, crypt.Crypt, std.sys.Env, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll }
+
+priv fn watched(shop: Shop, s: Serving, ids: Vec<str>, cancel: str, leave: bool) -> Round needs { Tools, net.Mock, std.tasks.Tasks } {
+    let r = Round {}
+    let news = open_bell()
+    let orders = open_bell()
+    let d = open_desk(news, orders)
+    scope {
+        let wires = fork { net.Http.run() }
+        let lane = fork { run_lane(d, orders, shop) }
+        let server = fork { net.serve({ a => answer(s, a) }) }
+        for id in ids { ask_install(d, id) }
+        let done = false
+        while !done {
+            let _ = await_news(d, news, 100)
+            let now = d.with_mutex() { mut s => s.notes.clone() }
+            for p in now {
+                let seen = "${p.model} ${p.stage}${if p.done > 0 { " now" } else { "" }}"
+                if !r.stages.contains(seen) { r.stages.push(seen.clone()) }
+                if seen == cancel { if leave { close_shop(d); done = true } else { cancel_model(d, shop, p.model) } }
+            }
+            if !now.any({ p => active(p) }) { done = true }
+        }
+        r.end = d.with_mutex() { mut s => s.notes.clone() }
+        close_shop(d)
+        std.tasks.Task.join_ok(move lane)
+        net.Http.stop()
+        std.tasks.Task.join_ok(move wires)
+        net.Mock.stop()
+        std.tasks.Task.join_ok(move server)
+    }
+    for a in net.Mock.asked() { if a.what == .Request { r.asked.push("${a.target} ${a.header("Range")}") } }
+    close_desk(move d)
+    close_bell(move news)
+    close_bell(move orders)
+    r
+}
+
+/// No trace of a model that was not installed; `kept`: what may stay in `work/`.
+priv fn assert_nothing(shop: Shop, kept: Vec<str>) needs { std.sys.Fs } {
+    assert installed_in(shop.root, shop.models).is_empty()
+    assert list_files(std.path.join(shop.root, "models")).is_empty()
+    let left = list_files(std.path.join(shop.root, "work"))
+    assert left == kept
+}
+priv fn everything() -> Vec<str> { ["model.tar.bz2", "slow.tar.bz2", "engine.whl", "engine.tgz"] }
+priv fn whole_server() -> Serving needs { std.sys.Fs } { have_files(everything()) }
+
+test "installs the engine and two models, one after the other" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let shop = shop_in(dir, [packed("one", "model.tar.bz2"), packed("two", "model.tar.bz2")])
+        // An older engine goes, other folders stay
+        std.sys.Fs.make_dir_all("$dir/local/runtime-1.0") ?? ()
+        std.sys.Fs.make_dir_all("$dir/local/other") ?? ()
+        let r = round(shop, whole_server(), ["one", "two", "one"], "", false)
+        for want in ["one Stage.Downloading", "two Stage.Downloading", "one Stage.Done", "two Stage.Done"] { assert r.stages.contains(want) }
+        assert [p.stage for p in r.end] == [.Done, .Done]
+        assert r.asked == ["/engine.whl ", "/engine.tgz ", "/model.tar.bz2 ", "/model.tar.bz2 "]
+        assert installed_in(shop.root, shop.models) == ["one", "two"]
+        assert list_files(model_dir(shop.root, "one")) == ["README.md", "cached_decode.int8.onnx", "encode.int8.onnx", "manifest.json", "preprocess.onnx", "tokens.txt", "uncached_decode.int8.onnx"]
+        assert (std.sys.Fs.read_text("${model_dir(shop.root, "one")}/tokens.txt") ?? "") == "a 1\n"
+        assert list_files(std.path.join(shop.root, "work")).is_empty()
+        assert runtime_ready(shop.runtime, shop.programs())
+        assert !(std.sys.Fs.exists("$dir/local/runtime-1.0") ?? true) && (std.sys.Fs.exists("$dir/local/other") ?? false)
+        let server = std.sys.Fs.stat("${shop.programs()}/sherpa-onnx-offline-websocket-server") ?? { assert "" == "no server"; return }
+        assert server.mode & 0o111 != 0
+    } }
+}
+
+test "a file that is not the one of the catalog is thrown away" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let shop = shop_in(dir, [packed("one", "model.tar.bz2")])
+        let bent = whole_server()
+        bent.files[0].1[1000] = bent.files[0].1[1000] ^ 1
+        assert round(shop, bent, ["one"], "", false).why("one") == "the file from 127.0.0.1 failed its integrity check"
+        assert_nothing(shop, [])
+        let short = whole_server()
+        let _ = short.files[0].1.pop()?
+        assert round(shop, short, ["one"], "", false).why("one") == "the download from 127.0.0.1 was cut short"
+        assert_nothing(shop, [])
+        // The engine too
+        std.sys.Fs.remove_tree(shop.programs()) ?? ()
+        let bad = whole_server()
+        bad.files[3].1[50] = bad.files[3].1[50] ^ 1
+        assert round(shop, bad, ["one"], "", false).why("one") == "the file from 127.0.0.1 failed its integrity check"
+        assert !(std.sys.Fs.exists(shop.programs()) ?? true)
+        assert installed_in(shop.root, shop.models).is_empty()
+    } }
+}
+
+priv fn file(sha256: str, path: str) -> catalog.LocalFile { catalog.LocalFile { path: path.clone(), size: 5, sha256: sha256.clone() } }
+priv fn repo(id: str, files: Vec<catalog.LocalFile>) -> catalog.LocalModel needs { std.sys.Fs } {
+    catalog.LocalModel { id: id.clone(), source: .HuggingFace { repo: "a/b", revision: "0123", files: files.clone() }, ..packed(id, "model.tar.bz2") }
+}
+
+test "a model without a checksum is not even asked for" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let bare = catalog.LocalModel { id: "bare", source: .Release { archive: "model.tar.bz2", dir: "", sha256: "", size: 5 }, ..packed("one", "model.tar.bz2") }
+        let good = known("model.tar.bz2").sha256
+        let shop = shop_in(dir, [bare.clone(), repo("no-list", []), repo("no-sum", [file(good, "a.onnx"), file("", "b.onnx")]), repo("out", [file(good, "../a.onnx")])])
+        let r = round(shop, whole_server(), ["bare", "no-list", "no-sum", "out"], "", false)
+        assert r.asked.is_empty()
+        assert r.why("bare") == "there is no checksum for model.tar.bz2, so it is not downloaded"
+        assert r.why("no-list") == "there is no checksum for a/b, so it is not downloaded"
+        assert r.why("no-sum") == "there is no checksum for b.onnx, so it is not downloaded"
+        assert r.why("out") == "there is no checksum for ../a.onnx, so it is not downloaded"
+        assert_nothing(shop, [])
+        for m in catalog.local_models() { assert missing_hash(m) is .None }
+    } }
+}
+
+test "no hostile archive becomes a model, and nothing of it stays" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let names = ["parent", "inner-parent", "absolute", "backslash", "drive", "symlink", "hardlink", "fifo", "device", "twice", "pax", "cut", "bent", "cut-tar", "no-tar", "no-bzip2", "empty", "other"]
+        let shop = shop_in(dir, [packed(n, "hostile-$n.tar.bz2") for n in names])
+        let files = everything()
+        for n in names { files.push("hostile-$n.tar.bz2") }
+        let r = round(shop, have_files(files), [n.clone() for n in names], "", false)
+        assert r.end.len() == names.len()
+        for p in r.end { assert "${p.model} ${p.stage}" == "${p.model} Stage.Failed" && p.why != "" }
+        assert r.why("other") == "the model is missing its cached_decoder file"
+        assert_nothing(shop, [])
+        // Nothing beside the folder either
+        assert list_files(dir).all({ f => f.starts_with("local/runtime-test/") || f == "ot-net.so" })
+    } }
+}
+
+test "cancel: at each stage, and before its turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        // Unpacks to 27 MB; the name is that of a model that may
+        let slow = catalog.LocalModel { id: "whisper-medium", ..packed("x", "slow.tar.bz2") }
+        let shop = Shop { room: .Some(100_000_000_000), ..shop_in(dir, [slow, packed("two", "model.tar.bz2")]) }
+        let lazy = Serving { slow_ms: 700, ..whole_server() }
+        for stage in ["Runtime now", "Downloading now", "Unpacking now"] {
+            let r = round(shop, lazy, ["whisper-medium"], "whisper-medium Stage.$stage", false)
+            assert r.stages.contains("whisper-medium Stage.$stage")
+            assert r.end.is_empty() && !r.stages.contains("whisper-medium Stage.Done")
+            assert_nothing(shop, [])
+            assert (stage == "Runtime now") == !runtime_ready(shop.runtime, shop.programs())
+            if stage == "Runtime now" { assert round(shop, lazy, ["whisper-medium"], "whisper-medium Stage.Downloading now", false).end.is_empty() }
+        }
+        // The one that waits goes, the one in work is not disturbed
+        let r = round(shop, whole_server(), ["whisper-medium", "two"], "two Stage.Downloading", false)
+        assert ["${p.model} ${p.stage}" for p in r.end] == ["whisper-medium Stage.Done"]
+        assert installed_in(shop.root, shop.models) == ["whisper-medium"]
+    } }
+}
+
+test "a download that broke off goes on from its last byte, also after the app was closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let shop = shop_in(dir, [packed("one", "model.tar.bz2")])
+        let half = data("model.tar.bz2").len() / 2
+        // Each of the three files breaks off once and is asked for again at once
+        let r = round(shop, Serving { cut: true, ..whole_server() }, ["one"], "", false)
+        assert r.end[0].stage == .Done
+        assert r.asked.len() == 6 && r.asked[4] == "/model.tar.bz2 " && r.asked[5] == "/model.tar.bz2 bytes=$half-"
+        remove_folder(model_dir(shop.root, "one"))
+        // Without another try it fails and keeps what is there
+        let r = round(Shop { pauses: [], ..shop.clone() }, Serving { cut: true, ..whole_server() }, ["one"], "", false)
+        assert r.why("one").starts_with("the download from 127.0.0.1 broke off")
+        assert_nothing(shop, ["one/model.tar.bz2.part", "one/model.tar.bz2.part.tag"])
+        let r = round(shop, whole_server(), ["one"], "", false)
+        assert r.asked == ["/model.tar.bz2 bytes=$half-"] && r.end[0].stage == .Done
+        remove_folder(model_dir(shop.root, "one"))
+        // The app ends in the middle
+        let r = round(shop, Serving { slow_ms: 3000, ..whole_server() }, ["one"], "one Stage.Downloading now", true)
+        assert installed_in(shop.root, shop.models).is_empty()
+        let r = round(shop, whole_server(), ["one"], "", false)
+        assert r.asked == ["/model.tar.bz2 bytes=$half-"] && r.end[0].stage == .Done
+        assert list_files(std.path.join(shop.root, "work")).is_empty()
+    } }
+}
+priv fn remove_folder(dir: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(dir) ?? () }
+
+test "a server that is away or says no" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let shop = shop_in(dir, [packed("one", "model.tar.bz2")])
+        assert round(shop, Serving { status: 503, ..whole_server() }, ["one"], "", false).why("one") == "127.0.0.1 answered HTTP 503"
+        let away = Shop { mirror: "http://127.0.0.1:9", ..shop.clone() }
+        let why = round(away, whole_server(), ["one"], "", false).why("one")
+        assert why.starts_with("cannot reach 127.0.0.1: ")
+        assert_nothing(shop, [])
+    } }
+}
+
+test "a full disk is noticed before anything is fetched" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let shop = Shop { room: .Some(99_000_000), ..shop_in(dir, [packed("one", "model.tar.bz2")]) }
+        let r = round(shop, whole_server(), ["one"], "", false)
+        assert r.why("one") == "the disk is too full: 100 MB needed, 99 MB free" && r.asked.is_empty()
+        assert_nothing(shop, [])
+        // The largest: 4.4 GB, file by file
+        let big = catalog.local_model("qwen3-asr-1.7b") ?? { fail std.NotFound {} }
+        assert still_needed(big, "/nowhere") > 4_000_000_000
+        let r = try check_space(".", still_needed(big, "/nowhere"), .Some(4_000_000_000))
+        assert r is .Err(.Failed { .. })
+        assert (free_space(".") ?? 0) > 1_000_000 && free_space("/no/such/folder") is .None
+    } }
+}

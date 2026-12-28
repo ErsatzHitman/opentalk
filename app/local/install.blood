@@ -119,17 +119,25 @@ priv fn get(d: Shared<Mutex<State>>, shop: Shop, url: str, dest: str, sha256: st
     let from = shop.url(url)
     let tries: u64 = 0
     loop {
-        let got: u64 = 0
         let r = try net.fetch(net.Fetch { url: from.clone(), dest: dest.clone(), sha256: .Some(sha256.clone()), size: .Some(size) }, { done, _total =>
-            if done > 0 { got = done; show(done) }
+            if done > 0 { show(done) }
             go()
         })
-        let e = match r { .Ok(_) => return, .Err(e) => e }
+        let e = match r { .Ok(_) => { settle(dest); return }, .Err(e) => e }
         if e is .Cancelled { fail .Cancelled }
-        if !(e is .Net { .. }) || tries >= shop.pauses.len() { fail .Failed { why: fetch_text(e, host_of(from), got, size), keep: e is .Net { .. } | .Status { .. } } }
+        if !(e is .Net { .. }) || tries >= shop.pauses.len() { fail .Failed { why: fetch_text(e, host_of(from), have(dest), size), keep: e is .Net { .. } | .Status { .. } } }
         let until = std.sys.Clock.now() + shop.pauses[tries] * 1_000_000
         while std.sys.Clock.now() < until { if !go() { fail .Cancelled }; std.sys.Clock.sleep(std.time.millis(50)) }
         tries += 1
+    }
+}
+
+/// Brings a file to the disk before anything is built on it: after a power cut no model may be there with holes in it.
+priv fn settle(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.sync(fd, .Ordered)?
     }
 }
 
@@ -158,10 +166,11 @@ priv fn keep_parts(work: str) needs { std.sys.Fs } {
     for rel in list_files(work) {
         if !rel.ends_with(".kept") { continue }
         let kept = std.path.join(work, rel)
-        let name = kept[..kept.len() - 5]
+        let name = kept[..kept.len() - 5].clone()
         if length(name) is .None { std.sys.Fs.rename(kept, name) ?? () } else { std.sys.Fs.remove(kept) ?? () }
     }
 }
+
 // --- the engine's programs
 
 /// Installs the servers unless they are here. Also makes them safe that an older OpenTalk left.

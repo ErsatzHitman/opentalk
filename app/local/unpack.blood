@@ -67,8 +67,8 @@ priv fn feed(mut t: Tar, d: [u8]) needs { std.sys.Fs } fails { Unpacked } {
     while at < d.len && !t.over {
         if t.left > 0 {
             let n = std.num.min(t.left, d.len - at)
-            body(mut t, d[at..at + n])?
             t.left -= n
+            body(mut t, d[at..at + n])?
             at += n
             if t.left == 0 && t.record != 0 { end_record(mut t)? }
         } else if t.pad > 0 {
@@ -91,6 +91,8 @@ priv fn body(mut t: Tar, d: [u8]) needs { std.sys.Fs } fails { Unpacked } {
         let fd = std.sys.Fs.open(t.dest, .Append)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.write_all(fd, d)?
+        // Before the folder gets its final name: after a power cut no model may be there with holes in it
+        if t.left == 0 { std.sys.Fs.sync(fd, .Ordered)? }
     } catch { std.sys.IoError { kind, .. } => fail disk(t.dest, kind) }
 }
 

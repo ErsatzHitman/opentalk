@@ -7,6 +7,20 @@ priv const MARGIN: u64 = 100_000_000
 /// Bytes that come out of a model's archive, without the samples. Measured on each of them.
 priv fn unpacked_size(id: str, archive: u64) -> u64 {
     match id {
+        "parakeet-tdt-0.6b-v3" => 671_773_245
+        "whisper-large-v3-turbo" => 1_036_613_791
+        "nemotron-3.5-asr-streaming-0.6b" => 682_215_570
+        "whisper-small" => 1_344_142_148
+        "distil-whisper-small.en" => 964_672_664
+        "moonshine-base" => 286_931_006
+        "moonshine-tiny" => 123_968_785
+        "qwen3-asr-0.6b" => 987_015_675
+        "whisper-large-v3" => 1_775_753_918
+        "distil-whisper-large-v3" => 983_836_078
+        "distil-whisper-medium.en" => 2_152_391_973
+        "whisper-medium" => 4_004_142_465
+        "whisper-base" => 452_245_442
+        "whisper-tiny" => 255_762_784
         _ => archive + archive / 2
     }
 }
