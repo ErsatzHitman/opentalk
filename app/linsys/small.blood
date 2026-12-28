@@ -16,14 +16,50 @@ pub layer LinuxLogin: plat.Login needs { linsys.os.Libc, std.sys.Fs, std.sys.Pro
     fn open_settings() {}
 }
 
-/// Tens of ms for an app without an entry of its own name, because then all entries are read.
+/// The apps the user just worked in: at 64 pixels a picture is 16 KB.
+priv const MOST_ICONS: u64 = 16
+priv const MOST_BYTES: u64 = 1_048_576
+/// The newest at the end. A key is the size, the window class and the program.
+priv struct Shelf { items: Vec<(str, plat.Icon)> = [] }
+
+/// Tens of ms for an app without an entry of its own name, because then all entries are read; the last apps are
+/// answered from memory.
 pub layer LinuxApps: plat.Apps needs { linsys.os.Libc, std.sys.Fs } {
+    let shelf: std.sync.Mutex<Shelf> = std.sync.Mutex.new(Shelf {})
+
     fn icon(target: plat.Target, size: u32) -> Option<plat.Icon> {
         let exe = if target.path.len() > 0 { target.path.clone() } else { linsys.apps.exe_of(target.pid) }
         if exe.len() == 0 { exe = target.exe.clone() }
+        let px = std.num.clamp(size, 16, 256)
+        let key = "$px ${target.class_name}\t$exe"
+        if shelf.with({ mut s => take_icon(mut s, key) }) is .Some(i) { return .Some(i) }
         let app = linsys.apps.find(target.class_name, exe) ?? return .None
-        linsys.apps.picture(app, std.num.clamp(size, 16, 256))
+        let icon = linsys.apps.picture(app, px) ?? return .None
+        shelf.with { mut s => keep_icon(mut s, key, icon) }
+        .Some(icon)
     }
+}
+priv fn take_icon(mut s: Shelf, key: str) -> Option<plat.Icon> {
+    for i in 0..s.items.len() {
+        if s.items[i].0 != key { continue }
+        let icon = s.items[i].1.clone()
+        keep_icon(mut s, key, icon)
+        return .Some(icon)
+    }
+    .None
+}
+priv fn keep_icon(mut s: Shelf, key: str, icon: plat.Icon) {
+    s.items = [i.clone() for i in s.items if i.0 != key]
+    s.items.push((key.clone(), icon.clone()))
+    // From the newest back, as many as fit.
+    let (from, bytes): (u64, u64) = (s.items.len(), 0)
+    while from > 0 && s.items.len() - from < MOST_ICONS {
+        let i = s.items[from - 1].1.clone()
+        bytes += i.rgba.len() + i.svg.len() + i.name.len()
+        if bytes > MOST_BYTES { break }
+        from -= 1
+    }
+    s.items = [i.clone() for i in s.items[from..]]
 }
 
 pub layer LinuxShell: plat.Shell needs { linsys.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process } {

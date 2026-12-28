@@ -59,6 +59,7 @@ test "another user is not listened to, and nonsense is not obeyed" {
         let dir = "${bench.home()?}/data"
         let .Mine(h) = instance.acquire(dir) else { assert false; return }
         assert instance.acquire(dir) is .Taken
+        for f in ["daemon.lock", "daemon.sock"] { assert std.sys.Fs.stat("$dir/$f")?.mode & 511 == 384 }
         let uid = os.Libc.uid()
         let got: std.sync.Mutex<Vec<u32>> = std.sync.Mutex.new([])
         for (who, id, want) in [(uid, 0x8003u32, Option.Some(7u64)), (uid + 1, 0x8003u32, Option.None), (uid, 1u32, Option.None)] {
@@ -110,6 +111,77 @@ test "the socket works in a folder with a very long name" {
             std.tasks.Task.join_ok(move t)
         }
         instance.release(h, dir)
+    }
+}
+
+@timeout(ms: 20000)
+test "an instance that hangs does not hang those who call it" {
+    provide { bench.C, os.Libc, std.sys.Host } {
+        let dir = "${bench.home()?}/data"
+        let .Mine(h) = instance.acquire(dir) else { assert false; return }
+        // Nobody answers; soon the queue of the socket is full.
+        let t0 = os.now_ms()
+        for _ in 0..40u64 { assert instance.send(dir, instance.Command { id: 0x8003, word: 0 }, 50) == Option.None }
+        assert os.now_ms() - t0 < 8000
+        // No descriptor left to take a caller with: no reason to try a million times a second.
+        bench.descriptors(3)
+        let t1 = os.now_ms()
+        instance.serve_one(h.listener, 0) { _ => .None }
+        let took = os.now_ms() - t1
+        bench.descriptors(1024)
+        assert took >= 40 && took < 1000
+        instance.release(h, dir)
+    }
+}
+
+test "a signal does not break an answer off" {
+    provide { bench.C, os.Libc, HostEntry, std.sys.Host } {
+        let dir = "${bench.home()?}/data"
+        let .Mine(h) = instance.acquire(dir) else { assert false; return }
+        let .Some((r, w)) = os.pipe() else { assert false; return }
+        let _ = os.Libc.dup2(w, SIGNAL_FD)
+        let _ = os.Libc.signal(10, HostEntry.on_signal().raw())
+        let me = os.Libc.pid()
+        let child = bench.C.fork()
+        if child == 0 {
+            for _ in 0..10u64 { bench.nap(30); let _ = bench.C.kill(me, 10) }
+            instance.serve_one(h.listener, os.Libc.uid()) { c => .Some(c.word + 1) }
+            bench.C.exit(0)
+        }
+        assert instance.send(dir, instance.Command { id: 1, word: 41 }, 5000) == Option.Some(42)
+        let _ = os.Libc.waitpid(child, 0, 0)
+        for fd in [r, w, SIGNAL_FD] { os.shut(fd) }
+        instance.release(h, dir)
+    }
+}
+
+@timeout(ms: 60000)
+test "only logind itself can say that the machine goes down" {
+    provide { bench.C, os.Libc, HostEntry, dbus.Sys, mute.Sys, mute.Entry, std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let dir = bench.home()?
+        let pid = bench.bus(dir)?
+        defer bench.stop(pid)
+        let st: std.sync.Mutex<bench.Login> = std.sync.Mutex.new(bench.Login {})
+        scope {
+            let fakes = fork { bench.logind(st) }
+            defer std.tasks.Task.join_ok(move fakes)
+            defer st.with { mut s => s.quit = true }
+            bench.nap(300)
+            provide { LinuxHost() } {
+                assert plat.Host.claim() is .First
+                assert bench.eventually(5000) { => holds(st, "shutdown") }
+                // A signal with an address reaches us without any subscription.
+                for n in 0..12u64 {
+                    let c = std.sys.command("dbus-send")
+                    c.args = ["--session", "--type=signal", "--dest=:1.$n", "/org/freedesktop/login1", "org.freedesktop.login1.Manager.PrepareForShutdown", "boolean:true"]
+                    let _ = std.sys.Process.run(c) ?? continue
+                }
+                assert heard(500) == Option.None
+                say(st, "down")
+                assert heard(3000) == Option.Some(.SessionEnds)
+            }
+        }
+        let _ = st.into_inner()
     }
 }
 
