@@ -29,6 +29,7 @@ jobs:
   macos:
     strategy:
       fail-fast: false
+      max-parallel: 1 # see the job `macos` in ci.yml
       # The two Intel runners are the only place where the Intel half is ever run
       matrix: { runner: [macos-15, macos-26, macos-15-intel, macos-26-intel] }
     runs-on: ${{ matrix.runner }}
