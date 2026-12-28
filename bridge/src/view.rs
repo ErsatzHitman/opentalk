@@ -312,7 +312,7 @@ pub fn left_over(w: &mut Win, k: &KeyEvent, tx: &mut Tx) -> bool {
     around(w, k, tx) == Some(true)
 }
 /// Tells the `OnKey` around the field that has the keys. Whether one swallows it; none: nobody is
-/// there.
+/// there, or the key is the input method's, which is writing a word in the field.
 fn around(w: &Win, k: &KeyEvent, tx: &Tx) -> Option<bool> {
     fn above<'a>(n: &'a Node, field: &str, path: &mut Vec<&'a Node>) -> bool {
         let here = n.kind == Kind::Input && n.key().is_some_and(|k| **k == *field);
@@ -324,6 +324,9 @@ fn around(w: &Win, k: &KeyEvent, tx: &Tx) -> Option<bool> {
     }
     let mut path = Vec::new();
     if let Some(field) = tx.focused() {
+        if w.fields.get(field).is_some_and(|f| f.edit.is_composing()) {
+            return None;
+        }
         above(&w.root, field, &mut path);
     }
     let mut said = None;

@@ -30,6 +30,8 @@ pub fn Popup.window_key(mut p: Popup, mut t: Todo, name: str, mods: u8) -> bool 
     if !(p.d.os is .Mac) || mods & CMD == 0 { return false }
     match name {
         "cmd:w" | "w" | "cmd:." | "." => p.close(mut t)
+        // In other apps an item of the menu bar, which one without a Dock icon does not have
+        "cmd:q" => { if mods != CMD { return false }; t.out.push(.Quit) }
         "cmd:," | "," => if !(p.route() is .SettingsIndex) { p.go_only(mut t, .SettingsIndex) }
         _ => { return false }
     }

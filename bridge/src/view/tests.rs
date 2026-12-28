@@ -325,3 +325,38 @@ fn a_letter_with_the_key_of_shortcuts_is_a_shortcut() {
     // On Windows that is AltGr.
     assert_eq!([Windows, Linux, Mac].map(|on| name(CTRL | ALT, on)), ["W", "cmd:w", "W"]);
 }
+
+/// While an input method writes a word its keys are not the page's: Down picks the next
+/// proposal, and must not lead out of the field.
+#[test]
+fn keys_of_an_input_method_stay_in_the_field() {
+    let mut rt = runtime(Win::new(8), (200.0, 100.0));
+    rt.on_key = Some(left_over);
+    rt.set_key_platform(Mac);
+    let size = [number(16, &[80.0]), number(17, &[30.0])].concat();
+    let field = [&[7, 0, 0, 0, 0, 80, 1, 0, 0, 0, b'k', 152][..], &size, &[0]].concat();
+    // A page that hears of keys and swallows them.
+    show(&mut rt, read(&[&[1, 98, 7, 0, 0, 0, 0, 0, 0, 0, 1][..], &field, &[0]].concat()));
+    let (x, y) = rt.find("k").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.016);
+    let told = Arc::new(Mutex::new(None));
+    let press = |rt: &mut Runtime<Win>, key: Key, held: u8| {
+        let e = crate::headless::pressed(key, held, Mac);
+        let into = told.clone();
+        rt.update(move |w, tx| *lock(&into) = around(w, &e, tx));
+        rt.frame(0.016);
+        lock(&told).take()
+    };
+    let close = || Key::Text("w".into());
+    assert_eq!(press(&mut rt, Key::Down, 0), Some(true));
+    assert_eq!(press(&mut rt, close(), CMD), Some(true));
+    rt.ime(Ime::Preedit("n".into(), None, vec![]));
+    rt.frame(0.016);
+    assert_eq!(press(&mut rt, Key::Down, 0), None);
+    assert_eq!(press(&mut rt, close(), CMD), None);
+    rt.ime(Ime::Commit("n".into()));
+    rt.frame(0.016);
+    assert_eq!(press(&mut rt, Key::Down, 0), Some(true));
+}

@@ -5,10 +5,10 @@ namespace runner
 priv fn own_server() -> conf.Config { let c = conf.Config {}; c.stt.provider = .Custom; c }
 
 /// Leaves by `how` with an address half typed and a key on its way to a slow disk.
-priv fn leaves_with_text(how: |mut Rig| -> ()) needs { System, Inside, LinesCtl, mic.Capture, store.Guard, std.sys.Fs, std.tasks.Tasks, RulesCtl, Diary, fake.HostCtl, fake.SecretsCtl } {
+priv fn leaves_with_text(os: hotkey.Os = .Linux, how: |mut Rig| -> ()) needs { System, Inside, LinesCtl, mic.Capture, store.Guard, std.sys.Fs, std.tasks.Tasks, RulesCtl, Diary, fake.HostCtl, fake.SecretsCtl } {
     scope {
         let world = fork { around("/d") }
-        let r = Rig.new(own_server())
+        let r = Rig.new(own_server(), os)
         r.page(.SttCloud)
         fake.SecretsCtl.takes_ms(80)
         r.types(setpages.cloud.KEY_A + setpages.keyfield.FIELD, " sk-1 ")
@@ -26,6 +26,7 @@ priv fn leaves_with_text(how: |mut Rig| -> ()) needs { System, Inside, LinesCtl,
 
 test "log-off keeps what was typed" { provide { Stand, std.sys.Clock.Live } { leaves_with_text() { mut _r => fake.HostCtl.say(.SessionEnds) } } }
 test "Quit of macOS keeps what was typed" { provide { Stand, std.sys.Clock.Live } { leaves_with_text() { mut _r => Queues.post(.Ui { event: .QuitRequested { session: false } }) } } }
+test "Cmd+Q in a field keeps what was typed" { provide { Stand, std.sys.Clock.Live } { leaves_with_text(hotkey.Os.Mac) { mut r => r.ui(.Key { win: POPUP, token: look.token(look.PAGE, .Frame), mods: popup.CMD, name: "cmd:q" }) } } }
 test "--quit of another process keeps what was typed" { provide { Stand, std.sys.Clock.Live } { leaves_with_text() { mut _r => fake.HostCtl.say(.Order { order: .Quit }) } } }
 test "Quit in the tray's menu keeps what was typed" { provide { Stand, std.sys.Clock.Live } { leaves_with_text() { mut _r => Queues.post(.Ui { event: .MenuItem { win: 0, id: 3 } }) } } }
 test "a Rune that ends keeps what was typed" { provide { Stand, std.sys.Clock.Live } { leaves_with_text() { mut _r => Queues.post(.UiEnded { code: .Some(1) }) } } }

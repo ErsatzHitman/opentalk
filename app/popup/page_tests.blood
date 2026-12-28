@@ -125,6 +125,14 @@ test "ctrl with home and end scrolls, on macos cmd with the arrows" {
     assert m.p.route() == .Home && hides(m.key("w", CMD))
     let n = Desk.with(PREFERENCES, conf.Config {}, data_on(.Mac))
     assert hides(n.key(".", CMD))
+    // Quits as the item of a menu bar would, with exactly these keys and on a Mac alone
+    for (os, mods, quits) in [(hotkey.Os.Mac, CMD, true), (.Mac, CMD | SHIFT, false), (.Mac, CTRL, false), (.Windows, CTRL, false)] {
+        for r in [nav.Route.Home, .Dictionary] {
+            let q = Desk.with(r, conf.Config {}, data_on(os))
+            if r is .Dictionary { let _ = q.typed(10, "Rune") }
+            assert q.key("cmd:q", mods).any({ out => out is .Quit }) == quits
+        }
+    }
     // Option with an arrow moves in a text and is nothing else
     let o = Desk.with(PREFERENCES, conf.Config {}, data_on(.Mac))
     let _ = o.key("Left", ALT)

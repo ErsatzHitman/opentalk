@@ -55,7 +55,7 @@ pub enum Event {
     Test { req: u32, ok: bool, text: str }
     /// A command was not possible; `at` is its window, or 0.
     Refused { why: str, at: u32 = 0 }
-    /// macOS asks whether the app may end now (Cmd+Q, "quit" by another app, or `session`: log out,
+    /// macOS asks whether the app may end now ("quit" by another app, or `session`: log out,
     /// restart, shut down), and waits for the command `quit`, at most 4 s.
     QuitRequested { session: bool }
     Other { kind: u8 }

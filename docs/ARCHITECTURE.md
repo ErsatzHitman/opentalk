@@ -221,7 +221,7 @@ Every way out goes through `App.quit`: tray, pill menu, `--quit`, SIGTERM, log-o
 
 **X server gone.** Xlib then calls `exit(1)` from inside its own code, and `ui.run` never returns [ran]. The bridge installs `XSetIOErrorHandler`, which marks the event queue as closed and holds that thread until the command `quit` arrives, 5 s at most. The other threads go on meanwhile [ran, `P/fix/ioerr.c`; to be built into the bridge].
 
-**macOS.** AppKit asks `applicationShouldTerminate` for Cmd+Q, the Dock and log-out. The bridge takes that question through `rune-window`, answers "later", and sends event 45 `QuitRequested{session}`. The answer "yes" is the command `quit`, the last step above, or comes by itself after 4 s [not run].
+**macOS.** AppKit asks `applicationShouldTerminate` for the Dock and log-out. The bridge takes that question through `rune-window`, answers "later", and sends event 45 `QuitRequested{session}`. The answer "yes" is the command `quit`, the last step above, or comes by itself after 4 s [not run]. Cmd+Q would be an item of the menu bar, which Rune does not make for an app without a Dock icon: the popup hears it as a key and says `Quit`.
 
 **Windows.** The hidden window of `winsys` says yes to `WM_QUERYENDSESSION`, sends `SessionEnds`, and returns from `WM_ENDSESSION` only after `Host.release` or 4 s. Rune's windows end Rune in the meantime, which is the case above.
 
