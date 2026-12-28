@@ -3,11 +3,11 @@
 #   linux           types, our rules, all Blood tests, machine code for all systems, generated files unchanged
 #   windows         the Blood tests there
 #   bridge          the Rust crate around Rune
-#   build           the packages for Windows and Linux
-#   smoke           these packages started on clean systems
+#   android         the Rust library of the Android app; the app itself is built and tested by hand (android/README.md)
+#   build           the packages for Windows and Linux, started on clean systems
 #   macos           macos.yml, everything on a Mac: the package, signed ad hoc, and its start on every system; an update
 #                   signed with a self-signed certificate keeps the permissions; the Blood tests; two programs that are
-#                   driven against the real system; the on-device models with the Rust app, as long as it is in src/
+#                   driven against the real system; the on-device models
 # release.yml publishes; this only checks.
 name: ci
 
@@ -98,16 +98,20 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: bridge
 
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/ci/install_rust.sh
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: android/rust }
+      - run: android/scripts/test-rust.sh
+
   # On main the release workflow builds and starts the same packages
   build:
     if: github.event_name != 'push'
     uses: ./.github/workflows/build.yml
-
-  # Also when one system could not be built: the packages of the others are still worth starting
-  smoke:
-    needs: build
-    if: ${{ !cancelled() && github.event_name != 'push' }}
-    uses: ./.github/workflows/smoke.yml
 
   # On main the release workflow does all of this, so that two workflows do not wait for the same few Macs
   macos:

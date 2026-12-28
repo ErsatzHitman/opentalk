@@ -18,6 +18,11 @@ versions() ( # numbers that stand in more than one file
   same tools/ci/install_blood.ps1 "\$version = \"$BLOOD_VERSION\""
   same bridge/rust-toolchain.toml "channel = \"$RUST_VERSION\""
   same assets/macos/Info.plist "<string>$MACOSX_DEPLOYMENT_TARGET</string>"
+  same THIRD_PARTY_NOTICES.md "## libsodium $SODIUM_VERSION"; same THIRD_PARTY_NOTICES.md "## curl $CURL_VERSION"
+  # The crates from outside that Rune's library holds on any of our systems, as `cargo tree -e normal` lists them
+  for crate in bytemuck libc raw-window-handle; do
+    same THIRD_PARTY_NOTICES.md "## $crate $(grep -A1 -x "name = \"$crate\"" bridge/Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')"
+  done
   exit "$wrong"
 )
 

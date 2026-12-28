@@ -72,5 +72,5 @@ priv fn pixel(rgba: [u8], n: u32, x: u32, y: u32) -> Vec<u8> {
 test "the licences name what the app is made of" {
     let t = licences()
     assert t.starts_with("# ") && t.ends_with("\n") && t.contains("Permission is hereby granted, free of charge")
-    for name in ["OpenWhispr", "sherpa-onnx"] { assert t.contains(name) }
+    for name in ["OpenWhispr", "## Blood", "## Rune", "The font in Rune: Inter", "## bytemuck", "## libsodium", "## curl", "AppImage", "sherpa-onnx"] { assert t.contains(name) }
 }
