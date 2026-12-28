@@ -1,24 +1,162 @@
-/// The design of 08, sections 3.3 and 4.7, once: pill, popup and dialogs use nothing else.
+/// The design of the popup and the colours of the pill, once: nothing else names a colour or a size
+/// of a control. Every control is as wide as its parent and keeps `INSET` points at both sides for
+/// the wash under the pointer.
 namespace look
 
-/// 0xRRGGBBAA, as the bridge wants it.
-@derive(Copy, Eq, Show)
-pub struct Palette {
-    pub card: u32, pub card_line: u32, pub field: u32, pub field_line: u32, pub text: u32, pub muted: u32, pub faint: u32
-    pub hover: u32, pub press: u32, pub accent: u32, pub on_accent: u32, pub ok: u32, pub warn: u32, pub err: u32, pub divider: u32
-    pub shadow: u32, pub glass: bool
-}
-pub fn palette(dark: bool, os: hotkey.Os) -> Palette {
-    Palette { card: 0, card_line: 0, field: 0, field_line: 0, text: 0, muted: 0, faint: 0, hover: 0, press: 0, accent: 0, on_accent: 0, ok: 0, warn: 0, err: 0, divider: 0, shadow: 0, glass: false }
-} // STUB look
+/// Beside the text of a control.
+pub const INSET: f32 = 6.0
 
-/// What a press means: an item, one part of it, or a control of the frame. Goes over the bridge as
-/// the event token.
-@derive(Copy, Eq, Show)
-pub enum Part { Main, Delete, Copy, Option { index: u32 }, Frame }
-pub fn token(id: u32, p: Part) -> u64 { id.to_u64() } // STUB look
-pub fn from_token(t: u64) -> (u32, Part) { (t.to_u32(), .Main) } // STUB look
+/// What the window knows about the items and a page does not, from the bridge's events.
+pub struct Now {
+    /// The item that has the keys.
+    focused: Option<u32> = .None
+    /// The control of the frame that has the keys: `BACK`, `CANCEL` or `CONFIRM`.
+    frame: Option<u32> = .None
+    /// The keys came there from the keyboard. Rune draws the ring only for its own Tab, so an item
+    /// that got them from `tree.focus` needs this one.
+    ring: bool = false
+    /// The item under the pointer, and which part of it.
+    hovered: Option<(u32, Part)> = .None
+    /// The field that records a hotkey, and the keys so far as an accelerator.
+    hotkey: Option<(u32, str)> = .None
+    /// Of rows with an app: `(row id, number of its picture)`. Others show the first letter.
+    pictures: Vec<(u32, u32)> = []
+}
+pub fn Now.has(n: Now, id: u32) -> bool { n.focused == Option<u32>.Some(id) }
+pub fn Now.rings(n: Now, id: u32) -> bool { n.ring && n.has(id) }
+pub fn Now.over(n: Now, id: u32) -> bool { n.hovered is .Some((at, _)) && at == id }
 
 /// Draws one item of a page into `u`, with all its tokens, roles and labels.
-pub fn item(mut u: tree.Ui, p: Palette, i: page.Item, focused: Option<u32>) {} // STUB look
-pub fn row(mut u: tree.Ui, p: Palette, r: page.Row) {} // STUB look
+pub fn item(mut u: tree.Ui, p: Palette, i: page.Item, focused: Option<u32>) { item_now(mut u, p, i, Now { focused, ring: true }) }
+pub fn row(mut u: tree.Ui, p: Palette, r: page.Row) { row_now(mut u, p, r, Now {}) }
+
+/// `item`, with all that the window knows.
+pub fn item_now(mut u: tree.Ui, p: Palette, i: page.Item, now: Now) {
+    match i {
+        .Group { text } => group(mut u, p, text, true)
+        .Note { text } => u.col { mut u => u.fill_w(); u.pad4(INSET, 2.0, INSET, 8.0); lines(mut u, text, NOTE, p.muted) }
+        .Text { text } => u.col { mut u => u.fill_w(); u.pad4(INSET, 2.0, INSET, 8.0); lines(mut u, text, BODY_TEXT, p.text) }
+        .Banner { tone: t, text } => banner(mut u, p, t, text)
+        .Toggle { id, label, desc, on } => toggle(mut u, p, now, id, label, desc, on)
+        .Segmented { id, label, options, selected } => segmented(mut u, p, now, id, label, options, selected)
+        .Choice { id, label, value } => choice(mut u, p, now, id, label, value)
+        .Radio { id, label, desc, on } => radio(mut u, p, now, id, label, desc, on)
+        .Field { id, label, hint, value, rev, kind, error, max } => field(mut u, p, now, id, label, hint, value, rev, kind, error, max)
+        .Press { id, label, style, enabled } => press(mut u, p, now, id, label, style, enabled)
+        .Tools { label, sub, tools } => tools_line(mut u, p, now, label, sub, tools)
+        .Result { ok, badge, text } => result(mut u, p, ok, badge, text)
+        .Line { row } => row_now(mut u, p, row, now)
+        .Divider => u.box { mut u => u.fill_w(); u.pad(INSET, 6.0); rule(mut u, p.divider) }
+        .Space { h } => u.box { mut u => u.h(std.num.max(h, 0.0)) }
+    }
+}
+
+/// A heading; the line above it separates it from what comes before.
+pub fn group(mut u: tree.Ui, p: Palette, text: str, line: bool) {
+    u.col { mut u =>
+        u.fill_w(); u.h(32.0); u.pad4(INSET, 12.5, INSET, 0.0)
+        if line { u.box { mut u => u.pin(.Some(INSET), .Some(4.5), .Some(INSET), .None); u.h(1.0); u.bg(p.divider) } }
+        u.text(text) { mut u => u.heading(); u.font_with(tree.Font { size: 11.5, weight: 600.0, line: 17.0 }); u.fg(p.muted); u.truncate() }
+    }
+}
+
+/// Screen readers read a notice when it comes, an error at once.
+priv fn banner(mut u: tree.Ui, p: Palette, t: page.Tone, text: str) {
+    let c = tone(p, t)
+    u.box { mut u =>
+        u.fill_w(); u.pad4(INSET, 0.0, INSET, 6.0)
+        u.box { mut u =>
+            u.role(if t is .Err { "alert" } else { "status" }); u.label(text); u.read_changes()
+            u.fill_w(); u.pad(14.0, 9.0); u.radius(8.0); u.bg(fade(c, 0.12)); u.border(1.0, fade(c, 0.42))
+            u.box { mut u => u.pin(.Some(1.0), .Some(7.0), .None, .Some(7.0)); u.w(3.0); u.radius(1.5); u.bg(c) }
+            lines(mut u, text, tree.Font { size: 12.0, line: 17.0 }, fade(p.text, 0.95))
+        }
+    }
+}
+
+priv fn result(mut u: tree.Ui, p: Palette, ok: bool, badge: str, text: str) {
+    let c = if ok { p.ok } else { p.err }
+    u.box { mut u =>
+        u.fill_w(); u.pad4(INSET, 0.0, INSET, 6.0)
+        u.col { mut u =>
+            u.role(if ok { "status" } else { "alert" }); u.label("$badge. $text"); u.read_changes()
+            u.fill_w(); u.pad(12.0, 8.0); u.radius(8.0); u.bg(fade(c, 0.10)); u.border(1.0, fade(c, 0.38))
+            words(mut u, badge, tree.Font { size: 12.0, weight: 600.0, line: 17.0 }, c)
+            lines(mut u, text, NOTE, fade(p.text, 0.9))
+        }
+    }
+}
+
+// --- parts
+
+pub const BODY_TEXT: tree.Font = tree.Font { size: 13.0, line: 17.0 }
+pub const NOTE: tree.Font = tree.Font { size: 12.0, line: 15.5 }
+pub const VALUE: tree.Font = tree.Font { size: 12.5, line: 17.0 }
+
+/// One line, cut off where it has no more room.
+pub fn words(mut u: tree.Ui, s: str, f: tree.Font, c: u32) { u.text(s) { mut u => u.font_with(f); u.fg(c); u.truncate(); u.shrink() } }
+/// `words` that end at the right.
+pub fn tail(mut u: tree.Ui, s: str, f: tree.Font, c: u32) { u.text(s) { mut u => u.font_with(f); u.fg(c); u.truncate(); u.shrink(); u.text_align(.End) } }
+/// As many lines as it needs.
+pub fn lines(mut u: tree.Ui, s: str, f: tree.Font, c: u32) { wrapped(mut u, s) { mut u => u.font_with(f); u.fg(c); u.fill_w() } }
+/// A text of several lines. Rune wraps at blanks only and would draw an address beyond the card, so
+/// a very long word gets places where it may break. A screen reader gets the text as it is.
+pub fn wrapped(mut u: tree.Ui, s: str, f: |mut tree.Ui| -> ()) {
+    let soft = breakable(s)
+    u.text(soft) { mut u => if soft.len() != s.len() { u.label(s) }; u.wrap(); f(mut u) }
+}
+/// No line of the popup holds more letters of a usual width.
+pub const LONG_WORD: u64 = 36
+/// `s` with a zero-width space between the letters of its words that are longer than `LONG_WORD`.
+/// Lines break beside the wide letters of East Asia anyway.
+pub fn breakable(s: str) -> str {
+    let out = ""
+    let (from, letters, at): (u64, u64, u64) = (0, 0, 0)
+    while at < s.len() {
+        let next = std.text.next_grapheme(s, at)
+        if kit.is_whitespace(s.decode_char(at).c) || std.text.grapheme_width(s[at..next]) > 1 {
+            put_word(mut out, s[from..at], letters); out.push(s[at..next])
+            from = next; letters = 0
+        } else { letters += 1 }
+        at = next
+    }
+    put_word(mut out, s[from..], letters)
+    out
+}
+priv fn put_word(mut out: str, word: str, letters: u64) {
+    if letters <= LONG_WORD { out.push(word); return }
+    let at: u64 = 0
+    while at < word.len() {
+        let next = std.text.next_grapheme(word, at)
+        out.push(word[at..next])
+        if next < word.len() { out.push("\u{200b}") }
+        at = next
+    }
+}
+pub fn picture(mut u: tree.Ui, i: assets.Icon, c: u32) { u.icon(i.number(), 16.0) { mut u => u.fg(c) } }
+pub fn rule(mut u: tree.Ui, c: u32) { u.box { mut u => u.fill_w(); u.h(1.0); u.bg(c) } }
+pub fn gap(mut u: tree.Ui) { u.box { mut u => u.grow() } }
+
+/// What every control has: its key, role and name, that it can have the keys, and how it says that
+/// it has them. Rune presses a control by Space alone; Return and the rest come as keys, for `answer`.
+pub fn control(mut u: tree.Ui, p: Palette, now: Now, id: u32, role: str, name: str, radius: f32) { control_in(mut u, p, now, id, role, name, radius, false) }
+/// `filled`: with the colour of the ring.
+pub fn control_in(mut u: tree.Ui, p: Palette, now: Now, id: u32, role: str, name: str, radius: f32, filled: bool) {
+    u.key(key(id, .Main)); u.role(role); u.label(name); u.focusable(); u.on_focus(token(id, .Main)); u.on_key(token(id, .Main), false)
+    ringed(mut u, p, radius, filled, now.rings(id))
+}
+/// The ring of whatever has the keys: `shown` when we know it, by Rune when Tab brought them. Round
+/// a face of its own colour it keeps a distance, or nobody would see it.
+pub fn ringed(mut u: tree.Ui, p: Palette, radius: f32, filled: bool, shown: bool) {
+    let from: f32 = if filled { 1.5 } else { RING_AT }
+    u.radius(radius); u.focus_ring(RING, from, p.accent)
+    if !shown { return }
+    let out = from + RING
+    let at: Option<f32> = .Some(-out)
+    u.box { mut u => u.pin(at, at, at, at); u.inert(); u.radius(radius + out); u.border(RING, p.accent) }
+}
+/// Over the edge: one point outside it, the rest inside.
+pub const RING: f32 = 1.75
+pub const RING_AT: f32 = -0.75
+/// The colours of a row that can be pressed.
+pub fn washes(mut u: tree.Ui, p: Palette) { u.hover_bg(p.hover); u.press_bg(p.press); u.pointer(.Hand) }
