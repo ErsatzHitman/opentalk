@@ -41,8 +41,6 @@ pub struct Stream {
     live_at_start: bool
     /// A Bluetooth headset or a phone: seconds, not milliseconds, before sound arrives.
     slow: bool
-    /// Audio may arrive once more after the device went silent; how often it was dropped.
-    lost_frames: u64
 }
 
 @derive(Copy, Eq, Show)
@@ -58,6 +56,8 @@ pub struct Got {
     packets: u64 = 0
     gaps: u64 = 0
     health: Health = .Ok
+    /// Sound arrived that is not exactly zero, though it may round to zero at 16 bits.
+    faint: bool = false
 }
 
 pub shareable service Capture {
@@ -76,6 +76,6 @@ pub shareable service Capture {
     /// Stop and keep the stream parked. False when it cannot be reused.
     fn park(mut s: Stream) -> bool
     fn close(move s: Stream)
-    /// Why a recording holds nothing but digital silence, for the user.
+    /// Why a recording holds nothing but digital silence, for the user; empty when that is no fault.
     fn silence_reason(id: str) -> str
 }

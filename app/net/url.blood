@@ -1,0 +1,54 @@
+/// The parts of an address this package looks at. libcurl does the real parsing.
+namespace net
+
+priv fn has_prefix(s: str, prefix: str) -> bool {
+    s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) && eq_ignore_case(s[..prefix.len()], prefix)
+}
+
+/// `ws` -> `http`, `wss` -> `https`; anything else unchanged.
+priv fn http_url(url: str) -> str {
+    if has_prefix(url, "ws://") { "http${url[2..]}" }
+    else if has_prefix(url, "wss://") { "https${url[3..]}" }
+    else { url.clone() }
+}
+
+/// `host[:port]` of an absolute URL.
+pub fn authority(url: str) -> str {
+    let from = (url.find("://") ?? return "") + 3
+    let to = from
+    while to < url.len() && !(url.byte(to) is '/' | '?' | '#') { to += 1 }
+    url[from..to].clone()
+}
+
+/// `scheme://host[:port]`, lower case: what connections are pooled by.
+pub fn origin(url: str) -> str {
+    let i = url.find("://") ?? return ""
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str("${url[..i]}://${authority(url)}") { out.push_byte(lower(b)) }
+    out.to_str() ?? ""
+}
+
+priv fn is_loopback(url: str) -> bool {
+    let host = host_of(url)
+    host == "localhost" || host == "::1" || (host.starts_with("127.") && ipv4(host, 4) is .Some)
+}
+
+/// The host of a URL without port, user or brackets, in lower case.
+pub fn host_of(url: str) -> str {
+    let a = lower_ascii(authority(url))
+    let from = 0u64
+    for i in 0..a.len() { if a.byte(i) == '@' { from = i + 1 } }
+    let to = from
+    if to < a.len() && a.byte(to) == '[' {
+        from += 1
+        while to < a.len() && a.byte(to) != ']' { to += 1 }
+        if to < from { to = from }
+    } else { while to < a.len() && a.byte(to) != ':' { to += 1 } }
+    a[from..to].clone()
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { out.push_byte(lower(s.byte(i))) }
+    out.to_str() ?? ""
+}
