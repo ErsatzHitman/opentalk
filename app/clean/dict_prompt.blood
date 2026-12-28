@@ -1,0 +1,148 @@
+/// Hints for speech providers, and what a provider makes of them when it hears nothing.
+namespace clean
+
+/// Characters of hints that Groq takes: it refuses more than 896, however it counts them.
+pub const GROQ_PROMPT_CHARS: u64 = 890
+/// Whisper reads 223 tokens at most; this only bounds the request.
+pub const WHISPER_PROMPT_CHARS: u64 = 900
+/// For gpt-4o-transcribe and its kin: against absurd lists only.
+pub const TRANSCRIBE_PROMPT_CHARS: u64 = 8000
+/// What gpt-transcribe takes at most, by OpenAI's own rule.
+pub const TRANSCRIPTION_OVERFLOW_PROMPT_CHARS: u64 = 65536
+
+/// How many characters of hints a request may carry.
+pub fn prompt_limit(is_groq: bool, model: str) -> u64 {
+    let m = kit.lower(kit.trim(model))
+    if is_groq { GROQ_PROMPT_CHARS }
+    else if m.starts_with("gpt-4o") { TRANSCRIBE_PROMPT_CHARS }
+    else if m == "gpt-transcribe" { TRANSCRIPTION_OVERFLOW_PROMPT_CHARS }
+    else { WHISPER_PROMPT_CHARS }
+}
+
+/// Dictionary words and snippet triggers, as hints for the speech provider: trimmed, each once.
+pub fn hint_words(dictionary: Vec<str>, snippets: Vec<conf.Snippet>) -> Vec<str> {
+    let out: Vec<str> = []
+    add_words(mut out, trimmed(dictionary))
+    add_words(mut out, triggers_of(snippets))
+    out
+}
+
+priv fn triggers_of(snippets: Vec<conf.Snippet>) -> Vec<str> { trimmed([s.trigger.clone() for s in snippets]) }
+
+/// The words with ", " between them, cut to whole ones if there are more than `max_chars` characters.
+pub fn hint_prompt(words: Vec<str>, max_chars: u64) -> str {
+    trim_prompt(std.text.join(trimmed(words), ", "), max_chars)
+}
+
+/// A prompt cut at the last comma within `max_chars` characters, or right there if there is none.
+pub fn trim_prompt(prompt: str, max_chars: u64) -> str {
+    let end = byte_of_char(prompt, max_chars)
+    if end == prompt.len() || prompt[end..].starts_with(",") { return prompt[..end].clone() }
+    let comma = prompt[..end].rfind(",") ?? 0
+    prompt[..(if comma > 0 { comma } else { end })].clone()
+}
+
+/// Where character `n` begins; the end if there are not so many.
+priv fn byte_of_char(s: str, n: u64) -> u64 {
+    let left = n
+    for (at, _) in s.char_indices() {
+        if left == 0 { return at }
+        left -= 1
+    }
+    s.len()
+}
+
+/// Letters and digits in lower case, with one blank for each run of white space.
+priv fn bare_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in s.chars() {
+        // Dotted capital I becomes i and a mark, and marks are left out
+        if kit.is_alphanumeric(c) { if c == 'İ' { word.push("i") } else { word.push_char(std.text.lower_char(c)) } }
+        else if kit.is_whitespace(c) && !word.is_empty() { out.push(std.mem.take(mut word)) }
+    }
+    if !word.is_empty() { out.push(move word) }
+    out
+}
+
+priv fn set_of(words: Vec<str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for w in words { out.insert(w.clone()) }
+    out
+}
+
+priv fn how_many_in(words: Set<str>, others: Set<str>) -> f64 {
+    let n: u64 = 0
+    for w in words.items_view() { if others.contains(w) { n += 1 } }
+    n.to_f64()
+}
+
+/// The provider answered with our own hint prompt instead of speech: nine in ten words of the answer are hints,
+/// and seven in ten of the hints are there.
+pub fn is_prompt_echo(text: str, prompt: str) -> bool {
+    let (said, hints) = (bare_words(text), bare_words(prompt))
+    if said.is_empty() || hints.is_empty() { return false }
+    let (said_once, hints_once) = (set_of(said), set_of(hints))
+    let matched = how_many_in(said_once, hints_once)
+    said == hints || (matched / said_once.len().to_f64() >= 0.9 && matched / hints_once.len().to_f64() >= 0.7)
+}
+
+/// How much a text looks as if Whisper had gone on writing the hint prompt.
+@derive(Copy, Eq, Show)
+pub struct PromptFragment { pub is_prompt_fragment: bool, pub has_repeated_words: bool, pub unique_word_count: u64 }
+
+/// A fragment says one hint three times, or is short and ends in the prompt's comma, or has three hints and more in
+/// the prompt's order; and nine in ten of its words are hints.
+pub fn analyze_prompt_fragment(text: str, prompt: str) -> PromptFragment {
+    let (said, hints) = (bare_words(text), bare_words(prompt))
+    if said.is_empty() || hints.is_empty() { return PromptFragment { is_prompt_fragment: false, has_repeated_words: false, unique_word_count: 0 } }
+    let once = set_of(said)
+    let goes_on = is_looped(said) || is_left_open(text, said) || (has_comma(text) && is_run_of_terms(said, prompt))
+    let is_prompt_fragment = goes_on && how_many_in(once, set_of(hints)) / once.len().to_f64() >= 0.9
+    PromptFragment { is_prompt_fragment, has_repeated_words: said.len() > once.len(), unique_word_count: once.len() }
+}
+
+priv fn is_hint_comma(c: std.text.Char) -> bool { c == ',' || c == '、' || c == '，' }
+priv fn has_comma(s: str) -> bool {
+    for c in s.chars() { if is_hint_comma(c) { return true } }
+    false
+}
+
+priv fn is_looped(words: Vec<str>) -> bool {
+    let counts: Map<str, u64> = Map.new()
+    for w in words {
+        let n = (counts.get_cloned(w) ?? 0) + 1
+        if n == 3 { return true }
+        counts.insert(w.clone(), n)
+    }
+    false
+}
+
+/// At most 30 characters, and a comma at the end.
+priv fn is_left_open(text: str, words: Vec<str>) -> bool {
+    let trimmed = kit.trim_end(text)
+    !trimmed.is_empty() && is_hint_comma(trimmed.decode_char(trimmed.char_start_before(trimmed.len())).c) && std.text.join(words, " ").char_count() <= 30
+}
+
+/// Whether the words stand in the prompt in this order, over three hints or more.
+priv fn is_run_of_terms(words: Vec<str>, prompt: str) -> bool {
+    let all: Vec<str> = []
+    // Which hint each word belongs to; one without a letter is none
+    let of: Vec<u64> = []
+    let hint = ""
+    let hints: u64 = 0
+    for c in "$prompt,".chars() {
+        if !is_hint_comma(c) { hint.push_char(c); continue }
+        let parts = bare_words(std.mem.take(mut hint))
+        for w in parts {
+            all.push(w.clone())
+            of.push(hints)
+        }
+        if !parts.is_empty() { hints += 1 }
+    }
+    for end in words.len()..all.len() + 1 {
+        let start = end - words.len()
+        if of[end - 1] - of[start] >= 2 && all.view_of()[start..end] == words.view_of() { return true }
+    }
+    false
+}
