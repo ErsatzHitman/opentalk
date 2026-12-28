@@ -28,7 +28,7 @@ priv fn within(ranges: [u32], c: std.text.Char) -> bool {
     false
 }
 
-/// `str::to_lowercase`, with final sigma and dotted İ. The result can be longer than `s`: never use its
+/// `str::to_lowercase`, with final sigma and dotted capital I. The result can be longer than `s`: never use its
 /// offsets in `s`.
 pub fn lower(s: str) -> str {
     if !s.contains("Σ") && !s.contains("İ") { return std.text.lower(s) }
@@ -64,7 +64,7 @@ priv fn cased_after(s: str, start: u64) -> bool {
     false
 }
 
-/// `str::to_uppercase`, one-to-many mappings included (ß -> SS).
+/// `str::to_uppercase`, one-to-many mappings included (sharp s -> SS).
 pub fn upper(s: str) -> str {
     let out = ""
     for c in s.chars() { push_upper(mut out, c) }

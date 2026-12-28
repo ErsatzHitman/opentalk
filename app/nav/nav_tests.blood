@@ -8,7 +8,10 @@ test "every page comes back from its number, and no two share one" {
         seen.push(r.encode())
     }
     for id in [-5i64, 0x7FFF_FFFF_FFFF_FFFFi64] { assert Route.decode((Route.HistoryEntry { id }).encode()) == .Some(.History) }
-    assert Route.SnippetEdit { index: .Some(0xFFFF_FFFF_FFFF_FFFF) }.encode() >> 16 == PAYLOAD_MAX
+    // The largest payload is still one, and a larger one is cut down to it
+    let last = Route.HistoryEntry { id: PAYLOAD_MAX.to_i64() }
+    assert Route.decode(last.encode()) == .Some(last) && Route.HistoryEntry { id: PAYLOAD_MAX.to_i64() + 1 }.encode() == Route.History.encode()
+    for index in [PAYLOAD_MAX - 1, PAYLOAD_MAX, 0xFFFF_FFFF_FFFF_FFFFu64] { assert Route.SnippetEdit { index: .Some(index) }.encode() >> 16 == PAYLOAD_MAX }
 }
 
 test "a word that is no page is refused, any other is the number of its page" {

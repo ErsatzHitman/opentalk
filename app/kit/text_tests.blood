@@ -16,6 +16,7 @@ test "a cut text counts characters, not bytes" {
 
 test "marks join their letter, and more than one mark works" {
     assert nfc("I\u{307}mza cafe\u{301}") == "İmza café" && nfc("x\u{301}") == "x\u{301}" && nfc("\u{301}e\u{301}") == "\u{301}é"
+    assert nfc("u\u{308}\u{301} a\u{302}\u{301}x") == "\u{FC}\u{301} \u{E2}\u{301}x"
     assert nfc("e\u{301}\u{323}") == "é\u{323}"
     for i in 1..COMPOSE.len() / 3 {
         let (a, b) = (i * 3 - 3, i * 3)

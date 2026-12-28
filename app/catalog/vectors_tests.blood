@@ -51,6 +51,12 @@ test "providers and languages are those of the Rust app" {
     }
 }
 
+test "sizes are written as in the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("stt/stt.local.catalog.size_label.json", { x => std.json.encode(size_label(golden.uint(x, "mb")?.to_u32())) })? == ""
+    }
+}
+
 /// The tag of a badge in the Rust app.
 priv fn tag_json(label: str) -> str {
     let tag = match label {

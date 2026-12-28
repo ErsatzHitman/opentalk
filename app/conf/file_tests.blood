@@ -146,6 +146,24 @@ test "keys of another version survive a save at any depth" {
     assert write(read(text)?.0, text) == text
 }
 
+test "a model of a provider this version does not know stays, whatever is on disk" {
+    let (c, notes) = read(r#"{"stt":{"models":{"newcorp":"n1","groq":"g"}},"ai_cleanup":{"rewrite_models":{"newcorp":"n2"}}}"#)?
+    assert notes.is_empty()
+    for old in ["", "{}"] {
+        let doc = value(write(c, old))
+        assert at(doc, "stt.models").encode() == r#"{"groq":"g","newcorp":"n1"}"# && at(doc, "ai_cleanup.rewrite_models").encode() == r#"{"newcorp":"n2"}"#
+    }
+}
+
+test "two snippets with one trigger keep what belongs to each" {
+    let old = r#"{"snippets":[{"trigger":"a","replacement":"1","color":"red"},{"trigger":"a","replacement":"2","color":"blue"}]}"#
+    let doc = value(write(read(old)?.0, old))
+    assert at(doc, "snippets").encode() == r#"[{"trigger":"a","replacement":"1","color":"red"},{"trigger":"a","replacement":"2","color":"blue"}]"#
+    // The first one is deleted: the other stays itself
+    let left = write(Config { snippets: [Snippet { trigger: "a", replacement: "2" }] }, old)
+    assert at(value(left), "snippets").encode() == r#"[{"trigger":"a","replacement":"2","color":"blue"}]"#
+}
+
 test "a key that stands there twice is written once" {
     let old = r#"{"hotkey":"F8","x":1,"hotkey":"F9","x":2,"stt":{"provider":"xai"},"stt":{"provider":"groq"}}"#
     let (c, _) = read(old)?
@@ -184,6 +202,10 @@ test "the trigger phrase is off when it is blank or switched off" {
     assert Config { rewrite_trigger: "\u{a0} make it short " }.rewrite_trigger_effective() == .Some("make it short")
     assert Config { rewrite_trigger: "\u{3000}" }.rewrite_trigger_effective() is .None
     assert Config { ai_cleanup: AiConfig { rewrite_enabled: false } }.rewrite_trigger_effective() is .None
+}
+
+test "the clipboard comes back only after a paste that is not to stay in it" {
+    assert (Config {}).restores_clipboard() && !Config { keep_in_clipboard: true }.restores_clipboard() && !Config { auto_paste: false }.restores_clipboard()
 }
 
 test "a provider is called the same in the maps of models and in its own field" {

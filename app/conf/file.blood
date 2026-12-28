@@ -131,17 +131,19 @@ priv fn is_provider(path: str, id: str) -> bool {
     if path == "stt.models" { STT_PROVIDERS.any() { p => p.id() == id } } else { LLM_PROVIDERS.any() { p => p.id() == id } }
 }
 
-/// A snippet has no name of its own: it is the one with the same trigger, else the one with the same text.
+/// A snippet has no name of its own: it is the one that has not changed, else the one with the same
+/// trigger, else the one with the same text.
 priv fn merged_snippets(ours: std.json.Value, old: std.json.Value) -> std.json.Value {
     let .List { items } = ours else { return ours.clone() }
     let .List { items: old_items } = old else { return ours.clone() }
     let taken: Vec<bool> = Vec.filled(old_items.len(), false)
     let from: Vec<Option<u64>> = Vec.filled(items.len(), .None)
-    for key in ["trigger", "replacement"] {
+    let same: Vec<Vec<str>> = [["trigger", "replacement"], ["trigger"], ["replacement"]]
+    for shared in same {
         for i in 0..items.len() {
             if from[i] is .Some(_) { continue }
             for j in 0..old_items.len() {
-                if taken[j] || !same_member(items[i], old_items[j], key) { continue }
+                if taken[j] || !(shared.all() { key => same_member(items[i], old_items[j], key) }) { continue }
                 taken[j] = true
                 from[i] = .Some(j)
                 break

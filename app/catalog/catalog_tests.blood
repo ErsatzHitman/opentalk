@@ -16,6 +16,12 @@ fn is_hex(s: str, digits: u64) -> bool {
 test "everything that is fetched for the 15 local models has a hash and a size, and no source is a branch" {
     let all = local_models()
     assert all.len() == 15
+    // Best first, as on the page
+    assert [m.id.clone() for m in all] == [
+        "parakeet-tdt-0.6b-v3", "qwen3-asr-1.7b", "whisper-large-v3-turbo", "nemotron-3.5-asr-streaming-0.6b", "whisper-small"
+        "distil-whisper-small.en", "moonshine-base", "moonshine-tiny", "qwen3-asr-0.6b", "whisper-large-v3"
+        "distil-whisper-large-v3", "distil-whisper-medium.en", "whisper-medium", "whisper-base", "whisper-tiny"
+    ]
     let hashes: Vec<str> = []
     for m in all {
         let bytes: u64 = 0

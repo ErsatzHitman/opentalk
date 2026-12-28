@@ -1,4 +1,4 @@
-/// Composes a base letter and a combining mark, for Latin, Greek and Cyrillic: enough for a decomposed "é" in a
+/// Composes a base letter and a combining mark, for Latin, Greek and Cyrillic: enough for a decomposed e-acute in a
 /// transcript to match a word saved composed. Not full NFC: marks are not sorted and other scripts stay as they are.
 namespace kit
 

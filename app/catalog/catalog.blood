@@ -76,7 +76,7 @@ pub struct LocalModel {
 
 /// The language setting does not matter to it.
 pub fn LocalModel.english_only(m: LocalModel) -> bool { m.languages == "English" }
-/// The second line of its row: "465 MB · 25 European languages".
+/// The second line of its row: size and languages with a middle dot between.
 pub fn LocalModel.summary(m: LocalModel) -> str { "${size_label(m.size_mb)} · ${m.languages}" }
 
 /// Whether a badge recommends (coloured) and does not merely state a fact.
