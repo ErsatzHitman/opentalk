@@ -1,0 +1,70 @@
+/// Stutters and false starts: "the the", "I- I", "wh- what", "b-b-but".
+namespace clean
+
+priv fn collapse_stutters(mut d: Doc) {
+    for p in mut d.parts { if is_word(p) && unstutter(p.text) is .Some(whole) { set_text(mut p, whole.clone()) } }
+    let n = d.parts.len()
+    let drop = Vec.filled(n, false)
+    let i: u64 = 0
+    while i < n {
+        if is_false_start(d.parts, i) {
+            drop[i] = true
+            drop[i + 1] = true
+            i += 2
+        } else if is_word(d.parts[i]) && is_stutter_word(d.parts[i].key) {
+            let end = repeats_end(d.parts, i)
+            for k in i + 1..end { drop[k] = true }
+            i = end
+        } else { i += 1 }
+    }
+    drop_parts(mut d, drop)
+}
+
+/// A word that a dash cuts off, and then the whole word: "wh- what".
+priv fn is_false_start(parts: Vec<Part>, i: u64) -> bool {
+    if i + 2 >= parts.len() { return false }
+    let dash = parts[i + 1]
+    if !is_word(parts[i]) || !is_dash(dash) || dash.gap != .Glued || !is_word(parts[i + 2]) { return false }
+    let cut = parts[i].key
+    let letters: u64 = 0
+    for c in cut.chars() {
+        letters += 1
+        if letters > 6 || !kit.is_alphabetic(c) { return false }
+    }
+    parts[i + 2].key.starts_with(cut)
+}
+
+/// Where the repetitions of the word at `i` end, with a comma in between or without.
+priv fn repeats_end(parts: Vec<Part>, i: u64) -> u64 {
+    let word = parts[i].key
+    let across_comma = is_comma_stutter_word(word)
+    let end = i + 1
+    while end < parts.len() {
+        let p = parts[end]
+        if is_word(p) && p.key == word && p.gap != .Glued { end += 1; continue }
+        let again = across_comma && is_comma(p) && p.gap == .Glued && end + 1 < parts.len() && is_word(parts[end + 1]) && parts[end + 1].key == word
+        if !again { break }
+        end += 2
+    }
+    end
+}
+
+/// "but" for "b-b-but", "I" for "I-I". Compounds stay ("re-read", "co-op", "mm-hmm"): one syllable in front of the
+/// hyphen counts only if it is a single letter.
+priv fn unstutter(word: str) -> Option<str> {
+    if !word.contains("-") { return .None }
+    let syllables = word.split("-")
+    for s in syllables {
+        if s.is_empty() { return .None }
+        for c in s.chars() { if !kit.is_alphabetic(c) { return .None } }
+    }
+    let last = syllables[syllables.len() - 1]
+    let start = kit.lower(syllables[0])
+    for i in 1..syllables.len() - 1 { if kit.lower(syllables[i]) != start { return .None } }
+    if syllables.len() == 2 && !is_single_char(start) { return .None }
+    if !kit.lower(last).starts_with(start) { return .None }
+    let raise = first_char(syllables[0]) is .Some(a) && kit.is_uppercase(a) && first_char(last) is .Some(b) && kit.is_lowercase(b)
+    .Some(if raise { kit.upper_first(last) } else { last.clone() })
+}
+
+priv fn is_single_char(s: str) -> bool { !s.is_empty() && s.decode_char(0).len == s.len() }

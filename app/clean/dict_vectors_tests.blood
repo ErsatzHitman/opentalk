@@ -1,0 +1,124 @@
+/// Every case recorded from the Rust app's `core/dictionary`, `core/rewrite.rs` and `core/dictview.rs`.
+/// `core.dictionary.nfc`, `one_line` and `truncate` are in `kit`.
+namespace clean
+
+priv fn strs(given: std.json.Value, key: str) -> Vec<str> fails { std.NotFound, std.json.Bad } { std.json.decode<Vec<str>>(given.get(key)?.encode())? }
+priv fn snippets(given: std.json.Value, key: str) -> Vec<conf.Snippet> fails { std.NotFound, std.json.Bad } { std.json.decode<Vec<conf.Snippet>>(given.get(key)?.encode())? }
+priv fn config(given: std.json.Value) -> conf.Config fails { std.NotFound, std.json.Bad } { std.json.decode<conf.Config>(given.get("cfg")?.encode())? }
+
+test "dictionary words are put right as in the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("core/core.dictionary.terms.case_fix.json", { x => std.json.encode(case_fix(golden.text(x, "text")?, strs(x, "dictionary")?)) })? == ""
+        assert golden.mismatches("core/core.dictionary.terms.fuzzy_fix.json", { x => std.json.encode(fuzzy_fix(golden.text(x, "text")?, strs(x, "dictionary")?)) })? == ""
+    }
+}
+
+test "snippets are put in as in the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("core/core.dictionary.snippets.expand_snippets.json", { x => std.json.encode(expand_snippets(golden.text(x, "text")?, snippets(x, "snippets")?)) })? == ""
+    }
+}
+
+priv fn trimmed_json(prompt: str, max_chars: u64) -> str {
+    let got = trim_prompt(prompt, max_chars)
+    "{\"original_len\":${prompt.char_count()},\"prompt\":${std.json.encode(got)},\"truncated\":${got != prompt}}"
+}
+
+priv fn fragment_json(f: PromptFragment) -> str {
+    "{\"has_repeated_words\":${f.has_repeated_words},\"is_prompt_fragment\":${f.is_prompt_fragment},\"unique_word_count\":${f.unique_word_count}}"
+}
+
+test "hints and their echo are those of the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("core/core.dictionary.hint_words.json", { x => std.json.encode(hint_words(strs(x, "dictionary")?, snippets(x, "snippets")?)) })? == ""
+        assert golden.mismatches("core/core.dictionary.build_prompt.json", { x => std.json.encode(hint_prompt(strs(x, "words")?, golden.uint(x, "max_chars")?)) })? == ""
+        assert golden.mismatches("core/core.dictionary.trim_prompt.json", { x => trimmed_json(golden.text(x, "prompt")?, golden.uint(x, "max_chars")?) })? == ""
+        assert golden.mismatches("core/core.dictionary.is_prompt_echo.json", { x => std.json.encode(is_prompt_echo(golden.text(x, "text")?, golden.text(x, "prompt")?)) })? == ""
+        assert golden.mismatches("core/core.dictionary.analyze_prompt_fragment.json", { x => fragment_json(analyze_prompt_fragment(golden.text(x, "text")?, golden.text(x, "prompt")?)) })? == ""
+        assert golden.mismatches("core/core.dictionary.is_prompt_fragment.json", { x => std.json.encode(analyze_prompt_fragment(golden.text(x, "text")?, golden.text(x, "prompt")?).is_prompt_fragment) })? == ""
+        assert golden.mismatches("stt/stt.providers.prompt_limit.json", { x => std.json.encode(prompt_limit(x.get("groq")?.as_bool() ?? false, golden.text(x, "model")?)) })? == ""
+    }
+}
+
+priv fn checked_json(phrase: str, cleaned: str) -> str {
+    let name = match try checked(phrase, { _ => cleaned.clone() }) {
+        .Ok(t) => return "{\"ok\":${std.json.encode(std.text.join(t.words, ""))}}"
+        .Err(p) => match p { .Empty => ("Empty", p.message()), .TooShort => ("TooShort", p.message()), .TooLong => ("TooLong", p.message()), .Fillers => ("OnlyFillers", p.message()), .FillersLeaveTooLittle => ("FillersRemoved", p.message()) }
+    }
+    "{\"err\":\"${name.0}\",\"message\":${std.json.encode(name.1)}}"
+}
+
+priv fn detected_json(d: Detected) -> str {
+    match d {
+        .No => "\"NoMatch\""
+        .OnlyPhrase => "\"OnlyPhrase\""
+        .Yes { body, instructions } => "{\"body\":${std.json.encode(body)},\"instructions\":${std.json.encode(instructions)}}"
+    }
+}
+
+priv fn words_json(words: Vec<SpokenWord>) -> str { "[${std.text.join(["[${std.json.encode(w.text)},${w.start},${w.end}]" for w in words], ",")}]" }
+
+test "the rewrite phrase is found as in the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("core/core.rewrite.tokens.json", { x => words_json(spoken_words(golden.text(x, "s")?)) })? == ""
+        assert golden.mismatches("core/core.rewrite.word_count.json", { x => std.json.encode(word_count(golden.text(x, "text")?)) })? == ""
+        assert golden.mismatches("core/core.rewrite.trigger_check.json", { x => checked_json(golden.text(x, "phrase")?, golden.text(x, "cleaned_phrase")?) })? == ""
+        assert golden.mismatches("core/core.rewrite.trim_body.json", { x => std.json.encode(body_of(golden.text(x, "raw")?)) })? == ""
+        assert golden.mismatches("core/core.rewrite.trim_instructions.json", { x => std.json.encode(instructions_in(golden.text(x, "raw")?)) })? == ""
+        assert golden.mismatches("core/core.rewrite.detect.json", { x => detected_json(detect(golden.text(x, "text")?, Trigger { words: [golden.text(x, "trigger_squashed")?] })) })? == ""
+    }
+}
+
+priv fn budget_json(c: conf.Config) -> str {
+    let (chars, terms, unused) = match budget_of(c) {
+        .Chars(n) => ("$n", "null", false)
+        .Terms(n) => ("null", "$n", false)
+        .Unused => ("null", "null", true)
+    }
+    "{\"max_chars\":$chars,\"max_terms\":$terms,\"provider\":${std.json.encode(catalog.stt(c.stt.provider).name)},\"unused\":$unused}"
+}
+
+priv fn budget_in(b: std.json.Value) -> Budget fails { std.NotFound } {
+    if b.get("max_chars")?.as_u64() is .Some(n) { return .Chars(n) }
+    if b.get("max_terms")?.as_u64() is .Some(n) { return .Terms(n) }
+    .Unused
+}
+
+test "the limit of the hints is that of the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("core/core.dictview.budget.json", { x => budget_json(config(x)?) })? == ""
+        assert golden.mismatches("core/core.dictview.budget_warning.json", { x => std.json.encode(budget_warning(config(x)?)) })? == ""
+        assert golden.mismatches("core/core.dictview.fitting_count.json", { x => std.json.encode(fitting_count(budget_in(x.get("b")?)?, strs(x, "words")?)) })? == ""
+        assert golden.mismatches("core/core.dictview.prompt_chars.json", { x => std.json.encode(prompt_chars(strs(x, "words")?)) })? == ""
+    }
+}
+
+priv fn added_json(words: Vec<str>, more: Vec<str>) -> str {
+    let list = words.clone()
+    let added = add_words(mut list, more)
+    "{\"added\":$added,\"words\":${std.json.encode(list)}}"
+}
+
+priv fn merged_json(into: Vec<conf.Snippet>, more: Vec<conf.Snippet>) -> str {
+    let list = into.clone()
+    let changed = merge_snippets(mut list, more)
+    "{\"changed\":$changed,\"list\":${std.json.encode(list)}}"
+}
+
+priv fn imported_json(i: Imported) -> str { "[${std.json.encode(i.words)},${std.json.encode(i.snippets)}]" }
+
+test "the pages' lists work as in the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("core/core.dictview.parse_words.json", { x => std.json.encode(parse_words(golden.text(x, "input")?)) })? == ""
+        assert golden.mismatches("core/core.dictview.add_words.json", { x => added_json(strs(x, "words")?, strs(x, "new")?) })? == ""
+        assert golden.mismatches("core/core.dictview.filter_words.json", { x => std.json.encode(filter_words(strs(x, "words")?, golden.text(x, "query")?)) })? == ""
+        assert golden.mismatches("core/core.dictview.parse_import.json", { x => imported_json(parse_import(golden.text(x, "text")?)) })? == ""
+        assert golden.mismatches("core/core.dictview.export_words_json.json", { x => std.json.encode(export_words(strs(x, "words")?)) })? == ""
+        assert golden.mismatches("core/core.dictview.export_snippets_json.json", { x => std.json.encode(export_snippets(snippets(x, "snippets")?)) })? == ""
+        assert golden.mismatches("core/core.dictview.merge_snippets.json", { x => merged_json(snippets(x, "list")?, snippets(x, "new")?) })? == ""
+        assert golden.mismatches("core/core.dictview.trigger_taken.json", { x =>
+            let skip = golden.uint(x, "skip")?
+            std.json.encode(trigger_taken(snippets(x, "snippets")?, if skip == std.u64.MAX { .None } else { .Some(skip) }, golden.text(x, "trigger")?))
+        })? == ""
+    }
+}
