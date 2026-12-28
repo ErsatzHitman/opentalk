@@ -1,0 +1,68 @@
+/// Which server a model needs, and its arguments.
+namespace local
+
+/// What the running server was started for.
+@derive(Eq, Show)
+pub struct Key {
+    pub model: str
+    /// What Whisper is told to expect; empty: it finds out, or the model has no such choice.
+    pub language: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Server { Offline, Online }
+
+/// Name of the program, without the ending that Windows wants.
+pub fn Server.name(s: Server) -> str { match s { .Offline => "sherpa-onnx-offline-websocket-server", .Online => "sherpa-onnx-online-websocket-server" } }
+
+/// The language Whisper is told to expect. Models for English only need none.
+priv fn whisper_language(m: catalog.LocalModel, language: str) -> str {
+    let l = kit.trim(language)
+    if !(m.kind is .Whisper) || m.english_only() || l == "" || net.eq_ignore_case(l, "auto") { return "" }
+    let end: u64 = 0
+    while end < l.len() && l.byte(end) != '-' && l.byte(end) != '_' { end += 1 }
+    kit.lower(l[..end].clone())
+}
+
+/// ONNX threads for one recognition: three quarters of the processors, at most four. More do not make a single
+/// stream faster and starve the rest of the machine. On a Mac only the fast cores count, because each parallel step
+/// waits for its slowest thread.
+priv fn threads() -> u64 needs { Os } {
+    let n = cores()
+    std.num.clamp(if std.os.target() is .MacOs { n } else { n * 3 / 4 }, 1, 4)
+}
+
+/// The flags of a kind of model: each file it needs, by the role it has in the manifest.
+priv fn file_flags(k: catalog.LocalKind) -> Vec<(str, str)> {
+    match k {
+        .Whisper => [("whisper-encoder", "encoder"), ("whisper-decoder", "decoder"), ("tokens", "tokens")]
+        .Moonshine => [("moonshine-preprocessor", "preprocessor"), ("moonshine-encoder", "encoder"), ("moonshine-uncached-decoder", "uncached_decoder"), ("moonshine-cached-decoder", "cached_decoder"), ("tokens", "tokens")]
+        .Qwen3Asr => [("qwen3-asr-conv-frontend", "conv_frontend"), ("qwen3-asr-encoder", "encoder"), ("qwen3-asr-decoder", "decoder"), ("qwen3-asr-tokenizer", "tokenizer")]
+        .NemoTransducer | .StreamingTransducer => [("encoder", "encoder"), ("decoder", "decoder"), ("joiner", "joiner"), ("tokens", "tokens")]
+    }
+}
+
+/// The server for `m` and its arguments; the files are those of `files` in `dir`. `.Err` names a file that is missing.
+priv fn command(m: catalog.LocalModel, files: Manifest, dir: str, language: str, port: u16, threads: u64) -> Result<(Server, Vec<str>), str> {
+    let args: Vec<str> = []
+    for f in file_flags(m.kind) {
+        let rel = files.file(f.1) ?? { return .Err("the model has no ${f.1} file") }
+        args.push("--${f.0}=${std.path.join(dir, rel)}")
+    }
+    let server = if m.kind.streams() { Server.Online } else { Server.Offline }
+    match m.kind {
+        .Whisper => { args.push("--whisper-language=${whisper_language(m, language)}"); args.push("--whisper-task=transcribe") }
+        .NemoTransducer => args.push("--model-type=nemo_transducer")
+        .Qwen3Asr => args.push("--qwen3-asr-max-new-tokens=512")
+        // The usual 10 ms between looks for work add up for a model that is faster than speech. The padding must cover
+        // the model's 560 ms chunk, or the last words are never decoded.
+        .StreamingTransducer => { args.push("--loop-interval-ms=2"); args.push("--end-tail-padding=0.6") }
+        .Moonshine => {}
+    }
+    args.push("--num-threads=$threads")
+    args.push("--port=$port")
+    args.push("--num-work-threads=1")
+    // Long sounds are split before they are sent: this only has to let the longest piece in.
+    if server is .Offline { args.push("--max-utterance-length=900") }
+    .Ok((server, args))
+}

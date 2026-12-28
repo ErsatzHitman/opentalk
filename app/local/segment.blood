@@ -1,0 +1,58 @@
+/// Splits a long dictation into pieces a model can take at once. Each cut is made at the quietest 100 ms in the last
+/// third of the allowed length, so it falls into a pause and not into a word.
+namespace local.segment
+
+priv const FRAME_MS: u64 = 20
+/// Frames of the quiet window a cut lies in the middle of.
+priv const QUIET: u64 = 5
+
+/// Half-open ranges of samples, in order and without gaps, none longer than `max_s` seconds. `.None`: one piece.
+pub fn split(samples: [i16], rate: u32, max_s: Option<f64>) -> Vec<(u64, u64)> {
+    let n = samples.len()
+    // In 32 bits, as in the Rust app
+    let most = (max_s ?? { return [(0, n)] }).to_f32()
+    if rate == 0 || n.to_f32() <= most * rate.to_f32() { return [(0, n)] }
+    let frame = std.num.max(rate.to_u64() * FRAME_MS / 1000, 1)
+    let loud = energy(samples, frame)
+    let longest = std.num.max((most * 1000.0f32).to_u64() / FRAME_MS, QUIET * 2)
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    while loud.len() - start > longest {
+        let (lo, hi) = (start + longest * 2 / 3, start + longest - QUIET)
+        let cut = if lo > hi { start + longest } else { quietest(loud, lo, hi) + QUIET / 2 }
+        out.push((start * frame, std.num.min(cut * frame, n)))
+        start = cut
+    }
+    out.push((start * frame, n))
+    out
+}
+
+/// The mean power of each frame.
+priv fn energy(samples: [i16], frame: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let at: u64 = 0
+    while at < samples.len() {
+        let end = std.num.min(at + frame, samples.len())
+        let sum = 0.0
+        for i in at..end { let s = samples[i].to_f64(); sum += s * s }
+        out.push(sum / (end - at).to_f64())
+        at = end
+    }
+    out
+}
+
+/// The first of the quietest windows that start in `lo..=hi`.
+priv fn quietest(loud: Vec<f64>, lo: u64, hi: u64) -> u64 {
+    let best = lo
+    let least = window(loud, lo)
+    for at in lo + 1..hi + 1 {
+        let e = window(loud, at)
+        if e < least { least = e; best = at }
+    }
+    best
+}
+priv fn window(loud: Vec<f64>, at: u64) -> f64 {
+    let sum = 0.0
+    for i in at..at + QUIET { sum += loud[i] }
+    sum
+}
