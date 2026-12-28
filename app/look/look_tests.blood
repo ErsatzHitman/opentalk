@@ -87,3 +87,22 @@ test "keys and letters in small boxes" {
     assert caps_of("Control+Super", .Windows) == ["Ctrl", "Win"] && caps_of("Control+Super", .Mac) == ["Ctrl", "Cmd"] && caps_of("", .Linux) == []
     assert monogram("slack.exe") == "S" && monogram("  \u{e9}diteur") == "\u{c9}" && monogram("") == "?" && monogram("...") == "?" && monogram("7zip") == "7"
 }
+
+test "a very long word may break between its letters, and nothing else changes" {
+    let z = "\u{200b}"
+    let short = "Usual words, \u{1f469}\u{200d}\u{1f4bb} and\n${"x".repeat(LONG_WORD)} end "
+    assert breakable(short) == short && breakable("") == ""
+    let long = "e\u{301}".repeat(LONG_WORD + 1)
+    let broken = breakable("a $long b")
+    assert broken.starts_with("a e\u{301}${z}e\u{301}$z") && broken.ends_with("e\u{301} b") && broken.replace(z, "") == "a $long b"
+    // Lines may break beside every letter here, except where the script forbids it.
+    let wide = "\u{4f1a}\u{8b70}".repeat(40)
+    assert breakable(wide) == wide
+}
+
+priv fn t(id: u32, tone: page.ToolTone, enabled: bool) -> page.Tool { page.Tool { id, icon: .Copy, tip: "", tone, enabled } }
+test "the button that a press on a line of tools means" {
+    assert first_tool([t(1, .Danger, true), t(2, .Plain, true), t(3, .Primary, true)]) == .Some(3)
+    assert first_tool([t(1, .Danger, true), t(2, .Plain, true), t(3, .Primary, false)]) == .Some(2)
+    assert first_tool([t(1, .Danger, true), t(2, .Plain, false)]) == .Some(1) && first_tool([t(1, .Plain, false)]) == .None && first_tool([]) == .None
+}

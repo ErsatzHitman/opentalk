@@ -98,24 +98,65 @@ pub fn words(mut u: tree.Ui, s: str, f: tree.Font, c: u32) { u.text(s) { mut u =
 /// `words` that end at the right.
 pub fn tail(mut u: tree.Ui, s: str, f: tree.Font, c: u32) { u.text(s) { mut u => u.font_with(f); u.fg(c); u.truncate(); u.shrink(); u.text_align(.End) } }
 /// As many lines as it needs.
-pub fn lines(mut u: tree.Ui, s: str, f: tree.Font, c: u32) { u.text(s) { mut u => u.font_with(f); u.fg(c); u.wrap(); u.fill_w() } }
+pub fn lines(mut u: tree.Ui, s: str, f: tree.Font, c: u32) { wrapped(mut u, s) { mut u => u.font_with(f); u.fg(c); u.fill_w() } }
+/// A text of several lines. Rune wraps at blanks only and would draw an address beyond the card, so
+/// a very long word gets places where it may break. A screen reader gets the text as it is.
+pub fn wrapped(mut u: tree.Ui, s: str, f: |mut tree.Ui| -> ()) {
+    let soft = breakable(s)
+    u.text(soft) { mut u => if soft.len() != s.len() { u.label(s) }; u.wrap(); f(mut u) }
+}
+/// No line of the popup holds more letters of a usual width.
+pub const LONG_WORD: u64 = 36
+/// `s` with a zero-width space between the letters of its words that are longer than `LONG_WORD`.
+/// Lines break beside the wide letters of East Asia anyway.
+pub fn breakable(s: str) -> str {
+    let out = ""
+    let (from, letters, at): (u64, u64, u64) = (0, 0, 0)
+    while at < s.len() {
+        let next = std.text.next_grapheme(s, at)
+        if kit.is_whitespace(s.decode_char(at).c) || std.text.grapheme_width(s[at..next]) > 1 {
+            put_word(mut out, s[from..at], letters); out.push(s[at..next])
+            from = next; letters = 0
+        } else { letters += 1 }
+        at = next
+    }
+    put_word(mut out, s[from..], letters)
+    out
+}
+priv fn put_word(mut out: str, word: str, letters: u64) {
+    if letters <= LONG_WORD { out.push(word); return }
+    let at: u64 = 0
+    while at < word.len() {
+        let next = std.text.next_grapheme(word, at)
+        out.push(word[at..next])
+        if next < word.len() { out.push("\u{200b}") }
+        at = next
+    }
+}
 pub fn picture(mut u: tree.Ui, i: assets.Icon, c: u32) { u.icon(i.number(), 16.0) { mut u => u.fg(c) } }
 pub fn rule(mut u: tree.Ui, c: u32) { u.box { mut u => u.fill_w(); u.h(1.0); u.bg(c) } }
 pub fn gap(mut u: tree.Ui) { u.box { mut u => u.grow() } }
 
 /// What every control has: its key, role and name, that it can have the keys, and how it says that
 /// it has them. Rune presses a control by Space alone; Return and the rest come as keys, for `answer`.
-pub fn control(mut u: tree.Ui, p: Palette, now: Now, id: u32, role: str, name: str, radius: f32) {
+pub fn control(mut u: tree.Ui, p: Palette, now: Now, id: u32, role: str, name: str, radius: f32) { control_in(mut u, p, now, id, role, name, radius, false) }
+/// `filled`: with the colour of the ring.
+pub fn control_in(mut u: tree.Ui, p: Palette, now: Now, id: u32, role: str, name: str, radius: f32, filled: bool) {
     u.key(key(id, .Main)); u.role(role); u.label(name); u.focusable(); u.on_focus(token(id, .Main)); u.on_key(token(id, .Main), false)
-    u.radius(radius); u.focus_ring(RING, RING_AT, p.accent)
-    if now.rings(id) { ring(mut u, p, radius) }
+    ringed(mut u, p, radius, filled, now.rings(id))
 }
-/// Drawn over the edge: one point outside it, the rest inside.
+/// The ring of whatever has the keys: `shown` when we know it, by Rune when Tab brought them. Round
+/// a face of its own colour it keeps a distance, or nobody would see it.
+pub fn ringed(mut u: tree.Ui, p: Palette, radius: f32, filled: bool, shown: bool) {
+    let from: f32 = if filled { 1.5 } else { RING_AT }
+    u.radius(radius); u.focus_ring(RING, from, p.accent)
+    if !shown { return }
+    let out = from + RING
+    let at: Option<f32> = .Some(-out)
+    u.box { mut u => u.pin(at, at, at, at); u.inert(); u.radius(radius + out); u.border(RING, p.accent) }
+}
+/// Over the edge: one point outside it, the rest inside.
 pub const RING: f32 = 1.75
 pub const RING_AT: f32 = -0.75
-pub fn ring(mut u: tree.Ui, p: Palette, radius: f32) {
-    let at: Option<f32> = .Some(-1.0)
-    u.box { mut u => u.pin(at, at, at, at); u.inert(); u.radius(radius + 1.0); u.border(RING, p.accent) }
-}
 /// The colours of a row that can be pressed.
 pub fn washes(mut u: tree.Ui, p: Palette) { u.hover_bg(p.hover); u.press_bg(p.press); u.pointer(.Hand) }

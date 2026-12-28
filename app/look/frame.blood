@@ -21,6 +21,7 @@ pub const PAGE_MOST: f32 = 600.0
 /// The whole content of the popup's window. As high as what is in it, between `least` and `most`;
 /// the scrolling part gives way. Keys that no control wants come with `token(PAGE, .Frame)`, Escape
 /// as well. `tree.focus` to `key(PAGE, .Frame)` gives it the keys when nothing else has them.
+/// Send it with `tree_at_once`: with `tree` Rune fades the colours that have changed.
 pub fn card(mut u: tree.Ui, p: Palette, name: str, w: f32, least: f32, most: f32, f: |mut tree.Ui| -> ()) {
     let t = token(PAGE, .Frame)
     u.col { mut u =>
@@ -44,7 +45,7 @@ pub fn header(mut u: tree.Ui, p: Palette, now: Now, title: str) {
     u.row { mut u =>
         u.fill_w(); u.h(49.0); u.pad4(8.0, 0.0, 16.0, 1.0); u.gap(12.0); u.items(.Center)
         u.row { mut u =>
-            frame_button(mut u, p, now, BACK, "Back", 7.0)
+            frame_button(mut u, p, now, BACK, "Back", false)
             u.size(32.0, 32.0); u.items(.Center); u.justify(.Center); washes(mut u, p)
             picture(mut u, .ChevronLeft, fade(p.text, 0.9))
         }
@@ -53,11 +54,10 @@ pub fn header(mut u: tree.Ui, p: Palette, now: Now, title: str) {
     }
 }
 /// As `control`, for the buttons that belong to no page.
-priv fn frame_button(mut u: tree.Ui, p: Palette, now: Now, id: u32, name: str, radius: f32) {
+priv fn frame_button(mut u: tree.Ui, p: Palette, now: Now, id: u32, name: str, filled: bool) {
     let t = token(id, .Frame)
     u.key(key(id, .Frame)); u.role("button"); u.label(name); u.focusable(); u.on_press(t); u.on_key(t, false); u.on_focus(t); u.pointer(.Hand)
-    u.radius(radius); u.focus_ring(RING, RING_AT, p.accent)
-    if now.ring && now.frame == Option<u32>.Some(id) { ring(mut u, p, radius) }
+    ringed(mut u, p, 7.0, filled, now.ring && now.frame == Option<u32>.Some(id))
 }
 
 /// The part between header and strip, which scrolls. Its place outlives a new tree.
@@ -76,9 +76,11 @@ pub fn scroll(mut u: tree.Ui, f: |mut tree.Ui| -> ()) {
 /// send its first rows, and the page by `tree_at_once`: Rune lets rows that come later slide in.
 pub fn body(mut u: tree.Ui, p: Palette, b: page.Body, now: Now, list: u32) {
     scroll(mut u) { mut u =>
+        // Nothing is above the first heading, so it needs no line.
         for i in 0..b.head.len() { if i == 0 && b.head[0] is .Group { text } { group(mut u, p, text, false) } else { item_now(mut u, p, b.head[i], now) } }
         if b.rows > 0 { u.list(list, b.row_h) { mut u => u.fill_w(); u.on_visible(token(ROWS, .Frame)) } }
-        for i in b.tail { item_now(mut u, p, i, now) }
+        let first = b.head.is_empty() && b.rows == 0
+        for i in 0..b.tail.len() { if i == 0 && first && b.tail[0] is .Group { text } { group(mut u, p, text, false) } else { item_now(mut u, p, b.tail[i], now) } }
     }
 }
 /// Row `index` of the list, for a batch of its own.
@@ -101,8 +103,13 @@ pub fn strip(mut u: tree.Ui, p: Palette, text: str) {
     }
 }
 
-/// How high a card must be for a dialog with this text, as `least` of `card`.
-pub fn dialog_room(text: str) -> f32 { 198.0 + 17.0 * (text.len() / 40 + 1).to_f32() }
+/// How high a card must be for a dialog with this text to lie below the header: `least` of `card`.
+pub fn dialog_room(text: str) -> f32 {
+    let rows: u64 = 0
+    for line in text.split("\n") { rows += line.len() / 40 + 1 }
+    // Header, question and 40 below it.
+    198.0 + 17.0 * rows.to_f32()
+}
 
 /// A question over the whole card; the last child of `card`. `token(DISMISS, .Frame)` comes with
 /// Escape and a press beside the question, as `Dismiss`, and with the keys, as `Key`.
@@ -113,7 +120,9 @@ pub fn dialog(mut u: tree.Ui, p: Palette, now: Now, title: str, text: str, actio
     u.col { mut u =>
         u.key(key(DISMISS, .Frame)); u.role("dialog"); u.label(title); u.modal(t); u.on_key(t, false)
         u.pin(at, at, at, at); u.radius(10.0 - edge); u.bg(if p.dark { 0x0000008C } else { 0x00000057 })
-        u.items(.Center); u.justify(.Center); u.pad4(0.0, 48.0 - edge, 0.0, 72.0 - edge)
+        // A little above the middle, but never over the header.
+        u.items(.Center); u.pad4(0.0, 48.0 - edge, 0.0, 0.0)
+        gap(mut u)
         u.col { mut u =>
             u.w(332.0); u.pad4(18.0, 18.0, 16.0, 16.0); u.radius(10.0); u.bg(p.card); u.border(1.0, p.card_line); u.shadow(6.0, 18.0, p.shadow)
             u.text(title) { mut u => u.heading(); u.font_with(tree.Font { size: 14.0, weight: 600.0, line: 20.0 }); u.fg(p.text); u.truncate() }
@@ -124,11 +133,13 @@ pub fn dialog(mut u: tree.Ui, p: Palette, now: Now, title: str, text: str, actio
                 answer_button(mut u, p, now, CONFIRM, action, if destructive { .Destructive } else { .Primary }, !destructive)
             }
         }
+        gap(mut u)
+        u.box { mut u => u.h(72.0 - edge) }
     }
 }
 priv fn answer_button(mut u: tree.Ui, p: Palette, now: Now, id: u32, name: str, style: page.Button, first: bool) {
     u.row { mut u =>
-        frame_button(mut u, p, now, id, name, 7.0)
+        frame_button(mut u, p, now, id, name, style is .Primary)
         if first { u.autofocus() }
         button_face(mut u, p, name, style, true, 84.0)
     }

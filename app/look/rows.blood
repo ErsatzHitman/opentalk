@@ -60,12 +60,13 @@ pub fn monogram(name: str) -> str {
 /// `mid` of a line is its middle from the top of the row; the wash begins half a point lower.
 priv fn texts(mut u: tree.Ui, p: Palette, r: page.Row, app: bool) {
     u.col { mut u =>
-        u.grow(); u.w(0.0); u.h(r.height - 1.0); u.pad4(0.0, 0.0, 2.0, 0.0)
+        // What has no room even then stays off the button at the right.
+        u.grow(); u.w(0.0); u.h(r.height - 1.0); u.pad4(0.0, 0.0, 2.0, 0.0); u.clip()
         if r.height >= 56.0 {
             let mid: f32 = if app { 12.0 } else { 15.0 }
             first_line(mut u, p, r, mid, if app { tree.Font { size: 11.5, line: 16.0 } } else { tree.Font { size: 12.5, weight: 600.0, line: 16.0 } }, if app { p.muted } else { p.text }, if app { 6.0 } else { 8.0 })
-            u.text(r.secondary) { mut u =>
-                u.margin(0.0, if app { 1.25 } else { 2.0 }, 0.0, 0.0); u.fill_w(); u.wrap(); u.max_lines(2)
+            wrapped(mut u, r.secondary) { mut u =>
+                u.margin(0.0, if app { 1.25 } else { 2.0 }, 0.0, 0.0); u.fill_w(); u.max_lines(2)
                 u.font_with(tree.Font { size: 12.5, line: if app { 15.5 } else { 16.0 } }); u.fg(fade(p.text, if app { 0.95 } else { 0.82 }))
             }
         } else if !r.secondary.is_empty() {
@@ -78,7 +79,10 @@ priv fn texts(mut u: tree.Ui, p: Palette, r: page.Row, app: bool) {
 priv fn first_line(mut u: tree.Ui, p: Palette, r: page.Row, mid: f32, f: tree.Font, c: u32, before_chips: f32) {
     u.row { mut u =>
         u.fill_w(); u.margin(0.0, mid - 8.5, 0.0, 0.0); u.h(16.0); u.items(.Center)
-        words(mut u, r.primary, f, c)
+        // It gives way to the chips, but not below 60 points or, for a short one, its own width.
+        let letters = std.text.grapheme_count(r.primary)
+        if letters > 8 { u.text(r.primary) { mut u => u.font_with(f); u.fg(c); u.truncate(); u.shrink(); u.min_w(std.num.min(letters.to_f32() * 3.0, 60.0)) } }
+        else { u.text(kit.one_line(r.primary)) { mut u => u.font_with(f); u.fg(c) } }
         if !r.chips.is_empty() { u.row { mut u => u.margin(before_chips, 0.0, 0.0, 0.0); u.gap(4.0); for (t, how) in r.chips { chip(mut u, p, t, how) } } }
         if !r.meta.is_empty() && r.height >= 56.0 {
             gap(mut u)
