@@ -3,7 +3,7 @@ Workspace {
     members: [
         "kit", "conf", "catalog", "nav", "hist", "store", "clean", "plat", "fake", "linput",
         "room", "core", "api", "stt", "live", "llm", "local", "work", "assets",
-        "page", "setpages", "datapages", "look", "tree", "pill", "popup", "cmd", "runner", "visual", "golden", "models", "opentalk",
+        "page", "setpages", "datapages", "look", "tree", "pill", "pill/draw", "popup", "cmd", "runner", "visual", "golden", "models", "opentalk",
         "crypt", "net", "mic", "hotkey", "flow", "x11", "wl", "portal", "dbus",
         "seal", "linsys", "winput", "winsys", "macin", "macsys", "objc", "tearkit", "ui",
     ]
