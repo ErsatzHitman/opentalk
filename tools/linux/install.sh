@@ -87,8 +87,8 @@ for png in "$here"/share/icons/hicolor/*/apps/"$id.png"; do
   dir=$data/icons/hicolor/$(basename "$(dirname "$(dirname "$png")")")/apps
   mkdir -p "$dir"; cp "$png" "$dir/"
 done
-# In a desktop entry `"`, `` ` ``, `$` and `\` need a backslash inside quotes, and `%` is doubled
-exec_path=$(printf '%s' "$lib/opentalk" | sed 's/[\\"`$]/\\\\&/g; s/%/%%/g')
+# Inside the quotes of Exec, `"`, `` ` ``, `$` and `\` need a backslash, and a backslash in the file is written twice
+exec_path=$(printf '%s' "$lib/opentalk" | sed 's/\\/&&&&/g; s/["`$]/\\\\&/g; s/%/%%/g')
 sed_path=$(printf '%s' "$exec_path" | sed 's/[\\|&]/\\&/g')
 sed "s|^Exec=.*|Exec=\"$sed_path\"|" "$here/share/applications/$id.desktop" > "$entry.new"
 mv "$entry.new" "$entry"

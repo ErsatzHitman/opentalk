@@ -32,10 +32,12 @@ start "install, update, uninstall"
 install; passes; silent_about Vulkan; says "run: $home/.local/bin/opentalk"
 [ "$("$home/.local/bin/opentalk")" = one ] || wrong "the program does not start"
 entry="$home/.local/share/applications/$id.desktop"
-# Undo what the desktop does: strings first (\\ is \), then the quotes of Exec, then %%
+# As the desktop reads it: first the string, where a backslash stands before another one or s, n, t, r and nothing
+# else, then the quotes of Exec, then %%
 got=$(python3 -c '
 import re, sys
 line = next(l for l in open(sys.argv[1], encoding="utf-8").read().split("\n") if l.startswith("Exec="))[5:]
+assert re.fullmatch(r"(\\[\\sntr]|[^\\])*", line), "not a string of a desktop entry: " + line
 line = line.replace("\\\\", "\\")
 assert line[0] == line[-1] == "\""
 print(re.sub(r"\\([\"`$\\])", r"\1", line[1:-1]).replace("%%", "%"))' "$entry")
