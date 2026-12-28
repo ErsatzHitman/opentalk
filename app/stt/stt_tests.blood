@@ -1,0 +1,298 @@
+/// The settings, the limits, what is kept out of errors, and Corti's four calls. No network.
+namespace stt
+
+priv const PROVIDERS: [conf.SttProvider; 11] = conf.STT_PROVIDERS
+
+priv fn code_of(r: Result<Transcript, api.Fault>) -> str { match r { .Ok(_) => "ok", .Err(f) => { let c = "${f.code}"; c["Code.".len()..].clone() } } }
+
+test "options come from the settings" {
+    let c = conf.Config { language: " DE-de ", dictionary: ["Rune UI", "Kubernetes"] }
+    c.stt.timeout_ms = 7_000
+    let o = options(c)
+    assert o.model == catalog.stt_model(c) && o.model != ""
+    assert o.language == .Some("DE-de") && short_language(o) == .Some("de")
+    assert o.hints == ["Rune UI", "Kubernetes"]
+    assert o.timeout_ms == 7_000 && limit_ms(Options { model: "m", timeout_ms: 0 }) == 30_000
+    for auto in ["auto", "", "  ", "Auto"] { assert options(conf.Config { language: auto.clone() }).language is .None }
+}
+
+test "a login needs every key" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fake.Secrets() } {
+        for p in PROVIDERS {
+            if p is .Custom { continue }
+            let c = with_provider(p)
+            assert (try login(c)) == .Err(api.not_configured(catalog.stt(p).name))
+            fake.SecretsCtl.has(catalog.stt(p).secret, "  key-of-one \n")
+            if p is .Corti {
+                assert (try login(c)) == .Err(api.not_configured("Corti"))
+                fake.SecretsCtl.has("corti_client_secret", " hidden ")
+            }
+            let l = login(c)?
+            assert l.key == "key-of-one" && l.base_url == ""
+            assert field(l, "client_secret") == if p is .Corti { "hidden" } else { "" }
+        }
+    }
+}
+
+test "a login for corti and for a custom server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fake.Secrets() } {
+        let c = with_provider(.Corti)
+        c.stt.corti_environment = " EU "
+        c.stt.corti_tenant = " acme "
+        fake.SecretsCtl.has("corti_client_id", "id")
+        fake.SecretsCtl.has("corti_client_secret", "secret")
+        let l = login(c)?
+        assert field(l, "environment") == "eu" && field(l, "tenant") == "acme"
+        // A server of one's own may do without a key, but not without an address.
+        let own = with_provider(.Custom)
+        assert (try login(own)) is .Err(f) && f.code == .NotConfigured && f.message == "No server URL is set for the custom endpoint. Add it in Settings."
+        own.stt.custom_base_url = "stt.example.com/v1/"
+        assert login(own)? == Login { base_url: "https://stt.example.com/v1" }
+        own.stt.custom_base_url = "http://stt.example.com/v1"
+        assert (try login(own)) is .Err(f) && f.message == "The custom transcription endpoint is invalid or unsupported."
+    }
+}
+
+test "a login while keys are out of reach says why" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fake.Secrets() } {
+        fake.SecretsCtl.has("openai", "key")
+        fake.SecretsCtl.state_is(.Asking { say: "Unlock your keyring." })
+        assert (try login(with_provider(.Openai))) is .Err(f) && f.code == .NotConfigured && f.message == "Unlock your keyring."
+    }
+}
+
+test "no key and no sound send nothing" {
+    provide { std.sys.Host, net.Http.Scripted([]), api.Cancels.Live(), api.Tokens.Live() } {
+        for p in PROVIDERS {
+            let o = Options { model: catalog.stt_model(with_provider(p)) }
+            let l = login_at(p, BASE)
+            assert code_of(try transcribe(1, mic.Audio.empty(), with_provider(p), o, l)) == if p is .Assemblyai { "StreamingOnly" } else { "NoSpeech" }
+            l.key = "  "
+            if p is .Assemblyai | .Custom { continue }
+            assert code_of(try transcribe(1, sound(), with_provider(p), o, l)) == "NotConfigured"
+        }
+        let live = Options { model: "gemini-3.5-transcribe-live" }
+        assert (try transcribe(1, sound(), with_provider(.Gemini), live, login_at(.Gemini, BASE))) is .Err(f) && f.code == .StreamingOnly
+        assert net.Script.sent().is_empty()
+    }
+}
+
+test "without an address requests go to the provider" {
+    provide { std.sys.Host } {
+        let hosts = [
+            "api.openai.com", "api.groq.com", "api.x.ai", "api.mistral.ai", "generativelanguage.googleapis.com", "api.deepgram.com", "", "auth.us.corti.app",
+            "inference.tinfoil.sh", "openrouter.ai", "",
+        ]
+        for i in 0..PROVIDERS.len() {
+            let p = PROVIDERS[i]
+            if p is .Assemblyai | .Custom { continue }
+            provide { net.Http.Scripted(answers(p, "Hi.")), api.Cancels.Live(), api.Tokens.Live() } {
+                assert transcribe(1, sound(), with_provider(p), Options { model: "" }, login_at(p, ""))?.text == "Hi."
+                assert net.host_of(net.Script.sent()[0].request.url) == hosts[i]
+                for s in net.Script.sent() { if s.what == .Request { assert s.request.url.starts_with("https://") } }
+            }
+        }
+    }
+}
+
+test "recordings that are too large are not sent" {
+    provide { std.sys.Host, net.Http.Scripted([]), api.Cancels.Live(), api.Tokens.Live() } {
+        let small = mic.Audio { samples: Vec.filled<i16>(((INLINE_LIMIT - 44) / 2 + 1), 1), sample_rate: 16_000 }
+        let large = mic.Audio { samples: Vec.filled<i16>(((UPLOAD_LIMIT - 44) / 2 + 1), 1), sample_rate: 16_000 }
+        for p in PROVIDERS {
+            if p is .Assemblyai { continue }
+            let inline = p is .Gemini | .Openrouter
+            let r = try transcribe(1, if inline { small } else { large }, with_provider(p), Options { model: "" }, login_at(p, BASE))
+            let limit = if inline { INLINE_LIMIT } else { UPLOAD_LIMIT }
+            assert r is .Err(f) && f.code == .PayloadTooLarge && f.status is .None && f.detail == "${limit + 2} bytes exceeds the $limit byte limit"
+        }
+        assert net.Script.sent().is_empty()
+    }
+}
+
+test "five minutes fit everywhere" {
+    let c = Caller { seq: 1, peer: api.Peer { name: "Gemini" }, base: "", keys: [], timeout_ms: 1 }
+    let a = mic.Audio { samples: Vec.filled<i16>(5 * 60 * 16_000, 1), sample_rate: 16_000 }
+    assert wav(c, a, INLINE_LIMIT)?.len() == 9_600_044
+}
+
+priv const PLANTED: str = "gm8Hq2Wz6Ne1Vt5Rb9Xc3Lk7Pd4Sf0Jy"
+priv const HIDDEN: str = "cs-Qm4Xr8Tz2Lw6Vb1Nd9Hf3Jk7"
+priv const TOKEN: str = "tk-Zp5Cv9Bn3Mq7Wx1Ys6Ud2Lh8"
+
+/// An error that shows one of the keys, or a success where there must be none; "" is right.
+priv fn leak(r: Result<Transcript, api.Fault>) -> str {
+    let f = match r { .Err(f) => f.clone(), .Ok(_) => { return "no failure" } }
+    let shown = "$f"
+    for secret in [PLANTED, HIDDEN, TOKEN] { if shown.contains(secret[4..20]) { return shown } }
+    ""
+}
+
+test "no key gets into an error" {
+    provide { std.sys.Host } {
+        for p in PROVIDERS {
+            if p is .Assemblyai { continue }
+            let l = login_at(p, BASE)
+            l.key = PLANTED.clone()
+            if p is .Corti { l.extra[0].1 = HIDDEN.clone() }
+            let other = if p is .Corti { HIDDEN } else { PLANTED }
+            for body in [
+                "{\"error\":{\"message\":\"bad key $PLANTED and $other\"}}", "$PLANTED $other", "{\"error\":{\"code\":401,\"message\":\"no $PLANTED\"}}"
+                "{\"status\":\"failed\",\"error\":{\"message\":\"$PLANTED\"}}", "{\"unexpected\":\"$PLANTED\",\"b\":\"$other\"}",
+            ] {
+                for status in [200u32, 400, 401, 403, 404, 429, 500] {
+                    provide { net.Http.Scripted([net.answer(status, body)]), api.Cancels.Live(), api.Tokens.Live() } {
+                        assert leak(try transcribe(1, sound(), with_provider(p), Options { model: "m" }, l)) == ""
+                    }
+                }
+            }
+            // The address of a failed connection.
+            provide { net.Http.Scripted([net.no_answer(.Network { msg: "$BASE/x?key=$PLANTED: refused" })]), api.Cancels.Live(), api.Tokens.Live() } {
+                assert leak(try transcribe(1, sound(), with_provider(p), Options { model: "m" }, l)) == ""
+            }
+        }
+    }
+}
+
+test "corti's token is a key too" {
+    let replies: Vec<net.Reply> = [
+        net.answer(200, "{\"access_token\":\"$TOKEN\"}").at("/token"), net.answer(403, "{\"message\":\"token $TOKEN lacks scope\"}").at("/interactions/"),
+    ]
+    provide { std.sys.Host, net.Http.Scripted(replies), api.Cancels.Live(), api.Tokens.Live() } {
+        let r = try transcribe(1, sound(), with_provider(.Corti), Options { model: "m" }, login_at(.Corti, BASE))
+        assert code_of(r) == "AccessDenied"
+        assert leak(r) == ""
+    }
+}
+
+priv fn paths() -> Vec<str> needs { net.Script } {
+    let out: Vec<str> = []
+    for s in net.Script.sent() { if s.what == .Request { out.push("${s.request.method} ${s.request.url.strip_prefix(BASE) ?? s.request.url}") } }
+    out
+}
+
+/// What Corti says to one dictation, without the token.
+priv fn dictation(id: str, text: str) -> Vec<net.Reply> {
+    [
+        net.answer(200, "{\"recordingId\":\"r\"}").at("/$id/recordings/"), net.answer(200, "{\"transcripts\":[{\"text\":\"$text\"},{\"text\":\"end.\"}]}").at("/$id/transcripts/"),
+        net.answer(201, "{\"interactionId\":\"$id\"}").at("/interactions/"), net.answer(204, "").at("/interactions/$id"),
+    ]
+}
+priv fn token_reply(status: u32, token: str) -> net.Reply { net.answer(status, "{\"access_token\":\"$token\",\"expires_in\":300}").at("/token") }
+priv fn dictate_to_corti(l: Login) -> Result<Transcript, api.Fault> needs { net.Http, api.Cancels, api.Tokens, std.sys.Random } {
+    try transcribe(1, sound(), with_provider(.Corti), Options { model: "corti-transcribe" }, l)
+}
+
+test "corti's token is used until shortly before its end" {
+    let replies: Vec<net.Reply> = [token_reply(200, "one"), token_reply(200, "two"), token_reply(200, "three")]
+    for id in ["a", "b", "c", "d"] { for r in dictation(id, id) { replies.push(r.clone()) } }
+    // `Scripted` takes the first that fits: the ids must come in this order.
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, net.Http.Scripted(replies), api.Cancels.Live() } { provide { api.Tokens.Live() } {
+        let l = login_at(.Corti, BASE)
+        assert dictate_to_corti(l) is .Ok(t) && t.text == "a end."
+        std.sys.Clock.Test.advance(std.time.millis(269_000))
+        assert dictate_to_corti(l) is .Ok(_)
+        assert [p.clone() for p in paths() if p.contains("/token")].len() == 1
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        assert dictate_to_corti(l) is .Ok(_)
+        assert [p.clone() for p in paths() if p.contains("/token")].len() == 2
+        // Another secret is another login.
+        l.extra[0].1 = "changed"
+        assert dictate_to_corti(l) is .Ok(_)
+        assert [p.clone() for p in paths() if p.contains("/token")].len() == 3
+        assert [p.clone() for p in paths() if p.starts_with("DELETE")] == ["DELETE /interactions/a", "DELETE /interactions/b", "DELETE /interactions/c", "DELETE /interactions/d"]
+    } }
+}
+
+test "a token that corti refuses is not used again" {
+    let replies: Vec<net.Reply> = [token_reply(200, "old"), net.answer(401, "{}").at("/interactions/"), token_reply(200, "new")]
+    for r in dictation("a", "a") { replies.push(r.clone()) }
+    provide { std.sys.Host, net.Http.Scripted(replies), api.Cancels.Live(), api.Tokens.Live() } {
+        assert code_of(dictate_to_corti(login_at(.Corti, BASE))) == "AuthFailed"
+        assert dictate_to_corti(login_at(.Corti, BASE)) is .Ok(_)
+        let last = [s.clone() for s in net.Script.sent() if s.request.url.contains("/transcripts/")]
+        assert last.len() == 1 && (net.find_header(last[0].request.headers, "Authorization") ?? "") == "Bearer new"
+    }
+}
+
+test "corti deletes what it was given after a failure" {
+    let replies: Vec<net.Reply> = [
+        token_reply(200, "t"), net.answer(200, "{\"interactionId\":\"i\"}").at("/interactions/"), net.answer(200, "{\"recordingId\":\"r\"}").at("/recordings/")
+        net.answer(500, "boom").at("/transcripts/"), net.answer(204, ""),
+    ]
+    provide { std.sys.Host, net.Http.Scripted(replies), api.Cancels.Live(), api.Tokens.Live() } {
+        assert code_of(dictate_to_corti(login_at(.Corti, BASE))) == "Unavailable"
+        assert paths().get_view(4) == .Some("DELETE /interactions/i")
+    }
+}
+
+test "corti's answers that lack something" {
+    provide { std.sys.Host } {
+        let bare: Vec<net.Reply> = [net.answer(200, "{\"expires_in\":300}")]
+        let first: Vec<net.Reply> = [token_reply(200, "t"), net.answer(200, "{\"id\":1}")]
+        let second: Vec<net.Reply> = [token_reply(200, "t"), net.answer(200, "{\"interactionId\":\"i\"}").at("/interactions/"), net.answer(200, "{}")]
+        assert why_of(bare) == "Corti authentication failed: no access token in response"
+        assert why_of(first) == "no `interactionId`: {\"id\":1}"
+        assert why_of(second) == "no `recordingId`: {}"
+    }
+}
+priv fn why_of(replies: Vec<net.Reply>) -> str needs { std.sys.Clock, std.sys.Random } {
+    provide { net.Http.Scripted(replies), api.Cancels.Live(), api.Tokens.Live() } {
+        match dictate_to_corti(login_at(.Corti, BASE)) { .Ok(_) => "ok", .Err(f) => if f.detail == "" { f.message.clone() } else { f.detail.clone() } }
+    }
+}
+
+test "corti's places and tenants" {
+    provide { std.sys.Host, net.Http.Scripted([]), api.Cancels.Live(), api.Tokens.Live() } {
+        let l = login_at(.Corti, "")
+        assert base_of(.Corti, l) == .Some("https://api.us.corti.app/v2")
+        l.extra[1].1 = "eu"
+        assert corti_target(l)?.token_url == "https://auth.eu.corti.app/realms/base/protocol/openid-connect/token"
+        l.extra[1].1 = "mars"
+        assert dictate_to_corti(l) is .Err(f) && f.code == .BadRequest && f.message == "Invalid Corti environment: mars"
+        l.extra[1].1 = "eu"
+        l.extra[2].1 = "a/b"
+        assert dictate_to_corti(l) is .Err(f) && f.code == .BadRequest && f.message == "Invalid Corti tenant name"
+        l.extra = [("client_secret", "s")]
+        assert corti_target(l)?.tenant == "base" && corti_target(l)?.environment == "us"
+        assert net.Script.sent().is_empty()
+    }
+}
+
+test "why an answer is no json" {
+    for (body, want) in [
+        ("", "EOF while parsing a value at line 1 column 0"), ("<html>", "expected value at line 1 column 1"), ("\n not", "expected ident at line 2 column 3")
+        ("oops", "expected value at line 1 column 1"),
+    ] {
+        assert (try std.json.decode<std.json.Value>(body)) is .Err(e) && why_not_json(e, body) == want
+    }
+    // Cut short or wrong further on: there is some reason, and nothing of the text in it.
+    for body in ["{\"a\":", "nul", "12 13", "\"x", "{\"access_token\":\"$TOKEN\" \"$TOKEN\"}", "{\"access_token\" \"$TOKEN\"}"] {
+        assert (try std.json.decode<std.json.Value>(body)) is .Err(e) && why_not_json(e, body).starts_with("expected ") && !why_not_json(e, body).contains("tk-")
+    }
+}
+
+test "openai's words beyond nine hundred go into the prompt" {
+    provide { std.sys.Host, net.Http.Scripted(answers(.Openai, "Hi.")), api.Cancels.Live(), api.Tokens.Live() } {
+        let hints = ["w$i" for i in 0..1_000u64]
+        assert openai(1, sound(), Options { model: "gpt-transcribe", hints }, login_at(.Openai, BASE))?.text == "Hi."
+        let body = std.text.from_utf8_lossy(net.Script.sent()[0].request.body)
+        assert body.split("name=\"keywords[]\"").len() == 901 && body.contains("w900, w901") && !body.contains("w899, w900")
+    }
+}
+
+test "warming up opens the right connection" {
+    provide { std.sys.Host, net.Http.Scripted([]) } {
+        for p in PROVIDERS { warm(with_provider(p)) }
+        let c = with_provider(.Custom)
+        c.stt.custom_base_url = "https://stt.example.com/v1/"
+        warm(c)
+        // A streaming session opens its own.
+        let live = with_provider(.Deepgram)
+        live.stt.prefer_streaming = true
+        warm(live)
+        let urls = [s.request.url.clone() for s in net.Script.sent() if s.what == .Prewarm]
+        assert urls.len() == 10 && urls[0] == "https://api.openai.com/v1" && urls[9] == "https://stt.example.com/v1"
+        assert net.Script.sent().len() == 10
+    }
+}

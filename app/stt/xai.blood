@@ -1,0 +1,19 @@
+/// xAI: `POST {base}/stt`. It takes no model.
+namespace stt
+
+/// Languages in which it writes numbers and dates as people do; it refuses `format` for others.
+priv const XAI_LANGUAGES: [str; 25] = [
+    "ar", "cs", "da", "de", "en", "es", "fa", "fil", "fr", "hi", "id", "it", "ja", "ko", "mk", "ms", "nl", "pl", "pt", "ro", "ru", "sv", "th", "tr", "vi",
+]
+
+priv fn xai(seq: u64, audio: mic.Audio, o: Options, l: Login) -> Transcript needs { net.Http, api.Cancels, std.sys.Random } fails { api.Fault } {
+    let c = new_caller(seq, .Xai, "", o, l)?
+    let m = net.Multipart.new()
+    m.file("file", "audio.wav", "audio/wav", wav(c, audio, UPLOAD_LIMIT)?)
+    let language = short_language(o) ?? ""
+    for x in XAI_LANGUAGES { if x == language { m.text("language", language); m.text("format", "true") } }
+    for t in key_terms(o.hints) { m.text("keyterm", t) }
+    let (kind, body) = m.finish()
+    let r = net.Request.post("${c.base}/stt", kind, move body).with("Authorization", "Bearer ${own_key(l)}")
+    plain(c, ask(c, move r)?.text())?
+}
