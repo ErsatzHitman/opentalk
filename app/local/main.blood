@@ -1,0 +1,19 @@
+/// A program to try the local engine by hand and in `testdata/real.sh`:
+///
+///     blood build local.main -o drive
+///     ./drive unpack ARCHIVE FOLDER
+namespace local
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let args = std.os.args()
+    if args.len() == 3 && args[0] == "unpack" { return unpack(args[1], args[2]) }
+    say("what?")
+}
+
+priv fn unpack(archive: str, into: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let r = try untar_bz2(archive, into, std.u64.MAX, { _read, _all => true })
+    say("${if r is .Err(u) { why_text(u) } else { "ok" }} in ${(std.sys.Clock.now() - start) / 1_000_000} ms, ${size_of(into)} bytes")
+}

@@ -1,6 +1,7 @@
 /// The local speech engine: download, unpack, run and talk to sherpa-onnx.
 Package {
     name: "local"
+    entry: "local.main"
     deps: [
         Dep { name: "api", allow_ffi: true }
         Dep { name: "catalog" }
