@@ -146,4 +146,8 @@ pub fn state_items(keys: Vec<KeyField>, d: page.Data) -> Vec<page.Item> {
         .FileOnly => [setpages.build.note("Keys are kept in a file that only you can read, not in a keyring.")]
     }
 }
-priv fn sentence(s: str) -> str { if s.ends_with(".") { s.clone() } else { "${kit.upper_first(s)}." } }
+/// The reasons are written to follow a colon; here they stand alone.
+priv fn sentence(s: str) -> str {
+    let begin = if s.starts_with("macOS") { s.clone() } else { kit.upper_first(s) }
+    if s.ends_with(".") { begin } else { "$begin." }
+}

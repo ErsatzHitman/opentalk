@@ -155,7 +155,7 @@ test "what stands between the app and its keys is said, with a button that asks 
         (plat.KeyState.Ready, hotkey.Os.Linux, "", false)
         (plat.KeyState.Asking { say: "your desktop asks for the keyring password" }, hotkey.Os.Linux, "banner[info]: Your desktop asks for the keyring password.", false)
         (plat.KeyState.Refused { say: "The keyring is locked." }, hotkey.Os.Linux, "banner[warn]: The keyring is locked.\n  button #120 Unlock the keyring", true)
-        (plat.KeyState.Refused { say: "macOS did not allow it" }, hotkey.Os.Mac, "banner[warn]: MacOS did not allow it.\n  button #120 Allow keychain access", true)
+        (plat.KeyState.Refused { say: "macOS wants you to confirm access" }, hotkey.Os.Mac, "banner[warn]: macOS wants you to confirm access.\n  button #120 Allow keychain access", true)
         (plat.KeyState.Broken { say: "the file is damaged" }, hotkey.Os.Windows, "banner[error]: Saved keys cannot be read: the file is damaged.\n  button #120 Try again", true)
         (plat.KeyState.FileOnly, hotkey.Os.Linux, "note: Keys are kept in a file that only you can read, not in a keyring.", false)
     ]

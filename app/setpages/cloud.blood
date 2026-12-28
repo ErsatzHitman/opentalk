@@ -120,44 +120,50 @@ pub fn State.on(mut s: State, mut c: conf.Config, d: page.Data, id: u32, e: page
         if changed { s.probe.forget() }
         return effects
     }
-    let changed = match e {
-        .Pressed | .Toggled { .. } => match id {
-            PROVIDER => {
-                // A key that was typed and not saved is not kept behind the user's back
-                for i in 0..s.keys.len() { s.keys[i].clear() }
-                return if e is .Pressed { setpages.build.go(.Pick { picker: .SttProvider }) } else { [] }
-            }
-            setpages.keyfield.UNLOCK => { return if e is .Pressed { [.AskForKeys] } else { [] } }
-            TEST => { return if e is .Pressed && !s.probe.busy && s.ready(c) && c.stt.engine is .Cloud { s.probe.start() } else { [] } }
-            STREAMING => {
-                let .Toggled { on } = e else { return [] }
-                c.stt.prefer_streaming = on
-                s.seen = c.stt.clone()
-                return [.Saved]
-            }
-            USE_CLOUD => {
-                let was = c.stt.engine is .Local && e is .Pressed
-                if was { c.stt.engine = .Cloud }
-                was
-            }
-            _ => setpages.build.chosen(e) && id >= MODEL && s.choose(mut c, (id - MODEL).to_u64())
+    match e {
+        .Pressed => s.pressed(mut c, id)
+        .Toggled { on } => {
+            if id == STREAMING { c.stt.prefer_streaming = on; s.seen = c.stt.clone(); return [.Saved] }
+            if on && s.choose(mut c, id) { s.changed(c) } else { [] }
         }
         .Picked { index } => {
-            if id == REGION { c.stt.corti_environment = if index == 1 { "eu" } else { "us" } }
-            id == REGION
+            if id != REGION { return [] }
+            c.stt.corti_environment = if index == 1 { "eu" } else { "us" }
+            s.changed(c)
         }
         .Committed { text } => {
             let plain = kit.trim(text).clone()
-            let set = commit(mut c, id, plain)
-            if set && plain != text { s.rev += 1 }
-            set
+            if !commit(mut c, id, plain) { return [] }
+            if plain != text { s.rev += 1 }
+            s.changed(c)
         }
-        _ => false
+        _ => []
     }
-    if !changed { return [] }
+}
+
+/// What the test said before does not count for the new setting.
+priv fn State.changed(mut s: State, c: conf.Config) -> Vec<page.Effect> {
     s.probe.forget()
     s.seen = c.stt.clone()
     [.Saved]
+}
+
+priv fn State.pressed(mut s: State, mut c: conf.Config, id: u32) -> Vec<page.Effect> {
+    match id {
+        PROVIDER => {
+            // A key that was typed and not saved is not kept behind the user's back
+            for i in 0..s.keys.len() { s.keys[i].clear() }
+            setpages.build.go(.Pick { picker: .SttProvider })
+        }
+        setpages.keyfield.UNLOCK => [.AskForKeys]
+        TEST => if !s.probe.busy && s.ready(c) && c.stt.engine is .Cloud { s.probe.start() } else { [] }
+        USE_CLOUD => {
+            if c.stt.engine is .Cloud { return [] }
+            c.stt.engine = .Cloud
+            s.changed(c)
+        }
+        _ => if s.choose(mut c, id) { s.changed(c) } else { [] }
+    }
 }
 
 priv fn commit(mut c: conf.Config, id: u32, text: str) -> bool {
@@ -170,8 +176,10 @@ priv fn commit(mut c: conf.Config, id: u32, text: str) -> bool {
     true
 }
 
-/// False when it is the present model, or none.
-priv fn State.choose(s: State, mut c: conf.Config, at: u64) -> bool {
+/// False when `id` is the present model, or none.
+priv fn State.choose(s: State, mut c: conf.Config, id: u32) -> bool {
+    if id < MODEL { return false }
+    let at = (id - MODEL).to_u64()
     let models = catalog.stt(s.provider).models
     if at >= models.len() || catalog.stt_model(c) == models[at].id { return false }
     c.stt.models.insert(s.provider.id(), models[at].id.clone())
