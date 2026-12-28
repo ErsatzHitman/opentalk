@@ -1,0 +1,216 @@
+/// The rewrite phrase: "... rewrite this concisely", and what the user still says after it.
+///
+/// It is found word by word, whatever the case, blanks, punctuation and apostrophes, and never by likeness: a phrase
+/// heard by mistake destroys the user's text, a missed one is only pasted and seen.
+namespace clean
+
+/// Longest phrase accepted, in characters.
+pub const MAX_PHRASE_CHARS: u64 = 80
+
+@derive(Eq, Show)
+pub enum Problem {
+    /// No words.
+    Empty
+    /// Fewer than two words or six letters; a Chinese or Japanese character counts as two letters.
+    TooShort
+    TooLong
+    /// Nothing but words that cleanup takes away.
+    Fillers
+    /// Cleanup leaves fewer than two words.
+    FillersLeaveTooLittle
+}
+
+/// One line for the Settings page.
+pub fn Problem.message(p: Problem) -> str {
+    match p {
+        .Empty => "Type a phrase of at least two words."
+        .TooShort => "Use at least two words (six letters)."
+        .TooLong => "Use at most $MAX_PHRASE_CHARS characters."
+        .Fillers => "Filler words are removed before matching; pick other words."
+        .FillersLeaveTooLittle => "Filler words in the phrase are removed before matching, leaving too little."
+    }
+}
+
+/// A rewrite phrase ready for matching. The phrase went through the same filler rules as the text.
+@derive(Eq, Show)
+pub struct Trigger { pub words: Vec<str> }
+
+/// Of `cx` only the filler mode and the language count, so that "rewrite, um, this" fits the cleaned text.
+pub fn Trigger.check(phrase: str, cx: Context) -> Trigger fails { Problem } {
+    let plain = Context {
+        filler_mode: cx.filler_mode, fuzzy_dictionary: false, spoken_line_breaks: false, dictionary: []
+        // Sound this long is never taken for an invented sentence
+        language: cx.language.clone(), speech_ms: std.u64.MAX
+    }
+    checked(phrase, { p => before_ai(p, plain) })?
+}
+
+priv fn checked(phrase: str, clean: |str| -> str) -> Trigger fails { Problem } {
+    let typed = kit.trim(phrase).clone()
+    if typed.char_count() > MAX_PHRASE_CHARS { fail .TooLong }
+    let typed_words = word_count(typed)
+    if typed_words == 0 { fail .Empty }
+    let words = [w.text.clone() for w in spoken_words(clean(typed))]
+    if words.is_empty() { fail .Fillers }
+    if words.len() < 2 { if typed_words < 2 { fail .TooShort } else { fail .FillersLeaveTooLittle } }
+    let letters: u64 = 0
+    for w in words { for c in w.chars() { letters += if is_cjk(c) { 2 } else { 1 } } }
+    if letters < 6 { fail .TooShort }
+    Trigger { words }
+}
+
+/// Words of a text; a Chinese or Japanese character is one.
+pub fn word_count(text: str) -> u64 { spoken_words(text).len() }
+
+@derive(Eq, Show)
+pub enum Detected {
+    No
+    /// Nothing but the phrase was said.
+    OnlyPhrase
+    /// `body` is what came before it, `instructions` what the model must also do.
+    Yes { body: str, instructions: Option<str> }
+}
+
+/// Looks for the phrase in a cleaned text. At the end, before a courtesy at most, it stands alone; else the last one
+/// counts, and what follows are instructions.
+pub fn detect(text: str, t: Trigger) -> Detected {
+    let words = spoken_words(text)
+    let phrase = std.text.join(t.words, "")
+    if words.is_empty() || phrase.is_empty() { return .No }
+    for end in [words.len(), before_courtesy(words)] {
+        if phrase_start(words, end, phrase) is .Some(start) { return split_at(text[..words[start].start], .None) }
+    }
+    for back in 1..words.len() {
+        let end = words.len() - back
+        if phrase_start(words, end, phrase) is .Some(start) {
+            return split_at(text[..words[start].start], instructions_in(text[words[end - 1].end..].clone()))
+        }
+    }
+    .No
+}
+
+priv fn split_at(before: str, move instructions: Option<str>) -> Detected {
+    match body_of(before) {
+        .Some(body) => .Yes { body, instructions }
+        .None => .OnlyPhrase
+    }
+}
+
+/// The first word of the phrase if it ends with word `end - 1`. It may be cut into other words: "re-write".
+priv fn phrase_start(words: Vec<SpokenWord>, end: u64, phrase: str) -> Option<u64> {
+    let left = phrase.len()
+    let i = end
+    while left > 0 && i > 0 {
+        i -= 1
+        if words[i].text.len() > left || !phrase[..left].ends_with(words[i].text) { return .None }
+        left -= words[i].text.len()
+    }
+    if left == 0 { .Some(i) } else { .None }
+}
+
+/// The number of words without one "please", "thanks" or "thank you" at the end.
+priv fn before_courtesy(words: Vec<SpokenWord>) -> u64 {
+    let n = words.len()
+    let last = words[n - 1].text
+    if n > 1 && (last == "please" || last == "thanks") { n - 1 }
+    else if n > 2 && last == "you" && words[n - 2].text == "thank" { n - 2 }
+    else { n }
+}
+
+/// What stands before the phrase, without the clause mark and the "and then" that led to it; none without a word.
+priv fn body_of(before: str) -> Option<str> {
+    let words = spoken_words(before)
+    let end = without_separators(before)
+    let n = words.len()
+    // "Thanks so." is a sentence and keeps its word
+    while n > 0 && words[n - 1].end == end && is_connective(words[n - 1].text) {
+        end = without_separators(before[..words[n - 1].start])
+        n -= 1
+    }
+    if n == 0 { .None } else { .Some(kit.trim(before[..end]).clone()) }
+}
+
+/// The words after the phrase without what led to them; none if they are only polite.
+priv fn instructions_in(after: str) -> Option<str> {
+    let words = spoken_words(after)
+    let start = skip_marks(after, 0)
+    let first: u64 = 0
+    while first < words.len() && words[first].start == start && is_opening_connective(words[first].text) {
+        start = skip_marks(after, words[first].end)
+        first += 1
+    }
+    for i in first..words.len() { if !is_polite(words[i].text) { return .Some(kit.trim_end(after[start..]).clone()) } }
+    .None
+}
+
+priv fn is_connective(w: str) -> bool { match w { "and" | "then" | "so" | "please" | "also" => true, _ => false } }
+priv fn is_opening_connective(w: str) -> bool { match w { "and" | "then" | "also" | "so" | "but" | "just" => true, _ => false } }
+priv fn is_polite(w: str) -> bool { match w { "please" | "thanks" | "thank" | "you" | "very" | "much" | "so" | "a" | "lot" => true, _ => false } }
+
+/// Marks that lead into the phrase, opening quotes and brackets included. The end of a sentence is none.
+priv fn is_separator(c: std.text.Char) -> bool {
+    kit.is_whitespace(c) || is_any(c, ",;:-([{\u{2013}\u{2014}\u{2026}\u{FF0C}\u{3001}\u{FF1B}\u{FF1A}\u{FF0D}\u{201C}\u{201E}\u{00AB}\u{2039}\u{300C}\u{300E}")
+}
+
+/// Where the separators at the end of `s` begin.
+priv fn without_separators(s: str) -> u64 {
+    let end = s.len()
+    while end > 0 && is_separator(s.decode_char(s.char_start_before(end)).c) { end = s.char_start_before(end) }
+    end
+}
+
+/// The first place from `from` on that is neither a separator nor the end of a sentence.
+priv fn skip_marks(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() {
+        let d = s.decode_char(at)
+        if !is_separator(d.c) && !is_any(d.c, ".!?\u{3002}\u{FF01}\u{FF1F}") { break }
+        at += d.len
+    }
+    at
+}
+
+/// A word in lower case without apostrophes, and its bytes in the text it came from.
+@derive(Eq, Show)
+priv struct SpokenWord { text: str, start: u64, end: u64 }
+
+priv fn spoken_words(s: str) -> Vec<SpokenWord> {
+    let out: Vec<SpokenWord> = []
+    let word = SpokenWord { text: "", start: 0, end: 0 }
+    for (at, whole) in s.char_indices() {
+        let c = ascii_width(whole)
+        // "don't" is "dont"
+        if is_any(c, "'`\u{2019}\u{2018}\u{2BC}") { continue }
+        let end = at + s.decode_char(at).len
+        let open = !word.text.is_empty()
+        let cjk = is_cjk(c)
+        if !cjk && (kit.is_alphanumeric(c) || (open && continues_word(c))) {
+            if !open { word.start = at }
+            if c == 'İ' { word.text.push("i\u{307}") } else { word.text.push_char(std.text.lower_char(c)) }
+            word.end = end
+            continue
+        }
+        if open { out.push(std.mem.replace(mut word, SpokenWord { text: "", start: 0, end: 0 })) }
+        if cjk { out.push(SpokenWord { text: std.text.from_scalar(c), start: at, end }) }
+    }
+    if !word.text.is_empty() { out.push(move word) }
+    out
+}
+
+/// Fullwidth letters, digits and signs as ASCII, and the ideographic blank as a blank.
+priv fn ascii_width(c: std.text.Char) -> std.text.Char {
+    if c == 0x3000 { ' ' } else if c >= 0xFF01 && c <= 0xFF5E { std.text.Char.check(c - 0xFEE0) ?? c } else { c }
+}
+
+/// Chinese characters and Japanese syllables, which are words without blanks between them.
+priv fn is_cjk(c: std.text.Char) -> bool {
+    (c >= 0x3040 && c <= 0x30FF) || (c >= 0x31F0 && c <= 0x31FF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF)
+        || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x20000 && c <= 0x2FFFF)
+}
+
+/// Accents, vowel signs and joiners.
+priv fn continues_word(c: std.text.Char) -> bool {
+    (c >= 0x300 && c <= 0x36F) || (c >= 0x483 && c <= 0x489) || (c >= 0x591 && c <= 0x5C7) || (c >= 0x64B && c <= 0x65F) || c == 0x670
+        || (c >= 0x900 && c <= 0xDFF) || c == 0xE31 || (c >= 0xE34 && c <= 0xE3A) || (c >= 0xE47 && c <= 0xE4E) || c == 0x200C || c == 0x200D
+        || (c >= 0x20D0 && c <= 0x20FF) || (c >= 0xFE00 && c <= 0xFE0F)
+}
