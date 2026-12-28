@@ -89,11 +89,11 @@ curl_dll() {
   for opt in DICT FILE FTP GOPHER IMAP IPFS LDAP LDAPS MQTT POP3 RTSP SMTP TELNET TFTP; do on+=("CURL_DISABLE_$opt"); done
   local off=(BUILD_CURL_EXE BUILD_STATIC_LIBS BUILD_LIBCURL_DOCS BUILD_MISC_DOCS ENABLE_CURL_MANUAL BUILD_TESTING BUILD_EXAMPLES
     CURL_ZLIB CURL_BROTLI CURL_ZSTD USE_NGHTTP2 USE_LIBIDN2 CURL_USE_LIBPSL CURL_USE_LIBSSH2)
-  local args=(-DCMAKE_BUILD_TYPE=MinSizeRel -DCURL_TARGET_WINDOWS_VERSION=0x0A00)
+  local args=(-DCURL_TARGET_WINDOWS_VERSION=0x0A00)
   for opt in "${on[@]}"; do args+=("-D$opt=ON"); done; for opt in "${off[@]}"; do args+=("-D$opt=OFF"); done
   # On Linux with MinGW: for Wine, never for a release
   if [ $os = win ]; then args+=(-A x64)
-  else args+=(-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres); fi
+  else args+=(-DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres); fi
   cmake -S "$work/$name" -B "$build" "${args[@]}" 2>&1 | tee "$work/curl.log"
   # CMake only warns about an option that this version of curl no longer has, and what it switched off would be back
   if grep -A9 'Manually-specified variables were not used' "$work/curl.log" >&2; then echo "curl $CURL_VERSION does not know these options" >&2; return 1; fi
