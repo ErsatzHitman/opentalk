@@ -9,7 +9,7 @@ pub struct Said {
 /// Everything in the window, in the order in which it is read.
 priv fn said(dump: str) -> Vec<Said> {
     let all: Vec<Said> = []
-    flatten(std.json.decode<Said>(dump) catch { _ => Said {} }, mut all)
+    flatten(std.json.decode<Said>(dump) catch { _ => { assert false; Said {} } }, mut all)
     all
 }
 priv fn flatten(s: Said, mut all: Vec<Said>) { all.push(s.clone()); for c in s.children { flatten(c, mut all) } }
@@ -77,11 +77,12 @@ priv fn all_named(dump: str) {
 
 test "a screen reader hears every control of the gallery" {
     provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
-        with_rune() {
+        let ended = with_rune() {
             let d = Desk.new(412.0, 1993.0, false, "")
             gallery(mut d, look.Now {})
             all_named(d.dump())
         }
+        assert ended
     }
 }
 
@@ -102,7 +103,7 @@ priv fn dialog_named(dump: str) {
 
 test "and what the gallery leaves out: tools, search, toast, question, an empty list" {
     provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
-        with_rune() {
+        let ended = with_rune() {
             let d = Desk.new(412.0, 632.0, false, "")
             let b = page.Body { head: [
                 tools(1, "Entries", "Of this computer", [(.Copy, "Copy all", .Plain, true), (.Trash, "Clear all", .Danger, true)])
@@ -128,6 +129,7 @@ test "and what the gallery leaves out: tools, search, toast, question, an empty 
                 dialog_named(d.dump())
             }
         }
+        assert ended
     }
 }
 
@@ -155,7 +157,7 @@ priv fn is(got: Vec<(u32, page.Event)>, want: [(u32, page.Event)]) { assert got 
 
 test "pointer and keys become the events of the page" {
     provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
-        with_rune() {
+        let ended = with_rune() {
             let d = Desk.new(412.0, 1993.0, false, "")
             gallery(mut d, look.Now {})
             for (key, id, what) in [("i1", 1u32, page.Event.Toggled { on: false }), ("i2", 2, .Toggled { on: true }), ("i4.0", 4, .Picked { index: 0 }), ("i6", 6, .Pressed)
@@ -179,12 +181,13 @@ test "pointer and keys become the events of the page" {
             to(mut d, 12); d.type_in("ab"); d.key("Enter")
             is(heard(mut d), [(12, .Edited { text: "a" }), (12, .Edited { text: "ab" }), (12, .Committed { text: "ab" })])
         }
+        assert ended
     }
 }
 
 test "Escape, the arrows and Back reach the frame, and a question keeps the keys" {
     provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
-        with_rune() {
+        let ended = with_rune() {
             let d = Desk.new(412.0, 1993.0, false, "")
             gallery(mut d, look.Now {})
             d.press(look.key(look.BACK, .Frame))
@@ -208,6 +211,7 @@ test "Escape, the arrows and Back reach the frame, and a question keeps the keys
             d.key("Tab"); d.key("Enter"); expect(framed(mut d) == [(look.CANCEL, "")])
             d.key("Escape"); expect(framed(mut d) == [(look.DISMISS, "Dismiss")])
         }
+        assert ended
     }
 }
 
@@ -216,7 +220,7 @@ test "with reduced motion nothing fades" {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let at = dir.path()
-        with_rune() {
+        let ended = with_rune() {
             let d = Desk.new(412.0, 1993.0, false, at)
             let n = d.next()
             d.u.t_env(n, false, 2.0, true); let _ = d.wait()
@@ -228,5 +232,6 @@ test "with reduced motion nothing fades" {
             d.step(1.0)
             expect(soon.at == d.picture().at)
         }
+        assert ended
     }
 }

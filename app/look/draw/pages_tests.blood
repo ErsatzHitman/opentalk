@@ -47,16 +47,23 @@ test "a long list, scrolled, with rows made only as they come into sight" {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let at = dir.path()
-        with_rune() {
+        let ended = with_rune() {
             let d = Desk.new(412.0, 632.0, true, at)
             let b = page.Body {
                 head: [text_field(1, "", "Search dictations", "", .Text, .None, 0), .Note { text: "500 dictations \u{b7} 12,480 words" }]
                 rows: 500, row_h: 58.0, tail: [.Press { id: 2, label: "Load older", style: .Outline, enabled: true }]
             }
-            page_of(mut d, "History", b, { i => entry(i) }, look.Now {}, { mut u, p => () })
+            page_of(mut d, "History", b, { i => entry(i) }, look.Now {}, { mut _u, _p => () })
             fill(mut d, { i => entry(i) }, look.Now {})
             whole(load("${REF}page_gallery-list_dark.png"), d.picture())
+            expect(!d.dump().contains("\"key\":\"i160\""))
+            let n = d.next()
+            // Row 60 begins 3480 points below the first.
+            d.u.t_wheel(n, 1, look.key(look.BODY, .Frame), -3480.0); let _ = d.wait()
+            d.step(1.0); fill(mut d, { i => entry(i) }, look.Now {})
+            expect(d.dump().contains("\"key\":\"i160\""))
         }
+        assert ended
     }
 }
 
@@ -65,7 +72,7 @@ test "a toast under a page with tools" {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let at = dir.path()
-        with_rune() {
+        let ended = with_rune() {
             let d = Desk.new(412.0, 502.0, false, at)
             let b = page.Body {
                 head: [
@@ -80,6 +87,7 @@ test "a toast under a page with tools" {
             page_of(mut d, "Dictionary", b, { i => plain(20 + i, words[i.to_u64()], 32.0, .Delete) }, look.Now {}, { mut u, p => look.strip(mut u, p, "Added 3 words") })
             whole(load("${REF}page_toast_light.png"), d.picture())
         }
+        assert ended
     }
 }
 
@@ -88,7 +96,7 @@ test "a question over a page" {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let at = dir.path()
-        with_rune() {
+        let ended = with_rune() {
             let d = Desk.new(412.0, 378.0, false, at)
             let about = page.Body { head: [
                 .Group { text: "OpenTalk" }
@@ -102,7 +110,7 @@ test "a question over a page" {
             let now = look.Now { ring: true, frame: .Some(look.CANCEL) }
             for dark in [false, true] {
                 d.turn(412.0, 378.0, dark)
-                page_of(mut d, "About", about, { i => plain(0, "", 44.0, .None) }, now) { mut u, p =>
+                page_of(mut d, "About", about, { _ => plain(0, "", 44.0, .None) }, now) { mut u, p =>
                     look.dialog(mut u, p, now, "Delete this entry?", "It is removed from this computer and cannot be recovered.", "Delete", true)
                 }
                 let (want, got) = (load(if dark { "${REF}page_confirm_dark.png" } else { "${REF}page_confirm_light.png" }), d.picture())
@@ -111,6 +119,7 @@ test "a question over a page" {
                 matches(want, got, (600, 560), (792, want.h - 34), 2)
             }
         }
+        assert ended
     }
 }
 
@@ -136,7 +145,7 @@ test "a row under the pointer shows its button" {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let at = dir.path()
-        with_rune() {
+        let ended = with_rune() {
             let d = Desk.new(412.0, 554.0, false, at)
             let b = page.Body {
                 head: [
@@ -148,11 +157,12 @@ test "a row under the pointer shows its button" {
                 tail: [.Space { h: 4.0 }, tools(3, "Clear history", "", [(.Trash, "Clear all", .Danger, true)])]
             }
             let now = look.Now { hovered: .Some((20, .Main)) }
-            page_of(mut d, "History", b, { i => dictation(i) }, now, { mut u, p => () })
+            page_of(mut d, "History", b, { i => dictation(i) }, now, { mut _u, _p => () })
             d.hover(look.key(20, .Main))
             expect(pointed(d, 20))
             whole(load("${REF}page_hover_row.png"), d.picture())
         }
+        assert ended
     }
 }
 
@@ -161,7 +171,7 @@ test "a field that records a hotkey" {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let at = dir.path()
-        with_rune() {
+        let ended = with_rune() {
             let d = Desk.new(412.0, 482.0, false, at)
             let b = page.Body { head: [
                 .Group { text: "Dictation hotkey" }
@@ -175,9 +185,10 @@ test "a field that records a hotkey" {
                 .Toggle { id: 5, label: "Suppress the Start menu", desc: "When the hotkey uses the Windows key", on: true }
                 .Note { text: "Esc discards a dictation" }
             ] }
-            page_of(mut d, "Hotkeys", b, { i => plain(0, "", 44.0, .None) }, look.Now { hotkey: .Some((1, "")) }, { mut u, p => () })
+            page_of(mut d, "Hotkeys", b, { _ => plain(0, "", 44.0, .None) }, look.Now { hotkey: .Some((1, "")) }, { mut _u, _p => () })
             whole(load("${REF}page_capture.png"), d.picture())
         }
+        assert ended
     }
 }
 
@@ -188,7 +199,7 @@ test "the control that has the keys has a ring" {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let at = dir.path()
-        with_rune() {
+        let ended = with_rune() {
             let d = Desk.new(412.0, 632.0, false, at)
             let b = page.Body { head: [
                 .Group { text: "Appearance" }
@@ -204,12 +215,13 @@ test "the control that has the keys has a ring" {
                 toggle(8, "Auto-hide when idle", "Only while recording or transcribing", false)
             ] }
             // The arrow keys bring the focus with a command: the page draws the ring.
-            page_of(mut d, "Preferences", b, { i => plain(0, "", 44.0, .None) }, look.Now { focused: .Some(2), ring: true }, { mut u, p => () })
+            page_of(mut d, "Preferences", b, { _ => plain(0, "", 44.0, .None) }, look.Now { focused: .Some(2), ring: true }, { mut _u, _p => () })
             whole(load("${REF}page_kbfocus.png"), d.picture())
             // Tab: Rune draws it, at the same place. Back, theme, sounds.
-            page_of(mut d, "Preferences", b, { i => plain(0, "", 44.0, .None) }, look.Now {}, { mut u, p => () })
+            page_of(mut d, "Preferences", b, { _ => plain(0, "", 44.0, .None) }, look.Now {}, { mut _u, _p => () })
             for _ in 0..3u32 { d.key("Tab") }
             whole(load("${REF}page_kbfocus.png"), d.picture())
         }
+        assert ended
     }
 }

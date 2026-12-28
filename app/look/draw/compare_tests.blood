@@ -6,8 +6,7 @@ pub struct Picture { pub w: u64, pub h: u64, pub at: Vec<u32> }
 
 /// Reads what the Rust app and the bridge write: 8 bit RGBA, not interlaced.
 pub fn load(path: str) -> Picture needs { std.sys.Fs } {
-    // What is missing or broken fails here.
-    let file = std.sys.Fs.read(path) catch { _ => [] }
+    let file = std.sys.Fs.read(path) catch { _ => { assert false; Vec.new<u8>() } }
     assert file.len() > 33 && file[24] == 8 && file[25] == 6 && file[28] == 0
     let (w, h) = (std.bytes.load_u32_be(file, 16).to_u64(), std.bytes.load_u32_be(file, 20).to_u64())
     let packed: Vec<u8> = []
@@ -19,7 +18,7 @@ pub fn load(path: str) -> Picture needs { std.sys.Fs } {
         at += 12 + n
     }
     let line = w * 4
-    let raw = std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: (line + 1) * h }) catch { _ => [] }
+    let raw = std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: (line + 1) * h }) catch { _ => { assert false; Vec.new<u8>() } }
     assert raw.len() == (line + 1) * h
     let p = Picture { w, h, at: Vec.filled<u32>(w * h, 0) }
     for y in 0..h {

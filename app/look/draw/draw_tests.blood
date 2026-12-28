@@ -21,7 +21,7 @@ test "every control looks as in the Rust app, in light and dark" {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let at = dir.path()
-        with_rune() {
+        let ended = with_rune() {
             let d = Desk.new(412.0, 1993.0, false, at)
             for dark in [false, true] {
                 d.turn(412.0, 1993.0, dark)
@@ -39,5 +39,6 @@ test "every control looks as in the Rust app, in light and dark" {
                 matches(want, got, (32, 2190), (792, want.h - 34), 2)
             }
         }
+        assert ended
     }
 }

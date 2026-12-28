@@ -47,14 +47,14 @@ pub fn Desk.show(mut d: Desk, f: |mut tree.Ui, look.Palette| -> ()) needs { ui.R
     d.step(0.5)
 }
 
-/// Runs `f` beside a Rune that draws with the font of the reference pictures.
-pub fn with_rune(f: || -> ()) needs { ui.Raw, std.tasks.Tasks } {
+/// Runs `f` beside a Rune that draws with the font of the reference pictures. Whether Rune ended in order.
+pub fn with_rune(f: || -> ()) -> bool needs { ui.Raw, std.tasks.Tasks } {
     scope {
         let ran = fork { ui.run_with(ui.Options { headless: true, app_id: "test", name: "Test", sans: "Liberation Sans, Arial" }) }
         f()
         let u = tree.Ui.new()
         u.quit(); ui.send(mut u)
-        assert std.tasks.Task.join_ok(move ran) == 0
+        std.tasks.Task.join_ok(move ran) == 0
     }
 }
 /// `assert` for what runs beside Rune: a test's own would have to go to another thread.
