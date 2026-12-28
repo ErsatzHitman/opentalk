@@ -1,0 +1,209 @@
+/// Is there somewhere to paste? The focused element is asked whether it takes text. When it clearly does
+/// not (the desktop, a button, a web page with no field selected), the text stays on the clipboard and the
+/// pill says so. What cannot be told is `.None`, and then the paste is tried.
+///
+/// UI Automation asks the other program, which may hang. So a thread of its own does that, and we wait for
+/// its answer for [[ANSWER_MS]] only.
+namespace winput
+
+/// What UI Automation says about the focused element.
+@derive(Copy, Eq, Show)
+pub struct Facts {
+    pub edit: bool = false
+    pub document: bool = false
+    /// Has a value, and whether that can only be read.
+    pub read_only: Option<bool> = .None
+    /// Its text can be read.
+    pub text: bool = false
+}
+
+pub fn Facts.takes_text(f: Facts) -> bool {
+    match f.read_only {
+        .Some(locked) => !locked
+        // Text fields with formatting have no value; nor has the page of a word processor.
+        .None => f.edit || f.document && f.text
+    }
+}
+
+/// Shell windows that never take text: the desktop and the taskbars.
+priv const SHELL_CLASSES: [str; 4] = ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"]
+
+/// What a window says without anybody being asked. `.None`: ask.
+pub fn glance(class_name: str, exe: str, caret: bool) -> Option<bool> {
+    for c in SHELL_CLASSES { if c == class_name { return .Some(false) } }
+    if caret || is_terminal(class_name, exe) { .Some(true) } else { .None }
+}
+
+/// The window shows a text cursor of Windows, as simple text fields, Notepad and Office do.
+priv fn has_caret(hwnd: u64) -> bool needs { Win } {
+    let pid: u32 = 0
+    let info = GuiThread {}
+    Win.gui_thread(Win.window_thread(hwnd, mut pid), mut info) != 0 && info.caret != 0
+}
+
+priv const ANSWER_MS: u64 = 400
+/// Browsers and what is made of them build their tree of elements when somebody asks for the first
+/// time, so a "no" is asked again after this.
+priv const AGAIN_MS: u32 = 80
+
+/// The thread that asks, and its answers. Each question has a number: an answer that comes too late
+/// belongs to none.
+pub linear struct Eyes {
+    questions: std.sync.Sink<u64>
+    answers: std.sync.Channel<(u64, Option<Facts>)>
+    crew: std.sync.Channel<std.sys.Thread<()>>
+    asked: u64 = 0
+    answered: u64 = 0
+    bell: Bell
+}
+
+priv linear struct EyesJob { questions: std.sync.Channel<u64>, answers: std.sync.Sink<(u64, Option<Facts>)>, bell: Bell }
+
+/// `bell` rings with every answer.
+pub fn Eyes.open(bell: Bell) -> Eyes needs { std.sys.Threads, Win, Com } {
+    let questions: std.sync.Channel<u64> = std.sync.Channel.new(4)
+    let answers: std.sync.Channel<(u64, Option<Facts>)> = std.sync.Channel.unbounded()
+    let crew: std.sync.Channel<std.sys.Thread<()>> = std.sync.Channel.new(1)
+    let to = questions.sink()
+    let job = EyesJob { questions: move questions, answers: answers.sink(), bell }
+    // Without the thread nothing can be told, and every paste is tried.
+    if move start_thread("focused-element", crew, move job, { move j => run_eyes(move j) }) is .Some(j) { j.close() }
+    Eyes { questions: move to, answers: move answers, crew: move crew, bell }
+}
+/// Waits for a question that is still open. [[automation]] gave each of its four calls a limit.
+pub fn Eyes.close(move e: Eyes) {
+    let Eyes { questions, answers, crew, .. } = move e
+    std.sync.Sink.close(questions)
+    std.sync.Sink.release(move questions)
+    join_all(move crew)
+    std.sync.Channel.release(move answers)
+}
+priv fn EyesJob.close(move j: EyesJob) {
+    let EyesJob { questions, answers, .. } = move j
+    std.sync.Channel.release(move questions)
+    std.sync.Sink.release(move answers)
+}
+
+/// Does the window in front take text? At most twice [[ANSWER_MS]] and [[AGAIN_MS]].
+pub fn Eyes.takes_text(mut e: Eyes) -> Option<bool> needs { Win } {
+    let front = Win.foreground()
+    if front == 0 { return .Some(false) }
+    if glance(class_of(front), file_name(path_of(pid_of(front))), has_caret(front)) is .Some(yes) { return .Some(yes) }
+    let .Some(first) = e.ask() else { return .None }
+    if first.takes_text() { return .Some(true) }
+    pump(AGAIN_MS)
+    if has_caret(front) { return .Some(true) }
+    let .Some(second) = e.ask() else { return .None }
+    .Some(second.takes_text())
+}
+
+pub fn Eyes.ask(mut e: Eyes) -> Option<Facts> needs { Win } {
+    e.listen()
+    // The last question has no answer yet: that program hangs, and so would this one.
+    if e.answered != e.asked { return .None }
+    if e.questions.try_send(e.asked + 1) is .Err(_) { return .None }
+    e.asked += 1
+    let end = std.perf.now_ns() + ANSWER_MS * 1000000
+    loop {
+        if e.listen() is .Some(facts) { return facts }
+        let now = std.perf.now_ns()
+        if now >= end { return .None }
+        e.bell.sleep(((end - now) / 1000000 + 1).to_u32())
+        answer_messages()
+    }
+}
+/// The answer to the last question, if it has come.
+priv fn Eyes.listen(mut e: Eyes) -> Option<Option<Facts>> {
+    let got: Option<Option<Facts>> = .None
+    while e.answers.try_recv() is .Ok(a) { e.answered = a.0; if a.0 == e.asked { got = .Some(a.1) } }
+    got
+}
+
+// --- the thread
+
+priv const CUI_AUTOMATION: Guid = Guid { a: 0xFF48DBA4, b: 0x60EF, c: 0x4201, d: [0xAA, 0x87, 0x54, 0x10, 0x3E, 0xEF, 0x59, 0x4E] }
+/// From Windows 8 on; only this one has limits.
+priv const CUI_AUTOMATION_8: Guid = Guid { a: 0xE22AD333, b: 0xB25F, c: 0x460C, d: [0x83, 0xD0, 0x05, 0x81, 0x10, 0x73, 0x95, 0xC9] }
+priv const I_AUTOMATION: Guid = Guid { a: 0x30CBE57D, b: 0xD9D0, c: 0x452A, d: [0xAB, 0x13, 0x7A, 0xC5, 0xAC, 0x48, 0x25, 0xEE] }
+priv const I_AUTOMATION_2: Guid = Guid { a: 0x34723AFF, b: 0x0C9D, c: 0x49D0, d: [0x98, 0x96, 0x7A, 0xB5, 0x2D, 0xF8, 0xCD, 0x8A] }
+priv const I_VALUE: Guid = Guid { a: 0xA94CD8B1, b: 0x0844, c: 0x4CD6, d: [0x9D, 0x2D, 0x64, 0x05, 0x37, 0xAB, 0x39, 0xE9] }
+
+// Places in the tables of functions; uiautomationclient.h has the order.
+priv const QUERY: u64 = 0
+priv const RELEASE: u64 = 2
+priv const FOCUSED_ELEMENT: u64 = 8
+priv const PUT_CONNECTION_LIMIT: u64 = 61
+priv const PUT_ANSWER_LIMIT: u64 = 63
+priv const ELEMENT_PATTERN_AS: u64 = 14
+priv const ELEMENT_PATTERN: u64 = 16
+priv const ELEMENT_KIND: u64 = 21
+priv const VALUE_READ_ONLY: u64 = 5
+
+priv const EDIT: i32 = 50004
+priv const DOCUMENT: i32 = 50030
+priv const VALUE_PATTERN: i32 = 10002
+priv const TEXT_PATTERN: i32 = 10014
+
+priv fn slot(me: u64, n: u64) -> u64 needs { Win } {
+    let table: u64 = 0
+    Win.read_word(mut table, me, 8)
+    let f: u64 = 0
+    Win.read_word(mut f, table + 8 * n, 8)
+    f
+}
+priv fn release(me: u64) needs { Win, Com } { let _ = Com.call(slot(me, RELEASE), me) }
+
+priv fn run_eyes(move j: EyesJob) needs { Win, Com } {
+    // The model for threads without windows. 1: it was so already.
+    let began = Win.com_begin(0, 0) >= 0
+    let uia: u64 = 0
+    loop {
+        match move try j.questions.recv() {
+            .Ok(n) => {
+                if uia == 0 { uia = automation() }
+                let _ = j.answers.send((n, if uia == 0 { .None } else { focused(uia) }))
+                j.bell.ring()
+            }
+            .Err(_) => break
+        }
+    }
+    if uia != 0 { release(uia) }
+    if began { Win.com_end() }
+    j.close()
+}
+
+/// 0: this Windows has none.
+priv fn automation() -> u64 needs { Win, Com } {
+    let uia: u64 = 0
+    if Win.com_create(CUI_AUTOMATION_8, 0, 1, I_AUTOMATION, mut uia) < 0 || uia == 0 {
+        uia = 0
+        if Win.com_create(CUI_AUTOMATION, 0, 1, I_AUTOMATION, mut uia) < 0 { return 0 }
+    }
+    if uia == 0 { return 0 }
+    // Else a call to a program that hangs would last 20 s.
+    let newer: u64 = 0
+    if Com.query(slot(uia, QUERY), uia, I_AUTOMATION_2, mut newer) >= 0 && newer != 0 {
+        let _ = Com.put(slot(newer, PUT_CONNECTION_LIMIT), newer, ANSWER_MS.to_u32())
+        let _ = Com.put(slot(newer, PUT_ANSWER_LIMIT), newer, ANSWER_MS.to_u32())
+        release(newer)
+    }
+    uia
+}
+
+priv fn focused(uia: u64) -> Option<Facts> needs { Win, Com } {
+    let el: u64 = 0
+    if Com.get_word(slot(uia, FOCUSED_ELEMENT), uia, mut el) < 0 || el == 0 { return .None }
+    let f = Facts {}
+    let kind: i32 = 0
+    if Com.get_int(slot(el, ELEMENT_KIND), el, mut kind) >= 0 { f.edit = kind == EDIT; f.document = kind == DOCUMENT }
+    let value: u64 = 0
+    if Com.pattern_as(slot(el, ELEMENT_PATTERN_AS), el, VALUE_PATTERN, I_VALUE, mut value) >= 0 && value != 0 {
+        let locked: i32 = 0
+        if Com.get_int(slot(value, VALUE_READ_ONLY), value, mut locked) >= 0 { f.read_only = .Some(locked != 0) }
+        release(value)
+    }
+    let text: u64 = 0
+    if Com.pattern(slot(el, ELEMENT_PATTERN), el, TEXT_PATTERN, mut text) >= 0 && text != 0 { f.text = true; release(text) }
+    release(el)
+    .Some(f)
+}
