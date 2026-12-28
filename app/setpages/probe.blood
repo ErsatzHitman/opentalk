@@ -1,0 +1,61 @@
+/// The test button of a page and the answer under it.
+namespace setpages.probe
+
+pub struct Probe {
+    kind: core.TestKind
+    /// No answer yet.
+    pub busy: bool = false
+    /// The app says that it runs.
+    priv runs: bool = false
+    /// The answer `page.Data` had last: only another one is news. The one from before the page opened is not shown.
+    priv known: Option<core.TestResult> = .None
+    priv answers: u32 = 0
+    pub result: Option<core.TestResult> = .None
+}
+
+pub fn Probe.new(kind: core.TestKind, d: page.Data) -> Probe {
+    // A test goes on when the popup closes, and opens again with it
+    let runs = d.testing == .Some(kind)
+    Probe { kind, busy: runs, runs, known: d.result.clone(), answers: d.answers }
+}
+
+/// Saved first: the test runs with the settings the app holds, which must be these.
+pub fn Probe.start(mut p: Probe) -> Vec<page.Effect> {
+    p.busy = true
+    p.runs = false
+    p.result = .None
+    [.Saved, .Test { kind: p.kind }]
+}
+
+/// A setting or a key changed: what the old one gave must not look current.
+pub fn Probe.forget(mut p: Probe) {
+    p.busy = false
+    p.runs = false
+    p.result = .None
+}
+
+/// Another setting of the same provider changed: the app drops a running test, but an answer stays true.
+pub fn Probe.dropped(mut p: Probe) { if p.busy { p.forget() } }
+
+pub fn Probe.fresh(mut p: Probe, d: page.Data) {
+    let runs = d.testing == .Some(p.kind)
+    let ended = p.runs && !runs
+    if p.busy && !runs && (ended || d.answers != p.answers || d.result != p.known) && d.result is .Some(r) && r.kind == p.kind {
+        p.result = .Some(r.clone())
+        p.busy = false
+    }
+    // It ended without an answer: the settings changed meanwhile
+    if ended { p.busy = false }
+    p.known = d.result.clone()
+    p.answers = d.answers
+    p.runs = runs
+}
+
+/// What the test checks, or why it cannot run yet, and its answer.
+pub fn Probe.items(p: Probe, id: u32, label: str, sub: str, ready: bool) -> Vec<page.Item> {
+    let wait = "Testing…"
+    let tool = page.Tool { id, icon: .Play, tip: if p.busy { wait.clone() } else { "Run the test" }, tone: .Primary, enabled: ready && !p.busy }
+    let v: Vec<page.Item> = [setpages.build.action(label, if p.busy { wait } else { sub }, tool)]
+    if p.result is .Some(r) { v.push(.Result { ok: r.ok, badge: r.badge.clone(), text: r.text.clone() }) }
+    v
+}

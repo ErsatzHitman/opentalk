@@ -1,0 +1,244 @@
+/// Hesitations ("um"), fillers that need a look around them ("like", "you know"), and the commas they leave behind.
+namespace clean
+
+priv struct FillerRules {
+    /// "um" and "er" are fillers.
+    priv english: bool
+    /// The language is not known and nothing says it is English: "um" and "er" are fillers only beside a pause, not
+    /// between two words (Portuguese "um café").
+    priv only_at_pause: bool
+    priv japanese: bool
+    priv chinese: bool
+    /// "basically", "I mean" and the like, too.
+    priv aggressive: bool
+    /// Hesitations that the user's dictionary holds, in lower case: "Hmm" may be a band.
+    priv wanted: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+priv enum Kind { Like, YouKnow, Extra }
+
+/// The parts from `start` up to `end` may be a filler.
+@derive(Copy, Eq, Show)
+priv struct Candidate { priv start: u64, priv end: u64, priv kind: Kind }
+
+priv fn remove_fillers(mut d: Doc, rules: FillerRules) {
+    let gone = Vec.filled(d.parts.len(), false)
+    cut_unspaced(mut d, rules, mut gone)
+    for i in 0..d.parts.len() { if is_unwanted_sound(d.parts, i, rules) { gone[i] = true } }
+    mark_context_fillers(d.parts, rules.aggressive, mut gone)
+    if !gone.contains(true) { return }
+    let drop = with_orphans(d.parts, gone)
+    drop_parts(mut d, drop)
+}
+
+/// The hesitations among the words of a dictionary.
+priv fn wanted_sounds(dictionary: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for term in dictionary {
+        let word = fold_word(kit.trim(term).clone())
+        if is_hesitation(word, true) { out.push(word) }
+    }
+    out
+}
+
+/// In scripts without blanks a hesitation is a piece of a longer "word".
+priv fn cut_unspaced(mut d: Doc, rules: FillerRules, mut gone: Vec<bool>) {
+    let sounds: Vec<str> = []
+    if rules.japanese { for s in JA_FILLERS { sounds.push(s.clone()) } }
+    if rules.chinese { for s in ZH_FILLERS { sounds.push(s.clone()) } }
+    for i in 0..d.parts.len() {
+        if !is_word(d.parts[i]) || is_ascii(d.parts[i].text) { continue }
+        let text = d.parts[i].text.clone()
+        for s in sounds { if text.contains(s) { text = text.replace(s, "") } }
+        if text.is_empty() { gone[i] = true } else if text.len() < d.parts[i].text.len() { set_text(mut d.parts[i], text) }
+    }
+}
+
+priv fn is_ascii(s: str) -> bool {
+    for c in s.chars() { if c >= 0x80 { return false } }
+    true
+}
+
+/// A hesitation that means nothing here.
+priv fn is_unwanted_sound(parts: Vec<Part>, i: u64, rules: FillerRules) -> bool {
+    let p = parts[i]
+    if !is_word(p) || !is_hesitation(p.key, rules.english) || rules.wanted.contains(p.key) { return false }
+    if rules.only_at_pause && !is_hesitation(p.key, false) && word_at(parts, before(i)) && word_at(parts, i + 1) { return false }
+    let sound = squeeze(p.key)
+    // "uh oh", "mm hmm"
+    if word_at(parts, i + 1) && parts[i + 1].gap != .Glued && is_backchannel(sound, parts[i + 1].key) { return false }
+    if i == 0 { return true }
+    let last = parts[i - 1]
+    if sound == "hm" && p.gap != .Glued && is_word(last) && squeeze(last.key) == "m" { return false }
+    // "5 mm"
+    if sound == "m" && is_number(last) { return false }
+    // A word that is talked about: `I said "um" and left.`
+    let quoted = p.gap == .Glued && is_quote(last) && i + 1 < parts.len() && is_quote(parts[i + 1]) && parts[i + 1].gap == .Glued
+    !quoted
+}
+
+priv fn is_quote(p: Part) -> bool { p.mark is .Some('"' | '“' | '”' | '\'' | '‘' | '’') }
+
+/// The part before `i`; for the first one a number that no part has.
+priv fn before(i: u64) -> u64 { if i == 0 { std.u64.MAX } else { i - 1 } }
+priv fn word_at(parts: Vec<Part>, i: u64) -> bool { i < parts.len() && is_word(parts[i]) }
+priv fn comma_at(parts: Vec<Part>, i: u64) -> bool { i < parts.len() && is_comma(parts[i]) }
+/// The word at `i` in lower case; "" if there is none.
+priv fn key_at(parts: Vec<Part>, i: u64) -> view str from { parts } { if word_at(parts, i) { parts[i].key } else { "" } }
+
+/// Fillers come in chains ("um, like, you know"), so one that goes can show that its neighbour is one too.
+priv fn mark_context_fillers(parts: Vec<Part>, aggressive: bool, mut gone: Vec<bool>) {
+    let left = candidates(parts, aggressive)
+    for _ in 0..4 {
+        let kept: Vec<Candidate> = []
+        for c in left {
+            if is_filler(c, parts, gone) { for i in c.start..c.end { gone[i] = true } } else { kept.push(c) }
+        }
+        if kept.len() == left.len() { break }
+        left = move kept
+    }
+}
+
+priv fn candidates(parts: Vec<Part>, aggressive: bool) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    for i in 0..parts.len() {
+        if !is_word(parts[i]) { continue }
+        let next = said_after(parts, i)
+        match parts[i].key {
+            "like" => out.push(Candidate { start: i, end: i + 1, kind: .Like })
+            "y'know" => out.push(Candidate { start: i, end: i + 1, kind: .YouKnow })
+            "you" | "ya" => if next == "know" { out.push(Candidate { start: i, end: i + 2, kind: .YouKnow }) }
+            "basically" | "actually" | "literally" => if aggressive { out.push(Candidate { start: i, end: i + 1, kind: .Extra }) }
+            "i" => if aggressive && next == "mean" { out.push(Candidate { start: i, end: i + 2, kind: .Extra }) }
+            "sort" | "kind" => if aggressive && next == "of" { out.push(Candidate { start: i, end: i + 2, kind: .Extra }) }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The word behind `i`, if a blank and nothing else is between them.
+priv fn said_after(parts: Vec<Part>, i: u64) -> view str from { parts } {
+    if word_at(parts, i + 1) && parts[i + 1].gap != .Glued { parts[i + 1].key } else { "" }
+}
+
+priv fn is_filler(c: Candidate, parts: Vec<Part>, gone: Vec<bool>) -> bool {
+    let comma_before = comma_at(parts, before(c.start))
+    let comma_after = comma_at(parts, c.end)
+    // ", like," and, for the others, also ", you know."
+    let ends_flat = c.kind != .Like && (c.end >= parts.len() || is_flat_end(parts[c.end]))
+    if comma_before && (comma_after || ends_flat) { return true }
+    // "Like, I don't know."
+    if comma_after && opens_sentence(parts, gone, c.start) { return true }
+    match c.kind {
+        .Like => is_like_filler(c, parts, comma_after) || is_beside_filler(c, parts, gone)
+        .YouKnow => is_beside_filler(c, parts, gone)
+        .Extra => false
+    }
+}
+
+/// An end behind which "you know" is a tag and no question.
+priv fn is_flat_end(p: Part) -> bool { is_ellipsis(p) || p.mark is .Some('.' | '。' | '!' | '！') }
+
+priv fn is_like_filler(c: Candidate, parts: Vec<Part>, comma_after: bool) -> bool {
+    let left = key_at(parts, before(c.start))
+    let right = key_at(parts, c.end)
+    // "going to like, check", "and like, I"
+    if comma_after { return is_modal_or_to(left) || is_conjunction(left) }
+    // "should like ship"; "would like to" stays
+    if is_modal_or_to(left) && is_bare_verb(right) { return true }
+    // "was like totally", "is like 30 minutes"
+    is_copula(left) && (is_intensifier(right) || (first_char(right) is .Some(d) && is_digit(d)))
+}
+
+/// Next to a filler, with a pause or the start of a clause on the other side.
+priv fn is_beside_filler(c: Candidate, parts: Vec<Part>, gone: Vec<bool>) -> bool {
+    let left = if comma_at(parts, before(c.start)) { c.start - 1 } else { c.start }
+    if left > 0 && gone[left - 1] && is_pause_or_clause(parts, c.end) { return true }
+    let right = if comma_at(parts, c.end) { c.end + 1 } else { c.end }
+    if right >= parts.len() || !gone[right] { return false }
+    if c.start == 0 { return true }
+    let last = parts[c.start - 1]
+    is_comma(last) || is_sentence_end(last) || gone[c.start - 1] || is_conjunction(key_at(parts, c.start - 1))
+}
+
+priv fn is_pause_or_clause(parts: Vec<Part>, i: u64) -> bool {
+    i >= parts.len() || is_comma(parts[i]) || is_sentence_end(parts[i]) || is_clause_start(key_at(parts, i))
+}
+
+/// Whether only fillers and opening marks stand between `i` and the start of its sentence. Looks back over 64 fillers
+/// and no further, or a long run of them would take time by the square of its length.
+priv fn opens_sentence(parts: Vec<Part>, gone: Vec<bool>, i: u64) -> bool {
+    let at = i
+    let steps: u64 = 0
+    while at > 0 && (gone[at - 1] || (at >= 2 && is_comma(parts[at - 1]) && gone[at - 2])) {
+        at -= 1
+        steps += 1
+        if steps > 64 { return false }
+    }
+    while at > 0 && is_opening(parts[at - 1]) { at -= 1 }
+    at == 0 || is_sentence_end(parts[at - 1])
+}
+
+/// The parts of `gone` and the marks that make no sense without them.
+priv fn with_orphans(parts: Vec<Part>, gone: Vec<bool>) -> Vec<bool> {
+    let n = parts.len()
+    let drop = Vec.filled(n, false)
+    // A part that is known to begin a sentence, whatever is dropped before it
+    let opening: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if !gone[i] { i += 1; continue }
+        let start = i
+        while i < n && gone[i] { i += 1 }
+        // "uh...", "um-": the pause goes with its filler
+        while i < n && parts[i].gap == .Glued && (is_ellipsis(parts[i]) || is_dash(parts[i])) { i += 1 }
+        for k in start..i { drop[k] = true }
+        let stays_before = start > 0 && !drop[start - 1]
+        let dash_after = i < n && is_dash(parts[i])
+        if stays_before && is_dash(parts[start - 1]) && (dash_after || (!gone[i - 1] && is_dash(parts[i - 1]))) {
+            // "- uh -": nothing is left between the dashes
+            drop[start - 1] = true
+            if dash_after { drop[i] = true; i += 1 }
+            continue
+        }
+        let comma_before = stays_before && is_comma(parts[start - 1])
+        let full_stop = i < n && parts[i].mark is .Some('.' | '。') && !is_ellipsis(parts[i])
+        if comma_at(parts, i) {
+            drop[i] = true
+            if comma_before && !wants_comma(parts, drop, start - 1, i + 1, opening) { drop[start - 1] = true }
+        } else if comma_before {
+            if full_stop || i >= n { drop[start - 1] = true }
+        } else if full_stop && begins_sentence(parts, drop, start, opening) {
+            // "Um." was all of the sentence
+            drop[i] = true
+            opening = start
+        }
+    }
+    drop
+}
+
+/// Of ", uh," one comma stays after an opener ("So, uh, I", "John, um, I") and before a word that wants it
+/// ("I don't know, uh, maybe"). Elsewhere both were pauses. `comma` is the first one, `next` the part behind the second.
+priv fn wants_comma(parts: Vec<Part>, drop: Vec<bool>, comma: u64, next: u64, opening: u64) -> bool {
+    if is_comma_keeper(key_at(parts, next)) { return true }
+    let at = comma
+    while at > 0 && drop[at - 1] { at -= 1 }
+    if at == 0 || !is_word(parts[at - 1]) { return false }
+    let word = parts[at - 1]
+    if is_number(word) && next < parts.len() && is_number(parts[next]) { return true }
+    is_discourse_opener(word.key) || (!is_function_start(word.key) && begins_sentence(parts, drop, at - 1, opening))
+}
+
+/// Whether `i` is the first part of its sentence that stays, opening marks aside. `opening` is known to be one.
+priv fn begins_sentence(parts: Vec<Part>, drop: Vec<bool>, i: u64, opening: u64) -> bool {
+    let at = i
+    while at > 0 && at != opening {
+        at -= 1
+        if drop[at] { continue }
+        if is_sentence_end(parts[at]) { return true }
+        if !is_opening(parts[at]) && !(parts[at].mark is .Some('"')) { return false }
+    }
+    true
+}

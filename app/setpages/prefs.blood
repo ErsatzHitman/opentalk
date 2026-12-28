@@ -1,0 +1,121 @@
+/// Settings > Preferences.
+namespace setpages.prefs
+
+pub const THEME: u32 = 1
+pub const SOUNDS: u32 = 2
+pub const PAUSE: u32 = 3
+pub const MUTE: u32 = 4
+pub const PASTE: u32 = 5
+pub const KEEP: u32 = 6
+pub const SPACING: u32 = 7
+pub const AUTO_HIDE: u32 = 8
+pub const POSITION: u32 = 9
+pub const BUBBLE: u32 = 10
+pub const LANGUAGE: u32 = 11
+pub const LOGIN: u32 = 12
+pub const MICROPHONE: u32 = 13
+pub const WARM: u32 = 14
+pub const LOGIN_SETTINGS: u32 = 15
+
+priv const THEMES: [(str, conf.Theme); 3] = [("Light", .Light), ("Dark", .Dark), ("Auto", .Auto)]
+priv const POSITIONS: [(str, conf.PanelPosition); 3] = [("Bottom right", .BottomRight), ("Bottom center", .BottomCenter), ("Bottom left", .BottomLeft)]
+
+/// Launch at login is not part of the settings: the system knows it.
+pub struct State {
+    /// What the user just chose, and what the system said before.
+    login: Option<(bool, plat.LoginState)> = .None
+}
+
+pub fn State.fresh(mut s: State, d: page.Data) { if s.login is .Some(l) && l.1 != d.login { s.login = .None } }
+
+/// Name of the chosen microphone.
+pub fn device_label(c: conf.Config) -> str {
+    if c.mic_device_id is .None { return "System default" }
+    let name = c.mic_device_label.clone() ?? ""
+    if kit.trim(name).is_empty() { "Unavailable device" } else { name }
+}
+
+pub fn State.items(s: State, c: conf.Config, d: page.Data) -> Vec<page.Item> {
+    let v: Vec<page.Item> = [
+        setpages.build.group("Appearance")
+        setpages.build.segmented(THEME, "Theme", [t.0.clone() for t in THEMES], (THEMES.find_index() { t => t.1 == c.theme } ?? 2).to_u32())
+        setpages.build.group("Dictation")
+        setpages.build.toggle(SOUNDS, "Dictation sounds", "A short cue on start and stop", c.audio_cues)
+        setpages.build.toggle(PAUSE, "Pause media while dictating", "Resumes afterwards", c.pause_media)
+        setpages.build.toggle(MUTE, "Mute system audio while dictating", "Speakers are silent while you record", c.mute_system_audio)
+        setpages.build.toggle(PASTE, "Automatic pasting", "Into the app you were using", c.auto_paste)
+        setpages.build.toggle(KEEP, "Keep transcription in clipboard", "Instead of restoring what you had copied", c.keep_in_clipboard)
+        setpages.build.toggle(SPACING, "Smart spacing", "Add a space when continuing a sentence", c.smart_spacing)
+        setpages.build.group("Floating icon")
+        setpages.build.toggle(AUTO_HIDE, "Auto-hide when idle", "Only while recording or transcribing", c.floating_icon_auto_hide)
+        setpages.build.segmented(POSITION, "Start position", [p.0.clone() for p in POSITIONS], (POSITIONS.find_index() { p => p.1 == c.panel_position } ?? 0).to_u32())
+        setpages.build.toggle(BUBBLE, "Show app bubble", "The app you are dictating into", c.show_app_bubble)
+        setpages.build.group("Language")
+        setpages.build.choice(LANGUAGE, "Transcription language", catalog.language_name(c.language))
+        setpages.build.note("Pick one for better accuracy")
+    ]
+    v.append_move(s.startup(d))
+    v.push(setpages.build.group("Microphone"))
+    v.push(setpages.build.choice(MICROPHONE, "Input device", device_label(c)))
+    v.push(setpages.build.choice(WARM, "Keep microphone warm", setpages.pickers.WARM[setpages.pickers.warm_index(c.mic_warm_hold_secs)].0))
+    v.push(setpages.build.note("Instant next start while warm; released when idle (frees the audio engine's memory)"))
+    v
+}
+
+/// Nothing where the app cannot start at login, as in a test copy.
+priv fn State.startup(s: State, d: page.Data) -> Vec<page.Item> {
+    if d.login is .Unsupported { return [] }
+    let desc = match d.os {
+        .Windows => "Start OpenTalk in the tray when you sign in to Windows."
+        .Mac => "Start OpenTalk in the menu bar when you log in."
+        .Linux => if d.tray { "Start OpenTalk in the tray when you log in." } else { "Start OpenTalk when you log in." }
+    }
+    let on = if s.login is .Some(l) { l.0 } else { d.login is .On }
+    let v: Vec<page.Item> = [setpages.build.group("Startup"), setpages.build.toggle(LOGIN, "Launch at login", desc, on)]
+    if d.login is .SwitchedOff {
+        v.push(setpages.build.note("OpenTalk is switched off under Login Items in System Settings; turn it on there"))
+        v.push(setpages.build.button(LOGIN_SETTINGS, "Open System Settings", .Outline))
+    }
+    v
+}
+
+/// Turns the switch `id`; false when there is no such one.
+priv fn turn(mut c: conf.Config, id: u32, on: bool) -> bool {
+    match id {
+        SOUNDS => c.audio_cues = on
+        PAUSE => c.pause_media = on
+        MUTE => c.mute_system_audio = on
+        PASTE => c.auto_paste = on
+        KEEP => c.keep_in_clipboard = on
+        SPACING => c.smart_spacing = on
+        AUTO_HIDE => c.floating_icon_auto_hide = on
+        BUBBLE => c.show_app_bubble = on
+        _ => { return false }
+    }
+    true
+}
+
+pub fn State.on(mut s: State, mut c: conf.Config, d: page.Data, id: u32, e: page.Event) -> Vec<page.Effect> {
+    match e {
+        .Toggled { on } => {
+            if id == LOGIN && !(d.login is .Unsupported) {
+                s.login = .Some((on, d.login))
+                return [.Login { on }]
+            }
+            if turn(mut c, id, on) { [.Saved] } else { [] }
+        }
+        .Picked { index } => match id {
+            THEME => { c.theme = THEMES[std.num.min(index.to_u64(), 2)].1; [.Saved] }
+            POSITION => { c.panel_position = POSITIONS[std.num.min(index.to_u64(), 2)].1; [.Saved] }
+            _ => []
+        }
+        .Pressed => match id {
+            LANGUAGE => setpages.build.go(.Pick { picker: .Language })
+            MICROPHONE => setpages.build.go(.Pick { picker: .InputDevice })
+            WARM => setpages.build.go(.Pick { picker: .MicWarm })
+            LOGIN_SETTINGS => if d.login is .SwitchedOff { [.OpenLoginSettings] } else { [] }
+            _ => []
+        }
+        _ => []
+    }
+}

@@ -1,0 +1,40 @@
+/// The Settings index: one row per section with its present setting.
+namespace setpages.index
+
+/// Rows are numbered from here, in the order of `nav.SECTIONS`.
+pub const FIRST: u32 = 1
+
+priv fn icon(s: nav.Section) -> assets.Icon {
+    match s { .Preferences => .Sliders, .Hotkeys => .Keyboard, .SpeechToText => .Mic, .Cleanup => .Sparkle, .Privacy => .Shield, .About => .Info }
+}
+
+priv fn value(s: nav.Section, c: conf.Config, d: page.Data) -> page.Trailing {
+    match s {
+        .Hotkeys => match d.key_route {
+            .Direct => .Value { text: hotkey.label(c.hotkey, d.os) }
+            // What the desktop or its configuration says counts there, not our setting
+            .Desktop { label } => if label.is_empty() { .Chevron } else { .Value { text: label.clone() } }
+            .Command { .. } => .Chevron
+        }
+        .SpeechToText => .Value { text: if c.stt.engine is .Local { "Local model" } else { catalog.stt(c.stt.provider).name } }
+        _ => .Chevron
+    }
+}
+
+pub fn items(c: conf.Config, d: page.Data) -> Vec<page.Item> {
+    let v: Vec<page.Item> = []
+    let id = FIRST
+    for g in nav.groups() {
+        v.push(setpages.build.group(g.label))
+        for s in g.sections {
+            v.push(.Line { row: page.Row { id, lead: .Icon { icon: icon(s) }, primary: s.label(), trailing: value(s, c, d), height: 40.0 } })
+            id += 1
+        }
+    }
+    v
+}
+
+pub fn on(id: u32, e: page.Event) -> Vec<page.Effect> {
+    if !setpages.build.chosen(e) || id < FIRST || id - FIRST >= nav.SECTIONS.len().to_u32() { return [] }
+    setpages.build.go(.Settings { section: nav.SECTIONS[(id - FIRST).to_u64()] })
+}
