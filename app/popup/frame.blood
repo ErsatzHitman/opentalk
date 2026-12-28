@@ -182,6 +182,7 @@ pub fn Popup.send(mut p: Popup, mut u: tree.Ui, win: u32, outs: Vec<Out>) -> Vec
             .Rows { from, to } => if p.win.made { p.rows(mut u, from, to) }
             .Scroll { key } => if p.win.made { u.scroll_to(win, key) }
             .Focus { key } => if p.win.made { u.focus(win, key) }
+            .Symbols => u.symbols()
             _ => rest.push(o.clone())
         }
     }

@@ -1,8 +1,8 @@
 //! The same windows and trees without a screen, on a clock the test moves. The desktop is one
 //! display of 1440 x 900 points at scale 2 with a 40 point panel at the bottom.
-use crate::live::{flag, no_window, stores};
+use crate::live::{flag, no_symbols, no_window, stores};
 use crate::place::{self, Area, Ask};
-use crate::view::{Mover, Spot, Win, view};
+use crate::view::{Mover, Spot, Win, left_over, view};
 use crate::wire::{Able, Cmd, Ev, Options, Place, Test};
 use crate::{lock, push, push_record, wait_cmds};
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
@@ -31,7 +31,10 @@ type Moves = Arc<Mutex<Vec<(u32, Spot)>>>;
 struct Desk {
     pages: BTreeMap<u32, Page>,
     env: Env,
-    clip: String,
+    /// What the shortcuts of a field read and write as well.
+    clip: clipboard::MemoryClipboard,
+    /// Whose shortcuts the fields know.
+    keyboard: KeyPlatform,
     menu: Option<u32>,
     tray: bool,
     gpu: Option<(Gpu, Renderer)>,
@@ -47,7 +50,8 @@ pub fn run(o: Options) -> Result<(), String> {
     let mut d = Desk {
         pages: BTreeMap::new(),
         env: Env::new(false, 2.0),
-        clip: String::new(),
+        clip: clipboard::memory(),
+        keyboard: KeyPlatform::current(),
         menu: None,
         tray: false,
         gpu: None,
@@ -111,6 +115,9 @@ impl Desk {
             state.mover = Some(mover);
         }
         let mut rt = Runtime::new(state, view, size, self.env);
+        rt.set_key_platform(self.keyboard);
+        rt.use_clipboard(&self.clip);
+        rt.on_key = Some(left_over);
         let (sans, mono) = self.fonts.clone();
         if !sans.is_empty() || !mono.is_empty() {
             rt.update(move |_, tx| tx.set_font_families(sans, mono))
@@ -163,13 +170,14 @@ impl Desk {
             Cmd::Focus { win, key } => self.with(win, |p| p.rt.update(|_, tx| tx.focus_when_shown(key, false))),
             Cmd::ScrollTo { win, key } => self.with(win, |p| p.rt.update(|_, tx| tx.scroll_into_view(key))),
             Cmd::Input { win, .. } | Cmd::Title { win, .. } | Cmd::Announce { win, .. } => self.with(win, |_| {}),
-            Cmd::ClipSet { text, .. } => self.clip = text,
+            Cmd::ClipSet { text, .. } => self.clip.set_text(&text),
             Cmd::ClipGet { req } => {
-                push(Ev::Clipboard { req, text: Some(self.clip.clone()).filter(|t| !t.is_empty()) })
+                push(Ev::Clipboard { req, text: self.clip.text().map(|t| t.to_string()).filter(|t| !t.is_empty()) })
             }
             Cmd::Displays { req } => push(Ev::Displays { req, json: DISPLAYS.into() }),
             Cmd::Tray { .. } => self.tray = true,
             Cmd::Menu { win, .. } => self.menu = Some(win),
+            Cmd::Symbols => no_symbols(),
             Cmd::Test(t) => self.test(t),
             Cmd::RowsReset { .. } | Cmd::RowPut { .. } => {
                 stores(cmd);
@@ -229,6 +237,13 @@ impl Desk {
                 let written = self.png(win).and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string()));
                 (req, written.map(|_| path))
             }
+            Test::Keyboard { req, of } => {
+                self.keyboard = of.unwrap_or(KeyPlatform::current());
+                for p in self.pages.values_mut() {
+                    p.rt.set_key_platform(self.keyboard)
+                }
+                (req, Ok(String::new()))
+            }
             Test::Event { req, record } => {
                 push_record(record);
                 (req, Ok(String::new()))
@@ -261,12 +276,13 @@ impl Desk {
     }
 
     fn key(&mut self, win: u32, key: &str, m: u8) -> Answer {
+        let on = self.keyboard;
         let p = self.page(win)?;
         let key = parse_key(key).ok_or(format!("no key {key:?}"))?;
-        let on = |bit: u8| m & bit != 0;
-        let mods = Mods { shift: on(1), ctrl: on(2), alt: on(4), cmd: on(8), logo: on(16) };
-        p.rt.key(KeyEvent { key, mods });
+        p.rt.key(pressed(key, m, on));
         p.rt.frame(FRAME);
+        // What is pasted comes in the frame after.
+        p.rt.frame(0.0);
         Ok(String::new())
     }
 
@@ -313,7 +329,31 @@ fn drag(rt: &mut Runtime<Win>, x: f32, y: f32, dx: f32, dy: f32) {
     rt.pointer_up(x + dx, y + dy);
 }
 
-fn parse_key(s: &str) -> Option<Key> {
+/// `key` with the keys of `held` down, in the words a window of the system `on` has for it.
+pub fn pressed(key: Key, held: u8, on: KeyPlatform) -> KeyEvent {
+    const HERE: KeyPlatform = KeyPlatform::current();
+    let is = |bits: u8| held & bits != 0;
+    // Command and the Windows key are one key by two names.
+    let (shift, ctrl, alt, logo) = (is(1), is(2), is(4), is(8 | 16));
+    let mac = on == KeyPlatform::Mac;
+    // Rune takes `cmd` for this system's key. Of another system it understands `cmd` alone for the
+    // Command key, and `logo` beside Ctrl.
+    let mods = if mac {
+        Mods { shift, ctrl, alt, cmd: logo, logo: logo && (HERE == KeyPlatform::Mac || ctrl) }
+    } else {
+        Mods { shift, ctrl, alt, cmd: ctrl && HERE != KeyPlatform::Mac, logo }
+    };
+    let command = if mac { logo } else { ctrl && !(alt && on == KeyPlatform::Windows) };
+    let key = match key {
+        Key::Text(t) if command && t != " " => {
+            Key::Command(t.chars().next().expect("one character").to_ascii_lowercase())
+        }
+        other => other,
+    };
+    KeyEvent { key, mods }
+}
+
+pub fn parse_key(s: &str) -> Option<Key> {
     Some(match s {
         "Enter" => Key::Enter,
         "Escape" => Key::Escape,
@@ -326,6 +366,7 @@ fn parse_key(s: &str) -> Option<Key> {
         "Down" => Key::Down,
         "Home" => Key::Home,
         "End" => Key::End,
+        "Insert" => Key::Insert,
         "PageUp" => Key::PageUp,
         "PageDown" => Key::PageDown,
         _ if s.starts_with('F') && s.len() > 1 => Key::Function(s[1..].parse().ok()?),

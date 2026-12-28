@@ -16,11 +16,12 @@ mod linux {
 
     /// Set for the program under test, to the name of what it does.
     const ROLE: &str = "LIVE_ROLE";
-    const ROLES: [(&str, fn()); 5] = [
+    const ROLES: [(&str, fn()); 6] = [
         ("closed by the user", closed_by_the_user),
         ("closed and opened in one go", closed_and_opened_in_one_go),
         ("height of the content", height_of_the_content),
         ("shortcut", shortcut),
+        ("keys", keys),
         (NO_DRIVER, without_a_driver),
     ];
 
@@ -219,5 +220,55 @@ mod linux {
         xdotool(&["key", "ctrl+F9"]);
         until("down", |e| is(e, 34, 6, 1));
         until("up", |e| is(e, 34, 6, 0));
+    }
+
+    /// A field gets the keys as the desktop sends them, and each key that is held is told once.
+    fn keys() {
+        const EDIT: u8 = 6;
+        const HAS_KEYS: u8 = 7;
+        const KEY: u8 = 9;
+        let mut b = open(1, 0, "Field", (200.0, 100.0), 0);
+        b.extend(command(2, 1, &[1, 0, 0, 0, 0, 1, 98]));
+        b.extend([98, 0, 0, 0, 0, 0, 0, 0, 0, 7]); // the page around it is told, as in the app
+        text(&mut b, "one two");
+        b.push(80);
+        text(&mut b, "field");
+        for (number, size) in [(16, 150.0), (17, 30.0)] {
+            b.push(number);
+            floats(&mut b, &[size])
+        }
+        b.push(152);
+        for number in [95u8, 96] {
+            b.push(number);
+            b.extend([number, 0, 0, 0, 0, 0, 0, 0])
+        }
+        b.extend([0, 0]);
+        b.extend(command(3, 1, &[1]));
+        b.extend(command(9, 1, &[]));
+        text(&mut b, "field");
+        submit(&b);
+        until("size", |e| e[0] == 21);
+        // Nobody else gives the window the keys: there is no window manager.
+        xdotool(&["search", "--sync", "--onlyvisible", "--name", "^Field$", "windowfocus", "--sync"]);
+        until("the field has keys", |e| is(e, HAS_KEYS, 1, 1));
+        let press = |chord: &str, held: u8, name: &str| {
+            xdotool(&["key", chord]);
+            let seen = until(name, |e| e[0] == KEY && e.ends_with(name.as_bytes()));
+            assert_eq!(seen.last().unwrap()[13], held, "{chord}");
+        };
+        // A key that the field has no use for itself.
+        press("shift+F8", 1, "F8");
+        press("ctrl+F8", 2, "F8");
+        press("alt+F8", 4, "F8");
+        press("super+F8", 16, "F8");
+        press("ctrl+j", 2, "cmd:j");
+        xdotool(&["key", "ctrl+a"]);
+        xdotool(&["key", "x"]);
+        until("replaced", |e| e[0] == EDIT && e.ends_with(b"\x01\0\0\0x"));
+        xdotool(&["key", "ctrl+z"]);
+        until("undone", |e| e[0] == EDIT && e.ends_with(b"one two"));
+        xdotool(&["key", "End"]); // the undone text is selected
+        xdotool(&["key", "ctrl+BackSpace"]);
+        until("a word less", |e| e[0] == EDIT && e.ends_with(b"one "));
     }
 }

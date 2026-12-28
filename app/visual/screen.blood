@@ -44,7 +44,7 @@ pub fn Screen.new(h: Home, os: hotkey.Os, dark: bool, now_ms: i64, version: str)
         os, version: version.clone(), now_ms, utc_offset: 0, engine_mb: 27, cleanup_prompt: llm.system_prompt("", h.c.language, [])
         paths: page.Paths { data: h.dir.clone(), config: "${h.dir}/config.json", history: "${h.dir}/history.jsonl", logs: "${h.dir}/logs", models: "${h.dir}/models" }
     }
-    Screen { s: Stage.new(), p: popup.Popup.new(h.c, d.clone()), d, c: h.c.clone(), dark, file: h.file.clone() }
+    Screen { s: Stage.new(os), p: popup.Popup.new(h.c, d.clone()), d, c: h.c.clone(), dark, file: h.file.clone() }
 }
 
 /// Tells the popup something and does what it answers with. Its questions are answered by the next `settle`.

@@ -53,7 +53,10 @@ pub fn Desk.key(mut x: Desk, name: str, mods: u8 = 0) -> Vec<Out> {
     let typing = x.p.editing()
     let moves = !x.p.astray()
     if name == "Escape" { return x.ui(.Escape { win: 1, token: page_token }) }
-    if typing && name != "Tab" { return [] }
+    // A field passes on what it has no use for.
+    let lines = x.p.spot() is .Item { id } && x.p.text_field(id) is .Some(.Multiline { .. })
+    let passed = match name { "Tab" => true, "Up" | "Down" => mods == 0 && !lines, "Left" => mods == ALT, "cmd:a" | "cmd:c" | "cmd:x" | "cmd:v" | "cmd:z" | "cmd:y" => false, _ => name.starts_with("cmd:") }
+    if typing && !passed { return [] }
     let out: Vec<Out> = []
     if token_of(at) != page_token { out.append_move(x.ui(.Key { win: 1, token: token_of(at), mods, name: name.clone() })) }
     out.append_move(x.ui(.Key { win: 1, token: page_token, mods, name: name.clone() }))

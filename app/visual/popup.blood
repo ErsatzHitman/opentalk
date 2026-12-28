@@ -97,7 +97,7 @@ priv fn Screen.at_page(mut x: Screen, name: str, a: Args) needs { ui.Raw } fails
         x.let_go()?
     }
     if a.value("--type") is .Some(text) { x.typed(text)? }
-    if a.has("--select-all") { x.key("a", 2)? }
+    if a.has("--select-all") { x.key("a", popup.main_key(x.d.os))? }
     let fx: Vec<page.Effect> = []
     if a.value("--toast") is .Some(text) { fx.push(.Toast { text: text.clone() }) }
     if a.has("--confirm") { fx.push(.Ask { title: "Delete this entry?", body: "It is removed from this computer and cannot be recovered.", action: "Delete", destructive: true, then: .DeleteEntry { id: 1 } }) }
