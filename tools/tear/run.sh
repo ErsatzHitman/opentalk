@@ -23,6 +23,12 @@ case "$mode" in quick) runs=${RUNS:-500} ;; long) runs=${RUNS:-100000} ;; bugs) 
 if [ "$mode" = long ]; then seed=${SEED:-$(od -An -N6 -tu8 /dev/urandom | tr -d ' ')}; else seed=${SEED:-1}; fi
 jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}
 command -v blood >/dev/null || PATH="$HOME/.blood/bin:$PATH"
+# The models hold the app loop, and with it the bridge: the program must find that library (as in tools/dev/check.sh)
+case "$(uname -s)" in
+  Linux) export BLOOD_CC="$repo/tools/dev/cc/clang" OPENTALK_TEST_LIBS="$repo/app/ui/vendor/linux" ;;
+  Darwin) export BLOOD_CC="$repo/tools/dev/cc/clang" OPENTALK_TEST_LIBS="$repo/app/ui/vendor/mac" ;;
+  *) PATH="$repo/app/ui/vendor/win:$PATH" ;;
+esac
 export PATH
 # The addresses in a backtrace differ each time
 export BLOOD_BACKTRACE=0
