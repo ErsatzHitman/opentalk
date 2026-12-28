@@ -209,8 +209,15 @@ pub shareable service Login {
     fn open_settings()
 }
 
+/// Straight RGBA, `size` by `size`. `size` may be smaller than asked when the app has nothing larger.
 @derive(Eq, Show)
-pub struct Icon { pub name: str, pub size: u32, pub rgba: Vec<u8> }
+pub struct Icon {
+    pub name: str
+    pub size: u32
+    pub rgba: Vec<u8>
+    /// Linux: the picture as SVG text, for `ui` to draw, when the app brings no pixels. Then `rgba` is empty.
+    pub svg: str = ""
+}
 pub shareable service Apps {
     /// Name and picture of an app, `size` pixels; may take tens of ms, so call it from a lane.
     fn icon(target: Target, size: u32) -> Option<Icon>
