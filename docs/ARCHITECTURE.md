@@ -137,19 +137,22 @@ Rules the types do not show:
 |---|---|---|
 | `runner.run_ui` | main thread | Rune, macOS main-thread work; says when it is over |
 | `App.run` | 1 | the loop: owns `core.State`, pill, popup, timers, sounds |
-| `pump_keys`, `pump_host`, `pump_mic`, `pump_ui` | 4 | each waits for one source and posts a `Note` |
-| `Secrets.changed`, `Engine.changed` | 2 | the same for keys and downloads |
+| `pump_ui` | 1 | waits for the windows and posts a `Note` |
+| `attend(dir)` | 1 | holds the forks for the pumps below, all lanes and the bars (14), and comes back when the app has left |
+| `pump_keys`, `pump_host`, `pump_mic` | 3 | each waits for one source and posts a `Note` |
+| `pump_secrets`, `pump_engine` | 2 | the same for keys and downloads |
 | `pump_packets` | 1 | `Mic.packet` to `Speech.feed`; the loop has no part in it |
 | `stt.Speech.run` | 1 | the session lane: the live or local session of the recording |
-| `lane_jobs` | 3 | `work.run`, tests |
+| `lane_jobs` | 3 | `work.ready` before a recording (a keyring can take seconds), `work.run`, tests; when leaving, `Board.finish` and `Engine.shutdown` |
 | `lane_files` | 1 | **everything that writes** (config, history, keys, launch at login, reset) and reads of the history, in the order given |
-| `lane_system` | 2 | slow questions that change nothing: devices, app icons, login state |
+| `lane_system` | 2 | slow questions that change nothing: devices, app icons, permissions, stored keys |
+| `lane_clicks` | 1 | what other programs answer, in the order of the clicks: copy, open, the system's own questions, downloads |
 | `room.run` | 2 | cues and mute; media, which can be slow |
 | `mic.run_recorder`, `mic.run_cues`, `Http.run`, `Engine.run` | 4 | as named |
-| bars | 1 | 30 times a second while recording: `Mic.level` to `ui.set_live`; asleep otherwise (`Mic.arm_wake`) |
+| bars | 1 | 30 times a second while recording: `Mic.take_peak` to `Screen.live`; asleep otherwise (`Mic.arm_wake`) |
 | hook thread, clipboard thread, host window or socket, D-Bus waits, CoreAudio mute, keychain question | `Thread.spawn` inside a system layer | calls that block, or that a system ties to one thread |
 
-**The pool.** These are 22 forks that live as long as the app, and each holds a worker. Blood's pool is as wide as `BLOOD_THREADS`, or the number of CPUs when that is not set, and it is made on first use: `std.os.args()` is enough, and so is a thread that a library started. If it is too narrow the last forks never run, without any message. `opentalk/start.blood` therefore does two things, and `main` calls them in this order:
+**The pool.** These are 24 forks that live as long as the app, and each holds a worker. Blood's pool is as wide as `BLOOD_THREADS`, or the number of CPUs when that is not set, and it is made on first use: `std.os.args()` is enough, and so is a thread that a library started. If it is too narrow the last forks never run, without any message. `opentalk/start.blood` therefore does two things, and `main` calls them in this order:
 
 1. Its very first statement sets `BLOOD_THREADS=32` (`setenv`, `_putenv_s`) [ran, wine].
 2. With the pool in place it asks `Tasks.width()`. If that is below 32, it starts the program again once with the variable set (`exec_replace`, not on Windows; `OPENTALK_WIDENED` prevents a loop). Arguments with spaces and UTF-8 survive [ran, also with a library that started a thread first].
@@ -158,14 +161,14 @@ Info.plist sets the variable too (`LSEnvironment`), and `--selftest` fails when 
 
 A spawned thread cannot reach a layer with state: it gets channels as its argument. A layer cannot fork; that is why sessions have a lane of their own, given by `main`.
 
-**Order of writes.** `Order.lane()` decides where an order goes; the sender cannot choose. A key saved twice keeps the second value, and a reset comes after both. When a page saves a key, the loop tells the core `SecretsChanged` at once (the answer of a running test no longer counts) and closes a `Gate`: a microphone start, a job or a test that comes now waits until the lane answers `SecretSaved`. Order and `Gate` are tested with a slow stand-in [ran]. `Secrets.set` must take at most 3 s.
+**Order of writes.** `Order.lane()` decides where an order goes; the sender cannot choose. A key saved twice keeps the second value, and a reset comes after both. When a page saves a key, the loop tells the core `SecretsChanged` at once (the answer of a running test no longer counts) and closes a `Gate`: a microphone start, a job or a test that comes now waits until the lane answers `SecretSaved`. Order and `Gate` are tested with a slow stand-in [ran]. A config that was read before a newer save is read again (`Reload{saves}`). `Secrets.set` must take at most 3 s.
 
 ### 5.2 One dictation
 
 ```
 key -> hook thread -> Keys.next -> pump_keys -> Queues.post(Key) -> App.hear -> core.step(KeyDown)
   -> [PillHere, Pill(Preparing), OpenMic, SaveClipboard, PillApp, SetTimer, EscCapture, Phase]
-  -> carry_out: tree to Rune first; work.ready? -> Speech.begin -> Mic.start
+  -> carry_out: tree to Rune first; Check -> lane_jobs: work.ready -> Checked -> Speech.begin -> Mic.start
 Mic.event(Live) -> MicLive -> [Pill(Recording), RoomBegin]
 Mic.packet -> pump_packets -> Speech.feed(seq, pcm) -> session lane (Speech.run) -> provider or local engine
 key again -> [Pill(Thinking), CloseMic, RoomEnd, RunJob] ; Mic.event(Done{audio}) -> job goes to lane_jobs
@@ -173,7 +176,7 @@ work.run: silence check -> Speech.finish -> clean -> AI -> snippets -> Board.pas
   -> JobDone -> [AddEntry, ForgetClipboard, Pill(Idle), Toast?]
 ```
 
-Commands are carried out in order, and none may block the loop for more than a few ms. `RunJob` can come before the sound: the runner keeps the job in `waiting` until `Mic.event(Done)`, and after 2 s takes `Mic.salvage()`.
+Commands are carried out in order, and none may block the loop for more than a few ms. `RunJob` can come before the sound: the runner keeps the job in `waiting` until `Mic.event(Done)`, and after 2 s takes `Mic.salvage()`. A start that the microphone answers neither with a sound nor with a failure is refused after 5 s, with the card of a failed start.
 
 **Live sessions.** Two services in `work` connect the sides: `Sessions` holds the queues, `SpeechLive` is the `stt.Speech` that uses them. The rules:
 
@@ -188,23 +191,28 @@ Order, cancel, late packets and the way back to the whole recording are tested [
 
 `page.Data` is a snapshot of all a page may show. Pages never fetch: they return `Fetch{need}`, a lane answers with `Facts`, the runner stores it in `Data` and sends `popup.In.Data`. Settings have one owner, `core.State.cfg`; the popup works on a copy and sends the whole `Config` back with `Saved`.
 
+The runner gives the popup one input at a time: what it asks for can lead to the next input, which waits. A `Quit` from the popup itself is carried out when it has said everything.
+
+One provider test runs at a time. It has the fixed number `work.TEST_SEQ` at `api.Cancels`; a newer test, or leaving, cancels the one before it. Whoever cancels it calls `forget` when the test has answered, or the next one would end at once.
+
+`Reset` removes files in lane Files. Settings or history entries that were written behind it, while it was still at work, are taken back when it has answered: the default settings are saved again and the history is emptied.
+
 ### 5.4 Quit
 
 Every way out goes through `App.quit`: tray, pill menu, `--quit`, SIGTERM, log-off, Cmd+Q, and a Rune that ended by itself.
 
 1. The popup gets `Close`, and its effects are carried out. This commits a field that is being edited. It must come first, because the core hears nothing after `Quit`.
 2. The core gets `Quit`: recording and job are dropped, then `Shutdown`.
-3. `App.go` in `runner/leave.blood` puts things back. What takes long starts first and runs side by side; together at most 3 s, because a log-off waits no longer:
+3. `App.go` in `runner/leave.blood` puts things back. Everything starts first and runs side by side. The limits count from the start of leaving, so together they take at most 3 s, because a log-off waits no longer:
 
-| Step | Limit |
+| Step | Until |
 |---|---|
-| `Room` closes: unmute, resume media | 1 s (800 ms inside) |
-| `Mic.quit`, `Speech.stop`, no more orders for the lanes | none needed |
-| `Board.finish`: owed restore, X11 hand-over | 1 s inside |
-| lane Files writes what is queued | 1.5 s |
-| `Engine.shutdown` | 1 s inside |
-| cancelled jobs | 300 ms |
-| `Keys.stop`, pumps end, log is flushed, `Host.release` | none needed |
+| `Room` closes: unmute, resume media; then `Cues.quit` | 1 s |
+| `Board.finish` in a lane: owed restore, X11 hand-over | 1.3 s |
+| lane Files writes what is queued | 2.5 s |
+| `Engine.shutdown` in a lane | 2.7 s |
+| cancelled jobs, when the clipboard and the engine have answered | 2.8 s |
+| `Mic.quit`, `Speech.stop`, cancel of a provider test, `Keys.stop`, pumps end, log is flushed, `Host.release` | none needed |
 | tree command `quit`, then `Queues.finish(code)` | none needed |
 
 `main` waits for `Queues.wait_finish(6000)` after `run_ui` has returned, stops `Http`, and calls `std.sys.Process.exit` with the code. The exit is needed: threads that wait for ever do not end by themselves.
@@ -235,7 +243,7 @@ The files are the contract; read them before writing. The important ones:
 | `local/local.blood`, `room/room.blood` | services `Engine`, `Room` |
 | `page/page.blood` | `Item Row Body Event Effect Confirm Need Data` |
 | `pill/pill.blood`, `popup/popup.blood`, `look/look.blood` | `In`, `Out`, `on`, `draw`, `Palette`, tokens |
-| `runner/inbox.blood`, `gate.blood`, `lanes.blood`, `leave.blood` | `Note Facts Order Lane`, service `Queues`; what waits for a key; pumps and lanes; leaving |
+| `runner/inbox.blood`, `gate.blood`, `lanes.blood`, `leave.blood`, `screen.blood` | `Note Facts Order Lane`, service `Queues`; what waits for a key; pumps and lanes; leaving; service `Screen`, the way to Rune: `Screen.Rune` in the app, a stand-in in tests, which cannot provide `ui.Raw` |
 | `opentalk/start.blood` | the width of the pool |
 | `store/*.blood` | service `Guard` (lock between processes), `Log`, file functions |
 | `tree/tree.blood`, `ui/ui.blood` | the protocol; `send`, `next`, `run`, `set_live` |
