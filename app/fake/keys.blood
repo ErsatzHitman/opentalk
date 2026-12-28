@@ -1,0 +1,127 @@
+namespace fake
+
+/// The keyboard and the windows in the hand of a test.
+pub shareable service KeysCtl {
+    /// Physical keys, "+LC +LW -LW": presses and releases, by the names a hotkey uses or L/R with
+    /// C, W, A, S for a side of Ctrl, Win, Alt, Shift. They go through the real matcher, so what
+    /// comes out depends on what the app told it.
+    fn type_keys(script: str)
+    /// Any event, past the matcher: `Lost`, `Assigned`, `NotSwallowed`.
+    fn say(e: plat.KeyEvent)
+    /// Another window comes to the front.
+    fn show(target: plat.Target)
+    fn route_is(r: plat.KeyRoute)
+    /// Commands in order, without what `start` was given.
+    fn told() -> Vec<plat.KeyCommand>
+    /// The hotkey now; `.None` before `start` and after `stop`.
+    fn listens_for() -> Option<hotkey.Spec>
+    /// Keys that the app in front did not get.
+    fn swallowed() -> u64
+}
+
+priv struct KeysState {
+    m: Option<hotkey.Matcher> = .None
+    down: Vec<u32> = []
+    front: Option<plat.Target> = .None
+    route: plat.KeyRoute = .Direct
+    told: Vec<plat.KeyCommand> = []
+    swallowed: u64 = 0
+}
+
+priv fn release_events(move c: std.sync.Channel<plat.KeyEvent>) { std.sync.Channel.release(move c) }
+
+priv fn key_code(name: str, os: hotkey.Os) -> u32 {
+    match name {
+        "LC" => hotkey.VK_LCONTROL
+        "RC" => hotkey.VK_RCONTROL
+        "LW" => hotkey.VK_LWIN
+        "RW" => hotkey.VK_RWIN
+        "LA" => hotkey.VK_LMENU
+        "RA" => hotkey.VK_RMENU
+        "LS" => hotkey.VK_LSHIFT
+        "RS" => hotkey.VK_RSHIFT
+        _ => hotkey.key_by_name(name, os) ?? hotkey.VK_UNMAPPED
+    }
+}
+
+priv fn KeysState.held(s: KeysState, main: u32) -> hotkey.Held {
+    let mods: u32 = 0
+    for vk in s.down { mods = mods | hotkey.mod_bit(vk) }
+    hotkey.Held { mods, main: s.down.contains(main) }
+}
+
+/// What the matcher says to the app.
+priv fn to_app(m: hotkey.Matcher, e: hotkey.Event) -> plat.KeyEvent {
+    match e {
+        .CaptureUpdate => .Captured { accel: m.capture_preview(), done: false }
+        .CaptureDone => .Captured { accel: m.capture_result() ?? "", done: true }
+        .CaptureCancel => .CaptureCancelled
+        _ => .Key { event: e, at_ns: std.perf.now_ns() }
+    }
+}
+
+priv fn KeysState.key(mut s: KeysState, name: str, down: bool) -> Vec<plat.KeyEvent> {
+    let .Some(m) = s.m else { return [] }
+    let vk = key_code(name, m.os)
+    let held = s.held(m.main_key())
+    let o = m.step(vk, down, false, held, std.perf.now_ns().to_f64() / 1000000.0)
+    s.down.retain() { x => x != vk }
+    if down && !o.swallow { s.down.push(vk) }
+    if o.swallow { s.swallowed += 1 }
+    s.m = .Some(m)
+    let out: Vec<plat.KeyEvent> = []
+    for e in o.events() { out.push(to_app(m, e)) }
+    out
+}
+
+/// The `Up` of a press that this command cut short.
+priv fn KeysState.obey(mut s: KeysState, c: plat.KeyCommand) -> Option<hotkey.Event> {
+    s.told.push(c.clone())
+    let .Some(m) = s.m else { return .None }
+    let held = s.held(m.main_key())
+    let cut: Option<hotkey.Event> = .None
+    match c {
+        .SetHotkey { spec } => cut = m.set_spec(spec, held)
+        .EscCapture { on } => m.esc_capture = on
+        .BeginCapture => cut = m.begin_capture(held, std.perf.now_ns().to_f64() / 1000000.0)
+        .EndCapture => cut = m.end_capture(held)
+        .RearmCapture => m.capture_rearm()
+        .MaskStartMenu { on } => m.mask_enabled = on
+        .Reset => cut = m.reset(held)
+    }
+    s.m = .Some(m)
+    cut
+}
+
+pub layer Keys(): plat.Keys, KeysCtl {
+    let state: std.sync.Mutex<KeysState> = std.sync.Mutex.new(KeysState {})
+    let events: std.sync.Channel<plat.KeyEvent> = std.sync.Channel.new(0)
+    defer release_events(move events)
+    fn start(spec: hotkey.Spec, allow_injected: bool) {
+        state.with { mut s => s.m = .Some(hotkey.Matcher.new(hotkey.Os.current(), spec)) }
+        let _ = events.send(.Live)
+    }
+    fn tell(c: plat.KeyCommand) {
+        if state.with({ mut s => s.obey(c) }) is .Some(e) { let _ = events.send(.Key { event: e, at_ns: std.perf.now_ns() }) }
+    }
+    fn next(wait_ms: u64) -> Option<plat.KeyEvent> { match events.recv_timeout(wait_ms * 1000000) { .Ok(e) => .Some(e), .Err(_) => .None } }
+    fn front() -> Option<plat.Target> { state.with { mut s => s.front.clone() } }
+    fn route() -> plat.KeyRoute { state.with { mut s => s.route.clone() } }
+    fn stop() { state.with { mut s => s.m = .None } }
+
+    fn type_keys(script: str) {
+        for tok in script.split(" ") {
+            let out = state.with { mut s => s.key(tok[1..tok.len()], tok.byte(0) == '+') }
+            for e in out { let _ = events.send(e.clone()) }
+        }
+    }
+    fn say(e: plat.KeyEvent) { let _ = events.send(e.clone()) }
+    fn show(target: plat.Target) {
+        state.with { mut s => s.front = .Some(target.clone()) }
+        let _ = events.send(.Front { target: target.clone() })
+    }
+    fn route_is(r: plat.KeyRoute) { state.with { mut s => s.route = r.clone() } }
+    fn told() -> Vec<plat.KeyCommand> { state.with { mut s => s.told.clone() } }
+    fn listens_for() -> Option<hotkey.Spec> { state.with { mut s => if s.m is .Some(m) { .Some(m.spec) } else { .None } } }
+    fn swallowed() -> u64 { state.with { mut s => s.swallowed } }
+}

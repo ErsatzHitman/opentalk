@@ -348,6 +348,7 @@ Packages: `OpenTalk-windows-x64.zip` (folder with exe, `runebridge.dll`, `libcur
 
 - One agent, one package of work, one git worktree, one branch. Touch only the files your package owns.
 - The contracts of the seed are fixed. If one is wrong: change it in your branch as a separate commit titled `contract: ...`, keep it additive (new field with default, new function), and say so in your result. The merger applies it to `app/` before the next wave. Never edit another package's code.
+- `fake` has a layer for every `plat` service and for `store.Guard`. Beside each stands a service that moves it: `provide { fake.Host() } { fake.HostCtl.say(.SessionEnds) }`. Its keys go through the real matcher.
 - Tests needing another package's stub use `fake` or a scripted layer. If a result depends on code of the same wave, mark the test `// after <package>`; the merger runs all of them.
 - Defects in another package go into your result, with a script or test that shows them. Wave 7 (`fix-round`) closes them all with the right to change every file of the port, while the Rust app is still there to compare with. Only `app-main`, which is alone in its wave, may fix a line that blocks it.
 - After each wave: merge, `blood check`, all tests, IR for five targets, `grep STUB`, then the next wave.
