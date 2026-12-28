@@ -4,6 +4,8 @@ namespace macin
 /// The state between the steps, in a box because a layer has none of its own.
 pub linear struct Hands {
     taken_back: Shared<Mutex<Vec<u64>>>
+    /// The app quits: no long waits any more.
+    leaving: Shared<Atomic<bool>>
     log: std.sync.Sink<Note>
     /// The paste under way.
     seq: u64 = 0
@@ -18,13 +20,12 @@ pub linear struct Hands {
     /// The layout as of the last look.
     v_key: u32 = ANSI_V
     input_method: bool = false
-    /// How long the main thread may let the user's clipboard wait.
-    patience: u64 = PATIENT_LIMIT
 }
 pub fn Hands.close(move a: Hands) needs { Os } {
-    let Hands { taken_back, log, promise, .. } = move a
+    let Hands { taken_back, leaving, log, promise, .. } = move a
     if promise is .Some(p) { let _ = done_on_main(.Forget { p }, LAST_LIMIT) }
     Shared.release_mutex(move taken_back)
+    Shared.release_atomic(move leaving)
     std.sync.Sink.release(move log)
 }
 
@@ -36,7 +37,13 @@ priv const BUSY_READ_LIMIT: u64 = 3000000000
 priv fn of<R>(h: u64, f: |mut Hands| -> R from { f }) -> R { std.hot.with_box_mut<Hands, R>(h, f) }
 priv fn target_of(h: u64) -> Option<plat.Target> { of<Option<plat.Target>>(h, { mut a => a.target.clone() }) }
 priv fn bundle_id_of(t: Option<plat.Target>) -> str { match t { .Some(t) => t.class_name.clone(), .None => "" } }
-priv fn patience_of(h: u64) -> u64 { of<u64>(h, { mut a => a.patience }) }
+/// An owed clipboard goes back within `finish`, which has a second: 0.8 for the app that reads our text,
+/// the rest for the main thread.
+priv const LAST_LIMIT: u64 = 200000000
+priv fn leaving(h: u64) -> bool { of<bool>(h, { mut a => a.leaving.with() { l => l.load(.Acquire) } }) }
+/// How long the main thread may let the user's clipboard wait.
+priv fn patience_of(h: u64) -> u64 { if leaving(h) { LAST_LIMIT } else { PATIENT_LIMIT } }
+priv fn warn(h: u64, line: str) { of<()>(h, { mut a => let _ = a.log.send(Note { warning: true, line: line.clone() }) }) }
 priv fn promise_of(h: u64) -> Option<Promise> { of<Option<Promise>>(h, { mut a => a.promise }) }
 
 /// Every paste asks again, so a new layout needs no notification.
@@ -46,13 +53,13 @@ priv fn look_at_layout(h: u64) needs { Os } {
 }
 
 /// Waits until an app has read our text and gives the time from which the user's clipboard may come
-/// back; 0 when nobody has within `limit` of the keystroke.
-priv fn wait_read(p: Promise, limit: u64) -> u64 needs { Os } {
+/// back; 0 when nobody has within `limit` of the keystroke, or until the app quits.
+priv fn wait_read(h: u64, p: Promise, limit: u64) -> u64 needs { Os } {
     loop {
         let r = p.reads()
         let at = r.restore_at()
         if at != 0 { return at }
-        if std.perf.now_ns() >= r.sent_ns + limit { return 0 }
+        if std.perf.now_ns() >= r.sent_ns + limit || leaving(h) { return 0 }
         let _ = Os.usleep(5000)
     }
 }
@@ -90,6 +97,7 @@ priv layer Fingers(h: u64): flow.Desk needs { std.sys.Fs, Os } {
                 .Kept
             }
             .TooBig => .TooBig
+            .Huge => .Huge
             .Lost => .Failed
             .Denied => .Denied
         }
@@ -98,19 +106,24 @@ priv layer Fingers(h: u64): flow.Desk needs { std.sys.Fs, Os } {
     fn restore() -> bool {
         let kept = of<Option<Snapshot>>(h, { mut a => std.mem.replace(mut a.kept, Option<Snapshot>.None) })
         let .Some(snap) = kept else { return false }
-        let .Some(p) = of<Option<Promise>>(h, { mut a => let p = a.promise; a.promise = .None; p }) else { return false }
-        done_on_main(.Restore { snap, p }, patience_of(h))
+        let .Some(p) = promise_of(h) else { return false }
+        let ok = done_on_main(.Restore { snap, p }, patience_of(h))
+        // After a failure our text may still be there, and [[MacBoard]] owes it until it quits.
+        if ok { of<()>(h, { mut a => a.promise = .None; a.text = "" }) }
+        else { warn(h, "paste: could not restore the previous clipboard contents") }
+        ok
     }
     fn put_text(text: str) -> bool {
         let .Some(.Promised { p }) = on_main(.PutPromise { text: text.clone(), old: promise_of(h) }, MAIN_LIMIT) else { return false }
+        if p is .None { return false }
         of<()>(h, { mut a => a.promise = p; a.text = text.clone(); a.fresh = true })
-        p is .Some(_)
+        true
     }
     fn keep_text() {
         let .Some(p) = promise_of(h) else { return }
         let text = of<str>(h, { mut a => a.text.clone() })
         if done_on_main(.Keep { p, text }, patience_of(h)) { of<()>(h, { mut a => a.promise = .None; a.text = "" }) }
-        else { of<()>(h, { mut a => let _ = a.log.send(Note { warning: true, line: "paste: the clipboard text could not be made permanent; it is gone when OpenTalk quits" }) }) }
+        else { warn(h, "paste: the clipboard text could not be made permanent; it is gone when OpenTalk quits") }
     }
     fn modifiers_held() -> bool { modifiers_held() }
     fn to_front() -> bool { match target_of(h) { .Some(t) => to_front(t.pid.to_i32()), .None => true } }
@@ -126,8 +139,8 @@ priv layer Fingers(h: u64): flow.Desk needs { std.sys.Fs, Os } {
     }
     fn delivered() -> flow.Delivery {
         let .Some(p) = promise_of(h) else { return .At { ns: std.perf.now_ns() } }
-        let at = wait_read(p, READ_LIMIT)
-        if at == 0 { let pid = front_pid(); if pid != 0 && !answers(pid) { at = wait_read(p, BUSY_READ_LIMIT) } }
+        let at = wait_read(h, p, READ_LIMIT)
+        if at == 0 && !leaving(h) { let pid = front_pid(); if pid != 0 && !answers(pid) { at = wait_read(h, p, BUSY_READ_LIMIT) } }
         if at != 0 { return .At { ns: at } }
         // Somebody replaced the clipboard under the paste (a tool that strips formatting): nothing can be
         // told any more, and there is nothing of ours to restore over.

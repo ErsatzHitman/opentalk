@@ -6,8 +6,10 @@ priv struct Snapshot { items: Vec<Vec<(str, Vec<u8>)>> }
 
 priv enum ClipRead {
     Data { snap: Snapshot }
-    /// More than the cap.
+    /// More than was to be kept.
     TooBig
+    /// More than [[flow.CAP]].
+    Huge
     /// It changed meanwhile, or holds only a file promise, which replacing it would lose.
     Lost
     /// macOS would ask the user, or refuses.
@@ -40,17 +42,18 @@ priv fn readable(pb: Obj) -> bool needs { Os } {
 priv fn may_read(behavior: i64) -> bool { behavior != 1 && behavior != 3 }
 
 /// What to do with one representation.
-@derive(Copy, Eq, Show) priv enum Take { Keep, LeaveOut, TooMuch }
+@derive(Copy, Eq, Show) priv enum Take { Keep, Measure, LeaveOut, TooMuch }
 /// macOS makes the raw TIFF of a screenshot from its PNG whenever an app asks: never let that one push
-/// a clipboard over the limit.
-priv fn take(name: str, has_png: bool, total: u64, n: u64, cap: u64) -> Take {
-    if total + n <= cap { .Keep } else if name == "public.tiff" && has_png { .LeaveOut } else { .TooMuch }
+/// a clipboard over the limit. `keep`: more than this is only measured.
+priv fn take(name: str, has_png: bool, total: u64, n: u64, keep: u64, cap: u64) -> Take {
+    if total + n <= keep { .Keep } else if total + n <= cap { .Measure } else if name == "public.tiff" && has_png { .LeaveOut } else { .TooMuch }
 }
 
 /// Blocks for as long as the owning app takes to deliver (seconds with Universal Clipboard): never on
 /// the main thread. Nothing else of ours touches the pasteboard meanwhile, because the same thread
-/// sends every other errand.
-priv fn snapshot(cap: u64) -> ClipRead needs { Os } {
+/// sends every other errand. Beyond `keep` the pass goes on, so that the owner has made everything by the
+/// time the paste reads it.
+priv fn snapshot(keep: u64) -> ClipRead needs { Os } {
     pooled(|| {
         let pb = Os.general(Os.ns_pasteboard())
         if !readable(pb) { return ClipRead.Denied }
@@ -58,6 +61,7 @@ priv fn snapshot(cap: u64) -> ClipRead needs { Os } {
         let snap = Snapshot { items: [] }
         let .Some(items) = Os.items(pb) else { return ClipRead.Lost }
         let total: u64 = 0
+        let too_big = false
         for i in 0..Os.count(items) {
             let item = Os.at(items, i)
             let types = Os.types(item)
@@ -71,19 +75,21 @@ priv fn snapshot(cap: u64) -> ClipRead needs { Os } {
                 // A promise its owner did not keep. Nobody could have pasted it either.
                 let .Some(data) = Os.data_for(item, Os.at(types, k)) else { continue }
                 let n = Os.data_len(data)
-                match take(names[k], has_png, total, n, cap) {
+                match take(names[k], has_png, total, n, keep, flow.CAP) {
                     .Keep => ()
+                    .Measure => { too_big = true; reps = []; snap.items = [] }
                     .LeaveOut => continue
-                    .TooMuch => return ClipRead.TooBig
+                    .TooMuch => return ClipRead.Huge
                 }
                 total += n
+                if too_big { continue }
                 let bytes = Vec.filled<u8>(n, 0)
                 if n > 0 { Os.data_get(data, mut bytes.items.slice_mut(0, n), n) }
                 reps.push((names[k].clone(), move bytes))
             }
-            if !reps.is_empty() { snap.items.push(move reps) } else if left_out { return ClipRead.Lost }
+            if !reps.is_empty() { snap.items.push(move reps) } else if left_out && !too_big { return ClipRead.Lost }
         }
-        if Os.change_count(pb) != seq { ClipRead.Lost } else { ClipRead.Data { snap: move snap } }
+        if Os.change_count(pb) != seq { ClipRead.Lost } else if too_big { ClipRead.TooBig } else { ClipRead.Data { snap: move snap } }
     })
 }
 
@@ -154,7 +160,8 @@ priv fn with_receipt<R>(cell: u64, move none: R, f: |mut Receipt| -> R from { f 
 @target(os: "macos") @c_fn("otk_provide")
 pub fn provide_text(this: Obj, _cmd: Sel, _pb: u64, item: Obj, t: Obj) needs { Os } {
     let now = std.perf.now_ns()
-    let text = with_receipt<str>(handle_of(this), "", { mut r => r.reads.note(now); r.text.clone() })
+    // `.None`: the promise is over, and an empty text would be worse than none.
+    let .Some(text) = with_receipt<Option<str>>(handle_of(this), .None, { mut r => r.reads.note(now); .Some(r.text.clone()) }) else { return }
     pooled(|| { let _ = Os.set_string(item, ns(text), t) })
 }
 

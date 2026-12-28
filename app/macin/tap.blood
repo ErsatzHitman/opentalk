@@ -31,11 +31,11 @@ pub fn State.note(mut s: State, code: u32, at: u64) {
 }
 
 /// Decides one event; true = keep it from the apps. Pure, so all of the decoding is tested everywhere.
-/// `main`: is the hotkey's main key down?
+/// `main`: is the hotkey's main key down? Not asked about a modifier.
 pub fn State.decide(mut s: State, ty: u32, kc: u32, flags: u64, repeat: bool, injected: bool, main: bool, now: u64) -> bool {
     let ms = now.to_f64() / 1000000.0
     if injected { s.injected += 1 }
-    let held = hotkey.Held { mods: hotkey.mac_mods(flags), main: if s.m.main_key() == hotkey.VK_FN { flags & hotkey.F_FN != 0 } else { main } }
+    let held = hotkey.Held { mods: hotkey.mac_mods(flags), main: modifier_down(s.m.main_key(), flags) ?? main }
     let vk: u32 = 0
     let down = ty == KEY_DOWN
     if ty == FLAGS_CHANGED {
@@ -61,6 +61,13 @@ pub fn State.decide(mut s: State, ty: u32, kc: u32, flags: u64, repeat: bool, in
     s.note(o.second, now)
     if vk == hotkey.VK_FN && down { s.fn_swallowed = o.swallow }
     o.swallow
+}
+
+/// A modifier (or Fn) is in the flags of every event. `.None`: another key, about which only the system knows.
+priv fn modifier_down(vk: u32, flags: u64) -> Option<bool> {
+    if vk == hotkey.VK_FN { return .Some(flags & hotkey.F_FN != 0) }
+    let bit = hotkey.mod_bit(vk)
+    if bit == 0 { .None } else { .Some(hotkey.mac_mods(flags) & bit != 0) }
 }
 
 priv const KEY_DOWN: u32 = 10
@@ -102,7 +109,7 @@ pub fn privacy_changed(_port: u64, _msg: u64, _size: i64, cell: u64) needs { Os 
     let _ = std.hot.try_with_box_mut<State, ()>(cell, { mut s => s.privacy = true })
 }
 
-/// Which keys of this layout are the hotkey's main key. (Fn is in the flags of every event.)
+/// Which keys of this layout are the hotkey's main key; none for a modifier (see [[modifier_down]]).
 pub fn State.main_keys(s: State) -> [bool; 128] {
     let main = s.m.main_key()
     let out: [bool; 128] = [false; 128]

@@ -60,7 +60,7 @@ pub layer MacKeys(): plat.Keys needs { std.sys.Threads, store.Log, Os } {
     fn start(spec: hotkey.Spec, allow_injected: bool) { let _ = orders.send(.Start { spec, allow_injected }); ring(bell, run_loop) }
     fn tell(c: plat.KeyCommand) { let _ = orders.send(.Tell { c: c.clone() }); ring(bell, run_loop) }
     fn next(wait_ms: u64) -> Option<plat.KeyEvent> {
-        let end = std.perf.now_ns() + wait_ms * 1000000
+        let end = std.perf.now_ns() + std.num.min(wait_ms, 86400000) * 1000000
         loop {
             // Only the log is of interest after the end. The caller's loop must not spin meanwhile.
             if (over.with() { a => a.load(.Acquire) }) {
@@ -167,10 +167,13 @@ priv fn run_keys(move j: KeysJob) needs { Os } {
     let mode = constant(c"kCFRunLoopDefaultMode")
     if j.source != 0 { Os.add_source(rl, j.source, mode) }
     let home: std.sync.Channel<Report> = std.sync.Channel.unbounded()
+    // A channel closes with its last sink, and those of the errands go one by one.
+    let open = home.sink()
     match std.hot.try_box_new_shared<State>(State.new(hotkey.Spec {}, us_layout().vk)) {
         .Ok(cell) => { j.serve(home, cell); std.hot.box_drop<State>(cell) }
         .Err(_) => j.send(.Lost { why: "There is no memory for the hotkey" })
     }
+    std.sync.Sink.release(move open)
     std.sync.Channel.release(move home)
     if j.source != 0 { Os.remove_source(rl, j.source, mode) }
     j.close()
@@ -182,14 +185,15 @@ priv fn sleep(mode: u64, seconds: f64) needs { Os } {
     if Os.run_mode(mode, seconds, true) == 1 { let _ = Os.usleep(50000) }
 }
 
-@derive(Copy) priv enum Next { GoOn, Stop }
+/// `Renew`: the tap must be made again.
+@derive(Copy) priv enum Next { GoOn, Renew, Stop }
 
 priv fn KeysJob.serve(j: KeysJob, home: std.sync.Channel<Report>, cell: u64) needs { Os } {
     let mode = constant(c"kCFRunLoopDefaultMode")
     let started = false
     let pulse = Pulse {}
     while !started {
-        match j.obey(home, cell, mut started, mut pulse) { .Stop => return, .GoOn => () }
+        match j.obey(home, cell, mut started, mut pulse) { .Stop => return, .GoOn | .Renew => () }
         if !started { sleep(mode, 86400.0) }
     }
     let privacy = Privacy.open(cell)
@@ -227,7 +231,12 @@ priv fn KeysJob.serve(j: KeysJob, home: std.sync.Channel<Report>, cell: u64) nee
             }
         }
         while home.try_recv() is .Ok(r) { j.hear(cell, r) }
-        match j.obey(home, cell, mut started, mut pulse) { .Stop => break, .GoOn => () }
+        match j.obey(home, cell, mut started, mut pulse) {
+            .Stop => break
+            .GoOn => ()
+            // It can be dead after sleep without a word, and still say that it is on.
+            .Renew => if tap.port != 0 { tap.close(); tap = Tap {}; j.say("hotkey hook reinstalled") }
+        }
         sleep(mode, pulse.sleep(std.perf.now_ns()))
     }
     tap.close()
@@ -269,6 +278,7 @@ priv fn KeysJob.report(j: KeysJob, cell: u64, f: Found) {
 }
 
 priv fn KeysJob.obey(j: KeysJob, home: std.sync.Channel<Report>, cell: u64, mut started: bool, mut pulse: Pulse) -> Next needs { Os } {
+    let next = Next.GoOn
     while j.orders.try_recv() is .Ok(o) {
         let h = held()
         let ms = std.perf.now_ns().to_f64() / 1000000.0
@@ -282,19 +292,19 @@ priv fn KeysJob.obey(j: KeysJob, home: std.sync.Channel<Report>, cell: u64, mut 
             .Tell { c } => match c {
                 .SetHotkey { spec } => j.edit(cell, { mut s => s.m.set_spec(spec, h) })
                 .EscCapture { on } => {
-                    j.edit(cell, { mut s => { s.m.esc_capture = on; .None } })
-                    if on { j.ask(home, .AskSecureInput) }
+                    let was_on = std.hot.with_box_mut<State, bool>(cell, { mut s => let was = s.m.esc_capture; s.m.esc_capture = on; was })
+                    if on && !was_on { j.ask(home, .AskSecureInput) }
                 }
                 .BeginCapture => j.edit(cell, { mut s => s.m.begin_capture(h, ms) })
                 .EndCapture => j.edit(cell, { mut s => s.m.end_capture(h) })
                 .RearmCapture => j.edit(cell, { mut s => { s.m.capture_rearm(); .None } })
-                .Reset => { j.reset(cell); j.ask(home, .ReadLayout); pulse.look_at = 0; pulse.tries = 0 }
+                .Reset => { j.reset(cell); j.ask(home, .ReadLayout); pulse.look_at = 0; pulse.tries = 0; next = .Renew }
                 // macOS has no Start menu.
                 .MaskStartMenu { .. } => ()
             }
         }
     }
-    .GoOn
+    next
 }
 
 /// The main thread answers into `home` and wakes this one: a key must never wait for the UI.

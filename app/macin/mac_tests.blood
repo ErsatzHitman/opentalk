@@ -88,6 +88,19 @@ test "caps lock always passes" {
     assert !s.decide(12, 0x39, 0, false, false, false, 2)
 }
 
+test "a hotkey that is one modifier is held as long as the flags say so" {
+    let s = state("RightAlt")?
+    let _ = s.decide(12, 0x3D, 0x80040, false, false, false, 1000000)
+    assert took(mut s) == [hotkey.Event.Down.code()]
+    let _ = s.decide(10, 0x00, 0x80040, false, false, false, 1200000000)
+    let _ = s.decide(11, 0x00, 0x80040, false, false, false, 1300000000)
+    assert took(mut s).is_empty()
+    let _ = s.decide(12, 0x3D, 0, false, false, false, 1400000000)
+    assert took(mut s) == [hotkey.Event.Up.code()]
+    assert modifier_down(hotkey.VK_LWIN, 0x100000) == .Some(true) && modifier_down(hotkey.VK_RWIN, 0x100000) == .Some(false)
+    assert modifier_down(hotkey.VK_FN, 0x800000) == .Some(true) && modifier_down(hotkey.VK_SPACE, std.u64.MAX) is .None
+}
+
 test "a lost release does not make the hotkey deaf" {
     let s = state("F13")?
     assert s.decide(10, 0x69, 0, false, false, false, 1)
@@ -308,8 +321,10 @@ test "the clipboard comes back after the read, not before 450 ms" {
 }
 
 test "the limits bound what is kept" {
-    assert take("public.png", true, 0, 100, 100) == Take.Keep && take("public.png", true, 1, 100, 100) == Take.TooMuch
-    assert take("public.tiff", true, 1, 100, 100) == Take.LeaveOut && take("public.tiff", false, 1, 100, 100) == Take.TooMuch
+    assert take("public.png", true, 0, 100, 100, 100) == Take.Keep && take("public.png", true, 1, 100, 100, 100) == Take.TooMuch
+    assert take("public.tiff", true, 1, 100, 100, 100) == Take.LeaveOut && take("public.tiff", false, 1, 100, 100, 100) == Take.TooMuch
+    // a TIFF that is too much for now still belongs to the clipboard
+    assert take("public.tiff", true, 1, 100, 100, 101) == Take.Measure && take("public.png", true, 1, 100, 100, 101) == Take.Measure
 }
 
 test "file promises and links into the owning app are left out" {
@@ -364,13 +379,14 @@ priv fn finished(due_ms: u64) -> (str, u64) {
 
 test "quitting gives the clipboard back in time, or keeps the text" {
     let (log, ms) = finished(450)
-    assert log == "restore forget " && ms <= 460
+    // the last step does nothing after a restore that worked
+    assert log == "restore forget keep " && ms <= 460
     let (log2, ms2) = finished(5000)
-    assert log2 == "forget keep " && ms2 == 800
+    assert log2 == "forget keep keep " && ms2 == 800
 }
 
-test "quitting with nothing owed does nothing" {
+test "quitting with nothing owed still writes out a text that is only promised" {
     let h = std.hot.box_new_shared<Bench>(Bench {})
-    provide { Words(h) } { let p = flow.Paster {}; finish(mut p); assert bench<str>(h, { mut b => b.log.clone() }) == "" }
+    provide { Words(h) } { let p = flow.Paster {}; finish(mut p); assert bench<str>(h, { mut b => b.log.clone() }) == "keep " }
     std.hot.box_drop<Bench>(h)
 }
