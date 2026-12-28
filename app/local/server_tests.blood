@@ -1,0 +1,269 @@
+/// The life of the server. Shell scripts stand in for it where there is a shell; `testdata/real.sh` runs the real one.
+namespace local
+
+test "a start is ready once the server listens" {
+    assert judge("config\n\nListening on: 7001\nmore\n", false, true) == .Ready
+    assert judge("config\n\nno such file\n", false, true) == .Confined && tail("config\n\nno such file\n") == "config | no such file"
+    assert tail("") == ""
+    // The last six lines
+    assert tail("1\n2\n3\n4\n5\n6\n7\n") == "2 | 3 | 4 | 5 | 6 | 7"
+    // A line counts when it is complete, or when nothing more comes
+    assert judge("Listening on: 70", false, false) == .Confined && judge("Listening on: 70", false, true) == .Ready
+}
+
+test "a server that does not first say that it is confined is refused" {
+    assert judge("ot-net: loopback only\nconfig\nListening on: 7001\n", true, true) == .Ready
+    assert judge("objc[7]: duplicate class\ndyld[7]: note\n\not-net: loopback only\nListening on: 1\n", true, true) == .Ready
+    assert judge("config\not-net: loopback only\nListening on: 7001\n", true, true) == .Open { line: "config" }
+    assert judge("Listening on: 7001\n", true, true) == .Open { line: "Listening on: 7001" }
+    assert judge("dyld[7]: terminating\n", true, true) == .Silent
+}
+
+/// A desk without a page and an installing lane.
+priv fn at_desk(f: |Shared<Mutex<State>>| -> () from { f }) needs { std.sys.Process } {
+    let news = open_bell()
+    let orders = open_bell()
+    let d = open_desk(news, orders)
+    f(d)
+    close_desk(move d)
+    close_bell(move news)
+    close_bell(move orders)
+}
+priv fn shell(script: str) -> std.sys.Command { std.sys.Command { args: ["-c", script.clone()], ..std.sys.command("/bin/sh") } }
+priv fn runs(pid: u32) -> bool needs { std.sys.Process } { let r = std.sys.Process.run_status(shell("kill -0 $pid 2>/dev/null")) ?? { return false }; r.status == .Code { code: 0 } }
+priv fn server_pid(d: Shared<Mutex<State>>) -> u32 needs { std.sys.Process } {
+    d.with_mutex() { mut s =>
+        let .Some(c) = move s.child.take() else { return 0 }
+        let pid = c.pid()
+        end_child(std.mem.replace(mut s.child, .Some(move c)))
+        pid
+    }
+}
+/// Waits until the server has noticed that it was killed.
+priv fn await_end(d: Shared<Mutex<State>>) needs { std.sys.Process } {
+    d.with_mutex() { mut s =>
+        let .Some(c) = move s.child.take() else { return }
+        let _ = try c.wait_within(10_000_000_000)
+        end_child(std.mem.replace(mut s.child, .Some(move c)))
+    }
+}
+priv fn message(r: Result<Live, api.Fault>) -> str { match r { .Err(f) => "${f.message} [${f.detail}]", .Ok(_) => "started" } }
+priv fn started(d: Shared<Mutex<State>>, shop: Shop, script: str) -> Result<Live, api.Fault> needs { Tools } { try { launch_command(d, shop, "Model", shell(script), Key { model: "m" }, 1)? } }
+
+/// It is ended at once, not waited for.
+@target(os: "linux", os: "macos")
+test "a server without its confinement is ended" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live, net.Http.Live(net.Config {}) } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let shop = Shop { root: t.path(), ..shop_in(t.path(), []) }
+        let why = ""
+        at_desk { d =>
+            let start = std.sys.Clock.now()
+            why = message(started(d, shop, "echo $$$$ > '${t.path()}/pid'; echo 'Listening on: 1' >&2; exec sleep 300"))
+            if std.sys.Clock.now() - start > 9_000_000_000 { why.push(" too late") }
+            if server_pid(d) != 0 { why.push(" still there") }
+        }
+        assert why == "The local engine could not be secured. Download it again. [not confined to loopback: Listening on: 1]"
+        assert !runs(std.num.parse_u32(kit.trim(std.sys.Fs.read_text(t.join("pid")?)?))?)
+        at_desk { d => why = message(started(d, shop, "echo 'no such file' >&2; exit 3")) }
+        assert why == "The local engine could not be secured. Download it again. [not confined to loopback: no such file]"
+        at_desk { d => why = message(started(d, shop, "echo 'ot-net: loopback only' >&2; echo 'no such file' >&2; exit 3")) }
+        // It said its word, so the one who waits for the model gets the reason
+        assert why == "started" || why == "Model could not start. Try downloading it again. [exit 3: ot-net: loopback only | no such file]"
+        at_desk { d => why = message(started(d, shop, "exit 3")) }
+        assert why == "Model could not start. Try downloading it again. [exit 3: ]"
+    } }
+}
+
+/// A folder of a model with files that nobody reads.
+priv fn plant(shop: Shop, id: str) needs { std.sys.Fs } {
+    let dir = model_dir(shop.root, id)
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    let files: Map<str, str> = Map.new()
+    for p in roles(.Moonshine) { files.insert(p.0.clone(), p.0.clone()); std.sys.Fs.write("$dir/${p.0}", b"x".to_vec()) ?? () }
+    std.sys.Fs.write("$dir/$MANIFEST", std.bytes.of_str(std.json.encode(Manifest { id: id.clone(), files }))) ?? ()
+}
+/// The loader of Linux complains about a library that is none, so the scripts get one that the system has.
+priv fn any_library() -> Vec<u8> needs { std.sys.Fs } {
+    for dir in ["/lib/x86_64-linux-gnu", "/lib/aarch64-linux-gnu", "/lib64", "/usr/lib", "/lib"] { let d = std.sys.Fs.read("$dir/libdl.so.2") ?? { continue }; return d }
+    std.bytes.of_str("a library")
+}
+/// An engine of shell scripts and two models, as if installed.
+priv fn ready_shop(dir: str) -> Shop needs { std.sys.Fs } fails { Unpacked, std.sys.IoError } {
+    let shop = shop_in(dir, [packed("one", "model.tar.bz2"), packed("two", "model.tar.bz2")])
+    std.sys.Fs.write(shop.lib, any_library()) ?? ()
+    let to = shop.programs()
+    std.sys.Fs.make_dir_all(to) ?? ()
+    for p in shop.runtime.packages {
+        for m in members(data(leaf(p.url)), p.members)? { write_new("$to/${m.0}", m.1, 0o755)? }
+    }
+    std.sys.Fs.write("$to/ot-net.so", any_library()) ?? ()
+    std.sys.Fs.write("$to/$RUNTIME_NOTE", std.bytes.of_str(shop.runtime.note)) ?? ()
+    plant(shop, "one")
+    plant(shop, "two")
+    shop
+}
+
+/// The process that serves model `id`, once it is ready; 0 and the reason when there is none.
+priv fn served(d: Shared<Mutex<State>>, shop: Shop, id: str) -> (u32, str) needs { Tools, api.Cancels } {
+    let r = try { let (m, files) = selected(d, shop, id)?; ensure(d, shop, m, files, "", 1)? }
+    match r { .Ok(_) => { done_with(d); (server_pid(d), "") }, .Err(f) => (0, "${f.message}${if f.detail == "" { "" } else { " [${f.detail}]" }}") }
+}
+
+@target(os: "linux", os: "macos")
+test "one server at a time, started again after a crash, gone when it is not wanted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live, net.Http.Live(net.Config {}), api.Cancels.Live() } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let shop = ready_shop(t.path())?
+        let seen: Vec<str> = []
+        at_desk { d =>
+            let (a, why) = served(d, shop, "one")
+            seen.push("$why${a > 0 && runs(a)}")
+            seen.push("the same ${served(d, shop, "one").0 == a}")
+            let b = served(d, shop, "two").0
+            seen.push("another ${b != a && runs(b)}, the first ${runs(a)}")
+            // While a dictation works with it, it is not taken away
+            let _ = try { let (m, files) = selected(d, shop, "two")?; ensure(d, shop, m, files, "", 1)? }
+            wish(d, "one", "")
+            tend(d, shop)
+            seen.push("in use ${server_pid(d) == b}")
+            done_with(d)
+            wish(d, "two", "")
+            // A crash
+            let _ = try std.sys.Process.run_status(shell("kill -9 $b"))
+            await_end(d)
+            let c = served(d, shop, "two").0
+            seen.push("after a crash ${c != b && runs(c)}")
+            // Removing its model ends it
+            remove_model(d, shop, "two")
+            seen.push("removed ${runs(c)} ${installed_in(shop.root, shop.models)}")
+            seen.push(served(d, shop, "two").1.clone())
+            seen.push(served(d, shop, "three").1.clone())
+            // Chosen in the settings, then another provider
+            wish(d, "one", "")
+            tend(d, shop)
+            let e = server_pid(d)
+            seen.push("warm ${runs(e)}")
+            wish(d, "", "")
+            tend(d, shop)
+            seen.push("cold ${runs(e)}")
+            let f = served(d, shop, "one").0
+            let start = std.sys.Clock.now()
+            close_shop(d)
+            seen.push("closed ${runs(f)} ${std.sys.Clock.now() - start < 1_000_000_000}")
+            seen.push(served(d, shop, "one").1.clone())
+        }
+        let want: Vec<str> = [
+            "true", "the same true", "another true, the first false", "in use true", "after a crash true", "removed false [one]"
+            "Model two is not downloaded. Download it in Settings > Speech-to-Text. [not installed]", "Choose a local model in Settings > Speech-to-Text. [local model \"three\"]"
+            "warm true", "cold false", "closed false true", api.live_cancelled().message
+        ]
+        assert std.text.join(seen, "\n") == std.text.join(want, "\n")
+    } }
+}
+
+@target(os: "linux", os: "macos")
+test "a server that ends while its model loads says why" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live, net.Http.Live(net.Config {}), api.Cancels.Live() } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let shop = ready_shop(t.path())?
+        let program = "${shop.programs()}/sherpa-onnx-offline-websocket-server"
+        let got = ""
+        std.sys.Fs.write(program, std.bytes.of_str("#!/bin/sh\necho 'ot-net: loopback only' >&2\necho 'bad model' >&2\nexit 1\n"))?
+        at_desk { d => got = served(d, shop, "one").1 }
+        assert got == "Model one could not start. Try downloading it again. [exit 1: ot-net: loopback only | bad model]"
+        // One that is cancelled while its model loads
+        std.sys.Fs.write(program, std.bytes.of_str("#!/bin/sh\necho 'ot-net: loopback only' >&2\nexec sleep 60\n"))?
+        api.Cancels.cancel(1)
+        at_desk { d => got = served(d, shop, "one").1 }
+        assert got == api.live_cancelled().message
+    } }
+}
+
+test "the user hears what to do when a model is missing" {
+    let m = catalog.LocalModel { id: "x", name: "Model X", kind: .Whisper, size_mb: 1, languages: "", tags: [], recommended: false, community: false, source: .Release { archive: "", dir: "", sha256: "", size: 0 } }
+    assert absent(m, [catalog.Progress { model: "x", stage: .Unpacking }]).message == "Model X is still downloading."
+    assert absent(m, [catalog.Progress { model: "x", stage: .Failed }]).message == "Model X is not downloaded. Download it in Settings > Speech-to-Text."
+    assert unchosen("nope").message == "Choose a local model in Settings > Speech-to-Text." && unchosen("").code == .NotConfigured
+}
+
+@target(os: "linux")
+test "an engine that is missing comes back with the next dictation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live, net.Http.Live(net.Config {}), net.Mock.Live(0), api.Cancels.Live() } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let shop = Shop { mirror: net.Mock.url(), ..ready_shop(t.path())? }
+        std.sys.Fs.remove_tree(shop.programs())?
+        let got = (0u32, "")
+        let files = whole_server()
+        scope {
+            let wires = fork { net.Http.run() }
+            let server = fork { net.serve({ a => answer(files, a) }) }
+            at_desk { d => got = served(d, shop, "one") }
+            net.Http.stop()
+            net.Mock.stop()
+            std.tasks.Task.join_ok(move wires)
+            std.tasks.Task.join_ok(move server)
+        }
+        assert got.1 == "" && got.0 > 0 && runtime_ready(shop.runtime, shop.programs())
+    } }
+}
+
+test "the settings choose the local model and the language" {
+    let c = conf.Config {}
+    c.stt.local_model = "moonshine-tiny"
+    c.language = "de"
+    let o = options(c)
+    assert o.model == "moonshine-tiny" && o.language == .Some("de")
+}
+
+test "on Windows no letter of the user's folder reaches the server" {
+    provide { std.sys.Host } {
+        let shop = shop_in("/nowhere", [])
+        assert seen_from_server(Shop { root: "C:\\Users\\Zo\u{eb}\\local", runtime: runtime_for(.Windows, false), ..shop.clone() }, "m") == "..\\models\\m"
+        assert seen_from_server(Shop { root: "/home/zo\u{eb}/local", ..shop.clone() }, "m") == "/home/zo\u{eb}/local/models/m"
+    }
+}
+
+@target(os: "linux")
+test "a dictation without a network does not wait for more tries to fetch the engine" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Os, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live, net.Http.Live(net.Config {}), api.Cancels.Live() } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let shop = Shop { mirror: "http://127.0.0.1:9", pauses: [20_000], ..ready_shop(t.path())? }
+        std.sys.Fs.remove_tree(shop.programs())?
+        let got = ""
+        let start = std.sys.Clock.now()
+        scope {
+            let wires = fork { net.Http.run() }
+            at_desk { d => got = served(d, shop, "one").1 }
+            net.Http.stop()
+            std.tasks.Task.join_ok(move wires)
+        }
+        assert got.starts_with("The local engine is not installed. Download a model in Settings > Speech-to-Text. [cannot reach 127.0.0.1: ")
+        assert std.sys.Clock.now() - start < 15_000_000_000
+    } }
+}
+
+test "two who secure the engine at once do not disturb each other" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let shop = ready_shop(t.path())?
+        let bad: Vec<str> = []
+        at_desk { d =>
+            for i in 0..150u64 {
+                std.sys.Fs.write(shop.lib, std.bytes.of_str("library $i")) ?? ()
+                scope {
+                    let a = fork { secure(d, shop) }
+                    let b = fork { secure(d, shop) }
+                    for r in [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b)] { if r is .Err(why) { bad.push(why.clone()) } }
+                }
+            }
+        }
+        assert bad == []
+    }
+}

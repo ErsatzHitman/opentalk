@@ -1,0 +1,147 @@
+/// The readers of bzip2, tar and zip, with the archives of `testdata`.
+namespace local
+
+/// bzip2 by itself. `piece`: bytes that are handed over at once, as from a slow disk.
+priv fn bunzip(d: [u8]) -> Result<Vec<u8>, str> {
+    let z = bz2.Decoder.new()
+    let all: Vec<u8> = []
+    let at: u64 = 0
+    while at < d.len {
+        let out: Vec<u8> = []
+        match try z.step(d[at..], mut out) { .Ok(n) => at += n, .Err(e) => return .Err(e.why) }
+        all.push_bytes(out)
+    }
+    if z.complete { .Ok(all) } else { .Err("cut short") }
+}
+priv fn sha(d: Vec<u8>) -> str needs { crypt.Crypt } { crypt.hex(crypt.Crypt.sha256(d)) }
+
+test "bzip2: runs, noise, text, several streams" {
+    provide { std.sys.Host, crypt.Crypt.Os } { provide { crypt.Crypt.Live } {
+        for name in ["runs", "four", "one", "noise", "text", "all", "two"] {
+            let k = known("plain-$name.bz2")
+            assert k.plain_size > 0
+            match bunzip(data("plain-$name.bz2")) {
+                .Ok(got) => assert "$name ${got.len()} ${sha(got)}" == "$name ${k.plain_size} ${k.plain_sha256}"
+                .Err(why) => assert "$name: $why" == ""
+            }
+        }
+    } }
+}
+
+test "bzip2: a flipped bit never gives another content, a missing end is found" {
+    provide { std.sys.Host } {
+        let good = data("plain-text.bz2")
+        let whole = match bunzip(good) { .Ok(all) => all, .Err(_) => Vec<u8>.new() }
+        let same: u64 = 0
+        for i in 0..good.len() {
+            for bit in [0u8, 3, 7] {
+                let bad = good.clone()
+                bad[i] = bad[i] ^ (1u8 << bit)
+                // Some bits say nothing: the size of the blocks, codes that are not used, the filling at the end
+                match bunzip(bad) { .Ok(got) => { same += 1; assert got == whole }, .Err(_) => {} }
+            }
+            if i > 0 { assert bunzip(good[..i]) is .Err(_) }
+        }
+        assert same < good.len() / 4
+        assert bunzip(b"") is .Err(_)
+    }
+}
+
+test "paths of an archive stay in their folder" {
+    for good in [("a/b.txt", "a/b.txt"), ("./a//b", "a/b"), ("...a/b", "...a/b")] { assert safe_path(good.0) == .Some(good.1.clone()) }
+    for bad in ["", ".", "/", "/etc/passwd", "../a", "a/../b", "a/..", "a\\b", "..\\a", "C:a", "C:/a", "a/b.", "a /b", "a\0b", "..."] { assert safe_path(bad) is .None }
+}
+
+/// Everything below `dir` with its content.
+priv fn tree(dir: str) -> Vec<(str, str)> needs { std.sys.Fs } { [(f.clone(), std.sys.Fs.read_text(std.path.join(dir, f)) ?? "?") for f in list_files(dir)] }
+
+test "tar: long names in each of the three formats" {
+    provide { std.sys.Host } {
+        for how in ["gnu", "pax", "ustar"] {
+            let t = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let into = t.join("x")?
+            let r = try { untar_bz2("$DATA/names-$how.tar.bz2", into, 1000, { _at, _all => true })? }
+            assert r is .Ok(_)
+            let want = (known("names-$how.tar.bz2").files ?? Map.new()).entries()
+            want.sort_by_key { p => p.0.clone() }
+            assert tree(into) == want
+        }
+    }
+}
+
+test "tar: nothing hostile comes out" {
+    provide { std.sys.Host } {
+        let all = [
+            ("parent", "a path that leads elsewhere"), ("inner-parent", "a path that leads elsewhere"), ("absolute", "a path that leads elsewhere")
+            ("backslash", "a path that leads elsewhere"), ("drive", "a path that leads elsewhere"), ("pax", "a path that leads elsewhere")
+            ("symlink", "a link"), ("hardlink", "a link"), ("fifo", "something that is no file"), ("device", "something that is no file")
+            ("twice", "it is there already"), ("cut", ""), ("bent", ""), ("cut-tar", "cut short"), ("no-tar", ""), ("no-bzip2", ""), ("empty", "cut short")
+        ]
+        for a in all {
+            let t = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let into = t.join("deep/x")?
+            let r = try { untar_bz2("$DATA/hostile-${a.0}.tar.bz2", into, 1_000_000, { _at, _all => true })? }
+            let why = match r { .Ok(_) => "nothing", .Err(u) => why_text(u) }
+            assert "${a.0}: $why" == "${a.0}: ${if why != "nothing" && why.contains(a.1) { why.clone() } else { a.1.clone() }}"
+            for f in list_files(t.path()) { assert f.starts_with("deep/x/") && !f.contains("evil") && !f.contains("passwd") }
+        }
+        assert !(std.sys.Fs.exists("/tmp/opentalk-evil.txt") ?? true) && !(std.sys.Fs.exists("/tmp/evil.txt") ?? true)
+    }
+}
+
+test "tar: an archive that never ends is stopped at the size that was measured" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let into = t.join("x")?
+        let r = try { untar_bz2("$DATA/slow.tar.bz2", into, 1_000_000, { _at, _all => true })? }
+        assert r is .Err(.Damaged { why }) && why == "the archive is larger than it should be"
+    }
+}
+
+test "tar: a cancel between two blocks" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let calls: u64 = 0
+        let into = t.join("x")?
+        let r = try { untar_bz2("$DATA/slow.tar.bz2", into, 100_000_000, { _at, _all => calls += 1; calls < 3 })? }
+        assert r is .Err(.Cancelled) && calls == 3
+    }
+}
+
+test "tar: a full disk ends it with the reason" {
+    provide { std.sys.Host } {
+        let archive = data("model.tar.bz2")
+        provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
+            std.sys.Fs.write("m.tar.bz2", archive)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: archive.len() + 15_000 })
+            let r = try { untar_bz2("m.tar.bz2", "x", 1_000_000, { _at, _all => true })? }
+            assert match r { .Err(u) => why_text(u), .Ok(_) => "" } == "cannot unpack the download: the disk is full"
+        } }
+    }
+}
+
+priv fn is_damaged(d: [u8], names: Vec<(str, str)>) -> bool { let r = try members(d, names); r is .Err(_) }
+
+test "zip and tgz: single files, and damage is found" {
+    provide { std.sys.Host } {
+        let zip = data("engine.whl")
+        let names = servers("bin", "")
+        let got = members(zip, names)?
+        assert got.len() == 2 && got[0].0 == "sherpa-onnx-offline-websocket-server" && got[0].1 == got[1].1
+        assert std.text.from_utf8_lossy(got[0].1).starts_with("#!/bin/sh\n")
+        assert members(data("engine.tgz"), [("package/libonnxruntime.so", "o")])?[0].1.len() == 20_000
+        assert match try members(zip, [("nobody", "x")]) { .Err(u) => why_text(u), .Ok(_) => "" } == "the runtime package is missing nobody"
+        // No byte of a server may change unseen
+        let at = zip_entry(zip, (zip_list(zip) ?? (0, 0)).0) ?? { fail std.NotFound {} }
+        for i in at.header + 30 + at.name..at.header + 30 + at.name + at.packed {
+            let bad = zip.clone()
+            bad[i] = bad[i] ^ 4
+            assert is_damaged(bad, names)
+        }
+        for n in 0..zip.len() { assert is_damaged(zip[..n], names) }
+    }
+}
