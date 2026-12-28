@@ -74,6 +74,11 @@ test "whatever happens, no page traps and the list ends as the file is" { // aft
         for _ in 0..120 { step(mut k); check(k) }
         while !k.under.is_empty() { follow(mut k, [.Back]) }
         if !(k.w.p is .History { .. }) { continue }
+        // Nothing that was deleted stays in the list or in the answer to a search
+        let _ = k.w.answer()
+        let _ = k.w.fresh()
+        let _ = k.w.answer()
+        for id in k.w.entries() { assert k.w.file.any() { e => e.id == id } }
         let _ = k.w.commit(datapages.history.SEARCH, "")
         let _ = k.w.on(datapages.history.DISCARDED, .Toggled { on: true })
         let _ = k.w.answer()

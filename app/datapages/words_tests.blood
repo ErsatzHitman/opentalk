@@ -53,6 +53,13 @@ test "a word that is there already is an error until the next keystroke" { // af
     assert w.commit(INPUT, "whisper, GRAFANA") == [] && w.input().2 == "These words are already in the dictionary."
 }
 
+test "an error does not wait on the page behind the snippets" { // after dict
+    let w = dictionary(["Whisper"])
+    let _ = w.commit(INPUT, "whisper")
+    let _ = w.press(datapages.dictionary.SNIPPETS)
+    assert w.input() == ("whisper", 0, "")
+}
+
 test "separators alone add nothing and clear the field" { // after dict
     let w = dictionary([])
     assert w.commit(INPUT, "  , ;") == [] && w.c.dictionary.is_empty() && w.input() == ("", 1, "")

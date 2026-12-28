@@ -38,7 +38,7 @@ pub struct State {
     hits: Option<Hits> = .None
     /// The query whose search through the whole file is on its way.
     pub pending: Option<str> = .None
-    /// An entry was opened, and answers may have gone to its page.
+    /// An entry was opened: answers may have gone to its page, and it may have been deleted there.
     away: bool = false
     /// Places in the shown shelf of the entries that pass the filters.
     pub view: Vec<u64> = []
@@ -236,7 +236,7 @@ priv fn second_line(e: hist.Entry) -> str {
 // --- what happens
 
 pub fn State.on(mut s: State, d: page.Data, id: u32, e: page.Event) -> Vec<page.Effect> {
-    if datapages.build.row_at(id) is .Some(i) { return s.on_row(i.to_u64(), e) }
+    if datapages.build.row_at(id) is .Some(i) { return s.on_row(d, i.to_u64(), e) }
     let out: Vec<page.Effect> = []
     match e {
         .Edited { text } => if id == SEARCH { s.query = text.clone(); s.refresh() }
@@ -268,10 +268,15 @@ priv fn State.load_more(mut s: State, mut out: Vec<page.Effect>) {
     out.push(datapages.build.fetch_history(s.want, ""))
 }
 
-priv fn State.on_row(mut s: State, i: u64, e: page.Event) -> Vec<page.Effect> {
+priv fn State.on_row(mut s: State, d: page.Data, i: u64, e: page.Event) -> Vec<page.Effect> {
     let .Some(entry) = s.entry(i) else { return [] }
     match e {
-        .Pressed => { let id = entry.id; s.away = true; [.Go { route: .HistoryEntry { id } }] }
+        .Pressed => {
+            let go = page.Effect.Go { route: .HistoryEntry { id: entry.id } }
+            s.away = true
+            // Its page takes the entry from the data, and a search may have found it far from the newest ones
+            if s.hits_shown() && d.query != s.q() { [datapages.build.fetch_history(MAX_LOADED, s.q()), go] } else { [go] }
+        }
         .Copy => datapages.build.copy(entry.text)
         _ => []
     }
@@ -303,10 +308,17 @@ pub fn State.fresh(mut s: State, d: page.Data) -> Vec<page.Effect> {
             s.refresh()
         }
     }
-    if s.away {
-        s.away = false
-        s.pending = .None
-        s.start_search(mut out)
-    }
+    if s.away { s.back(d, mut out) }
     out
+}
+
+/// The page is on top again: asks for what went past it.
+priv fn State.back(mut s: State, d: page.Data, mut out: Vec<page.Effect>) {
+    s.away = false
+    let lost = s.asked && !(d.query.is_empty() && d.history_limit >= s.want)
+    if lost { out.push(datapages.build.fetch_history(s.want, "")) }
+    s.pending = .None
+    s.start_search(mut out)
+    // An answer that is not in `d` may still have an entry that was deleted
+    if s.hits_shown() && d.query != s.q() { out.push(datapages.build.fetch_history(MAX_LOADED, s.q())) }
 }

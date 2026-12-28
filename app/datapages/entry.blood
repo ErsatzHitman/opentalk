@@ -16,11 +16,14 @@ pub struct State {
     newest: bool = false
     /// The entry was not in `Data`; more of the history is on its way.
     looking: bool = false
+    /// The user deleted it: an answer from before does not bring it back.
+    deleted: bool = false
 }
 
 pub fn open(id: i64, c: conf.Config, d: page.Data) -> (State, Vec<page.Effect>) {
     let s = State { id, looking: true }
     s.fresh(d)
+    if s.entry is .None && d.history.more { s.looking = true }
     // The rest of the page is right without it, but whether this is the newest entry is not known yet
     let unsure = !d.query.is_empty() && s.failed_with_sound(c, d)
     let out: Vec<page.Effect> = []
@@ -30,17 +33,17 @@ pub fn open(id: i64, c: conf.Config, d: page.Data) -> (State, Vec<page.Effect>) 
 }
 
 pub fn State.fresh(mut s: State, d: page.Data) {
-    if s.looking {
+    if s.entry is .None && !s.deleted {
         if (d.history.entries.find_index() { e => e.id == s.id }) is .Some(i) {
             s.entry = .Some(d.history.entries[i].clone())
             s.offset = d.entry_offsets.get(i) ?? d.utc_offset
         }
-        s.looking = s.entry is .None && !has_all(d)
+        s.looking = s.looking && s.entry is .None && !has_all(d)
     }
     if d.query.is_empty() && d.history_limit > 0 { s.newest = d.history.entries.get_view(0) is .Some(e) && e.id == s.id }
 }
 
-/// Whether an entry that is not in `d` cannot be found by asking.
+/// Whether asking for more would not find an entry that is not in `d`.
 priv fn has_all(d: page.Data) -> bool {
     d.query.is_empty() && (d.history_limit >= datapages.history.MAX_LOADED || (d.history_limit > 0 && !d.history.more))
 }
@@ -130,6 +133,8 @@ pub fn State.on(s: State, c: conf.Config, d: page.Data, id: u32, e: page.Event) 
 pub fn State.confirmed(mut s: State, d: page.Data, what: page.Confirm) -> Vec<page.Effect> {
     if what != (.DeleteEntry { id: s.id }) { return [] }
     s.entry = .None
+    s.deleted = true
+    s.looking = false
     let out: Vec<page.Effect> = [.DeleteEntry { id: s.id }]
     if !d.query.is_empty() { out.push(datapages.build.fetch_history(datapages.history.MAX_LOADED, d.query)) }
     out.push(datapages.build.fetch_history(std.num.clamp(d.history_limit, datapages.history.PAGE, datapages.history.MAX_LOADED), ""))

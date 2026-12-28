@@ -107,7 +107,7 @@ pub fn State.on(mut s: State, mut c: conf.Config, d: page.Data, id: u32, e: page
 priv fn State.on_press(mut s: State, mut c: conf.Config, d: page.Data, id: u32) -> Vec<page.Effect> {
     let n = c.dictionary.len()
     match id {
-        SNIPPETS => [.Go { route: .Snippets }]
+        SNIPPETS => { s.error = .None; [.Go { route: .Snippets }] }
         ADD => s.apply(mut c)
         IMPORT => s.import.start(d)
         COPY => if n == 0 { [] } else { [.CopyText { text: clean.export_words(c.dictionary) }, .Toast { text: "Copied ${datapages.build.counted(n, "word")} as JSON" }] }

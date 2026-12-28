@@ -394,6 +394,58 @@ test "after a deletion the search behind the page is answered anew" { // after s
     assert w.body().rows == 200
 }
 
+test "a deleted entry leaves the answer to a search, also when newer data came in between" { // after store
+    let w = history(many(450))
+    let _ = w.commit(datapages.history.SEARCH, "note007")
+    w.carry(.History { limit: 200, query: "" })
+    let _ = w.fresh()
+    w.slow = true
+    assert w.row(3, .Pressed) == [.Go { route: .HistoryEntry { id: 76 } }]
+    let list = w.p.clone()
+    w.go(.HistoryEntry { id: 76 })
+    let _ = w.answer()
+    let fx = w.p.confirmed(mut w.c, w.d, .DeleteEntry { id: 76 })
+    // The app has news of its own before the page is on top again
+    w.carry(.History { limit: 3, query: "" })
+    let _ = w.sort(fx)
+    w.p = list
+    let _ = w.fresh()
+    let _ = w.answer()
+    assert w.entries() == [79, 78, 77, 75, 74, 73, 72, 71, 70]
+}
+
+test "an old entry found by a search opens, also when newer data came in between" { // after store
+    for limit in [200u32, 2000] {
+        let w = history(many(2300))
+        let _ = w.commit(datapages.history.SEARCH, "note0005")
+        w.carry(.History { limit, query: "" })
+        let _ = w.fresh()
+        w.slow = true
+        assert w.entries() == [5] && w.row(0, .Pressed) == [.Go { route: .HistoryEntry { id: 5 } }]
+        w.go(.HistoryEntry { id: 5 })
+        assert w.dump() == "# Dictation"
+        let _ = w.answer()
+        assert w.says("text: note0005 body")
+        // Old answers do not bring it back once it is deleted
+        let _ = w.p.confirmed(mut w.c, w.d, .DeleteEntry { id: 5 })
+        w.carry(.History { limit: 2000, query: "note0005" })
+        let _ = w.fresh()
+        assert w.says("no longer in your history")
+    }
+}
+
+test "Load older that was cut off by opening an entry is asked for again" { // after store
+    let w = history(many(450))
+    w.slow = true
+    let _ = w.press(datapages.history.MORE)
+    let _ = w.row(0, .Pressed)
+    w.orders = []
+    w.carry(.History { limit: 3, query: "" })
+    let _ = w.fresh()
+    let _ = w.answer()
+    assert w.body().rows == 400
+}
+
 test "an entry that is not in the data is looked for" { // after store
     let w = world(.HistoryEntry { id: 5 }, conf.Config {}, sample(), true)
     assert w.dump() == "# Dictation"
