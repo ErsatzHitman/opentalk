@@ -1,0 +1,122 @@
+/// The pill in every state against the pictures that the Rust app drew of it, 1.5 seconds after the
+/// state began and at two pixels a point. Bars are drawn from the same levels.
+namespace pilldraw
+
+priv const REF: str = "../tests/ref/pill/"
+priv const APP: u32 = 40
+/// Over a grey wall, so that shadows count.
+priv const WALL_GREY: u32 = 0x96
+
+priv fn say(title: str, retry: bool) -> pill.In { .Toast { card: core.Card { title: title.clone() }, retry } }
+
+/// Brings a fresh pill into a state.
+priv fn bring(mut d: Desk, state: str) needs { ui.Raw } {
+    match state {
+        "idle" => d.begin()
+        "hover" => d.hover(1, true)
+        "tooltip" => { d.hover(1, true); d.hover(2, true) }
+        "preparing" => d.tell(.Mode { mode: .Preparing })
+        "recording" => { d.begin(); d.tell(.Mode { mode: .Recording }) }
+        "recording-tooltip" | "thinking" | "unavailable" | "cancel" | "cancel-hot" | "cancel-out" => {
+            d.zero = d.now + 5000
+            d.tell(.Mode { mode: .Recording })
+            if state == "cancel-out" { d.go(4000); d.hover(1, true); d.go(1000) } else { d.go(5000) }
+            match state {
+                "thinking" => d.tell(.Mode { mode: .Thinking })
+                "unavailable" => d.tell(.Mode { mode: .Unavailable })
+                "cancel-out" => { d.hover(1, false); d.skip(3) }
+                _ => d.hover(1, true)
+            }
+            // These pictures have the bars as they were then.
+            if state != "recording-tooltip" { d.recording = false } else { d.hover(2, true) }
+            if state == "cancel-hot" { d.hover(4, true) }
+        }
+        _ => {
+            d.tell(.Mode { mode: .Thinking }); d.go(1000); d.tell(.Mode { mode: .Idle })
+            d.tell(match state {
+                "copied" => .Copied, "error" => say("Transcription failed", true), "error-noretry" => say("Microphone unavailable", false)
+                "error-long" => say("Couldn't paste the transcript into the target app", true)
+                "rewrite-nothing" => say("Nothing to rewrite", false), "rewrite-failed" => say("Rewrite timed out", false)
+                _ => say("Add an AI key to rewrite", false)
+            })
+        }
+    }
+}
+
+priv fn card(x0: u64, x1: u64) -> Vec<Part> { [Part { x0, y0: 76, x1, y1: 108 }] }
+/// Where the words are, without the signs around them: every font draws them a little differently.
+priv fn words(name: str) -> Vec<Part> {
+    match name {
+        "tooltip_light" | "tooltip_dark" => [Part { x0: 268, y0: 80, x1: 380, y1: 110 }]
+        "recording-tooltip_light" | "recording-tooltip_dark" => [Part { x0: 160, y0: 80, x1: 292, y1: 110 }]
+        "copied_light" | "copied_dark" => card(304, 376)
+        "error_light" | "error_dark" => card(152, 342)
+        "error-noretry_light" | "error-noretry_dark" => card(140, 376)
+        "error-long_light" | "error-long_dark" => card(68, 342)
+        "rewrite-nothing_light" | "rewrite-nothing_dark" | "rewrite-failed_light" | "rewrite-failed_dark" => card(201, 377)
+        "rewrite-nokey_light" | "rewrite-nokey_dark" => card(139, 377)
+        "error_bottom-left" => card(64, 254)
+        "error_center" => card(164, 354)
+        _ => []
+    }
+}
+priv fn state(dir: str, name: str, state: str, dark: bool, cfg: conf.Config, icon: bool, level: Option<f32>) needs { ui.Raw, std.sys.Fs, std.sys.Stdio } {
+    let d = Desk.new(cfg, dark, .Windows)
+    d.level = level
+    if icon { let i = read("../tests/golden/fixtures/explorer_icon.png"); d.u.picture(APP, i.w.to_u32(), i.h.to_u32(), i.rgba); d.tell(.App { name: "Explorer", icon: APP }) }
+    d.go(100)
+    bring(mut d, state)
+    d.go(1500)
+    let path = "$dir/drawn.png"
+    // The light turns from when its window is there: that one cannot be drawn a second time.
+    let turns = state == "preparing" || state == "thinking" || state == "unavailable"
+    if turns { d.save(pill.WINDOW, path) } else { d.save_on(0x969696FF, path) }
+    // Rune gives words that are cut the room up to the edge; the Rust app closed up behind the dots.
+    let reach: u64 = if state == "error-long" { 4 } else { 2 }
+    let (want, got, wall) = (read("$REF$name.png"), read(path), if turns { 0u32 } else { WALL_GREY })
+    let more = compare(want, got, wall, reach, words(name))
+    // And the other way round, or nobody would see that something is missing. A thin line that lies
+    // between two pixels differs in a few.
+    let less = compare(got, want, wall, reach, words(name))
+    if more.wrong > 0 || less.wrong > 4 { std.sys.Stdio.eprintln("$name has what is not in the picture: $more; and has not: $less") }
+    assert more.wrong == 0 && less.wrong <= 4
+    d.leave()
+}
+priv fn both(dir: str, name: str, icon: bool) needs { ui.Raw, std.sys.Fs, std.sys.Stdio } {
+    for dark in [false, true] { state(dir, "$name${if icon { "_icon" } else { "" }}${if dark { "_dark" } else { "_light" }}", name, dark, settings(), icon, .None) }
+}
+priv fn placed(at: conf.PanelPosition) -> conf.Config { conf.Config { panel_position: at } }
+
+test "the pill at rest and in a dictation looks as in the Rust app" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        assert with_rune() {
+            for name in ["idle", "hover", "tooltip", "preparing", "recording", "recording-tooltip", "thinking", "unavailable", "cancel", "cancel-hot", "cancel-out"] { both(at, name, false) }
+            for name in ["recording", "thinking", "cancel"] { both(at, name, true) }
+        }
+    }
+}
+test "toasts look as in the Rust app" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        assert with_rune() { for name in ["copied", "error", "error-noretry", "error-long", "rewrite-nothing", "rewrite-failed", "rewrite-nokey"] { both(at, name, false) } }
+    }
+}
+test "at every position, and with every level, the pill looks as in the Rust app" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        assert with_rune() {
+            state(at, "error_bottom-left", "error", false, placed(.BottomLeft), false, .None)
+            state(at, "error_center", "error", false, placed(.BottomCenter), false, .None)
+            state(at, "recording_bottom-left", "recording", false, placed(.BottomLeft), true, .None)
+            state(at, "recording_center", "recording", false, placed(.BottomCenter), true, .None)
+            for (name, level) in [("0", 0.0f32), ("0.3", 0.3), ("0.6", 0.6), ("1", 1.0)] { state(at, "recording_level$name", "recording", false, settings(), false, .Some(level)) }
+        }
+    }
+}

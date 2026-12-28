@@ -1,0 +1,106 @@
+/// The waveform: a sample of the microphone's level every 80 ms, one bar each, scrolling to the left.
+/// In silence the bars breathe a little, so that a live microphone never looks frozen.
+namespace pill
+
+pub const BARS: u64 = 11
+priv const SAMPLE_MS: u64 = 80
+/// What 80 ms come to on a display with 60 frames a second, the pace for slower callers too.
+priv const PACE_MS: u64 = 84
+priv const EASE_MS: f32 = 75.0
+priv const LOW: f32 = 4.0
+priv const HIGH: f32 = 22.0
+/// The ripple: one breath, its height above `LOW`, the level that ends it, and how long it takes to begin.
+priv const BREATH_MS: u64 = 1600
+priv const BREATH: f32 = 2.6
+priv const SPEECH: f32 = 0.2
+priv const BREATH_BEGINS_MS: f32 = 400.0
+/// Less than anybody sees, in points.
+priv const STILL: f32 = 0.004
+
+pub struct Bars {
+    /// Levels before and after the last sample, the oldest first.
+    from: [f32; 11]
+    to: [f32; 11]
+    sampled: Option<u64>
+    /// When the recording began; `.None` between recordings.
+    began: Option<u64>
+    /// The last time it was told.
+    now: u64
+    /// Heights that were given out last.
+    told: Option<[f32; 11]>
+}
+pub fn Bars.new() -> Bars { Bars { from: [0.0; 11], to: [0.0; 11], sampled: .None, began: .None, now: 0, told: .None } }
+
+/// Live values for one frame: call it about 30 times a second while `.1` is true. When that is false
+/// nothing moves until the level leaves `.2`..`.3`. The picture stays when the recording ends.
+pub fn Bars.step(mut b: Bars, level: f32, recording: bool, now_ms: u64) -> (Vec<(u32, f32, f32)>, bool, f32, f32) {
+    // A clock that went back changes nothing.
+    let now = std.num.max(now_ms, b.now)
+    b.now = now
+    if !recording { b.began = .None; return ([], false, 0.0, 1.0) }
+    if b.began is .None { b = Bars { began: .Some(now), now, ..Bars.new() } }
+    let clean = sane(level)
+    b.sample(clean, now)
+    let heights = b.heights(now)
+    let out: Vec<(u32, f32, f32)> = []
+    let told = heights
+    for i in 0..BARS { if b.told is .Some(last) && std.f32.abs(last[i] - heights[i]) < STILL { told[i] = last[i] } else { out.push((WAVE + i.to_u32(), heights[i], 0.0)) } }
+    b.told = .Some(told)
+    let quiet = clean >= SPEECH && b.is_flat(clean)
+    (out, !quiet, clean - 0.005, clean + 0.005)
+}
+
+/// Every bar goes on from where it is now. One that is a frame late counts from when it was due; a
+/// later one does not owe those that were missed.
+priv fn Bars.sample(mut b: Bars, level: f32, now: u64) {
+    if b.sampled is .Some(t) && now - t < SAMPLE_MS { return }
+    b.from = b.levels(now)
+    for i in 1..BARS { b.to[i - 1] = b.to[i] }
+    b.to[BARS - 1] = level
+    b.sampled = .Some(if b.sampled is .Some(t) && now - t < 2 * SAMPLE_MS { std.num.min(now, t + PACE_MS) } else { now })
+}
+priv fn Bars.levels(b: Bars, now: u64) -> [f32; 11] {
+    let .Some(t) = b.sampled else { return b.to }
+    let k = ease_out((now - t).to_f32() / EASE_MS)
+    let out = b.to
+    for i in 0..BARS { out[i] = std.f32.lerp(b.from[i], b.to[i], k) }
+    out
+}
+/// Heights in points at `now`, which is not before the last sample.
+pub fn Bars.heights(b: Bars, now: u64) -> [f32; 11] {
+    let out = b.levels(now)
+    let since = now - (b.began ?? now)
+    for i in 0..BARS {
+        let rest = 1.0 - std.f32.clamp(out[i] / SPEECH, 0.0, 1.0)
+        out[i] = LOW + out[i] * (HIGH - LOW) + ripple(i, since) * rest * rest
+    }
+    out
+}
+priv fn Bars.is_flat(b: Bars, level: f32) -> bool {
+    for i in 0..BARS { if std.f32.abs(b.to[i] - level) > 0.001 || std.f32.abs(b.from[i] - level) > 0.001 { return false } }
+    true
+}
+
+/// What the breath adds to bar `i`, `since` ms after the recording began: from the centre outwards,
+/// less at the ends.
+priv fn ripple(i: u64, since: u64) -> f32 {
+    let out = std.f32.abs(i.to_f32() - 5.0) / 5.0
+    let turn = (since % BREATH_MS).to_f32() / BREATH_MS.to_f32() - out * 0.45
+    let begins = std.f32.min(since.to_f32() / BREATH_BEGINS_MS, 1.0)
+    BREATH * (0.5 - 0.5 * std.f32.cos(std.f32.TAU * turn)) * (1.0 - 0.4 * out) * begins
+}
+
+/// The meter gives 0 to 1; anything else is silence or full.
+priv fn sane(level: f32) -> f32 { if std.f32.is_nan(level) { 0.0 } else { std.f32.clamp(level, 0.0, 1.0) } }
+
+/// The curve `ease-out` of CSS, cubic-bezier(0, 0, 0.58, 1).
+priv fn ease_out(part: f32) -> f32 {
+    let x = std.f32.clamp(part, 0.0, 1.0)
+    let s = x
+    for _ in 0u32..6 {
+        let slope = 6.0 * (1.0 - s) * s * 0.58 - 3.0 * s * s * 0.58 + 3.0 * s * s
+        if std.f32.abs(slope) < 0.000001 { break }
+        s = std.f32.clamp(s - (3.0 * (1.0 - s) * s * s * 0.58 + s * s * s - x) / slope, 0.0, 1.0)
+    }
+    3.0 * (1.0 - s) * s * s + s * s * s
+}

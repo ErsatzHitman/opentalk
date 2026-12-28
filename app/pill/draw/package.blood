@@ -1,0 +1,15 @@
+/// Tests only: the pill drawn by a real Rune without a screen, against the pictures of the Rust app.
+/// A package of its own, because one that others lead to cannot have C code in its tests.
+Package {
+    name: "pilldraw"
+    deps: [
+        Dep { name: "assets" }
+        Dep { name: "conf" }
+        Dep { name: "core" }
+        Dep { name: "hotkey" }
+        Dep { name: "pill" }
+        Dep { name: "tree" }
+        Dep { name: "ui", allow_ffi: true }
+    ]
+    test_caps: [.Fs]
+}
