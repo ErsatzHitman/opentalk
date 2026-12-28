@@ -1,0 +1,89 @@
+namespace hist
+
+priv fn entry(x: std.json.Value) -> Entry fails { std.json.Bad } { std.json.decode<Entry>(x.encode())? }
+
+priv fn entries(x: std.json.Value) -> Vec<Entry> fails { std.NotFound, std.json.Bad } { std.json.decode<Vec<Entry>>(x.get("entries")?.encode())? }
+
+priv fn words(x: std.json.Value) -> Vec<str> fails { std.NotFound, std.json.Bad } { std.json.decode<Vec<str>>(x.get("words")?.encode())? }
+
+/// The Rust app says "none" where we say 0, and does not count discarded ones.
+priv fn totals_json(t: Totals) -> str {
+    let avg = if t.avg_latency_ms == 0 { "null" } else { "${t.avg_latency_ms}" }
+    "{\"avg_latency_ms\":$avg,\"dictations\":${t.count},\"failed\":${t.failed},\"words\":${t.words}}"
+}
+
+priv fn totals_of(x: std.json.Value) -> Totals fails { std.NotFound } {
+    let s = x.get("s")?
+    Totals { count: golden.uint(s, "dictations")?, words: golden.uint(s, "words")?, failed: golden.uint(s, "failed")?, avg_latency_ms: s.get("avg_latency_ms")?.as_u64() ?? 0 }
+}
+
+priv fn bytes_of(x: std.json.Value) -> Vec<u8> fails { std.NotFound, std.json.Bad } { std.json.decode<Vec<u8>>(x.get("line")?.encode())? }
+
+test "a line is read as in the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("core/core.history.parse_line.json", { x =>
+            let line: Option<str> = try std.text.from_utf8(bytes_of(x)?)
+            if line is .Some(text) && parse_line(text) is .Some(e) { hist.line(e) } else { "null" }
+        })? == ""
+    }
+}
+
+test "what the Rust app wrote is written with the same bytes" {
+    provide { std.sys.Host } {
+        let same = 0u64
+        for case in golden.cases("core/core.history.parse_line.json")? {
+            let line: Option<str> = try std.text.from_utf8(bytes_of(std.json.decode<std.json.Value>(case.given)?)?)
+            let .Some(text) = line else { continue }
+            // Lines made by hand for a test have other fields
+            if !text.contains("\"ai_cleaned\":") || !text.contains("\"rewritten\":") { continue }
+            let .Some(e) = parse_line(text) else { continue }
+            let bare = text.strip_prefix("\u{feff}") ?? text
+            bare = bare.strip_suffix("\r") ?? bare
+            assert hist.line(e) == bare
+            same += 1
+        }
+        assert same > 500
+    }
+}
+
+test "search words are those of the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("core/core.histview.query_words.json", { x => std.json.encode(query_words(golden.text(x, "query")?)) })? == ""
+    }
+}
+
+test "a search finds what the Rust app finds" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("core/core.histview.matches.json", { x => "${has_words(entry(x.get("e")?)?, words(x)?)}" })? == ""
+        assert golden.mismatches("core/core.histview.visible.json", { x =>
+            std.json.encode(visible(entries(x)?, golden.text(x, "query")?, x.get("show_discarded")?.as_bool() ?? false))
+        })? == ""
+    }
+}
+
+test "totals are those of the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("core/core.histview.stats.json", { x => totals_json(totals(entries(x)?)) })? == ""
+        assert golden.mismatches("core/core.histview.stats_line.json", { x => std.json.encode(totals_line(totals_of(x)?)) })? == ""
+        assert golden.mismatches("core/core.histview.word_count.json", { x => "${word_count(golden.text(x, "s")?)}" })? == ""
+    }
+}
+
+test "numbers and times are written as in the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("core/core.histview.thousands.json", { x => std.json.encode(thousands(golden.uint(x, "n")?)) })? == ""
+        assert golden.mismatches("core/core.histview.format_latency.json", { x => std.json.encode(latency_label(golden.uint(x, "ms")?)) })? == ""
+    }
+}
+
+/// The name that goes with an id, as the page asks the catalog for it.
+priv fn shown(provider: str) -> str {
+    let known = catalog.stt_providers().find() { p => p.id == provider }
+    if known is .Some(p) { p.name.clone() } else { provider.clone() }
+}
+
+test "the line under an entry is that of the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("core/core.histview.meta_line.json", { x => let e = entry(x.get("e")?)?; std.json.encode(meta_line(e, shown(e.provider))) })? == ""
+    }
+}

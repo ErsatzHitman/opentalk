@@ -119,25 +119,44 @@ pub struct Data {
     pub paths: Paths
     pub secrets: Vec<str> = []
     pub secrets_from_env: Vec<str> = []
+    /// Names whose last `SetSecret` failed, until the next one for them.
+    pub secrets_failed: Vec<str> = []
     pub key_state: plat.KeyState = .Ready
     /// `.None` while the list is being made.
     pub devices: Option<Vec<Device>> = .None
     pub history: hist.Recent = hist.Recent {}
     pub entry_offsets: Vec<i64> = []
-    /// The query `history` answers.
+    /// The query `history` answers. Every answer reaches the page on its own, in the order of the questions.
     pub query: str = ""
+    /// The limit `history` answers; 0 before the first answer.
+    pub history_limit: u32 = 0
     pub totals: Option<hist.Totals> = .None
     pub installed: Vec<str> = []
+    /// MB on disk of each model of `installed`, in its order; empty when nobody measured.
+    pub installed_mb: Vec<u32> = []
+    /// Downloads, and failed ones until they are tried again. A model that could not be deleted is `Failed` too.
     pub progress: Vec<catalog.Progress> = []
+    /// MB of the local engine that the first download fetches as well; 0 once it is here.
+    pub engine_mb: u32 = 0
+    /// The built-in cleanup prompt for the language of the settings, for the editor.
+    pub cleanup_prompt: str = ""
     pub login: plat.LoginState = .Off
     pub permissions: Option<plat.Permissions> = .None
     pub key_route: plat.KeyRoute = .Direct
     /// The hotkey also reaches the apps, or why there is none.
     pub key_trouble: Option<str> = .None
+    /// The test that runs now. `.None` too once a change of the settings made it worthless.
     pub testing: Option<core.TestKind> = .None
+    /// Of the last test; `.None` as soon as another one starts.
     pub result: Option<core.TestResult> = .None
+    /// How many tests have answered since the app started: tells the same words again from no answer yet.
+    pub answers: u32 = 0
     pub can_retry: bool = false
     pub clipboard: Option<str> = .None
+    /// Goes up with every answer to `Need.ClipboardText`, also when there was no text.
+    pub clipboard_count: u32 = 0
+    /// The desktop shows our tray icon. Some Linux desktops have no place for it.
+    pub tray: bool = true
 }
 /// A microphone.
 @derive(Eq, Show)
