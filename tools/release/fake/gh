@@ -1,0 +1,36 @@
+#!/bin/bash
+# Stands in for the GitHub command line in test_publish.sh. A release is a folder $FAKE_GITHUB/<tag> with its files in
+# assets/; a deleted one goes to $FAKE_GITHUB/.deleted. Every call that changes something is written to
+# $FAKE_GITHUB/.calls. FAKE_FAIL holds the sub-commands that fail, create1 for a first creation that fails,
+# or tag for a deletion that leaves the tag.
+set -euo pipefail
+[ "$1" = release ]; cmd=$2 tag=$3; shift 3
+at=$FAKE_GITHUB/$tag
+case " ${FAKE_FAIL:-} " in
+  *" $cmd "*) echo "fake gh: $cmd fails" >&2; exit 1 ;;
+  *" create1 "*) if [ "$cmd" = create ] && [ ! -e "$FAKE_GITHUB/.failed" ]; then : > "$FAKE_GITHUB/.failed"; echo "fake gh: the first create fails" >&2; exit 1; fi ;;
+esac
+case "$cmd" in
+  view)
+    [ -d "$at" ] || { echo "release not found" >&2; exit 1; }
+    [ $# -gt 0 ] || exit 0
+    [ "$1 $2 $3" = "--json isDraft,assets --jq" ]
+    draft=false; [ ! -e "$at/draft" ] || draft=true
+    for f in "$at"/assets/*; do
+      [ -e "$f" ] || continue
+      jq -n --arg n "$(basename "$f")" --argjson s "$(stat -c %s "$f")" '{name: $n, size: $s, state: "uploaded"}'
+    done | jq -s --argjson d "$draft" '{isDraft: $d, assets: .}' | jq -r "$4" ;;
+  download) [ "$1" = --dir ]; [ -d "$at" ]; cp "$at"/assets/* "$2/" ;;
+  delete)
+    [ "$*" = "--yes --cleanup-tag" ]; [ -d "$at" ]
+    echo "delete $tag" >> "$FAKE_GITHUB/.calls"; mkdir "$FAKE_GITHUB/.deleted"; mv "$at" "$FAKE_GITHUB/.deleted/"
+    if [ "${FAKE_FAIL:-}" = tag ]; then echo "fake gh: the release is gone, but its tag cannot be deleted" >&2; exit 1; fi ;;
+  create)
+    [ ! -d "$at" ] || { echo "a release with the same tag name already exists: $tag" >&2; exit 1; }
+    files=(); while [ $# -gt 0 ] && [[ "$1" != --* ]]; do files+=("$1"); shift; done
+    mkdir -p "$at/assets"
+    for f in "${files[@]}"; do [ ! -e "$at/assets/$(basename "$f")" ]; cp "$f" "$at/assets/"; done
+    printf '%s\n' "$@" > "$at/options"
+    echo "create $tag" >> "$FAKE_GITHUB/.calls" ;;
+  *) echo "fake gh: unknown $cmd" >&2; exit 2 ;;
+esac
