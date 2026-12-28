@@ -1,0 +1,17 @@
+/// Where OpenTalk keeps its files on macOS.
+namespace macsys.place
+
+/// `OPENTALK_HOME`: a second, separate instance (tests). Empty when unset.
+pub fn isolated() -> str needs { macsys.os.Libc } { macsys.os.env("OPENTALK_HOME") }
+pub fn home() -> str needs { macsys.os.Libc } fails { std.sys.IoError } {
+    let h = macsys.os.env("HOME")
+    if h.len() == 0 { fail std.sys.io(.NotFound, "HOME") }
+    h
+}
+/// The data folder, made when missing.
+pub fn data_dir() -> str needs { macsys.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let own = isolated()
+    let dir = if own.len() > 0 { own } else { "${home()?}/Library/Application Support/OpenTalk" }
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
