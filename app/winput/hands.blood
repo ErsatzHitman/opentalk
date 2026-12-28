@@ -110,7 +110,15 @@ priv layer Fingers(h: u64): flow.Desk needs { Win } {
     fn sequence() -> u64 { Win.sequence().to_u64() }
     fn save(cap: u64) -> flow.Saved { let a = std.hot.box_take<Hands>(h); let r = a.save(cap); std.hot.box_put(h, move a); r }
     fn forget() { std.hot.with_box_mut<Hands, ()>(h, { mut a => a.forget() }) }
-    fn restore() -> bool { let a = std.hot.box_take<Hands>(h); let r = a.clip.restore(a.saved, a.ours, a.until_ns); std.hot.box_put(h, move a); r }
+    // Another program may hold the clipboard for longer than one wait, and what the user had copied is lost
+    // when this gives up. Once it is written, or no longer ours, there is nothing to try again.
+    fn restore() -> bool {
+        let a = std.hot.box_take<Hands>(h)
+        let done = false
+        for _ in 0..3 { if !done { done = a.clip.restore(a.saved, a.ours, a.until_ns) } }
+        std.hot.box_put(h, move a)
+        done
+    }
     fn put_text(text: str) -> bool { let a = std.hot.box_take<Hands>(h); let r = a.put_text(text); std.hot.box_put(h, move a); r }
     // It is plain data that outlives us.
     fn keep_text() {}

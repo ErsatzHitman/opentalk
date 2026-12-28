@@ -30,16 +30,33 @@ priv fn edge(mut u: tree.Ui, p: Palette, wrong: bool, active: bool) {
 }
 
 priv fn text_box(mut u: tree.Ui, p: Palette, now: Now, id: u32, name: str, hint: str, value: str, rev: u32, kind: page.FieldKind, wrong: bool, max: u32) {
-    let (t, active) = (token(id, .Main), now.has(id))
+    let active = now.has(id)
+    let .Multiline { rows } = kind else {
+        entry(mut u, p, id, name, hint, value, rev, kind, wrong, active, max) { mut u => u.focus_ring(0.0, 0.0, 0); edge(mut u, p, wrong, active); u.h(34.0) }
+        return
+    }
+    // A field is as high as its text: a long one moves inside the box.
+    let high = std.num.max(rows, 1).to_f32() * 17.0 + 16.0
+    u.box { mut u =>
+        u.fill_w(); u.h(high); u.pad(1.0, 1.0); edge(mut u, p, wrong, active)
+        u.col { mut u =>
+            u.key("${key(id, .Main)}.scroll"); u.fill_w(); u.fill_h(); u.scroll()
+            entry(mut u, p, id, name, hint, value, rev, kind, wrong, active, max) { mut u => u.focus_ring(0.0, 0.0, 0); u.min_h(high - 2.0) }
+        }
+    }
+}
+/// The part that takes the text; `box` gives it its edge and height.
+priv fn entry(mut u: tree.Ui, p: Palette, id: u32, name: str, hint: str, value: str, rev: u32, kind: page.FieldKind, wrong: bool, active: bool, max: u32, box: |mut tree.Ui| -> ()) {
+    let t = token(id, .Main)
     u.input(key(id, .Main), value, rev) { mut u =>
         u.label(if wrong { "$name, invalid" } else { name.clone() }); u.on_edit(t); u.on_focus(t); u.pointer(.Text)
         if active { u.on_escape(t) }
         u.fill_w(); u.font_with(BODY_TEXT); u.fg(p.text); u.placeholder(hint, p.faint)
-        u.focus_ring(0.0, 0.0, 0); edge(mut u, p, wrong, active)
+        box(mut u)
         if max > 0 { u.max_len(max) }
         match kind {
-            .Multiline { rows } => { u.h(std.num.max(rows, 1).to_f32() * 17.0 + 16.0); u.pad(10.0, 8.0); u.return_newline() }
-            _ => { u.h(34.0); u.pad4(if kind is .Search { 34.0 } else { 10.0 }, 8.5, 10.0, 8.5); u.single_line(); u.on_submit(t) }
+            .Multiline { .. } => { u.pad(9.0, 7.0); u.return_newline() }
+            _ => { u.pad4(if kind is .Search { 34.0 } else { 10.0 }, 8.5, 10.0, 8.5); u.single_line(); u.on_submit(t) }
         }
         if kind is .Secret { u.secure() }
     }

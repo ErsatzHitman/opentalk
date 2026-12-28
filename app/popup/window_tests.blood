@@ -143,6 +143,16 @@ test "beside the icon it is an overlay, without a tray an ordinary window" {
     assert out[0] is .Hide && shows(out[1], (380.0, 279.0)) && x.p.is_open() && !x.p.window(3, 1.0, 1.0).overlay
 }
 
+test "where nothing shows through it, it has no room for a shadow" {
+    let x = Desk.at(.Home)
+    let shadowed = x.p.size()
+    let opaque = tree.Event.Able { win: 1, tray: .Yes, overlay: .Opaque, position: .Yes, blur: .No }
+    let out = x.ui(opaque)
+    let size = (shadowed.0 - 32.0, shadowed.1 - 32.0)
+    assert out[0] is .Hide && shows(out[1], size) && x.p.is_open() && gap_of(x.p.window(3, 1.0, 1.0)) == 12.0
+    assert x.ui(opaque).is_empty()
+}
+
 test "another height puts it beside the icon again" {
     let x = Desk.at(.Dictionary)
     assert x.ui(.Geometry { win: 1, w: 412.0, h: 300.0, scale: 1.0 }).is_empty()

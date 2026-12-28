@@ -93,16 +93,22 @@ priv fn plain(dir: str) needs { ui.Raw, std.sys.Fs } {
     d.tell(.Ui { event: .OverlayFailed { win: 1, why: "no layer shell" } }); d.go(500)
     let path = "$dir/drawn.png"
     d.save(pill.WINDOW, path)
-    let low = read(path)
-    assert low.w == 416 && low.h == 128
+    let first = read(path)
+    assert first.w == 416 && first.h == 240
     d.press(1, "pill")
     did(mut d, [.Clicked])
     d.tell(.Mode { mode: .Recording }); d.point("pill"); d.go(1000); d.press(1, "cancel")
     did(mut d, [.Cancel])
     d.tell(.Mode { mode: .Idle }); d.tell(.Copied); d.go(500)
-    d.save(pill.WINDOW, path)
-    assert read(path).h == 240
     shows(mut d, 1, ["Copied"])
+    d.go(3000)
+    // That window cannot be made either, so it gets a ground.
+    d.tell(.Ui { event: .OverlayFailed { win: 1, why: "no composition" } }); d.go(500)
+    d.save(pill.WINDOW, path)
+    let last = read(path)
+    assert last.w == 416 && last.h == 240
+    d.press(1, "pill")
+    did(mut d, [.Clicked])
     d.leave()
 }
 priv fn unmoved(dir: str) needs { ui.Raw, std.sys.Fs } {

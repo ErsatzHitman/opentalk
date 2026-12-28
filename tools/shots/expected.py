@@ -40,6 +40,9 @@ ACCEPTED = [
     Known("tray/tall_gallery", "The button is as wide as its kerned text: 3 pixels less.", (330, 2120, 340, 2175)),
     Known("tray/page_settings-speech-to-text_*", BOX, (60, 198, 90, 228)),
     Known("tray/*stt-cloud*", BOX, (648, 270, 680, 300)),
+    Known("tray/tall_settings-cleanup", BOX, (648, 1846, 678, 1872)),
+    Known("tray/tall_settings-cleanup", "The line that the lower edge of the field cuts off shows a little more of its letters.",
+          (60, 1334, 764, 1342)),
     Known("tray/page_settings-privacy_*", BOX, (717, 891, 746, 920)),
     Known("tray/page_settings-about_*", BOX, (717, 396, 746, 517)),
     Known("tray/home_full_* tray/home_scale1 tray/*settings-cleanup*",
@@ -61,8 +64,6 @@ MOVED = [("tray/page_confirm_*", (92, 222, 732, 486), 68)]
 
 # Faults of this app, until they are mended.
 FAULTS = [
-    # When this one is gone, the icon with the box appears here too.
-    Known("tray/tall_settings-cleanup", "look: a long text runs out of its field, over what is below it.", (60, 1330, 764, 2590)),
     Known("tray/*", "look: the thin shadow of a switch's knob is only below it, and not at its sides.", (690, 0, 765, 10_000),
           (36, 24), far=30),
     Known("tray/page_hover_row", "look: the line below a row stays when the pointer is on the row.", (118, 497, 766, 502), far=12),

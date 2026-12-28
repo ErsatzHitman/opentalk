@@ -7,7 +7,7 @@ priv const CARD_RIM: f32 = 4.0
 priv const TIP: f32 = 25.0
 priv const TIP_RIM: f32 = 2.0
 
-/// Puts what `f` draws over (or below) the pill, centred on `cx` and moved inwards where the window ends.
+/// Puts what `f` draws over the pill, centred on `cx` and moved inwards where the window ends.
 pub fn Scene.centred(s: Scene, mut u: tree.Ui, cx: f32, f: |mut tree.Ui| -> ()) {
     // Two equal springs hold it in the middle; the room beside them gives way first.
     let more = 2.0 * cx - s.w
@@ -22,7 +22,7 @@ priv fn room(mut u: tree.Ui, w: f32) { u.box { mut u => u.w(w); u.shrink() } }
 /// A message, rising out of the pill.
 pub fn Scene.card(s: Scene, mut u: tree.Ui) {
     let cx = s.x + s.wide / 2.0
-    let top = if s.below { s.y + s.tall + APART } else { s.y - APART - CARD }
+    let top = s.y - APART - CARD
     let w = s.w - 2.0 * CARD_RIM
     u.row { mut u =>
         u.key("toast"); u.pin(.Some(CARD_RIM), .Some(top), .None, .None); u.size(w, CARD); u.origin((cx - CARD_RIM) / w, 0.5)
@@ -59,7 +59,7 @@ priv const AT_ONCE: tree.Curve = tree.Curve { dur: 0.001 }
 
 pub fn Scene.tooltip(s: Scene, mut u: tree.Ui, words: str) {
     let on_app = !s.over.pill && s.over.bubble
-    let top = if s.below { s.y + s.tall + APART } else { s.y - APART - TIP }
+    let top = s.y - APART - TIP
     // The stage is pushed to the left as a whole; the tooltip stays inside the window.
     let left = TIP_RIM + s.push
     u.row { mut u =>
@@ -81,7 +81,6 @@ priv fn Scene.words(s: Scene, mut u: tree.Ui, words: str, arrow: tree.At) {
         // A square on its corner, of which the lower half shows.
         u.row { mut u =>
             u.pin(.Some(13.0), .None, .Some(13.0), .Some(1.0 - ARROW / 2.0)); u.h(ARROW); u.justify(arrow)
-            if s.below { u.pin(.Some(13.0), .Some(1.0 - ARROW / 2.0), .Some(13.0), .None) }
             u.box { mut u => u.size(4.0, ARROW); u.box { mut u => u.pin(.Some(2.0 - ARROW / 2.0), .Some(0.0), .None, .None); u.size(ARROW, ARROW); u.rotate(std.f32.PI / 4.0); u.bg(s.c.tip) } }
         }
         u.text(words) { mut u => u.font_with(tree.Font { size: 10.0, line: 15.0 }); u.fg(s.c.text); u.truncate() }

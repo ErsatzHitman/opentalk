@@ -12,6 +12,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::{Duration, Instant};
 
 /// `Open::flags`.
 pub mod flag {
@@ -52,6 +53,7 @@ struct Slot {
     outside: bool,
     /// What was told last, so that it is told once.
     able: Able,
+    told: bool,
 }
 impl Slot {
     fn size_now(&self) -> (f32, f32) {
@@ -96,7 +98,13 @@ struct Hub {
     able: Able,
     /// Overlays are drawn by the processor; unknown before the first one.
     by_processor: Option<bool>,
+    /// Whether overlays show what is behind them, and when that was asked.
+    see_through: bool,
+    asked: Option<Instant>,
 }
+
+/// A compositor may start after the app, or end: with the commands it is asked for again this often.
+const ASK_AGAIN: Duration = Duration::from_secs(2);
 
 fn hub_view(_: &Hub, _: &mut Cx<Hub>) -> El {
     el()
@@ -139,6 +147,38 @@ fn state(win: u32, state: u8) {
     push(Ev::Window { win, state, note: String::new() })
 }
 
+/// What `able.overlay` says of an overlay that may show nothing of what is behind it.
+fn seen(overlay: u8, see_through: bool) -> u8 {
+    match overlay {
+        system::YES | system::OPAQUE => {
+            if see_through {
+                system::YES
+            } else {
+                system::OPAQUE
+            }
+        }
+        other => other,
+    }
+}
+/// Rune tells nobody when the system refuses to make a window: Windows without DirectComposition
+/// makes no transparent one. So it is looked after, some time after it was to be shown.
+fn look_after(win: u32, nr: u64) {
+    std::thread::spawn(move || {
+        for ms in [150, 850, 4000] {
+            std::thread::sleep(Duration::from_millis(ms));
+            hub(move |hub, _| {
+                let Some(s) = hub.wins.get_mut(&win).filter(|s| s.nr == nr && !s.told) else { return };
+                let Host::Window(_, w) = &s.host else { return };
+                if let Some(why) = w.failure() {
+                    s.told = true;
+                    crate::say(format_args!("window {win}: {why}"));
+                    push(Ev::OverlayFailed { win, why })
+                }
+            })
+        }
+    });
+}
+
 /// The hub, for the callbacks Rune takes as plain functions.
 static HUB: Mutex<Option<AppHandle<Hub>>> = Mutex::new(None);
 fn hub(f: impl FnOnce(&mut Hub, &mut Tx) + Send + 'static) {
@@ -164,6 +204,8 @@ pub fn run(o: Options) -> Result<(), String> {
         nr: 0,
         able: system::able(o.x11_overlays),
         by_processor: None,
+        see_through: true,
+        asked: None,
     };
     let mut app = App::new(AppSpec::new("", (1.0, 1.0), || unreachable!("state is given"), hub_view))
         .with_state(hub)
@@ -205,6 +247,7 @@ pub fn run(o: Options) -> Result<(), String> {
         me.update(|hub, tx| {
             end::watch();
             hub.look();
+            hub.look_through();
             for c in take_cmds() {
                 hub.apply(c, tx)
             }
@@ -225,6 +268,20 @@ impl Hub {
     /// The displays as they are now: the pointer and the panels move without an event.
     fn look(&self) {
         place::set_areas(displays().iter().map(place::area).collect())
+    }
+    fn look_through(&mut self) {
+        if self.asked.is_some_and(|t| t.elapsed() < ASK_AGAIN) {
+            return;
+        }
+        self.asked = Some(Instant::now());
+        self.see_through = system::see_through();
+        for (win, s) in self.wins.iter_mut().filter(|(_, s)| matches!(s.host, Host::Overlay(_))) {
+            // Not yet told anything: what it can do comes with its first showing.
+            let able = Able { overlay: seen(s.able.overlay, self.see_through), ..s.able };
+            if s.told && std::mem::replace(&mut s.able, able) != able {
+                push(Ev::Able { win: *win, able })
+            }
+        }
     }
     fn ask<T>(&self, place: Place, size: (f32, f32), display: u8, follow: bool, f: impl FnOnce(Ask) -> T) -> T {
         let all = place::areas();
@@ -262,7 +319,7 @@ impl Hub {
     /// What an overlay turned out to be able to do. The first one also settles what was unknown
     /// about the system.
     fn report(&mut self, win: u32, up: bool) {
-        let tray = self.able.tray;
+        let (tray, see_through) = (self.able.tray, self.see_through);
         let Some(s) = self.wins.get_mut(&win) else { return };
         let Host::Overlay(h) = &s.host else { return };
         if !up {
@@ -286,10 +343,11 @@ impl Hub {
         let c = h.capabilities();
         let able = Able {
             tray,
-            overlay: is(&[c.always_on_top, c.click_through]),
+            overlay: seen(is(&[c.always_on_top, c.click_through]), see_through),
             position: is(&[c.placement]),
             blur: self.able.blur,
         };
+        s.told = true;
         if std::mem::replace(&mut s.able, able) != able {
             push(Ev::Able { win, able })
         }
@@ -347,7 +405,7 @@ impl Hub {
         let mut state_of = Win::new(win);
         self.nr += 1;
         (state_of.nr, state_of.display) = (self.nr, w.display);
-        let slot = Slot {
+        let mut slot = Slot {
             nr: self.nr,
             gone: state_of.gone.clone(),
             fit: on(flag::FIT_HEIGHT).then(|| state_of.real.clone()),
@@ -362,12 +420,19 @@ impl Hub {
             tree: None,
             outside,
             able: Able::default(),
+            told: false,
             host: if w.overlay && !plain {
                 self.overlay(&w, state_of, target, follow, painted)
             } else {
                 self.window(w, state_of, target, plain)
             },
         };
+        // Told before it is seen: the first picture should have a ground already.
+        if matches!(slot.host, Host::Overlay(_)) && !self.see_through {
+            let able = Able { overlay: system::OPAQUE, ..self.able };
+            (slot.able, slot.told) = (able, true);
+            push(Ev::Able { win, able })
+        }
         if let (true, Host::Overlay(h)) = (shown, &slot.host) {
             slot.show(h, false)
         }
@@ -573,7 +638,7 @@ impl Hub {
             }
             Cmd::ClipSet { text, secret } => {
                 if secret {
-                    let _ = tx.copy_secret(text, std::time::Duration::from_secs(60));
+                    let _ = tx.copy_secret(text, Duration::from_secs(60));
                 } else {
                     tx.copy(text)
                 }
@@ -623,6 +688,9 @@ impl Hub {
                 w.show();
                 if focus {
                     w.focus()
+                }
+                if !s.told {
+                    look_after(win, s.nr)
                 }
             }
             Host::Overlay(h) => {
