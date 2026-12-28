@@ -43,6 +43,7 @@ jobs:
     timeout-minutes: 240 # the sum of what the steps may take; about 30 when the libraries are in the cache
     outputs:
       package: ${{ steps.package.outcome }} # "success" when there is one to test, also when this job failed later
+      driver: ${{ steps.driver.outcome }}
     env: { DMG: build/macos/OpenTalk.dmg }
     steps:
       - &source
@@ -154,19 +155,21 @@ jobs:
         timeout-minutes: 30
         run: python3 tools/ci/real_mac.py --all
 
-      # --- the on-device models with the Rust app, as long as it is in src/. Last, because it is the longest.
-      - &rust-cache
-        if: ${{ !cancelled() && inputs.tests }}
-        uses: Swatinem/rust-cache@v2
-        with: { cache-on-failure: true } # another check that failed says nothing about what was built here
+      # --- the on-device models
+      - name: Build what drives the local models
+        id: driver
+        if: ${{ !cancelled() && steps.libraries.outcome == 'success' }}
+        timeout-minutes: 15
+        run: tools/ci/local_models_mac.sh --build build/local-models
+      - name: Keep it for the Mac with Intel
+        if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with: { name: local-models-driver, path: build/local-models, if-no-files-found: error }
       - &models
         name: Local models
-        if: ${{ !cancelled() && inputs.tests }}
-        timeout-minutes: 45
-        run: |
-          rm -rf build/native/bridge build/native/tear-target # gigabytes when they were built here; nothing needs them now
-          df -h .
-          tools/ci/local_models_mac.sh
+        if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
+        timeout-minutes: 20
+        run: tools/ci/local_models_mac.sh build/local-models
 
   # After macos-26 because of the machines, and because that makes the package. The tests here do not need it.
   macos-15:
@@ -218,10 +221,13 @@ jobs:
 
   intel-local-models:
     name: local models macos-15-intel
-    if: inputs.tests
+    needs: macos-26
+    if: ${{ !cancelled() && needs.macos-26.outputs.driver == 'success' }}
     runs-on: macos-15-intel
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - *source
-      - *rust-cache
+      - id: driver
+        uses: actions/download-artifact@v4
+        with: { name: local-models-driver, path: build/local-models }
       - *models

@@ -280,7 +280,7 @@ test "the licences open on the About page and close again" {
     let x = first(.About)
     let short = x.items().len()
     assert x.press(setpages.about.LICENCES) == [] && x.items().len() > short + 5
-    assert x.has("Hide licences") && x.has("## OpenWhispr") && x.has("OpenWhispr (https://github.com/OpenWhispr/openwhispr) in Rust: the") && !x.has("```")
+    assert x.has("Hide licences") && x.has("## OpenWhispr") && x.has("OpenWhispr (https://github.com/OpenWhispr/openwhispr): the recording") && x.has("## Rune") && !x.has("```")
     let _ = x.press(setpages.about.LICENCES)
     assert x.items().len() == short
 }

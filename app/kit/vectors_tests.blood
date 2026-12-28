@@ -1,4 +1,4 @@
-/// Every case recorded from Rust's own functions and from `core/timefmt.rs`, `nfc.rs` and `dictview.rs`.
+/// Every case recorded from Rust's own functions and from the Rust app's for time, composition and lists.
 namespace kit
 
 test "text comes out as from Rust" {

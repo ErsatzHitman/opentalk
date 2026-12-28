@@ -12,8 +12,8 @@
 #            tools/release/last_rust, how it is made in LAST_RUST.md): its disk image is the only one for macOS 13
 #            and 14, and with the first build here it leaves "latest".
 #
-# Files someone added to a rolling release by hand (OpenTalk.apk) move on to the new one. If they cannot be fetched,
-# this stops before it touches the old release.
+# A rolling release is changed in place and never deleted, so that files someone added by hand (OpenTalk.apk) cannot get
+# lost, whatever fails here and whenever. A run that ended half-way is repaired by the next one.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 . tools/native/config.sh
@@ -76,8 +76,8 @@ if [ "$target" != next ] && [ "$target" != latest ]; then
 fi
 
 # --- a rolling pre-release ---
-# Ours: made by this workflow now or earlier. An optional file that was not built this time is not carried over either,
-# because it belongs to an older commit.
+# Ours: made by this workflow now or earlier. An optional file that was not built this time goes, because it belongs to an
+# older commit.
 ours() {
   local f
   for f in "${required[@]}" "${optional[@]}" "${retired[@]}"; do
@@ -94,26 +94,27 @@ else
   title="Latest build (main)"
   notes="Built from ${GITHUB_SHA::7} on main. $notes macOS 13 and 14: OpenTalk $last_rust, $rust_release."
 fi
-before=''
-if gh release view "$target" >/dev/null 2>&1; then
-  # In the runner's folder, where the workflow finds the files if the new release cannot be created
-  before=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/kept-$target.XXXXXX")
-  gh release download "$target" --dir "$before"
-  kept=()
-  for path in "$before"/*; do
-    [ -e "$path" ] || continue
-    if ! ours "$(basename "$path")"; then files+=("$path"); kept+=("$(basename "$path")"); fi
-  done
-  [ ${#kept[@]} = 0 ] || notes+=" Not built from this commit, kept from the release before: ${kept[*]}."
-  if ! gh release delete "$target" --yes --cleanup-tag; then
-    if gh release view "$target" >/dev/null 2>&1; then stop "The release $target could not be deleted; it is unchanged."; fi
-    # Only its tag is left. A release at the old commit is better than none, with the files added by hand gone too.
-    echo "the tag $target could not be moved to this commit" >&2
-  fi
+# Three tries
+again() { local try; for try in 1 2 3; do "$@" && return; echo "failed, attempt $try: gh ${*:2:3}" >&2; sleep $((try * ${RETRY_SECONDS:-20})); done; return 1; }
+
+if ! there=$(gh release view "$target" --json assets --jq '.assets[].name' 2>&1); then
+  # Any other answer, a network that is down say, does not mean that there is none
+  grep -qF "release not found" <<< "$there" || stop "GitHub does not say what the release $target holds, so it is left alone: $there"
+  again gh release create "$target" "${files[@]}" --prerelease --latest=false --target "$GITHUB_SHA" --title "$title" --notes "$notes" \
+    || stop "The release $target could not be created."
+  exit
 fi
-for try in 1 2 3; do
-  if gh release create "$target" "${files[@]}" --prerelease --latest=false --target "$GITHUB_SHA" --title "$title" --notes "$notes"; then exit 0; fi
-  echo "creating $target failed, attempt $try" >&2
-  sleep $((try * ${RETRY_SECONDS:-20}))
-done
-stop "The release $target could not be created.${before:+ The files of the release before are in $before.}"
+
+kept=() stale=()
+while IFS= read -r f; do
+  [ -n "$f" ] || continue
+  if ! ours "$f"; then kept+=("$f"); elif [ ! -e "$dist/$f" ]; then stale+=("$f"); fi
+done <<< "$there"
+[ ${#kept[@]} = 0 ] || notes+=" Not built from this commit, added by hand: ${kept[*]}."
+# The new files first: until they are there, the old ones that they do not replace stay
+again gh release upload "$target" "${files[@]}" --clobber || stop "The files could not be uploaded to the release $target. Run this again: it may hold some of the new ones already."
+for f in ${stale[@]+"${stale[@]}"}; do again gh release delete-asset "$target" "$f" --yes || stop "$f, which this version no longer has, could not be taken from the release $target."; done
+# The files are what counts; a tag at the commit before is no reason to fail
+again gh api --silent --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$target" -f "sha=$GITHUB_SHA" -F force=true \
+  || echo "the tag $target could not be moved to this commit" >&2
+again gh release edit "$target" --prerelease --latest=false --title "$title" --notes "$notes" || stop "The files of the release $target are new, but its text is not."

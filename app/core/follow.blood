@@ -1,5 +1,4 @@
-/// Which app a dictation points at while the user goes from window to window (`Follow` in
-/// `daemon/foreground.rs`).
+/// Which app a dictation points at while the user goes from window to window.
 namespace core
 
 @derive(Copy, Eq, Show)

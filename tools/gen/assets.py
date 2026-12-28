@@ -65,7 +65,7 @@ def icons():
 
 
 def png_pixels(png):
-    """(size, straight RGBA) of a square PNG with 8 bits a channel, as tools/make_icon.rs writes them."""
+    """(size, straight RGBA) of a square PNG with 8 bits a channel, as in assets/opentalk.ico."""
     if png[:8] != b"\x89PNG\r\n\x1a\n": sys.exit("the icon holds a picture that is not a PNG")
     at, packed, size = 8, b"", 0
     while at < len(png):

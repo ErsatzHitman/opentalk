@@ -1,4 +1,4 @@
-/// The page `gallery` of the Rust app (`daemon/tray/page/gallery.rs`): every control once.
+/// The page `gallery` of the Rust app: every control once.
 namespace lookdraw
 
 pub fn plain(id: u32, primary: str, height: f32, trailing: page.Trailing) -> page.Row { page.Row { id, primary: primary.clone(), height, trailing: trailing.clone() } }
