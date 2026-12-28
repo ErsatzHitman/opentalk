@@ -76,6 +76,38 @@ priv fn run_file(m: Mock, path: str, options: Vec<str>, c: conf.Config) -> Print
     Printed { code, out: out[before.len()..].clone(), err: err[errors.len()..].clone(), chats }
 }
 
+/// The settings after the words of `line`; begins with a local engine, no AI and no rewrite.
+priv fn changed(line: str) -> conf.Config fails { Unusable } {
+    let c = conf.Config {}
+    c.stt.engine = .Local
+    c.ai_cleanup.enabled = false
+    c.ai_cleanup.rewrite_enabled = false
+    c.rewrite_trigger = "old"
+    change(mut c, line.split(" "))?
+    c
+}
+
+test "every option changes what the Rust app changes" {
+    let groq = changed("--provider GROQ --model fast") ?? conf.Config {}
+    assert groq.stt.provider is .Groq && groq.stt.engine is .Cloud
+    assert (groq.stt.models.get("groq") ?? "") == "fast"
+    assert groq.stt.custom_model == conf.Config {}.stt.custom_model
+    let own = changed("--model fast --provider custom") ?? conf.Config {}
+    assert own.stt.custom_model == "fast" && (own.stt.models.get("custom") ?? "none") == "none" && own.stt.engine is .Cloud
+    // The local engine wins over a provider, whatever comes first; the model is that of the provider
+    let id = catalog.local_models()[1].id.clone()
+    for line in ["--local $id --provider groq", "--provider groq --local $id"] {
+        let c = changed(line) ?? conf.Config {}
+        assert c.stt.engine is .Local && c.stt.local_model == id && c.stt.provider is .Groq
+    }
+    let ai = changed("--llm --no-llm") ?? conf.Config {}
+    let cut = changed("--no-llm") ?? conf.Config { rewrite_trigger: "x" }
+    assert ai.ai_cleanup.enabled && !cut.ai_cleanup.enabled && cut.stt.engine is .Local && cut.rewrite_trigger == "old"
+    let phrase = changed("--rewrite-trigger shorter") ?? conf.Config {}
+    let off = changed("--no-rewrite --rewrite-trigger shorter") ?? conf.Config {}
+    assert phrase.rewrite_trigger == "shorter" && phrase.ai_cleanup.rewrite_enabled && off.rewrite_trigger == "shorter" && !off.ai_cleanup.rewrite_enabled
+}
+
 test "the whole way of a file" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, net.Curl, fake.Secrets(), NoLog, NoEngine, Place.Of() } {
         provide { net.Http.Live(net.Config {}), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live, work.Sessions.Live() } {
@@ -203,11 +235,11 @@ test "what fails before anything is sent" {
                 let silent = transcribe_file(fixture("silence_2s"), OPENAI, conf.Config {})
                 let provider = transcribe_file(fixture("tts_clean"), ["--provider", "nope"], conf.Config {})
                 let model = transcribe_file(fixture("tts_clean"), ["--local", "nope"], conf.Config {})
-                let no_wav = transcribe_file("../Cargo.toml", [], conf.Config {})
+                let no_wav = transcribe_file("workspace.blood", [], conf.Config {})
                 assert [missing, silent, provider, model, no_wav] == [1, 1, 1, 1, 1]
                 let lines = std.sys.Stdio.Capture.stdout_text()?.split("\n")
                 assert lines[0].starts_with("{\"error\":\"definitely-missing.wav: ") && lines[1] == "{\"error\":\"no speech detected in the recording\"}"
-                assert lines[2] == "{\"error\":\"unknown provider 'nope'\"}" && lines[3].starts_with("{\"error\":\"unknown local model 'nope' (one of: ") && lines[4] == "{\"error\":\"../Cargo.toml: not a PCM16 WAV file\"}"
+                assert lines[2] == "{\"error\":\"unknown provider 'nope'\"}" && lines[3].starts_with("{\"error\":\"unknown local model 'nope' (one of: ") && lines[4] == "{\"error\":\"workspace.blood: not a PCM16 WAV file\"}"
                 assert std.sys.Stdio.Capture.stderr_text()?.contains("error: no speech detected in the recording\n")
             }
         }

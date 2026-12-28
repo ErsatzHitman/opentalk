@@ -144,8 +144,20 @@ test "what dictate cannot do" {
         let use = "usage: opentalk --bench dictate <n> <wav> [secs]\n"
         for line in ["dictate", "dictate x /a.wav", "dictate 2"] { let r = played([], 0, line.split(" "))?; assert r.0 == WRONG_USE && r.2 == use }
         for wav in ["/no.wav", "/missing.wav"] { let r = played([], 0, ["dictate", "1", wav.clone()])?; assert r.0 == 2 && r.2 == "cannot read $wav as a PCM16 WAV\n" }
+        // No round is no failure
+        assert played([], 0, ["dictate", "0", "/a.wav"])? == (0, [], "", [])
         let r = played([], 99, ["dictate", "1", "/a.wav"])?
         assert r.0 == 1 && r.2 == "no OpenTalk daemon is running (start it with OPENTALK_INJECT_WAV=/a.wav)\n" && r.1.is_empty()
+    }
+}
+
+test "an app that runs and has no phase to tell yet is not taken for none" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Capture, fake.Shell(), fake.Host() } {
+        fake.HostCtl.answers(.Some(0))
+        std.sys.Fs.write("/a.wav", (mic.Audio { samples: [1, 2], sample_rate: 16_000 }).to_wav())?
+        assert dictate(["1", "/a.wav"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "round 1: the daemon does not answer phase queries\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"attempt\":1,\"error\":\"the daemon does not answer phase queries\",\"round\":1,\"status\":\"not-idle\"}\n"
     }
 }
 
@@ -165,7 +177,10 @@ test "phase, waiting for the start, and orders" {
         for (code, word) in [(1u64, "idle"), (2, "arming"), (3, "recording"), (4, "thinking"), (0, "none"), (5, "none")] {
             fake.HostCtl.answers(.Some(code))
             assert (phase_now() ?? "none") == word
+            assert phase() == (if word == "none" { 1 } else { 0 })
         }
+        // It runs, so the words must not say that there is none
+        assert std.sys.Stdio.Capture.stderr_text()?.ends_with("running\nthe daemon did not answer (busy or hung)\nthe daemon did not answer (busy or hung)\n")
     }
 }
 

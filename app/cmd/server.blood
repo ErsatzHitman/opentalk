@@ -22,6 +22,8 @@ priv linear struct Guest {
     acts: std.VecDeque<Act> = std.VecDeque.new()
     due_ns: u64 = 0
     gone: bool = false
+    /// The client says no more, but still listens for its answers.
+    ended: bool = false
     /// The client speaks WebSocket now.
     live: bool = false
     /// Bytes of sound, and whether the interim result went out.
@@ -65,7 +67,8 @@ priv fn serve(listener: std.os.Fd, m: Mock, over: || -> bool, chat: |str| -> ())
         }
         let i: u64 = 0
         while i < guests.len_linear() {
-            guests[i].hear()
+            // The end of a stream is news for ever: without this the loop would not sleep until the answer is due
+            if guests[i].hear() { std.sys.Poll.deregister_fd(mut p, guests[i].fd.borrow()) ?? () }
             guests[i].work(m, chat)
             if !guests[i].gone { i += 1; continue }
             match move try guests.remove(i) { .Ok(g) => see_off(move g, mut p), .Err(_) => break }
@@ -95,12 +98,14 @@ priv fn Guest.patience(g: Guest, now: u64) -> u64 {
     g.due_ns.saturating_sub(now)
 }
 
-/// Takes in what came.
-priv fn Guest.hear(mut g: Guest) needs { std.sys.Net } {
-    while !g.gone {
-        let n = std.sys.Net.recv_upto(g.fd, mut g.rx, 262_144) catch { std.sys.IoError { kind, .. } => { if !(kind is .WouldBlock) { g.gone = true }; return } }
-        if n == 0 || g.rx.len() > MOST { g.gone = true }
+/// Takes in what came; true: that was the end.
+priv fn Guest.hear(mut g: Guest) -> bool needs { std.sys.Net } {
+    while !g.gone && !g.ended {
+        let n = std.sys.Net.recv_upto(g.fd, mut g.rx, 262_144) catch { std.sys.IoError { kind, .. } => { if !(kind is .WouldBlock) { g.gone = true }; return false } }
+        if g.rx.len() > MOST { g.gone = true }
+        if n == 0 { g.ended = true; return true }
     }
+    false
 }
 
 /// Does what is due, and takes the next request only when nothing is left to do, so that answers keep their order.
@@ -110,7 +115,7 @@ priv fn Guest.work(mut g: Guest, m: Mock, chat: |str| -> ()) needs { std.sys.Net
         if g.sent < g.tx.len() { return }
         if g.acts.is_empty() {
             let more = if g.live { g.next_frame(m) } else { g.next_request(m, chat) }
-            if !more { return }
+            if !more { g.gone = g.gone || g.ended; return }
             continue
         }
         if g.acts.front() is .Some(.Wait { ms }) {
@@ -169,10 +174,9 @@ priv fn read_request(d: [u8]) -> Option<(Asked, u64)> {
         let (name, value) = header(line)
         match name {
             "content-length" => len = std.num.parse_u64(value) ?? 0
-            "transfer-encoding" => chunked = chunked || value.contains("chunked")
-            "connection" => a.close = value.contains("close")
-            // The one value whose case counts
-            "sec-websocket-key" => a.key = kit.trim(line[name.len() + 1..]).clone()
+            "transfer-encoding" => chunked = chunked || kit.lower(value).contains("chunked")
+            "connection" => a.close = a.close || kit.lower(value).contains("close")
+            "sec-websocket-key" => a.key = value
             _ => {}
         }
     }
@@ -187,10 +191,10 @@ priv fn read_request(d: [u8]) -> Option<(Asked, u64)> {
     .Some((a, from + len))
 }
 
-/// Name and value in small letters.
+/// The name in small letters, and the value as it came.
 priv fn header(line: str) -> (str, str) {
     let at = line.find(":") ?? return ("", "")
-    (kit.lower(line[..at]), kit.trim(kit.lower(line[at + 1..])).clone())
+    (kit.lower(line[..at]), kit.trim(line[at + 1..]).clone())
 }
 
 /// A body in chunks from `from` on, and where it ends. A size that is no number ends it, as in Rust.

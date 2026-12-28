@@ -42,9 +42,10 @@ priv fn latency(args: Vec<str>) -> i32 needs { plat.Shell, std.sys.Fs, std.sys.S
     0
 }
 
-/// What the running app does. `.None`: it is not there, or did not answer in time.
-priv fn phase_now() -> Option<str> needs { plat.Host } {
-    match plat.Host.send(.QueryPhase, ORDER_MS) ?? return .None {
+/// What the running app does. `.None`: it is not there, did not answer in time, or does not know yet.
+priv fn phase_now() -> Option<str> needs { plat.Host } { phase_named(plat.Host.send(.QueryPhase, ORDER_MS) ?? return .None) }
+priv fn phase_named(code: u64) -> Option<str> {
+    match code {
         1 => .Some("idle")
         2 => .Some("arming")
         3 => .Some("recording")
@@ -54,7 +55,8 @@ priv fn phase_now() -> Option<str> needs { plat.Host } {
 }
 
 priv fn phase() -> i32 needs { plat.Host, std.sys.Stdio } {
-    let .Some(p) = phase_now() else { std.sys.Stdio.eprintln(NOBODY); return 1 }
+    let .Some(code) = plat.Host.send(.QueryPhase, ORDER_MS) else { std.sys.Stdio.eprintln(NOBODY); return 1 }
+    let .Some(p) = phase_named(code) else { std.sys.Stdio.eprintln("the daemon did not answer (busy or hung)"); return 1 }
     say("{\"phase\":\"$p\"}")
     0
 }

@@ -46,7 +46,7 @@ priv fn dictate(args: Vec<str>) -> i32 needs { plat.Host, plat.Shell, std.sys.Fs
     if rounds is .None || args.len() < 2 { std.sys.Stdio.eprintln("usage: opentalk --bench dictate <n> <wav> [secs]"); return WRONG_USE }
     let wav = args[1].clone()
     let sound = wav_file(wav) catch { Unusable { .. } => { std.sys.Stdio.eprintln("cannot read $wav as a PCM16 WAV"); return WRONG_USE } }
-    if phase_now() is .None { std.sys.Stdio.eprintln("$NOBODY (start it with OPENTALK_INJECT_WAV=$wav)"); return 1 }
+    if plat.Host.send(.QueryPhase, ORDER_MS) is .None { std.sys.Stdio.eprintln("$NOBODY (start it with OPENTALK_INJECT_WAV=$wav)"); return 1 }
     let plan = Plan { dir: plat.Shell.data_dir() ?? "", wav_ms: sound.duration_ms(), wait_ms: (number(try args.get(2)) ?? 45).saturating_mul(1000) }
     let failures: u64 = 0
     let expected: u64 = 0

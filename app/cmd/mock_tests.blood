@@ -87,12 +87,13 @@ test "a provider that refuses" {
     }
 }
 
-/// What a server says to these bytes until it hangs up.
-priv fn raw(url: str, move parts: Vec<Vec<u8>>) -> str needs { std.sys.Net, std.sys.Clock } {
+/// What a server says to these bytes until it hangs up. `ends`: the client says at once that it has nothing more to say.
+priv fn raw(url: str, move parts: Vec<Vec<u8>>, ends: bool = false) -> str needs { std.sys.Net, std.sys.Clock } {
     let port = std.num.parse_u64(url["http://127.0.0.1:".len()..]) ?? 0
     let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None) ?? return "no connection"
     defer std.sys.Net.close_quiet(move fd)
-    for p in parts { std.sys.Net.send(fd, p) ?? (); nap(5) }
+    for p in parts { std.sys.Net.send(fd, p) ?? (); if !ends { nap(5) } }
+    if ends { std.sys.Net.shutdown_write(fd) ?? () }
     let rx = std.bytes.Bytes.new()
     while (std.sys.Net.recv_upto(fd, mut rx, 65_536) ?? 0) > 0 {}
     std.text.from_utf8_lossy(rx.view_of())
@@ -115,6 +116,22 @@ test "bodies in chunks, requests cut in pieces and two at once" {
         assert said == "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 86\r\nConnection: keep-alive\r\n\r\n{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"a b.\",\"role\":\"assistant\"}}]}HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 77\r\nConnection: close\r\n\r\n{\"results\":{\"channels\":[{\"alternatives\":[{\"transcript\":\"ok\"}]}]},\"text\":\"ok\"}"
         assert chats == [chat_request("a b")]
     }
+}
+
+test "a client that has said all still gets every answer, and then the end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, net.Http.Live(net.Config {}) } {
+        let one = "POST /a HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc"
+        let (got, _) = with_mock(Mock { text: "ok", delay_ms: 40 }, { url => [raw(url, [bytes("$one$one")], true), raw(url, [bytes("${one}POST /b HT")], true)] })?
+        assert got[0].split("HTTP/1.1 200 OK").len() == 3 && got[0].ends_with("\"text\":\"ok\"}")
+        // What was cut has no answer
+        assert got[1].split("HTTP/1.1 200 OK").len() == 2
+    }
+}
+
+test "a header of letters that shrink in small print" {
+    // The Kelvin sign has three bytes and its small letter one, so positions in one form do not fit the other
+    let (a, used) = read_request(bytes("GET / HTTP/1.1\r\nSec-WebSoc\u{212A}et-\u{212A}ey: aB\r\nConnection: Close\r\n\r\n")) ?? (Asked { method: "", target: "", close: false, key: "", body: [] }, 0)
+    assert used > 0 && a.key == "aB" && a.close
 }
 
 test "nonsense ends one connection and not the server" {
