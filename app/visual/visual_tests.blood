@@ -48,6 +48,11 @@ test "a file that cannot be written ends with 1" {
     provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert render_pill(["idle", "0", "/nowhere/at/all.png"]) == 1 }
 }
 
+/// Keeps a picture that is not as it should be in build/pictures of the repository. CI uploads that folder.
+pub fn keep(name: str, file: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("../build/pictures") ?? ()
+    std.sys.Fs.write("../build/pictures/visual-${name.replace(" ", "-")}.png", std.sys.Fs.read(file) ?? []) ?? ()
+}
 priv fn args(line: str) -> Args { Args { list: line.split(" ") } }
 priv fn off(a: Picture, b: Picture, at: u64) -> i32 { std.i32.abs(a.rgba[at].to_i32() - b.rgba[at].to_i32()) }
 /// How many points of two pictures of the same size differ by more than noise.
@@ -67,14 +72,14 @@ priv fn moved(file: str) needs { ui.Raw, std.sys.Fs, std.sys.Clock } fails { Fai
     if unlike(plain, popup_of(file, "--page settings:cleanup")?) != 0 { fail Failed { why: "two pictures of the same differ" } }
     for (what, most) in [("--scroll 300", 30000u64), ("--hover 1", 5000), ("--edit 2 --type abc", 1500), ("--edit 2 --select-all", 1500), ("--focus 1", 1500)] {
         let n = unlike(plain, popup_of(file, "--page settings:cleanup $what")?)
-        if n < 40 || n > most { fail Failed { why: "$what changes $n points" } }
+        if n < 40 || n > most { keep("cleanup $what", file); fail Failed { why: "$what changes $n points" } }
     }
 }
 priv fn gallery_moved(file: str) needs { ui.Raw, std.sys.Fs, std.sys.Clock } fails { Failed } {
     let gallery = popup_of(file, "--page gallery --scroll 500")?
     for (what, least) in [("--edit 12 --type abc", 15u64), ("--edit 14", 40), ("--hover 14", 40)] {
         let n = unlike(gallery, popup_of(file, "--page gallery --scroll 500 $what")?)
-        if n < least || n > 2300 { fail Failed { why: "gallery, $what changes $n points" } }
+        if n < least || n > 2300 { keep("gallery $what", file); fail Failed { why: "gallery, $what changes $n points" } }
     }
 }
 test "scrolling, the pointer, typing and the keys show in the picture" {
@@ -132,7 +137,7 @@ priv fn cut(file: str) needs { ui.Raw, std.sys.Fs } fails { Failed } {
         let _ = draw_pill(state, 0, file, args("--dark"))?
         let first = read_picture(file)?
         let _ = draw_pill(state, 1000, file, args("--dark"))?
-        if unlike(first, read_picture(file)?) > 0 { fail Failed { why: "the pointer is still coming at the start of $state" } }
+        if unlike(first, read_picture(file)?) > 0 { keep("$state after 1000 ms", file); fail Failed { why: "the pointer is still coming at the start of $state" } }
     }
     let _ = draw_pill("recording", 0, file, args("--app-icon ../tests/golden/fixtures/explorer_icon.png --dump-icon $file.icon"))?
     let (a, b) = (read_picture("$file.icon")?, read_picture("../tests/golden/fixtures/explorer_icon.png")?)

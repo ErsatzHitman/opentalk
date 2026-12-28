@@ -1,8 +1,8 @@
 /// Pictures side by side: is every area without text of the same colour, and every edge in the same place?
 namespace lookdraw
 
-/// Colours as 0xRRGGBB, row by row.
-pub struct Picture { pub w: u64, pub h: u64, pub at: Vec<u32> }
+/// Colours as 0xRRGGBB, row by row, and the file they are from.
+pub struct Picture { pub w: u64, pub h: u64, pub at: Vec<u32>, pub file: str }
 
 /// Reads what the Rust app and the bridge write: 8 bit RGBA, not interlaced.
 pub fn load(path: str) -> Picture needs { std.sys.Fs } {
@@ -20,7 +20,7 @@ pub fn load(path: str) -> Picture needs { std.sys.Fs } {
     let line = w * 4
     let raw = std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: (line + 1) * h }) catch { _ => { assert false; Vec.new<u8>() } }
     assert raw.len() == (line + 1) * h
-    let p = Picture { w, h, at: Vec.filled<u32>(w * h, 0) }
+    let p = Picture { w, h, at: Vec.filled<u32>(w * h, 0), file: path.clone() }
     for y in 0..h {
         let from = y * (line + 1)
         unfilter(mut raw, from, line, y == 0)
@@ -57,6 +57,17 @@ priv fn apart(a: u32, b: u32) -> i32 {
     most
 }
 priv fn channel(c: u32, s: u32) -> i32 { (c >> s & 0xFF).to_i32() }
+
+/// Keeps both pictures of a comparison that failed, `<name>.ours.png` beside `<name>.want.png`, in build/pictures of the
+/// repository. CI uploads that folder.
+pub fn keep(want: Picture, got: Picture) needs { std.sys.Fs } {
+    let parts = want.file.split("/")
+    let name = parts[parts.len() - 1].replace(".png", "")
+    std.sys.Fs.make_dir_all("../build/pictures") ?? ()
+    for (from, whose) in [(got.file.clone(), "ours"), (want.file.clone(), "want")] {
+        std.sys.Fs.write("../build/pictures/look-$name.$whose.png", std.sys.Fs.read(from) ?? []) ?? ()
+    }
+}
 
 /// How far apart two pictures are. An edge is a straight one, 24 pixels long or more: no letter
 /// has that. A flat area is 9 pixels wide and high.

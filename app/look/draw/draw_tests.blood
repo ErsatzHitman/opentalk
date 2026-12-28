@@ -6,15 +6,16 @@ namespace lookdraw
 pub const REF: str = "../tests/ref/tray/"
 
 /// What lies inside `from` and `to`, both `(x, y)`: colours at most 3 of 255 apart, edges `moved` pixels.
-pub fn matches(want: Picture, got: Picture, from: (u64, u64), to: (u64, u64), moved: u64) {
+pub fn matches(want: Picture, got: Picture, from: (u64, u64), to: (u64, u64), moved: u64) needs { std.sys.Fs, std.sys.Stdio } {
     let g = compare(want, got, from, to)
+    if g.color > 3 || g.moved > moved { std.sys.Stdio.eprintln("not as in ${want.file}: $g"); keep(want, got) }
     assert g.color <= 3
     assert g.moved <= moved
     // The comparison found something to compare.
     assert g.flat > 1000 && g.edges > 2
 }
 /// The card without its edge: the desktop around it is another one.
-pub fn whole(want: Picture, got: Picture) { matches(want, got, (32, 32), (792, want.h - 34), 2) }
+pub fn whole(want: Picture, got: Picture) needs { std.sys.Fs, std.sys.Stdio } { matches(want, got, (32, 32), (792, want.h - 34), 2) }
 
 test "every control looks as in the Rust app, in light and dark" {
     provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {

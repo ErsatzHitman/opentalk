@@ -19,9 +19,11 @@ test "Rune takes every icon and draws it like the reference" {
         for i in 0..assets.icons().len() {
             let (ink, off) = compare(drawn, want, i % COLUMNS * CELL, i / COLUMNS * CELL)
             // The smallest, a chevron, covers 5 % of its square, the largest half of it.
-            assert ink > DRAWN * DRAWN * 255 / 40 && ink < DRAWN * DRAWN * 255 * 6 / 10
+            let sized = ink > DRAWN * DRAWN * 255 / 40 && ink < DRAWN * DRAWN * 255 * 6 / 10
             // The shield was redrawn after the reference: 12 % of its ink.
-            if i < REFERENCE { assert off * 100 < ink * (if assets.icons()[i] == assets.Icon.Shield { 15 } else { 6 }) }
+            let same = i >= REFERENCE || off * 100 < ink * (if assets.icons()[i] == assets.Icon.Shield { 15 } else { 6 })
+            if !sized || !same { keep("icons", file); std.sys.Stdio.eprintln("icon ${i + 1}: $ink of ink, $off of it elsewhere") }
+            assert sized && same
         }
     }
 }
