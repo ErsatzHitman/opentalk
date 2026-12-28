@@ -17,7 +17,7 @@ enum class Action {
 }
 
 /**
- * Pure dictation state machine, port of `src/daemon/app/machine.rs` (PLAN 6.1). No Android, no coroutines: turns an
+ * Pure dictation state machine, port of the desktop `daemon/app/machine.rs` (PLAN 6.1). No Android, no coroutines: turns an
  * [Input] into one [Action]. `UiPhase.PREPARING` is [Phase.RECORDING] while the microphone is not live yet (the
  * controller tracks that, not the machine).
  *
