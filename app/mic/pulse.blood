@@ -188,7 +188,6 @@ pub layer Capture.Pulse: Capture needs { PulseSys } {
 
     fn open(id: str) -> Stream fails { MicError } {
         let (m, c) = pa_connect()?
-        let found = pa_look(m, c)
         Stream {
             h: [m, c, 0, 0, 0, 0]
             id: id.clone()
@@ -196,8 +195,7 @@ pub layer Capture.Pulse: Capture needs { PulseSys } {
             rate: SAMPLE_RATE
             conv: Converter.new(.I16, 1, SAMPLE_RATE)
             live_at_start: false
-            slow: found.slow.contains(if id == PA_DEFAULT { found.default_id } else { id })
-            lost_frames: 0
+            slow: false
         }
     }
 
@@ -220,6 +218,8 @@ pub layer Capture.Pulse: Capture needs { PulseSys } {
         }
         if !ok { fail pa_fail("pa_stream_connect_record ${s.id}", s.h[1]) }
         s.h[3] = Pulse.stream_device(st).to_u64()
+        // Asked now: the default may be another one than when the stream was opened.
+        s.slow = pa_look(s.h[0], s.h[1]).slow.contains(read_cstr(Pulse.stream_device_name(st)))
     }
 
     fn read(mut s: Stream, wait_ms: u32, mut out: Vec<i16>) -> Got {

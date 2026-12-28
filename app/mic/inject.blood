@@ -33,7 +33,7 @@ pub layer Capture.Inject(move samples: Vec<i16>, start_ms: u64): Capture {
     fn open(id: str) -> Stream {
         Stream {
             h: [0, 0, 0, 0, 0, 0], id: id.clone(), desc: "16000 Hz mono s16 (injected WAV)", rate: SAMPLE_RATE
-            conv: Converter.new(.I16, 1, SAMPLE_RATE), live_at_start: true, slow: false, lost_frames: 0
+            conv: Converter.new(.I16, 1, SAMPLE_RATE), live_at_start: true, slow: false
         }
     }
     fn is_stale(_s: Stream) -> bool { false }

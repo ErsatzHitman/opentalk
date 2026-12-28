@@ -195,7 +195,7 @@ priv fn activate(dev: u64) -> u64 needs { WinSys } fails { MicError } {
 }
 
 /// Handles in `Stream.h`: 0 IAudioClient, 1 IAudioCaptureClient, 2 the event, 3 the thread's boost,
-/// 4 bytes per frame.
+/// 4 bytes per frame, 5 whether a packet came since the start.
 pub layer Capture.Wasapi: Capture needs { WinSys } {
     fn enter_thread() {
         // Every thread of the process may use COM from now on.
@@ -279,9 +279,9 @@ pub layer Capture.Wasapi: Capture needs { WinSys } {
             let silent = flags & 2 != 0
             if !silent { read_bytes(data, frames.to_u64() * s.h[4], mut raw) }
             s.conv.push(raw, frames.to_u64(), silent, mut out)
-            if flags & 1 != 0 && got.packets + s.lost_frames > 0 { got.gaps += 1 }
+            if flags & 1 != 0 && s.h[5] != 0 { got.gaps += 1 }
             // The first packet after a start is always marked as discontinuous.
-            s.lost_frames = 1
+            s.h[5] = 1
             got.packets += 1
             if Com.put_u32(method(s.h[1], CAP_RELEASE), s.h[1], frames) < 0 { return Got { health: .Dead, ..got } }
         }
@@ -290,7 +290,7 @@ pub layer Capture.Wasapi: Capture needs { WinSys } {
 
     fn park(mut s: Stream) -> bool {
         wasapi_calm(mut s)
-        s.lost_frames = 0
+        s.h[5] = 0
         Com.get(method(s.h[0], AC_STOP), s.h[0]) >= 0 && Com.get(method(s.h[0], AC_RESET), s.h[0]) >= 0
     }
 
@@ -328,6 +328,8 @@ priv fn wasapi_open(dev: u64, id: str) -> Stream needs { WinSys } fails { MicErr
             fail MicError.NoDevice
         }
         let hr = Com.initialize(method(client, AC_INIT), client, 0, FLAG_EVENT, BUFFER_20_MS, 0, mix.bytes, 0)
+        // Some want the engine's own buffer.
+        if hr < 0 { hr = Com.initialize(method(client, AC_INIT), client, 0, FLAG_EVENT, 0, 0, mix.bytes, 0) }
         if hr < 0 {
             release(client)
             need_ok("IAudioClient::Initialize (mix format)", hr)?
@@ -346,7 +348,7 @@ priv fn wasapi_open(dev: u64, id: str) -> Stream needs { WinSys } fails { MicErr
         let _ = Win.close(event)
         need_ok("IAudioClient::GetService", hr)?
     }
-    Stream { h: [client, capture, event, 0, frame_bytes, 0], id: id.clone(), desc, rate, conv, live_at_start: false, slow: false, lost_frames: 0 }
+    Stream { h: [client, capture, event, 0, frame_bytes, 0], id: id.clone(), desc, rate, conv, live_at_start: false, slow: false }
 }
 
 /// `PlaySoundW` plays on the default output and needs no attention. The next one cuts it off.
