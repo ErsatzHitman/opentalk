@@ -174,8 +174,9 @@ priv const CANCEL: u64 = 4
 priv fn Desk.bring(mut d: Desk, state: str) needs { ui.Raw } fails { Failed } {
     match state {
         "idle" => d.zero = d.now
-        "hover" => d.over(GAP, true)
-        "tooltip" => { d.over(GAP, true); d.over(PILL, true) }
+        // As in the Rust app the pointer came a second before.
+        "hover" => { d.over(GAP, true); d.go(1000)? }
+        "tooltip" => { d.over(GAP, true); d.over(PILL, true); d.go(1000)? }
         "preparing" => d.tell(.Mode { mode: .Preparing })
         "recording" => { d.zero = d.now; d.tell(.Mode { mode: .Recording }) }
         "recording-tooltip" | "thinking" | "unavailable" | "cancel" | "cancel-hot" | "cancel-out" => d.after_recording(state)?
