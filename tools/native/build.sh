@@ -3,7 +3,7 @@
 # vendor folders:
 #   bridge    all systems   the UI library around Rune (Rust, shared)
 #   sodium    macOS, Linux  libsodium (static; on macOS for both architectures)
-#   curl      Windows       libcurl (DLL, Schannel)
+#   curl      Windows       libcurl (DLL, Schannel); on Linux with MinGW, for tests under Wine
 #   loopback  all systems   ot-net, which keeps the local speech server on 127.0.0.1 (tools/loopback)
 #   tear      all systems   Tear's property tests (static); only our tests link it, so it is not in the default
 #
@@ -80,19 +80,27 @@ sodium() {
 }
 
 curl_dll() {
-  local name="curl-$CURL_VERSION" out="$root/$CURL_VENDOR" opt; mkdir -p "$out"
+  local name="curl-$CURL_VERSION" out="$root/$CURL_VENDOR" build="$work/curl-build" opt; mkdir -p "$out"
   fetch "https://curl.se/download/$name.tar.gz" "$CURL_SHA256" "$work/$name.tar.gz"
-  rm -rf "${work:?}/$name" "$work/curl-build"; tar -xzf "$work/$name.tar.gz" -C "$work"
-  # Schannel and HTTP(S) only. No compression, no cookies, no other protocols: the app uses none of them.
-  local on=(HTTP_ONLY CURL_USE_SCHANNEL BUILD_SHARED_LIBS USE_WIN32_IDN CURL_DISABLE_ALTSVC CURL_DISABLE_HSTS
+  rm -rf "${work:?}/$name" "$build"; tar -xzf "$work/$name.tar.gz" -C "$work"
+  # Schannel and HTTP(S) only. No compression, no cookies: the app uses none of them.
+  local on=(CURL_USE_SCHANNEL BUILD_SHARED_LIBS USE_WIN32_IDN CURL_DISABLE_ALTSVC CURL_DISABLE_HSTS
     CURL_DISABLE_COOKIES CURL_DISABLE_NETRC CURL_DISABLE_WEBSOCKETS ENABLE_UNICODE)
+  for opt in DICT FILE FTP GOPHER IMAP IPFS LDAP LDAPS MQTT POP3 RTSP SMTP TELNET TFTP; do on+=("CURL_DISABLE_$opt"); done
   local off=(BUILD_CURL_EXE BUILD_STATIC_LIBS BUILD_LIBCURL_DOCS BUILD_MISC_DOCS ENABLE_CURL_MANUAL BUILD_TESTING BUILD_EXAMPLES
-    CURL_ZLIB CURL_BROTLI CURL_ZSTD USE_NGHTTP2 USE_LIBIDN2 CURL_USE_LIBPSL CURL_USE_LIBSSH2 CURL_ENABLE_SMB)
-  local args=(); for opt in "${on[@]}"; do args+=("-D$opt=ON"); done; for opt in "${off[@]}"; do args+=("-D$opt=OFF"); done
-  cmake -S "$work/$name" -B "$work/curl-build" -A x64 -DCURL_TARGET_WINDOWS_VERSION=0x0A00 "${args[@]}"
-  cmake --build "$work/curl-build" --config MinSizeRel --parallel "$jobs"
-  cp "$(find "$work/curl-build" -path '*MinSizeRel*' -name libcurl.dll | head -n 1)" "$out/libcurl.dll"
-  cp "$(find "$work/curl-build" -path '*MinSizeRel*' -name 'libcurl*.lib' | head -n 1)" "$out/libcurl.lib"
+    CURL_ZLIB CURL_BROTLI CURL_ZSTD USE_NGHTTP2 USE_LIBIDN2 CURL_USE_LIBPSL CURL_USE_LIBSSH2)
+  local args=(-DCMAKE_BUILD_TYPE=MinSizeRel -DCURL_TARGET_WINDOWS_VERSION=0x0A00)
+  for opt in "${on[@]}"; do args+=("-D$opt=ON"); done; for opt in "${off[@]}"; do args+=("-D$opt=OFF"); done
+  # On Linux with MinGW: for Wine, never for a release
+  if [ $os = win ]; then args+=(-A x64)
+  else args+=(-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres); fi
+  cmake -S "$work/$name" -B "$build" "${args[@]}" 2>&1 | tee "$work/curl.log"
+  # CMake only warns about an option that this version of curl no longer has, and what it switched off would be back
+  if grep -A9 'Manually-specified variables were not used' "$work/curl.log" >&2; then echo "curl $CURL_VERSION does not know these options" >&2; return 1; fi
+  grep -qx 'supported_protocols="HTTP HTTPS"' "$build/libcurl.pc" || { grep supported_protocols "$build/libcurl.pc" >&2; echo "libcurl has more than HTTP and HTTPS" >&2; return 1; }
+  cmake --build "$build" --config MinSizeRel --parallel "$jobs"
+  cp "$(find "$build/lib" -name libcurl.dll | head -n 1)" "$out/libcurl.dll"
+  cp "$(find "$build/lib" -name 'libcurl*.lib' -o -name libcurl.dll.a | head -n 1)" "$out/libcurl.lib"
 }
 
 tear() {
