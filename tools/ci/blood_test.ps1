@@ -17,5 +17,15 @@ if ($env:RUNNER_ENVIRONMENT -eq "github-hosted") {
     }
 } else { Write-Warning "Tests that need runebridge.dll or libcurl.dll fail here unless both are in System32" }
 $packages = if ($args) { $args } else { (python tools\ci\test_packages.py windows) -split " " }
+# These draw with Rune. The runners have no graphics driver, so Direct3D's software renderer WARP does it, and each of these
+# tests first waits until Rune's largest shader is compiled, which takes WARP many times what a driver needs. Rune gives its
+# own such tests up to 300 seconds. The times are printed, so that this limit can come down to what they need.
+$draw = @($packages | Where-Object { $_ -in "lookdraw", "pilldraw", "visual" })
+$rest = @($packages | Where-Object { $_ -notin $draw })
+foreach ($dll in "d3d10warp.dll", "d3dcompiler_47.dll") { "$dll $((Get-Item "$env:SystemRoot\System32\$dll").VersionInfo.ProductVersion)" }
 Set-Location app
-blood test @packages
+$PSNativeCommandUseErrorActionPreference = $false # the second run also comes after a failure of the first
+$bad = $false
+if ($rest) { blood test @rest; if ($LASTEXITCODE) { $bad = $true } }
+if ($draw) { blood test @draw --timeout 120 --slowest 50; if ($LASTEXITCODE) { $bad = $true } }
+if ($bad) { exit 1 }

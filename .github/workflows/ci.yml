@@ -47,6 +47,10 @@ jobs:
         with: { tests: "true" }
       - name: Types, rules, tests, machine code for all systems
         run: xvfb-run -a dbus-run-session -- tools/dev/check.sh
+      - name: Keep the pictures that are not as in the Rust app
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with: { name: pictures-linux, path: build/pictures, if-no-files-found: ignore }
       # Also after a failure, because each run costs half an hour
       - name: Generated files
         if: ${{ !cancelled() }}
@@ -72,6 +76,10 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: tools\ci\blood_test.ps1
+      - name: Keep the pictures that are not as in the Rust app
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with: { name: pictures-windows, path: build/pictures, if-no-files-found: ignore }
 
   # GitHub gives few Macs with Apple silicon at a time, and drops a job that has waited 15 minutes for one. So these
   # jobs come one after another: build, smoke, signed update, tests, local models.

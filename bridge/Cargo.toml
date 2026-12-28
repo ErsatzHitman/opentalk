@@ -33,6 +33,13 @@ rune-host = { git = "https://github.com/anomalyco/rune", rev = "f4321f4f8fc81349
 rune-objc = { git = "https://github.com/anomalyco/rune", rev = "f4321f4f8fc8134970ad66fc1e69e94c995770d0", features = ["app-kit", "foundation"] }
 rune-window = { git = "https://github.com/anomalyco/rune", rev = "f4321f4f8fc8134970ad66fc1e69e94c995770d0", default-features = false, features = ["macos"] }
 
+# Without a graphics driver (a virtual machine, some remote sessions) Direct3D 12 draws with WARP, whose compiler of
+# shaders reads beyond a table when it takes Rune's largest precompiled one: shadows become white boxes. With this
+# feature Rune compiles that one from its source there, with the d3dcompiler_47.dll of Windows, once per start of the
+# program. Machines with a graphics driver never do.
+[target.'cfg(windows)'.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "f4321f4f8fc8134970ad66fc1e69e94c995770d0", default-features = false, features = ["wgsl-compiler"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 

@@ -27,6 +27,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 REF = ROOT / "tests/ref"
 FOLDERS = ("pill", "pill-backdrop", "pill-timeline", "tray")
+WINDOWS = os.name == "nt"
 ICON = ROOT / "tests/golden/fixtures/explorer_icon.png"
 
 # When the pictures of the pages were made: "Yesterday" counts from here. 2026-12-28 05:55 UTC
@@ -97,9 +98,10 @@ def pictures():
 
 
 def build(program):
-    env = dict(os.environ, BLOOD_CC=str(ROOT / "tools/dev/cc/clang"))
-    blood = Path.home() / ".blood/bin"
-    env["PATH"] = f"{env['PATH']}:{blood}"
+    env = dict(os.environ)
+    if not WINDOWS:  # there clang is the one of tools/windows/dev_shell.ps1
+        env["BLOOD_CC"] = str(ROOT / "tools/dev/cc/clang")
+    env["PATH"] = os.pathsep.join((env["PATH"], str(Path.home() / ".blood/bin")))
     r = subprocess.run(["blood", "build", "visual.main.main", "--release", "-o", str(program)], cwd=ROOT / "app", env=env,
                        capture_output=True, text=True)
     if r.returncode:
@@ -115,9 +117,10 @@ def draw(program, shots, out):
         file.unlink(missing_ok=True)
         lines.append("\t".join(str(file) if a is None else a for a in [*command, "--os", "windows"]))
     todo = out / "list.txt"
-    todo.write_text("\n".join(lines) + "\n")
+    todo.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     env = dict(os.environ, OPENTALK_HOME=str(HERE / "home"), TZ="UTC")
-    env["LD_LIBRARY_PATH"] = f"{ROOT / 'app/ui/vendor/linux'}:{env.get('LD_LIBRARY_PATH', '')}"
+    path, system = ("PATH", "win") if WINDOWS else ("LD_LIBRARY_PATH", "linux")
+    env[path] = os.pathsep.join((str(ROOT / "app/ui/vendor" / system), env.get(path, "")))
     r = subprocess.run([str(program), str(todo)], cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True, timeout=280)
     said = r.stdout.splitlines()
     bad = {}
@@ -300,7 +303,7 @@ def main():
     began = time.time()
     program = o.program and o.program.resolve()
     if not program:
-        program = out / "draw"
+        program = out / ("draw.exe" if WINDOWS else "draw")
         build(program)
     shots = [s for s in pictures() if o.only in s[0]]
     if not shots:
