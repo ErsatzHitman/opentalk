@@ -23,3 +23,9 @@ pub fn again(args: Vec<str>) needs { std.tasks.Tasks, std.sys.Env, std.sys.Proce
         std.sys.exec_replace(path, argv, env)?
     } catch { _ => () }
 }
+
+priv fn nap(ms: u64) {
+    let f = std.sync.WaitFlag.new()
+    let _ = f.wait_timeout(ms * 1_000_000)
+    std.sync.WaitFlag.close(move f)
+}

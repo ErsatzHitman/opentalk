@@ -1,0 +1,184 @@
+/// The app itself: one start of it, its tasks, and the end of the process.
+namespace opentalk
+
+/// What a start leads to: the program goes on with it, or it is over with an exit code.
+priv enum Step { Go(Start), Over(i32) }
+priv struct Start {
+    launch: runner.Launch
+    /// What the app does first; `--toggle` also starts it.
+    order: Option<nav.Order> = .None
+    /// `--selftest`
+    checks: bool = false
+    /// What became of it among other processes. Only the self-test goes on without being the first.
+    place: plat.Claim = .First
+}
+
+/// What the layers of a system hand to the app. `log` as [[log_name]] has it.
+priv struct Ready { start: Start, dir: str, s: Settings, log: str = "" }
+
+/// The data folder; without one the user is told why there is none.
+priv fn folder() -> Option<str> needs { plat.Shell, std.sys.Stdio } {
+    match move try plat.Shell.data_dir() {
+        .Ok(dir) => .Some(dir)
+        .Err(e) => { std.sys.Stdio.eprintln("$NAME has no folder for its data: ${e.what}"); .None }
+    }
+}
+
+/// Everything that is done before the layers of the hotkey, the clipboard and the sound are needed, or without them.
+priv fn first(run: cmd.Run, dir: str, s: Settings) -> Step needs { Libraries, plat.Host, plat.Shell, plat.Secrets, store.Guard, store.Log } {
+    store.Log.show_debug(s.debug)
+    match run {
+        .App { page } => {
+            let route: Option<nav.Route> = if page is .Some(p) { .Some(nav.Route.parse(.Some(p.clone()))) } else { .None }
+            claim(Start { launch: launch(s, route, false) }, .Some(.OpenPage { route: route ?? .Home }))
+        }
+        .Background => claim(Start { launch: launch(s, .None, true) }, .None)
+        .Tell { order, start } => if start { claim(Start { launch: launch(s, .None, true), order: .Some(order) }, .Some(order)) } else { .Over(cmd.tell_or_complain(order)) }
+        .TranscribeFile { path, options } => .Over(from_file(path, options, dir, s))
+        .Bench { args } => .Over(cmd.bench(args, VERSION))
+        .SelfTest => .Go(Start { launch: launch(s, .Some(.Home), false), checks: true, place: plat.Host.claim() })
+        _ => .Over(cmd.WRONG_USE)
+    }
+}
+priv fn launch(s: Settings, page: Option<nav.Route>, hidden: bool) -> runner.Launch {
+    runner.Launch { page, hidden, allow_injected: s.allow_injected, sync_login: !s.apart }
+}
+
+/// Only one app runs: another start gives it `order` and ends.
+priv fn claim(move start: Start, order: Option<nav.Order>) -> Step needs { plat.Host, store.Log, std.sys.Stdio } {
+    match plat.Host.claim() {
+        .First => .Go(move start)
+        .Taken => {
+            if order is .Some(o) && !cmd.tell(o) {
+                store.Log.warn("", "another $NAME runs but does not answer")
+                std.sys.Stdio.eprintln("another $NAME runs but does not answer")
+                return .Over(1)
+            }
+            .Over(0)
+        }
+        .Failed => {
+            store.Log.error("", "cannot take the place of the running app")
+            std.sys.Stdio.eprintln("$NAME cannot start: it can neither find nor become the running $NAME")
+            .Over(1)
+        }
+    }
+}
+
+/// `--transcribe-file`, with the keys and the settings of the app.
+priv fn from_file(path: str, options: Vec<str>, dir: str, s: Settings) -> i32 needs { Libraries, plat.Secrets, store.Guard, store.Log } {
+    let (cfg, notes) = store.load_config(dir)
+    for n in notes { store.Log.warn("config", n) }
+    unlock()
+    provide { net.Http.Live(net.Config { system: net.desktop_proxies() }), crypt.Crypt.Live, api.Cancels.Live(), api.Tokens.Live(), work.Servers.At(s.speech_url, s.live_url, s.ai_url), work.Sessions.Live() } {
+        provide { local.EngineLive(dir) } { provide { work.SpeechLive() } {
+            let code = 1i32
+            scope {
+                let wires = fork { net.Http.run() }
+                let engine = fork { local.Engine.run() }
+                code = cmd.transcribe_file(path, options, cfg)
+                local.Engine.shutdown()
+                net.Http.stop()
+                std.tasks.Task.join_ok(move engine)
+                std.tasks.Task.join_ok(move wires)
+            }
+            code
+        } }
+    }
+}
+
+/// How long the user may take to unlock a keyring.
+priv const UNLOCK_NS: u64 = 300_000_000_000
+/// Lets the system ask for the saved keys, when it has to, and waits for the answer.
+priv fn unlock() needs { plat.Secrets, std.sys.Stdio, std.sys.Clock } {
+    let .Asking { say } = plat.Secrets.state() else { return }
+    std.sys.Stdio.eprintln("$say.")
+    plat.Secrets.ask()
+    let until = std.sys.Clock.now() + UNLOCK_NS
+    while plat.Secrets.state() is .Asking { .. } && std.sys.Clock.now() < until { let _ = plat.Secrets.changed(500) }
+}
+
+/// The app, until the user quits it. Does not come back: the process ends here, because threads that wait for a
+/// system do not end by themselves.
+priv fn app(start: Start, dir: str, s: Settings, began_ns: u64) -> i32
+    needs { Libraries, runner.System, plat.Output, plat.Players, store.Guard, store.Log, mic.Capture, mic.Speaker } {
+    let terminal = keep_terminal()
+    // The checks are for somebody who reads along.
+    if !start.checks { last_words(dir) }
+    let (cfg, notes) = store.load_config(dir)
+    for n in notes { store.Log.warn("config", n) }
+    store.Log.say("", "$NAME $VERSION starting (hidden=${start.launch.hidden}, hotkey=${cfg.hotkey}, mode=${if cfg.activation_mode is .Hold { "hold" } else { "tap" }}, stt=${if cfg.stt.engine is .Local { cfg.stt.local_model.clone() } else { cfg.stt.provider.id() }})")
+    let data = page.Data { os: hotkey.Os.current(), version: VERSION, now_ms: 0, utc_offset: 0, paths: paths(dir) }
+    let ready = Ready { start: Start { launch: runner.Launch { began_ns, ..start.launch }, ..start }, dir: dir.clone(), s: s.clone() }
+    provide {
+        net.Http.Live(net.Config { system: net.desktop_proxies() }), crypt.Crypt.Live, api.Cancels.Live(), api.Tokens.Live(),
+        work.Servers.At(s.speech_url, s.live_url, s.ai_url), work.Sessions.Live(), Checks.Live(s.report),
+        runner.Queues.Live(), runner.Screen.Rune, mic.Mic.Live(), mic.Cues.Live(), room.Room.Live()
+    } { provide { local.EngineLive(dir) } { provide { work.SpeechLive() } {
+        if start.order is .Some(order) { runner.Queues.post(.Host { event: .Order { order } }) }
+        if start.checks { provide { Watched } { return everything(ready, cfg, data, terminal) } }
+        everything(ready, cfg, data, terminal)
+    } } }
+}
+
+/// All tasks of the app, and Rune on this thread.
+priv fn everything(r: Ready, cfg: conf.Config, data: page.Data, terminal: i32) -> i32
+    needs { Libraries, runner.System, runner.Inside, plat.Output, plat.Players, store.Guard, mic.Capture, mic.Speaker, work.Net, Checks } {
+    let gone = std.sync.WaitFlag.new()
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        all.push_linear(fork { run_loop(cfg, r.start.launch, data) })
+        all.push_linear(fork { runner.pump_ui() })
+        all.push_linear(fork { runner.attend(r.dir) })
+        all.push_linear(fork { stt.Speech.run() })
+        all.push_linear(fork { room.run(r.dir) })
+        all.push_linear(fork { mic.run_recorder() })
+        all.push_linear(fork { mic.run_cues() })
+        all.push_linear(fork { net.Http.run() })
+        all.push_linear(fork { local.Engine.run() })
+        all.push_linear(fork { end_process(gone, r) })
+        if r.start.checks { all.push_linear(fork { check_all(r.s.wine, r.start.place) }) }
+        let code = runner.run_ui(false, APP_ID, NAME)
+        if code != 0 { say_why(terminal, r.dir, code) }
+        gone.notify_all()
+        // `end_process` is quicker, unless the app loop hangs.
+        nap(LOOP_MS)
+        store.Log.error("quit", "the app did not end by itself")
+        store.Log.flush()
+        std.sys.Process.exit(1)
+        all.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.WaitFlag.close(move gone)
+    1
+}
+
+priv fn run_loop(cfg: conf.Config, launch: runner.Launch, data: page.Data) needs { runner.System, runner.Inside } {
+    let a = runner.App.new(cfg, hotkey.Os.current(), data.clone())
+    a.launch = launch
+    a.run()
+}
+
+/// How long the app loop may take to put everything back once the windows are gone, and the windows once it has.
+priv const LOOP_MS: u64 = 6000
+priv const WINDOWS_MS: u64 = 1500
+
+/// Ends the process when the app loop says that it is over. Windows that do not end, as when a graphics driver hangs, do not keep
+/// it alive.
+priv fn end_process(gone: std.sync.WaitFlag, r: Ready) needs { runner.Queues, net.Http, store.Log, Checks, std.sys.Fs, std.sys.Process } {
+    loop {
+        let .Some(code) = runner.Queues.wait_finish(3_600_000) else { continue }
+        net.Http.stop()
+        if !gone.wait_timeout(WINDOWS_MS * 1_000_000) { store.Log.warn("quit", "the windows did not close in time") }
+        store.Log.flush()
+        if r.start.checks { code = finish_checks(code, r.dir) }
+        if r.s.scratch != "" { std.sys.Fs.remove_tree(r.s.scratch) ?? () }
+        std.sys.Process.exit(if code >= 0 && code < 256 { code.to_u8() } else { 1 })
+        return
+    }
+}
+
+priv fn paths(dir: str) -> page.Paths {
+    page.Paths {
+        data: dir.clone(), config: std.path.join(dir, "config.json"), history: std.path.join(dir, "history.jsonl")
+        logs: std.path.join(dir, "logs"), models: std.path.join(dir, "local")
+    }
+}
