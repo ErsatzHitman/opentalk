@@ -45,8 +45,12 @@ priv fn answers(a: Asked) -> Vec<Act> {
         "/stall" => [raw("${HELLO}Content-Length: 1000\r\n\r\nabc")]
         "/dead" => [.Cut]
         "/file" => file_answer(a, false)
+        // Knows nothing of ranges.
+        "/whole" => file_answer(Asked { headers: [], ..a.clone() }, false)
         "/cut" => file_answer(a, true)
         "/other-part" => if a.header("Range") == "" { file_answer(a, false) } else { [raw("HTTP/1.1 206 Partial\r\nContent-Range: bytes 5-9/10\r\nContent-Length: 5\r\n\r\nabcde")] }
+        // Not HTTP at all, see `next_request`.
+        "" => [reply(400, "speak plainly"), .Cut]
         "/gone" => [reply(404, "no")]
         "/ws" => if a.header("Authorization") == "Token k" { [.Accept { headers: [Header { name: "Sec-WebSocket-Protocol", value: "realtime" }] }, .Say { text: "hello" }] }
             else { [raw("HTTP/1.1 401 No\r\nContent-Length: 13\r\n\r\n"), .Wait { ms: 30 }, raw("wrong api key")] }
@@ -293,8 +297,8 @@ test "a script that names the proxy" {
                 let first = in_environment()
                 let a = if first { "by the environment" } else { said_by(Request.get("http://api.example.test/one").timeout(9_000)) }
                 let b = if first { "by the environment" } else { said_by(Request.get("http://api.example.test/two").timeout(9_000)) }
-                // Linux has nothing that could run it.
-                let scripted = !first && !(std.os.target() is .Linux)
+                // Linux has nothing that could run it, and neither does Wine.
+                let scripted = !first && !(std.os.target() is .Linux) && std.sys.Env.var("OPENTALK_WINE") is .None
                 assert (a == "404 ?" && b == "404 ?") == scripted
                 assert (count_of(.Request, "http://api.example.test/two") == 1) == scripted
                 assert (count_of(.Request, "/script.pac") > 0) == scripted
@@ -453,6 +457,8 @@ test "downloads" {
             assert load("/file", dest, sha) == done
             leave(dest, Vec.filled<u8>(1_000, 1))
             assert load("/other-part", dest, sha) == done
+            leave(dest, Vec.filled<u8>(1_000, 1))
+            assert load("/whole", dest, sha) == done
 
             assert load("/file", dest, "00") == .Err(.BadHash) && !exists("$dest.part")
             assert load("/gone", dest, "") == .Err(.Status { status: 404 })

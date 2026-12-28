@@ -78,11 +78,12 @@ priv fn configure(h: u64, inbox: u64, cfg: Config, idle_s: u64, req: Request, ws
         }
         if req.method != "POST" { put(h, OPT_CUSTOMREQUEST, req.method) }
     }
-    if req.resume_from > 0 { let _ = Curl.set_long(h, OPT_RESUME_FROM_LARGE, req.resume_from.to_i64()) }
 
     // Without this curl waits up to a second for "100 Continue" before a body over 1 MB.
     let list = add_header(0, "Expect:")
     if find_header(req.headers, "Content-Type") is .None { list = add_header(list, "Content-Type:") }
+    // Not by curl's own option: with that one some versions fail when the server sends the whole file.
+    if req.resume_from > 0 { list = add_header(list, "Range: bytes=${req.resume_from}-") }
     for x in req.headers {
         // "Name;" is curl's spelling of a header with an empty value; "Name:" would drop it.
         list = add_header(list, if x.value.is_empty() { "${x.name};" } else { "${x.name}: ${x.value}" })
@@ -119,9 +120,11 @@ priv fn certificate_words(detail: str) -> str {
     let d = lower_ascii(detail)
     if says(d, ["has expired", "cert_expired", "not_time_valid", "certificate expired", "expired certificate"]) { return "the certificate has expired" }
     if says(d, ["not yet valid", "not yet activated"]) { return "the certificate is not valid yet" }
+    // Schannel does not say which of the two it is.
+    if says(d, ["not time valid"]) { return "the certificate has expired, or this computer's clock is wrong" }
     if says(d, ["revoked"]) { return "the certificate was revoked" }
     if says(d, ["subject name", "wrong_principal", "does not match", "failed to match", "name mismatch"]) { return "the certificate belongs to another server" }
-    if says(d, ["self-signed", "self signed", "untrusted", "local issuer", "unknown ca", "unknown issuer", "partial_chain", "not trusted", "signer not found"]) { return "the certificate is not from an authority that this computer trusts" }
+    if says(d, ["self-signed", "self signed", "untrusted", "local issuer", "unknown ca", "unknown issuer", "partial_chain", "chain is incomplete", "not trusted", "signer not found"]) { return "the certificate is not from an authority that this computer trusts" }
     "the certificate could not be verified"
 }
 

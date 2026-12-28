@@ -66,7 +66,8 @@ test "certificates" {
                 assert over_tls(f, "good").starts_with("200 ")
                 assert over_tls(f, "self") == UNKNOWN
                 assert over_tls(f, "wronghost") == "certificate refused: the certificate belongs to another server"
-                assert over_tls(f, "expired") == "certificate refused: the certificate has expired"
+                let clock = if std.os.target() is .Windows { ", or this computer's clock is wrong" } else { "" }
+                assert over_tls(f, "expired") == "certificate refused: the certificate has expired$clock"
                 // A server that does not speak TLS at all.
                 assert said_by(Request.get("https://localhost:${Mock.url()[17..]}/").timeout(5_000)).starts_with("no secure connection")
 

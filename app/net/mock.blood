@@ -74,8 +74,9 @@ pub shareable service Mock {
     fn accept() -> Option<std.os.Fd>
 }
 
-/// Listens at once, at any free port for 0.
-pub layer Mock.Live(port: u16): Mock needs { std.sys.Net } {
+/// Listens at once, at any free port for 0. A named port that another test still holds is waited for,
+/// up to half a minute.
+pub layer Mock.Live(port: u16): Mock needs { std.sys.Net, std.tasks.Tasks } {
     let listener: std.os.Fd = listen(port)
     defer std.sys.Net.close_quiet(move listener)
     let bound: u16 = bound_port(listener)
@@ -89,11 +90,19 @@ pub layer Mock.Live(port: u16): Mock needs { std.sys.Net } {
     fn accept() -> Option<std.os.Fd> { try_accept(listener) }
 }
 
-priv fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } {
-    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {}) ?? { assert false; listen(port) }
-    // So that `accept_nonblocking` does not wait.
-    std.sys.Net.set_nonblocking(fd, true) ?? ()
-    fd
+priv fn listen(port: u16) -> std.os.Fd needs { std.sys.Net, std.tasks.Tasks } {
+    for _ in 0..300u64 {
+        match move try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {}) {
+            .Ok(fd) => {
+                // So that `accept_nonblocking` does not wait.
+                std.sys.Net.set_nonblocking(fd, true) ?? ()
+                return move fd
+            }
+            .Err(_) => std.tasks.sleep(std.time.millis(100)) ?? ()
+        }
+    }
+    assert "port $port" == "a free port"
+    listen(port)
 }
 
 priv fn bound_port(fd: std.os.Fd) -> u16 needs { std.sys.Net } { std.sys.Net.local_port(fd) ?? 0 }

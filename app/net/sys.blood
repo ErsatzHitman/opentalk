@@ -114,7 +114,6 @@ priv const OPT_TIMEOUT_MS: i32 = 155
 priv const OPT_CONNECTTIMEOUT_MS: i32 = 156
 priv const OPT_LOW_SPEED_LIMIT: i32 = 19
 priv const OPT_LOW_SPEED_TIME: i32 = 20
-priv const OPT_RESUME_FROM_LARGE: i32 = 30116
 priv const OPT_MAXAGE_CONN: i32 = 288
 priv const OPT_CONNECT_ONLY: i32 = 141
 priv const OPT_HTTPPROXYTUNNEL: i32 = 61
