@@ -86,8 +86,9 @@ for file in "$exe" "$bridge" "$loopback"; do for arch in $(lipo -archs "$file");
   major="${sdk%%.*}"
   if ! [[ "$major" =~ ^[0-9]+$ ]] || [ "$major" -lt 26 ]; then fail "$name was linked with SDK '$sdk', not 26 or newer"; fi
 done; done
-size="$(($(stat -f %z "$exe") + $(stat -f %z "$bridge")))"
-echo "app and library: $size bytes (budget $budget)"
+exe_size="$(stat -f %z "$exe")" bridge_size="$(stat -f %z "$bridge")"
+size=$((exe_size + bridge_size))
+echo "app $exe_size and library $bridge_size, together $size bytes (budget $budget)"
 [ "$size" -le "$budget" ] || fail "app and library are $size bytes, over the budget of $budget"
 
 for f in OpenTalk.icns LICENSE THIRD_PARTY_NOTICES.md; do [ -s "$app/Contents/Resources/$f" ] || fail "$f is missing"; done
@@ -100,7 +101,8 @@ if [ -e "$dmg" ]; then
   (cd "$(dirname "$dmg")" && shasum -a 256 -c "$(basename "$dmg").sha256") || fail "the disk image is not the one its .sha256 names"
   hdiutil verify -quiet "$dmg" || fail "the disk image is damaged"
   mount="$(mktemp -d)"
-  trap 'hdiutil detach -quiet "$mount" || true' EXIT
+  # With force when something looks into it, such as Spotlight: an image that stays open cannot be opened elsewhere
+  trap 'hdiutil detach -quiet "$mount" || hdiutil detach -quiet -force "$mount" || true' EXIT
   if hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mount" "$dmg"; then
     codesign --verify --strict "$mount/OpenTalk.app" || fail "the seal of the app in the disk image is broken"
     [ "$(readlink "$mount/Applications")" = /Applications ] || fail "no Applications link in the image"

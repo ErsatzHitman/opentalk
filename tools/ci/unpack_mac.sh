@@ -7,7 +7,8 @@ dmg=$1 out=$2
 [ ! -e "$out" ] || { echo "$out is there already" >&2; exit 1; }
 (cd "$(dirname "$dmg")" && shasum -a 256 -c "$(basename "$dmg").sha256")
 mount=$(mktemp -d "${TMPDIR:-/tmp}/opentalk-dmg.XXXXXX")
-trap 'hdiutil detach -quiet "$mount" || true' EXIT
+# With force when something looks into it, such as Spotlight: an image that stays open cannot be opened elsewhere
+trap 'hdiutil detach -quiet "$mount" || hdiutil detach -quiet -force "$mount" || true' EXIT
 hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mount" "$dmg"
 ditto "$mount/OpenTalk.app" "$out"
 echo "unpacked $dmg to $out"

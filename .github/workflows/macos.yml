@@ -158,7 +158,10 @@ jobs:
         name: Local models
         if: ${{ !cancelled() && inputs.tests }}
         timeout-minutes: 45
-        run: tools/ci/local_models_mac.sh
+        run: |
+          rm -rf build/native/bridge build/native/tear-target # gigabytes when they were built here; nothing needs them now
+          df -h .
+          tools/ci/local_models_mac.sh
 
   # After macos-26 because of the machines, and because that makes the package. The tests here do not need it.
   macos-15:
