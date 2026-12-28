@@ -1,14 +1,31 @@
 /// The pill as a function of what it was told and the time (08, section 3).
+///
+/// `on` takes what happened and decides; `draw` then writes what the bridge must do. Between two trees
+/// Rune moves things by itself, and the bars are live values, so a tree is made only when something
+/// was decided.
 namespace pill
+
+/// The numbers that are the pill's own at the bridge. The two windows, the icons, the live values
+/// `WAVE` and the ten after it, and the request.
+pub const WINDOW: u32 = 1
+pub const MENU: u32 = 2
+pub const WAVE: u32 = 900
+priv const CROSS: u32 = 900
+priv const CHECK: u32 = 901
+priv const ALERT: u32 = 902
+priv const ASKS_DISPLAYS: u32 = 900
 
 @derive(Eq, Show)
 pub enum In {
     Mode { mode: core.PillMode }
+    /// `icon` is a picture the bridge has, 0 when there is none: then a letter stands for the app.
     App { name: str, icon: u32 }
     NoApp
     Toast { card: core.Card, retry: bool }
     Copied
-    /// Position, auto-hide, theme, hotkey label.
+    /// A dictation begins: go to the display the pointer is on.
+    Here
+    /// Position, auto-hide, theme, hotkey label. `still`: the user wants no motion.
     Settings { cfg: conf.Config, dark: bool, still: bool }
     Ui { event: tree.Event }
     Tick
@@ -18,23 +35,178 @@ pub enum Out {
     Clicked, Cancel, Retry
     /// The right-click menu: open the popup's Home at the pill, hide for now, quit.
     OpenHome, Hide, Quit
-    /// Draw again: the tree changed.
+    /// Call `draw` and send what it writes.
     Draw
-    /// Come back with `Tick` in `ms`.
+    /// Come back with `Tick` in `ms`. Only the last one counts.
     Wake { ms: u32 }
-    /// Ask for the pointer's display, then move.
-    Place
 }
-pub struct Pill { mode: core.PillMode } // STUB pill
-pub fn Pill.new(c: conf.Config, os: hotkey.Os) -> Pill { Pill { mode: .Hidden } } // STUB pill
-pub fn Pill.on(mut p: Pill, i: In, now_ms: u64) -> Vec<Out> { [] } // STUB pill
-/// The whole overlay window; bars and clock are live values, see `Bars`.
-pub fn Pill.draw(p: Pill, mut u: tree.Ui) {} // STUB pill
 
-/// The waveform: 30 times a second from the microphone's level, without a tree.
-pub struct Bars { heights: Vec<f32> } // STUB pill
-pub fn Bars.new() -> Bars { Bars { heights: [] } } // STUB pill
-/// Live values for one frame; `.1` is false when nothing moves until the level leaves `.2`..`.3`.
-pub fn Bars.step(mut b: Bars, level: f32, recording: bool, now_ms: u64) -> (Vec<(u32, f32, f32)>, bool, f32, f32) { ([], false, 0.0, 0.0) } // STUB pill
-/// The tray icon for a phase: 32 x 32 RGBA, and its tooltip.
-pub fn tray(p: core.Phase, c: conf.Config, os: hotkey.Os) -> (Vec<u8>, str) { ([], "") } // STUB pill
+/// How long a toast stays, and how long at least after the pointer has left it.
+priv const COPIED_MS: u64 = 1600
+priv const ERROR_MS: u64 = 4000
+priv const LINGER_MS: u64 = 1200
+/// A recording opens the capsule after the circle has shown for a moment, and then the bars appear.
+priv const HOLD_MS: u64 = 260
+priv const BARS_MS: u64 = 660
+/// Until then a button that slides out is no target: a click meant for the pill would hit it.
+priv const LIVE_MS: u64 = 122
+/// The longest that something takes to settle or to go.
+priv const SETTLE_MS: u64 = 320
+/// Crossing from one part to the next takes less.
+priv const LEAVE_MS: u64 = 50
+/// Between the first picture of a window and the motion that begins from it.
+priv const FIRST_MS: u64 = 20
+
+@derive(Eq, Show)
+priv struct App { name: str, icon: u32 }
+
+/// `until`: when it goes; the pointer on an error holds it.
+@derive(Eq, Show)
+priv struct Toast { text: str, more: str = "", error: bool, retry: bool = false, until: u64, came: u64 }
+
+/// What the pointer is on. `group`: the pill, its cancel button or the gap between them, or was just now.
+@derive(Copy, Eq, Show)
+pub struct Over { group: bool = false, pill: bool = false, gap: bool = false, bubble: bool = false, cancel: bool = false, toast: bool = false }
+pub fn Over.any(o: Over) -> bool { o.pill || o.gap || o.cancel }
+
+pub struct Pill {
+    cfg: conf.Config
+    os: hotkey.Os
+    dark: bool = false
+    still: bool = false
+    mode: core.PillMode = .Hidden
+    app: Option<App> = .None
+    /// The app's icon took the place of another that was seen.
+    swapped: bool = false
+    /// The recording began then, and its capsule opened from the circle.
+    began: Option<u64> = .None
+    toast: Option<Toast> = .None
+    /// The one that slid back last.
+    last: Option<Toast> = .None
+    over: Over = Over {}
+    /// The pointer went from the group then.
+    left: Option<u64> = .None
+    /// The cancel button is out since then.
+    cancel_since: Option<u64> = .None
+    /// Something still moves until then, and a toast still goes until then: hiding waits for it.
+    busy_until: u64 = 0
+    tuck_until: u64 = 0
+    menu: Menu = .Closed
+    win: Win = Win {}
+    /// To be read out.
+    says: Vec<str> = []
+    now: u64 = 0
+}
+pub fn Pill.new(c: conf.Config, os: hotkey.Os) -> Pill { Pill { cfg: c.clone(), os } }
+
+/// Call `draw` for `Draw`, at once and before the next `on`; come back with `Tick` when a `Wake` is over.
+/// The bridge must know the icons of `assets` before the first picture.
+pub fn Pill.on(mut p: Pill, i: In, now_ms: u64) -> Vec<Out> {
+    p.now = std.num.max(p.now, now_ms)
+    let out: Vec<Out> = []
+    let changed = match i {
+        .Mode { mode } => p.set_mode(mode)
+        .App { name, icon } => p.set_app(.Some(App { name: name.clone(), icon }))
+        .NoApp => p.set_app(.None)
+        .Toast { card, retry } => p.show(Toast { text: kit.trim(card.title).clone(), more: card.body.clone(), error: true, retry, until: p.now + ERROR_MS, came: p.now })
+        .Copied => p.show(Toast { text: "Copied", error: false, until: p.now + COPIED_MS, came: p.now })
+        .Here => p.follow()
+        .Settings { cfg, dark, still } => p.settings(cfg, dark, still)
+        .Ui { event } => p.hear(event, mut out)
+        .Tick => false
+    }
+    let due = p.pass()
+    let first = p.win.shown
+    if changed || due || p.visible() != first { out.push(.Draw) }
+    if p.next() is .Some(t) { out.push(.Wake { ms: std.num.clamp(t - std.num.min(t, p.now), 1u64, 60000u64).to_u32() }) }
+    out
+}
+
+pub fn Pill.busy(p: Pill) -> bool { p.mode is .Preparing || p.mode is .Recording || p.mode is .Thinking }
+pub fn Pill.moving(mut p: Pill, ms: u64) { if !p.still { p.busy_until = std.num.max(p.busy_until, p.now + ms) } }
+
+priv fn Pill.set_mode(mut p: Pill, mode: core.PillMode) -> bool {
+    if mode == p.mode { return false }
+    p.mode = mode
+    p.began = if mode is .Recording { .Some(p.now) } else { .None }
+    // A new dictation puts away what was said about the last one.
+    if mode is .Preparing || mode is .Recording { p.tuck() }
+    if mode is .Recording || mode is .Thinking { p.says.push(p.status()) }
+    p.moving(SETTLE_MS)
+    p.cancel()
+    true
+}
+
+priv fn Pill.set_app(mut p: Pill, move app: Option<App>) -> bool {
+    if app == p.app { return false }
+    let seen = p.bubble()
+    p.swapped = if p.app is .Some(old) && app is .Some(new) { seen && (old.icon != new.icon || (new.icon == 0 && old.name != new.name)) } else { false }
+    p.app = app
+    p.moving(SETTLE_MS)
+    true
+}
+/// The app's circle beside the pill.
+pub fn Pill.bubble(p: Pill) -> bool { p.app is .Some(_) && p.cfg.show_app_bubble && (p.mode is .Recording || p.mode is .Thinking) }
+
+pub fn Pill.show(mut p: Pill, move t: Toast) -> bool {
+    // One that is out takes the new words and stays where it is.
+    if p.toast is .Some(old) { t.came = old.came }
+    p.says.push(if t.more.is_empty() { t.text.clone() } else { "${t.text}. ${t.more}" })
+    // The pointer may be on it already.
+    p.over.toast = p.over.toast && t.error
+    p.toast = .Some(t)
+    true
+}
+pub fn Pill.tuck(mut p: Pill) {
+    if p.toast is .None { return }
+    p.last = std.mem.replace(mut p.toast, .None)
+    p.over.toast = false
+    if !p.still { p.tuck_until = p.now + SETTLE_MS }
+}
+
+priv fn Pill.settings(mut p: Pill, cfg: conf.Config, dark: bool, still: bool) -> bool {
+    if cfg == p.cfg && dark == p.dark && still == p.still { return false }
+    if cfg.panel_position != p.cfg.panel_position { p.win.at_edge() }
+    p.cfg = cfg.clone()
+    p.dark = dark
+    p.still = still
+    true
+}
+
+/// What is over by now.
+priv fn Pill.pass(mut p: Pill) -> bool {
+    let changed = false
+    if p.toast is .Some(t) && p.now >= t.until && !p.over.toast { p.tuck(); changed = true }
+    // The tooltip has waited for the toast to go, and an ordinary window has room for one only so long.
+    if p.tuck_until > 0 && p.now >= p.tuck_until { p.tuck_until = 0; changed = true }
+    if p.left is .Some(t) && p.now >= t + LEAVE_MS { p.near(false); changed = true }
+    if p.win.shown && p.win.first && p.now >= p.win.shown_at + FIRST_MS { changed = true }
+    changed
+}
+/// When something will be over.
+priv fn Pill.next(p: Pill) -> Option<u64> {
+    let next: Option<u64> = .None
+    if p.toast is .Some(t) && !p.over.toast { next = sooner(next, t.until) }
+    if p.left is .Some(t) { next = sooner(next, t + LEAVE_MS) }
+    // `draw` shows it next, and at rest.
+    if p.win.first { next = sooner(next, p.win.shown_at + FIRST_MS) } else if !p.win.shown && !p.still && p.visible() { next = sooner(next, p.now + FIRST_MS) }
+    if p.tuck_until > 0 { next = sooner(next, p.tuck_until) }
+    if p.win.shown && !p.busy() && p.busy_until > p.now { next = sooner(next, p.busy_until) }
+    next
+}
+priv fn sooner(a: Option<u64>, b: u64) -> Option<u64> { if a is .Some(t) && t < b { a } else { .Some(b) } }
+
+/// Whether there is anything to see. A toast is shown even when the pill is not.
+pub fn Pill.visible(p: Pill) -> bool {
+    if p.busy() || p.toast is .Some(_) || !(p.menu is .Closed) || p.now < p.tuck_until { return true }
+    p.mode is .Idle && (!p.cfg.floating_icon_auto_hide || p.over.group || (p.win.shown && p.now < p.busy_until))
+}
+
+/// What the pill does now, in the words of its tooltip.
+pub fn Pill.status(p: Pill) -> str {
+    match p.mode {
+        .Recording => "Recording..."
+        .Preparing | .Thinking => "Processing..."
+        .Idle | .Hidden => hotkey.label(p.cfg.hotkey, p.os)
+    }
+}

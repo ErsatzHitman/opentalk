@@ -1,0 +1,205 @@
+/// The window and the menu of the pill, as the bridge tells of them.
+namespace pill
+
+pub fn Hand.ui(mut h: Hand, e: tree.Event) { h.tell(.Ui { event: e.clone() }) }
+priv fn named(names: u64) -> str {
+    let all: Vec<str> = []
+    for i in 0..names { all.push("{\"name\":\"the \\\"primary\\\":\",\"primary\":${i == 0}}") }
+    "[${std.text.join(all, ",")}]"
+}
+
+test "the window is as wide as its position needs, and high for a toast" {
+    for (at, w) in [(conf.PanelPosition.BottomRight, 208.0f32), (.BottomLeft, 212.0), (.BottomCenter, 264.0)] {
+        let h = hand(conf.Config { panel_position: at }, .Linux)
+        h.mode(.Idle)
+        assert h.p.win.w == w && h.p.win.h == 120.0
+        h.tell(.Settings { cfg: conf.Config {}, dark: false, still: false })
+        assert h.p.win.w == 208.0
+    }
+}
+test "a new position in the settings moves it, also one that was dragged" {
+    let h = ready()
+    h.ui(.Placed { win: WINDOW, display: 1, x: 300.0, y: 200.0, dragged: true })
+    assert h.p.win.home == .Some(Home { display: 1, x: 300.0, y: 200.0 }) && h.out == ANSWERS
+    h.tell(.Settings { cfg: conf.Config { hotkey: "F9" }, dark: false, still: false })
+    assert h.p.win.home is .Some(_)
+    h.tell(.Settings { cfg: conf.Config { hotkey: "F9", panel_position: .BottomLeft }, dark: false, still: false })
+    assert h.p.win.home is .None && h.out == [Out.Draw]
+}
+test "a dictation brings it to the display of the pointer" {
+    let h = hand(conf.Config {}, .Linux)
+    h.tell(.Here)
+    assert h.out == ANSWERS
+    h.mode(.Idle); h.tell(.Here)
+    assert h.out == [Out.Draw]
+}
+test "a dragged pill stays on its display" {
+    let h = ready()
+    let drag = tree.Event.Placed { win: WINDOW, display: 1, x: 300.0, y: 200.0, dragged: true }
+    h.ui(drag); h.ui(.Displays { req: ASKS_DISPLAYS, json: named(1) })
+    h.tell(.Here)
+    assert h.out == ANSWERS && h.p.win.home is .Some(_)
+    // With another one it looks where the pointer is, and goes back to its place when that is here.
+    h.ui(.Displays { req: ASKS_DISPLAYS, json: named(2) }); h.tell(.Here)
+    assert h.out == [Out.Draw]
+    h.ui(.Placed { win: WINDOW, display: 1, x: 900.0, y: 700.0, dragged: false })
+    assert h.out == [Out.Draw] && h.p.win.home is .Some(_)
+    h.ui(.Placed { win: WINDOW, display: 1, x: 300.0, y: 200.0, dragged: false })
+    assert h.out == ANSWERS && h.p.win.home is .Some(_)
+    // On the other display it has no place of its own.
+    h.tell(.Here); h.ui(.Placed { win: WINDOW, display: 0, x: 900.0, y: 700.0, dragged: false })
+    assert h.out == ANSWERS && h.p.win.home is .None
+}
+test "other displays put it back at the edge" {
+    let h = ready()
+    h.ui(.Placed { win: WINDOW, display: 0, x: 300.0, y: 200.0, dragged: true })
+    h.ui(.Displays { req: 0, json: named(2) })
+    assert h.out == [Out.Draw] && h.p.win.home is .None && h.p.win.displays == 2
+    // Somebody else's question.
+    h.ui(.Displays { req: 12, json: named(5) })
+    assert h.out == ANSWERS && h.p.win.displays == 2
+}
+test "without overlays it is a small ordinary window that grows for words" {
+    for failed in [tree.Event.Able { win: WINDOW, tray: .Yes, overlay: .No, position: .No, blur: .No }, .OverlayFailed { win: WINDOW, why: "no layer shell" }] {
+        let h = ready()
+        h.ui(failed)
+        assert h.out == [Out.Draw] && h.p.win.plain && h.p.win.shown && h.p.win.h == 64.0
+        h.after(500)
+        h.ui(failed)
+        assert h.out == ANSWERS
+        h.over(ON_PILL, true)
+        assert h.p.win.h == 120.0 && h.p.scene(false).below && h.p.scene(false).y == 12.0
+        h.over(ON_PILL, false)
+        assert h.p.win.h == 64.0
+        h.error(false)
+        assert h.p.win.h == 120.0
+        h.after(4000 + 319); assert h.p.win.h == 120.0
+        h.after(1); assert h.p.win.h == 64.0
+        h.press(ON_PILL)
+        assert h.out == [Out.Clicked]
+    }
+    // What another window can do says nothing.
+    let h = ready()
+    h.ui(.Able { win: 5, tray: .No, overlay: .No, position: .No, blur: .No }); h.ui(.Able { win: WINDOW, tray: .No, overlay: .Yes, position: .No, blur: .No })
+    assert !h.p.win.plain && h.out == ANSWERS
+}
+test "only macOS has glass, and only where the system has some" {
+    for os in [hotkey.Os.Linux, .Windows, .Mac] {
+        let h = hand(conf.Config {}, os)
+        h.mode(.Idle); h.after(500)
+        assert h.p.scene(false).c.glass == (os is .Mac)
+        h.ui(.Able { win: WINDOW, tray: .Yes, overlay: .Yes, position: .Yes, blur: .No })
+        assert !h.p.scene(false).c.glass && !h.p.win.plain && h.out == if os is .Mac { [Out.Draw] } else { ANSWERS }
+        h.ui(.Able { win: WINDOW, tray: .Yes, overlay: .Yes, position: .Yes, blur: .Yes })
+        assert h.p.scene(false).c.glass == (os is .Mac)
+    }
+}
+test "closed by the user it is hidden for now, closed by itself it is not" {
+    let h = ready()
+    h.ui(.Window { win: WINDOW, state: 0 })
+    assert h.out == [Out.Hide] && !h.p.win.shown && h.p.mode is .Hidden
+    // What comes next is shown again.
+    h.mode(.Recording)
+    assert h.p.win.shown
+    h = ready()
+    h.ui(.OverlayFailed { win: WINDOW, why: "x" })
+    h.ui(.Window { win: WINDOW, state: 0 })
+    assert h.out == ANSWERS && h.p.win.shown
+    h.ui(.Window { win: WINDOW, state: 4 }); h.ui(.Window { win: 5, state: 0 })
+    assert h.out == ANSWERS
+    h.ui(.Window { win: WINDOW, state: 0 })
+    assert h.out == [Out.Hide]
+}
+
+test "the menu has the items of the Rust app, and none that would do nothing" {
+    for mode in MODES {
+        let h = ready()
+        h.mode(mode)
+        let items = h.p.items()
+        let names: Vec<str> = []
+        for i in items { names.push(i.label.clone()) }
+        assert names == [if mode is .Recording { "Stop listening" } else { "Start listening" }, "Hide for now", "Open OpenTalk", "", "Quit OpenTalk"]
+        assert items[0].disabled == (mode is .Thinking) && !items[1].disabled && !items[2].disabled && !items[4].disabled
+    }
+}
+test "Windows and macOS show their own menu" {
+    for os in [hotkey.Os.Windows, .Mac] {
+        for (id, want) in [(0u32, ANSWERS), (LISTEN, [Out.Clicked]), (HIDE, [Out.Hide]), (HOME, [Out.OpenHome]), (QUIT, [Out.Quit]), (9, ANSWERS)] {
+            let h = hand(conf.Config {}, os)
+            h.mode(.Idle); h.after(1000)
+            h.ui(.MenuItem { win: WINDOW, id: LISTEN })
+            assert h.out == ANSWERS
+            h.ui(.Secondary { win: WINDOW, token: ON_PILL, x: 20.0, y: 20.0 })
+            assert h.out == [Out.Draw] && h.p.menu == .Native { x: 20.0, y: 20.0, asked: true }
+            h.ui(.MenuItem { win: WINDOW, id })
+            for w in want { assert h.out.contains(w) }
+            assert h.p.menu is .Closed && h.out.len() == want.len() + 1
+        }
+        // No menu could be opened.
+        let h = hand(conf.Config {}, os)
+        h.mode(.Idle); h.after(1000)
+        h.ui(.Secondary { win: WINDOW, token: ON_PILL, x: 20.0, y: 20.0 }); h.ui(.Refused { why: "no menu", at: WINDOW })
+        assert h.p.menu is .Closed
+        h.ui(.Secondary { win: WINDOW, token: ON_BUBBLE, x: 20.0, y: 20.0 })
+        assert h.out == ANSWERS
+    }
+}
+priv fn opened(mode: core.PillMode) -> Hand {
+    let h = ready()
+    h.mode(mode); h.after(1000)
+    h.ui(.Secondary { win: WINDOW, token: ON_PILL, x: 20.0, y: 20.0 })
+    h
+}
+test "Linux draws the menu, and every way out of it closes it" {
+    let away: Vec<tree.Event> = [.Escape { win: MENU, token: CLOSES }, .Window { win: MENU, state: 4 }, .Window { win: MENU, state: 5 }, .Window { win: MENU, state: 0 }]
+    for e in away {
+        let h = opened(.Idle)
+        assert h.p.menu == .Drawn { open: true, at: 0 }
+        h.ui(e)
+        assert h.p.menu is .Closed && h.out == [Out.Draw]
+        h.ui(.Window { win: MENU, state: 0 })
+        assert h.p.menu is .Closed && h.p.win.shown
+    }
+    for (id, want) in [(LISTEN, Out.Clicked), (HIDE, .Hide), (HOME, .OpenHome), (QUIT, .Quit)] {
+        let h = opened(.Idle)
+        h.ui(.Press { win: MENU, token: id.to_u64(), clicks: 1 })
+        assert h.out == [want.clone(), .Draw] && h.p.menu is .Closed
+        h.ui(.Press { win: MENU, token: id.to_u64(), clicks: 1 })
+        assert h.out == ANSWERS
+    }
+    // While a text is made there is nothing to start.
+    let h = opened(.Thinking)
+    h.ui(.Press { win: MENU, token: LISTEN.to_u64(), clicks: 1 })
+    assert h.out == ANSWERS && h.p.menu is .Drawn { .. }
+}
+/// The item after each key.
+priv fn walk(mode: core.PillMode, keys: [str]) -> Vec<u32> {
+    let h = opened(mode)
+    let out: Vec<u32> = []
+    for k in keys { h.ui(.Key { win: MENU, token: CLOSES, mods: 0, name: k.clone() }); out.push(if h.p.menu is .Drawn { at, .. } { at } else { 99 }) }
+    out
+}
+test "the arrow keys go round over what can be picked" {
+    assert walk(.Idle, ["Down", "Down", "Down", "Down", "Down", "Up", "Home", "End", "x"]) == [1, 2, 3, 4, 1, 4, 1, 4, 4]
+    assert walk(.Thinking, ["Down", "Up", "Up", "Home", "End"]) == [2, 4, 3, 2, 4]
+    assert walk(.Idle, ["Up"]) == [4]
+}
+test "Return and Space pick the item that the keys are on" {
+    for key in ["Enter", "Space"] {
+        let h = opened(.Idle)
+        h.ui(.Key { win: MENU, token: CLOSES, mods: 0, name: key.clone() })
+        assert h.out == ANSWERS
+        h.ui(.Key { win: MENU, token: CLOSES, mods: 0, name: "Up" }); h.ui(.Key { win: MENU, token: CLOSES, mods: 0, name: key.clone() })
+        assert h.out == [Out.Quit, .Draw] && h.p.menu is .Closed
+    }
+}
+test "the menu keeps a pill that hides at rest" {
+    let c = conf.Config { floating_icon_auto_hide: true }
+    let h = hand(c, .Linux)
+    h.mode(.Recording); h.after(1000)
+    h.ui(.Secondary { win: WINDOW, token: ON_PILL, x: 1.0, y: 1.0 })
+    h.mode(.Idle); h.after(3000)
+    assert h.p.win.shown
+    h.ui(.Escape { win: MENU, token: CLOSES }); h.after(400)
+    assert !h.p.win.shown
+}

@@ -1,0 +1,79 @@
+/// What the pointer and the bridge say.
+namespace pill
+
+/// What was pressed or is under the pointer. A token means nothing outside its window.
+priv const ON_GAP: u64 = 1
+priv const ON_PILL: u64 = 2
+priv const ON_BUBBLE: u64 = 3
+priv const ON_CANCEL: u64 = 4
+priv const ON_TOAST: u64 = 5
+
+pub fn Pill.hear(mut p: Pill, e: tree.Event, mut out: Vec<Out>) -> bool {
+    match e {
+        .Hover { win, token, on } => win == WINDOW && p.hover(token, on)
+        .Press { win, token, .. } => if win == WINDOW { p.press(token, mut out) } else { win == MENU && p.pick(token, mut out) }
+        .Secondary { win, token, x, y } => win == WINDOW && token == ON_PILL && p.open_menu(x, y)
+        // The number 0 is a menu that was left without a choice.
+        .MenuItem { win, id } => win == WINDOW && !(p.menu is .Closed) && p.pick(id.to_u64(), mut out)
+        .Escape { win, .. } => win == MENU && p.close_menu()
+        .Key { win, name, .. } => win == MENU && p.menu_key(name, mut out)
+        .Window { win, state, .. } => if win == MENU { p.menu_window(state) } else { win == WINDOW && p.window(state, mut out) }
+        .Refused { at, .. } => at == WINDOW && p.menu is .Native { .. } && p.close_menu()
+        .Able { win, overlay, blur, .. } => win == WINDOW && p.able(overlay, blur)
+        .OverlayFailed { win, .. } => win == WINDOW && p.replace_overlay()
+        .Placed { win, display, x, y, dragged } => win == WINDOW && p.placed(display, x, y, dragged)
+        .Displays { req, json } => p.displays(req, json)
+        _ => false
+    }
+}
+
+priv fn Pill.hover(mut p: Pill, token: u64, on: bool) -> bool {
+    let o = p.over
+    match token {
+        ON_GAP => o.gap = on
+        ON_PILL => o.pill = on
+        ON_BUBBLE => o.bubble = on
+        ON_CANCEL => o.cancel = on
+        ON_TOAST => o.toast = on && p.toast is .Some(_)
+        _ => ()
+    }
+    if o == p.over { return false }
+    // Leaving an error begins a last short stay.
+    if p.over.toast && !o.toast && p.toast is .Some(t) { p.toast = .Some(Toast { until: std.num.max(t.until, p.now + LINGER_MS), ..t.clone() }) }
+    p.over = o
+    p.left = if o.any() { .None } else { .Some(p.now) }
+    if o.any() { p.near(true) }
+    true
+}
+/// The pointer is on the pill, its button or between them. It leaves one before it is on the next,
+/// so only a moment without any of them is a leaving.
+pub fn Pill.near(mut p: Pill, on: bool) {
+    p.left = .None
+    if p.over.group == on { return }
+    p.over.group = on
+    p.moving(SETTLE_MS)
+    p.cancel()
+}
+/// The cancel button is there while the pointer is on the pill of a dictation.
+pub fn Pill.cancel(mut p: Pill) {
+    if !(p.over.group && p.busy()) { p.cancel_since = .None } else if p.cancel_since is .None { p.cancel_since = .Some(p.now) }
+}
+/// The window has gone, or the pointer may be anywhere now.
+pub fn Pill.forget_pointer(mut p: Pill) { p.over = Over {}; p.left = .None; p.cancel() }
+
+/// Whether something that began to come at `since` is far enough out to be pressed.
+priv fn Pill.live(p: Pill, since: u64) -> bool { p.still || p.now >= since + LIVE_MS }
+
+priv fn Pill.press(mut p: Pill, token: u64, mut out: Vec<Out>) -> bool {
+    match token {
+        ON_PILL => if !(p.mode is .Thinking) { out.push(.Clicked) }
+        ON_CANCEL => if p.cancel_since is .Some(t) && p.live(t) { out.push(.Cancel) }
+        ON_TOAST => if p.toast is .Some(t) && t.error && p.live(t.came) {
+            if t.retry { out.push(.Retry) }
+            p.tuck()
+            return true
+        }
+        _ => ()
+    }
+    false
+}

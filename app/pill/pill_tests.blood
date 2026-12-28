@@ -1,0 +1,249 @@
+/// What the pill decides, without a window: every message in every state.
+namespace pill
+
+/// The pill with a clock; what it answered last is `out`, and `wake` when it wants to be told of the time.
+pub struct Hand { pub p: Pill, pub now: u64 = 1000, pub out: Vec<Out> = [], pub wake: Option<u64> = .None, pub u: tree.Ui }
+priv fn hand(cfg: conf.Config, os: hotkey.Os) -> Hand {
+    let h = Hand { p: Pill.new(cfg, os), u: tree.Ui.new() }
+    h.tell(.Settings { cfg: cfg.clone(), dark: false, still: false })
+    h
+}
+/// It is over: at rest and seen.
+priv fn ready() -> Hand { let h = hand(conf.Config {}, .Linux); h.tell(.Mode { mode: .Idle }); h.after(2000); h }
+pub fn Hand.tell(mut h: Hand, i: In) {
+    h.out = []; h.wake = .None
+    for o in h.p.on(i, h.now) { match o { .Wake { ms } => h.wake = .Some(h.now + ms.to_u64()), .Draw => { h.out.push(.Draw); h.p.draw(mut h.u) }, _ => h.out.push(o.clone()) } }
+}
+/// Time passes, with a tick whenever the pill asked for one.
+pub fn Hand.after(mut h: Hand, ms: u64) {
+    let end = h.now + ms
+    let all: Vec<Out> = []
+    while h.wake is .Some(w) && w <= end { h.now = w; h.tell(.Tick); for o in h.out { all.push(o.clone()) } }
+    h.now = end
+    h.out = all
+}
+pub fn Hand.mode(mut h: Hand, mode: core.PillMode) { h.tell(.Mode { mode }) }
+pub fn Hand.over(mut h: Hand, token: u64, on: bool) { h.tell(.Ui { event: .Hover { win: WINDOW, token, on } }) }
+pub fn Hand.press(mut h: Hand, token: u64) { h.tell(.Ui { event: .Press { win: WINDOW, token, clicks: 1 } }) }
+pub fn Hand.error(mut h: Hand, retry: bool) { h.tell(.Toast { card: core.Card { title: "Transcription failed", body: "No answer." }, retry }) }
+priv const MODES: [core.PillMode; 5] = [.Hidden, .Idle, .Preparing, .Recording, .Thinking]
+priv const ANSWERS: Vec<Out> = []
+
+test "hidden shows nothing, every other state does, and the same again changes nothing" {
+    for from in MODES { for mode in MODES {
+        let h = ready()
+        h.mode(from); h.after(2000)
+        h.mode(mode)
+        assert h.out == if from == mode { ANSWERS } else { [Out.Draw] }
+        h.after(2000)
+        assert h.p.win.shown == !(mode is .Hidden) && h.p.visible() == h.p.win.shown && h.wake is .None
+        h.mode(mode)
+        assert h.out == ANSWERS && h.wake is .None
+    } }
+}
+test "a press means start or stop, and nothing while a text is made" {
+    for mode in MODES {
+        let h = ready()
+        h.mode(mode); h.after(2000)
+        h.press(ON_PILL)
+        assert h.out == if mode is .Thinking { ANSWERS } else { [Out.Clicked] }
+        // Elsewhere, and in another window, a press says nothing.
+        for token in [ON_GAP, ON_BUBBLE, ON_CANCEL, ON_TOAST, 77] { h.press(token); assert h.out == ANSWERS }
+        h.tell(.Ui { event: .Press { win: 5, token: ON_PILL, clicks: 1 } })
+        assert h.out == ANSWERS
+    }
+}
+test "the cancel button comes under the pointer of a dictation, and can be pressed once it is out" {
+    for mode in MODES {
+        let h = ready()
+        h.mode(mode); h.after(2000)
+        h.over(ON_PILL, true)
+        let busy = mode is .Preparing || mode is .Recording || mode is .Thinking
+        assert h.p.scene(false).cancel == busy
+        h.after(121); h.press(ON_CANCEL)
+        assert h.out == ANSWERS
+        h.after(1); h.press(ON_CANCEL)
+        assert h.out == if busy { [Out.Cancel] } else { ANSWERS }
+        h.over(ON_PILL, false); h.after(50); h.press(ON_CANCEL)
+        assert h.out == ANSWERS && !h.p.scene(false).cancel
+    }
+    // The pointer was there before the dictation.
+    let h = ready()
+    h.over(ON_PILL, true); h.after(3000); h.mode(.Preparing); h.after(60); h.mode(.Recording)
+    assert h.p.scene(false).cancel
+    h.after(62); h.press(ON_CANCEL)
+    assert h.out == [Out.Cancel]
+    h.mode(.Idle)
+    assert !h.p.scene(false).cancel
+}
+test "the pointer crosses from the pill over the gap to the button without losing it" {
+    let h = ready()
+    h.mode(.Recording); h.after(1000)
+    let since = h.now
+    h.over(ON_PILL, true); h.after(500)
+    for (from, to) in [(ON_PILL, ON_GAP), (ON_GAP, ON_CANCEL), (ON_CANCEL, ON_GAP), (ON_GAP, ON_PILL)] {
+        h.over(from, false); h.after(49)
+        assert h.p.cancel_since == .Some(since)
+        h.over(to, true); h.after(500)
+        assert h.p.cancel_since == .Some(since) && h.p.scene(false).cancel
+    }
+    h.over(ON_PILL, false); h.after(50)
+    assert h.p.cancel_since is .None && h.out == [Out.Draw] && h.p.over == Over {}
+}
+test "docked to the right the pill makes room for the button, elsewhere it stays" {
+    for (at, push) in [(conf.PanelPosition.BottomRight, 44.0f32), (.BottomLeft, 0.0), (.BottomCenter, 0.0)] {
+        let h = hand(conf.Config { panel_position: at }, .Linux)
+        h.tell(.App { name: "Editor", icon: 40 }); h.mode(.Recording); h.after(2000)
+        let before = h.p.scene(false)
+        h.over(ON_PILL, true)
+        let s = h.p.scene(false)
+        assert s.push == push && s.x == before.x && s.wide == 98.0 && s.tall == 36.0
+        // All of it stays in the window, 12 points from its edges.
+        assert s.x - push - 44.0 >= DOCK - if at is .BottomRight { 8.0 } else { 0.0 } && s.x - push + s.wide + 44.0 <= s.w - DOCK
+    }
+}
+/// Left, top, width and height of the pill, and the width of its window.
+priv fn geometry(p: conf.PanelPosition, mode: core.PillMode, app: bool) -> [f32; 5] {
+    let h = hand(conf.Config { panel_position: p }, .Linux)
+    if app { h.tell(.App { name: "Editor", icon: 40 }) }
+    h.mode(mode); h.after(2000)
+    let s = h.p.scene(false)
+    [s.x, s.y, s.wide, s.tall, s.w]
+}
+test "the places are those of the Rust app" {
+    assert geometry(.BottomRight, .Idle, false) == [156.0, 68.0, 40.0, 40.0, 208.0]
+    assert geometry(.BottomRight, .Recording, true) == [98.0, 72.0, 98.0, 36.0, 208.0]
+    assert geometry(.BottomRight, .Thinking, true) == [156.0, 68.0, 40.0, 40.0, 208.0]
+    assert geometry(.BottomLeft, .Idle, true) == [12.0, 68.0, 40.0, 40.0, 212.0]
+    assert geometry(.BottomLeft, .Recording, false) == [12.0, 72.0, 98.0, 36.0, 212.0]
+    assert geometry(.BottomLeft, .Recording, true) == [56.0, 72.0, 98.0, 36.0, 212.0]
+    assert geometry(.BottomCenter, .Idle, false) == [112.0, 68.0, 40.0, 40.0, 264.0]
+    assert geometry(.BottomCenter, .Recording, false) == [83.0, 72.0, 98.0, 36.0, 264.0]
+}
+test "a recording holds the circle for 260 ms and shows its bars after 660" {
+    let h = ready()
+    h.mode(.Recording)
+    let s = h.p.scene(false)
+    assert s.hold == 0.26 && s.bars == 0.66
+    h.after(300); h.tell(.Tick)
+    let later = h.p.scene(false)
+    assert later.hold == 0.0 && std.f32.abs(later.bars - 0.36) < 0.0001
+    h.after(1000); h.tell(.Tick)
+    assert h.p.scene(false).bars == 0.0
+    h.mode(.Thinking)
+    assert h.p.scene(false).hold == 0.0
+}
+priv fn tip(h: Hand) -> str { h.p.tip() ?? "" }
+test "the tooltip says the shortcut, the state or the app" {
+    let h = hand(conf.Config { hotkey: "Control+Super" }, .Windows)
+    h.mode(.Idle); h.after(1000)
+    h.over(ON_GAP, true)
+    assert tip(h) == ""
+    h.over(ON_PILL, true)
+    assert tip(h) == "Ctrl + Win" && h.out == [Out.Draw]
+    h.over(ON_PILL, true)
+    assert h.out == ANSWERS
+    h.mode(.Preparing); assert tip(h) == "Processing..."
+    h.mode(.Recording); assert tip(h) == "Recording..."
+    h.mode(.Thinking); assert tip(h) == "Processing..."
+    h.over(ON_PILL, false); h.over(ON_BUBBLE, true)
+    assert tip(h) == ""
+    h.tell(.App { name: "Code Editor", icon: 0 })
+    assert tip(h) == "Code Editor"
+    h.mode(.Idle)
+    assert tip(h) == ""
+}
+test "the app is beside the pill while it records and works, unless the settings say no" {
+    for mode in MODES {
+        let h = ready()
+        h.tell(.App { name: "Editor", icon: 7 })
+        h.mode(mode)
+        assert (h.p.scene(false).bubble is .Some(_)) == (mode is .Recording || mode is .Thinking)
+        h.tell(.App { name: "Editor", icon: 7 })
+        assert h.out == ANSWERS
+        h.tell(.NoApp)
+        assert h.out == [Out.Draw] && h.p.scene(false).bubble is .None
+    }
+    let h = hand(conf.Config { show_app_bubble: false }, .Linux)
+    h.mode(.Recording); h.tell(.App { name: "Editor", icon: 7 })
+    assert h.p.scene(false).bubble is .None
+}
+test "an app that takes the place of another fades over, the first one does not" {
+    let h = ready()
+    h.tell(.App { name: "A", icon: 1 }); h.tell(.App { name: "B", icon: 2 })
+    assert !h.p.scene(false).swapped
+    h.mode(.Recording); h.after(1000)
+    h.tell(.App { name: "C", icon: 3 })
+    assert h.p.scene(false).swapped
+    h.tell(.App { name: "C, another window", icon: 3 })
+    assert !h.p.scene(false).swapped
+    h.tell(.App { name: "D", icon: 0 }); h.tell(.App { name: "E", icon: 0 })
+    assert h.p.scene(false).swapped
+    h.tell(.NoApp); h.tell(.App { name: "F", icon: 6 })
+    assert !h.p.scene(false).swapped
+}
+test "without a picture a letter stands for the app" {
+    for (name, want) in [("editor", "E"), ("  7-Zip", "7"), ("(über)", "Ü"), ("\u{200B}\n", "?"), ("", "?"), ("Почта", "П")] { assert initial(name) == want }
+}
+test "auto-hide: gone at rest, there for a dictation, a toast and the pointer" {
+    let c = conf.Config { floating_icon_auto_hide: true }
+    let h = hand(c, .Linux)
+    h.mode(.Idle)
+    assert !h.p.win.shown
+    h.mode(.Recording)
+    assert h.p.win.shown
+    h.after(1000); h.mode(.Thinking); h.after(1000); h.mode(.Idle)
+    // It closes first and goes then.
+    assert h.p.win.shown
+    h.after(319)
+    assert h.p.win.shown
+    h.after(1)
+    assert !h.p.win.shown && h.wake is .None
+    h.tell(.Copied)
+    assert h.p.win.shown
+    h.after(1600 + 319)
+    assert h.p.win.shown
+    h.after(1)
+    assert !h.p.win.shown
+    // The pointer holds it.
+    h.mode(.Thinking); h.over(ON_PILL, true); h.after(500); h.mode(.Idle); h.after(5000)
+    assert h.p.win.shown
+    h.over(ON_PILL, false); h.after(49)
+    assert h.p.win.shown
+    h.after(1 + 320)
+    assert !h.p.win.shown && h.p.over == Over {}
+    h.tell(.Settings { cfg: conf.Config {}, dark: false, still: false })
+    assert h.p.win.shown
+    h.tell(.Settings { cfg: c, dark: false, still: false }); h.after(400)
+    assert !h.p.win.shown
+}
+test "without motion nothing lingers and everything counts at once" {
+    let h = hand(conf.Config { floating_icon_auto_hide: true }, .Linux)
+    h.tell(.Settings { cfg: conf.Config { floating_icon_auto_hide: true }, dark: true, still: true })
+    h.mode(.Recording)
+    assert h.p.win.shown && !h.p.win.first
+    h.over(ON_PILL, true); h.press(ON_CANCEL)
+    assert h.out == [Out.Cancel]
+    h.over(ON_PILL, false); h.after(50); h.mode(.Idle)
+    assert !h.p.win.shown
+    h.tell(.Copied); assert h.p.win.shown
+    h.after(1600)
+    assert !h.p.win.shown
+}
+test "the settings change the picture once" {
+    let h = ready()
+    for (cfg, dark, still) in [(conf.Config { hotkey: "F8" }, false, false), (conf.Config { hotkey: "F8" }, true, false), (conf.Config { hotkey: "F8" }, true, true)] {
+        h.tell(.Settings { cfg: cfg.clone(), dark, still })
+        assert h.out == [Out.Draw]
+        h.tell(.Settings { cfg: cfg.clone(), dark, still })
+        assert h.out == ANSWERS
+    }
+    assert h.p.scene(false).dark && h.p.scene(false).still && h.p.status() == "F8"
+}
+test "a clock that goes back is no reason to stop" {
+    let h = ready()
+    h.tell(.Copied)
+    h.now -= 900
+    h.tell(.Tick)
+    assert h.p.toast is .Some(_) && h.wake == .Some(h.now + 1600)
+}
