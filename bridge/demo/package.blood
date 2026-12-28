@@ -1,0 +1,10 @@
+/// The bridge at work. `blood build -o demo` here; the library must be in `app/ui/vendor`.
+Package {
+    name: "demo"
+    version: "1.0.0"
+    entry: "demo.main"
+    deps: [
+        Dep { name: "tree" }
+        Dep { name: "ui", allow_ffi: true }
+    ]
+}
