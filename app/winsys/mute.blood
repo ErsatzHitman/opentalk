@@ -1,4 +1,4 @@
-/// The default output's mute switch: `IAudioEndpointVolume`. Call [[winsys.com.start]] on the thread first.
+/// The mute switch of an output: `IAudioEndpointVolume`. Needs [[winsys.com.keep]], or an apartment on the thread.
 namespace winsys.mute
 
 // Data4 is written as one little-endian u64.
@@ -6,14 +6,15 @@ priv const ENUMERATOR: winsys.sys.Guid = winsys.sys.Guid { a: 0xbcde0395, b: 0xe
 priv const I_ENUMERATOR: winsys.sys.Guid = winsys.sys.Guid { a: 0xa95664d2, b: 0x9614, c: 0x4f35, d: 0xe61736b68dde46a7 }
 priv const I_VOLUME: winsys.sys.Guid = winsys.sys.Guid { a: 0x5cdf2c82, b: 0x841e, c: 0x4546, d: 0x9a227840f70c2297 }
 
-priv fn devices() -> u64 needs { winsys.sys.W } fails { winsys.sys.Failed } {
+/// The `IMMDeviceEnumerator`; release it.
+pub fn devices() -> u64 needs { winsys.sys.W } fails { winsys.sys.Failed } {
     let e: u64 = 0
     let hr = winsys.sys.W.CoCreateInstance(ENUMERATOR, 0, 23, I_ENUMERATOR, mut e)
     if hr < 0 { fail winsys.sys.Failed { what: "MMDeviceEnumerator", code: hr.to_u32() } }
     e
 }
 /// The endpoint id: the text of `muted-device.txt`.
-pub fn default_output() -> str needs { winsys.sys.W, winsys.com.V, std.Unsafe } fails { winsys.sys.Failed } {
+pub fn default_output() -> str needs { winsys.sys.W, winsys.com.V } fails { winsys.sys.Failed } {
     let e = devices()?
     defer winsys.com.release(e)
     let d = winsys.com.get_pair(e, 4, 0, 0, "GetDefaultAudioEndpoint")? // eRender, eConsole
@@ -22,28 +23,20 @@ pub fn default_output() -> str needs { winsys.sys.W, winsys.com.V, std.Unsafe } 
     defer winsys.sys.W.CoTaskMemFree(p)
     winsys.sys.wide_at(p)
 }
-priv fn volume(id: str) -> u64 needs { winsys.sys.W, winsys.com.V, std.Unsafe } fails { winsys.sys.Failed } {
+priv fn volume(id: str) -> u64 needs { winsys.sys.W, winsys.com.V } fails { winsys.sys.Failed } {
     let e = devices()?
     defer winsys.com.release(e)
     let d = winsys.com.get_named(e, 5, id, "GetDevice")?
     defer winsys.com.release(d)
     winsys.com.activate(d, I_VOLUME, "IMMDevice::Activate")?
 }
-pub fn is_muted(id: str) -> bool needs { winsys.sys.W, winsys.com.V, std.Unsafe } fails { winsys.sys.Failed } {
+pub fn is_muted(id: str) -> bool needs { winsys.sys.W, winsys.com.V } fails { winsys.sys.Failed } {
     let v = volume(id)?
     defer winsys.com.release(v)
     winsys.com.get_i32(v, 15, "GetMute")? != 0
 }
-pub fn set_muted(id: str, on: bool) needs { winsys.sys.W, winsys.com.V, std.Unsafe } fails { winsys.sys.Failed } {
+pub fn set_muted(id: str, on: bool) needs { winsys.sys.W, winsys.com.V } fails { winsys.sys.Failed } {
     let v = volume(id)?
     defer winsys.com.release(v)
     winsys.com.set(v, 14, if on { 1 } else { 0 }, 0, "SetMute")?
-}
-
-/// Test only: set and read back through one object (Wine keeps the state per object, Windows per device).
-pub fn probe(id: str, on: bool) -> bool needs { winsys.sys.W, winsys.com.V, std.Unsafe } fails { winsys.sys.Failed } {
-    let v = volume(id)?
-    defer winsys.com.release(v)
-    winsys.com.set(v, 14, if on { 1 } else { 0 }, 0, "SetMute")?
-    winsys.com.get_i32(v, 15, "GetMute")? != 0
 }

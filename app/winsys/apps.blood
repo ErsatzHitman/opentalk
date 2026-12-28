@@ -1,0 +1,137 @@
+/// Name and picture of the app a dictation goes to, and of the apps on the History page.
+namespace winsys
+
+/// The apps the user just worked in: at 64 pixels a picture is 16 KB.
+priv const MOST_ICONS: u64 = 16
+priv const MOST_BYTES: u64 = 1_048_576
+/// The newest at the end. A key is the path in lower case and the size.
+priv struct Shelf { items: Vec<(str, plat.Icon)> = [] }
+
+pub layer WinApps: plat.Apps needs { winsys.sys.W, winsys.com.V, std.sys.Fs, std.sys.Threads } {
+    let shelf: std.sync.Mutex<Shelf> = std.sync.Mutex.new(Shelf {})
+
+    fn icon(target: plat.Target, size: u32) -> Option<plat.Icon> {
+        let path = if target.path.len() > 0 { target.path.clone() } else { find_exe(target.exe) ?? return .None }
+        let px = std.num.clamp(size, 16, 256)
+        let key = "$px ${path.lower()}" // ascii
+        if shelf.with({ mut s => s.take(key) }) is .Some(i) { return .Some(i) }
+        let found = winsys.sys.aside("ot-icon", (path, target.pid, px), { move job => winsys.com.inside(true) { => look_up(job.0, job.1, job.2) } }) ?? return .None
+        let icon = found ?? return .None
+        shelf.with { mut s => s.put(key, icon) }
+        .Some(icon)
+    }
+}
+priv fn Shelf.take(mut s: Shelf, key: str) -> Option<plat.Icon> {
+    for i in 0..s.items.len() {
+        if s.items[i].0 != key { continue }
+        let icon = s.items[i].1.clone()
+        s.put(key, icon)
+        return .Some(icon)
+    }
+    .None
+}
+priv fn Shelf.put(mut s: Shelf, key: str, icon: plat.Icon) {
+    s.items = [i.clone() for i in s.items if i.0 != key]
+    s.items.push((key.clone(), icon.clone()))
+    // From the newest back, as many as fit.
+    let (from, bytes): (u64, u64) = (s.items.len(), 0)
+    while from > 0 && s.items.len() - from < MOST_ICONS {
+        bytes += s.items[from - 1].1.rgba.len() + s.items[from - 1].1.name.len()
+        if bytes > MOST_BYTES { break }
+        from -= 1
+    }
+    s.items = [i.clone() for i in s.items[from..]]
+}
+
+/// Without a process, a row of the History page asks: not worth the shell's image factory and its 35 DLLs.
+priv fn look_up(path: str, pid: u32, px: u32) -> Option<plat.Icon> needs { winsys.sys.W, winsys.com.V, std.sys.Fs } {
+    let n = px.to_u64()
+    compose(path, px, { => winsys.icon.cheap(path, n) }, { => if pid == 0 { .None } else { winsys.icon.by_shell(path, n) } },
+        { => winsys.pack.look(path, pid, n) }, { => winsys.icon.description(path) })
+}
+/// Which source is asked, and in which order. A packaged app never reaches `shell`.
+priv fn compose(path: str, px: u32, cheap: () -> Option<Vec<u8>>, shell: () -> Option<Vec<u8>>, packaged: () -> Option<(Vec<u8>, str)>, description: () -> Option<str>) -> Option<plat.Icon> {
+    let name = ""
+    let rgba: Option<Vec<u8>> = .None
+    if winsys.pack.is_packaged(path) {
+        if packaged() is .Some((v, its)) { rgba = .Some(v); name = its } else { rgba = cheap() }
+    } else {
+        rgba = cheap()
+        if rgba is .None { rgba = shell() }
+    }
+    let picture = rgba ?? return .None
+    if name.len() == 0 { if description() is .Some(d) { name = tidy(d) } }
+    if name.len() == 0 { name = from_stem(winsys.pack.file_name(path).lower()) } // ascii
+    .Some(plat.Icon { name, size: px, rgba: picture })
+}
+
+/// "windows-terminal.exe" is "Windows Terminal".
+priv fn from_stem(exe: str) -> str {
+    let dot = exe.rfind(".") ?? 0
+    let stem = if dot > 0 { exe[..dot].clone() } else { exe.clone() }
+    let words: Vec<str> = []
+    let word = ""
+    for c in stem.chars() {
+        if c == '-' || c == '_' || c == ' ' || c == '.' { if word.len() > 0 { words.push(word); word = "" }; continue }
+        let s = std.text.from_scalar(c)
+        word.push(if word.len() == 0 { kit.upper(s) } else { s })
+    }
+    if word.len() > 0 { words.push(word) }
+    if words.is_empty() { exe.clone() } else { std.text.join(words, " ") }
+}
+/// Some packaged apps describe themselves by their file name: "SnippingTool.exe" is "Snipping Tool".
+priv fn tidy(s: str) -> str {
+    if !s.lower().ends_with(".exe") { return s.clone() } // ascii
+    let stem = s[..s.len() - 4].clone()
+    if stem.contains(" ") { return stem }
+    let out = ""
+    let small = false
+    for c in stem.chars() {
+        let one = std.text.from_scalar(c)
+        if small && kit.lower(one) != one { out.push(" ") }
+        out.push(one)
+        small = kit.upper(one) != one || (c >= '0' && c <= '9')
+    }
+    out
+}
+
+/// The path of an app that is known only by its file name (old entries of the history): as it is registered (Chrome,
+/// Edge, Office), else of a copy that runs.
+priv fn find_exe(exe: str) -> Option<str> needs { winsys.sys.W, std.sys.Fs } {
+    let name = kit.trim(exe)
+    if name.len() == 0 || name.contains("\\") || name.contains("/") { return .None }
+    for root in [0xFFFFFFFF80000001u64, 0xFFFFFFFF80000002u64] { // current user, this computer
+        let buf = Vec.filled<u16>(520, 0)
+        let size: u32 = 1040
+        // The default value, text with or without variables.
+        if winsys.sys.W.RegGetValueW(root, winsys.sys.wide("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\$name"), 0, 6, 0, mut buf, mut size) != 0 { continue }
+        let path = kit.trim(winsys.sys.text_of(buf)).replace("\"", "")
+        if path.len() > 0 && (std.sys.Fs.exists(path) ?? false) { return .Some(path) }
+    }
+    running(name)
+}
+priv fn running(name: str) -> Option<str> needs { winsys.sys.W } {
+    let snap = winsys.sys.W.CreateToolhelp32Snapshot(2, 0) // TH32CS_SNAPPROCESS
+    if snap == 0xFFFFFFFFFFFFFFFF { return .None }
+    defer { let _ = winsys.sys.W.CloseHandle(snap) }
+    // PROCESSENTRY32W: 568 bytes, the process id at 8 and the file name at 44.
+    let e: Vec<u8> = []
+    e.push_u32_le(568)
+    for _ in 0..564u64 { e.push(0) }
+    let more = winsys.sys.W.Process32FirstW(snap, mut e) != 0
+    while more {
+        if winsys.sys.text_of(winsys.sys.units(e[44..564])).eq_ignore_ascii_case(name) {
+            if program_of(std.bytes.load_u32_le(e, 8)) is .Some(p) { return .Some(p) }
+        }
+        more = winsys.sys.W.Process32NextW(snap, mut e) != 0
+    }
+    .None
+}
+priv fn program_of(pid: u32) -> Option<str> needs { winsys.sys.W } {
+    let h = winsys.sys.W.OpenProcess(0x1000, 0, pid)
+    if h == 0 { return .None }
+    defer { let _ = winsys.sys.W.CloseHandle(h) }
+    let buf = Vec.filled<u16>(32768, 0)
+    let n: u32 = 32768
+    if winsys.sys.W.QueryFullProcessImageNameW(h, 0, mut buf, mut n) == 0 { .None } else { .Some(winsys.sys.text_of(buf)) }
+}

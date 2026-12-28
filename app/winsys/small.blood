@@ -1,0 +1,81 @@
+/// The small services: launch at login, the shell, permissions, and the lock of the history file.
+namespace winsys
+
+/// Unsupported with `OPENTALK_HOME`: a test copy leaves the user's own entry alone. An entry that the user switched
+/// off in Task Manager counts as `Off`, as in the Rust app; switching it on here takes that back.
+pub layer WinLogin: plat.Login needs { winsys.sys.W, std.sys.Threads } {
+    fn state() -> plat.LoginState {
+        if winsys.shell.home().len() > 0 { .Unsupported } else if winsys.autostart.is_enabled(winsys.autostart.keys()) { .On } else { .Off }
+    }
+    fn set(on: bool) fails { plat.Failed } {
+        if winsys.shell.home().len() > 0 { fail plat.Failed { what: "this copy of OpenTalk cannot start at login" } }
+        winsys.autostart.set_enabled(winsys.autostart.keys(), on, winsys.sys.exe_path()) catch { e => fail plat.Failed { what: e.text() } }
+    }
+    /// When the entry cannot be written it stays as it is; `state` still tells the truth.
+    fn sync() { if winsys.shell.home().len() == 0 { let _ = try winsys.autostart.sync(winsys.autostart.keys(), winsys.sys.exe_path()) } }
+    fn open_settings() { let _ = winsys.shell.launch("ms-settings:startupapps") }
+}
+
+pub layer WinShell: plat.Shell needs { winsys.sys.W, std.sys.Fs, std.sys.Threads } {
+    fn open(target: str) -> bool { winsys.shell.may_open(target) && winsys.shell.launch(target) }
+    fn utc_offset(ts_ms: i64) -> i64 { winsys.shell.utc_offset(ts_ms) }
+    fn stderr_to(path: str) -> bool { winsys.shell.stderr_to(path) }
+    fn data_dir() -> str fails { plat.Failed } {
+        let dir = winsys.shell.data_dir()
+        std.sys.Fs.make_dir_all(dir) catch { e => fail plat.Failed { what: "$e" } }
+        dir
+    }
+}
+
+/// Windows has no question to ask before a program listens to keys, and a microphone that is switched off in Settings
+/// shows when it is opened.
+pub layer WinConsent: plat.Consent {
+    fn now() -> plat.Permissions { plat.Permissions { microphone: .Granted, control: .Granted, pane: "" } }
+    fn ask_microphone() {}
+    fn ask_control() {}
+    fn open_pane(_microphone: bool) {}
+}
+
+/// The named mutex the Rust app takes around every change of the history file. Windows lets only the thread that took
+/// a mutex give it back, and a Blood task may change its thread, so each `enter` gets a thread that holds it until
+/// `leave`.
+pub layer WinGuard: store.Guard needs { winsys.sys.W, std.sys.Threads } {
+    let crew: std.sync.Channel<std.sys.Thread<()>> = std.sync.Channel.new(0)
+    defer winsys.sys.disband(move crew)
+    let done: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn enter() -> bool { hold("Local\\OpenTalk.History", 2000, crew, done) }
+    fn leave() { let_go(crew, done) }
+}
+priv struct HoldJob { name: str, wait_ms: u32, done: u64, got: std.sync.Sink<bool> }
+/// `done` gets the event that ends the thread.
+priv fn hold(name: str, wait_ms: u32, crew: std.sync.Channel<std.sys.Thread<()>>, done: std.sync.Atomic<u64>) -> bool needs { winsys.sys.W, std.sys.Threads } {
+    let end = winsys.sys.W.CreateEventW(0, 1, 0, 0)
+    if end == 0 { return false }
+    let answer: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    let job = HoldJob { name: name.clone(), wait_ms, done: end, got: answer.sink() }
+    if winsys.sys.start("ot-guard", crew, move job, { move j => hold_thread(move j) }) is .Some(j) { let HoldJob { got, .. } = move j; got.release() }
+    let got = answer.recv() ?? false
+    answer.release()
+    if got { done.store(end, .Release); return true }
+    winsys.sys.gather(crew)
+    let _ = winsys.sys.W.CloseHandle(end)
+    false
+}
+priv fn let_go(crew: std.sync.Channel<std.sys.Thread<()>>, done: std.sync.Atomic<u64>) needs { winsys.sys.W } {
+    let end = done.swap(0, .AcqRel)
+    if end == 0 { return }
+    let _ = winsys.sys.W.SetEvent(end)
+    winsys.sys.gather(crew)
+    let _ = winsys.sys.W.CloseHandle(end)
+}
+priv fn hold_thread(move job: HoldJob) needs { winsys.sys.W } {
+    let HoldJob { name, wait_ms, done, got } = move job
+    let m = winsys.sys.W.CreateMutexW(0, 0, winsys.sys.wide(name))
+    let r = if m == 0 { 0xFFFFFFFF } else { winsys.sys.W.WaitForSingleObject(m, wait_ms) }
+    let ok = r == 0 || r == 0x80 // 0x80: another process died while it held it
+    let _ = got.send(ok)
+    got.release()
+    if ok { let _ = winsys.sys.W.WaitForSingleObject(done, 0xFFFFFFFF); let _ = winsys.sys.W.ReleaseMutex(m) }
+    if m != 0 { let _ = winsys.sys.W.CloseHandle(m) }
+}

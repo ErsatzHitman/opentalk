@@ -2,17 +2,22 @@
 namespace winsys.autostart
 
 priv const HKCU: u64 = 0xFFFFFFFF80000001
-priv const RUN: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
-priv const APPROVED: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
 priv const NAME: str = "OpenTalk"
+
+/// Where the two values lie, below `HKEY_CURRENT_USER`; tests use a place of their own.
+pub struct Keys { run: str, approved: str }
+pub fn keys() -> Keys {
+    let root = "Software\\Microsoft\\Windows\\CurrentVersion"
+    Keys { run: "$root\\Run", approved: "$root\\Explorer\\StartupApproved\\Run" }
+}
 
 priv fn read(sub: str) -> Option<Vec<u8>> needs { winsys.sys.W } {
     let key: u64 = 0
     if winsys.sys.W.RegOpenKeyExW(HKCU, winsys.sys.wide(sub), 0, 1, mut key) != 0 { return .None } // KEY_QUERY_VALUE
     defer { let _ = winsys.sys.W.RegCloseKey(key) }
     let kind: u32 = 0
-    let size: u32 = 4096
-    let data = Vec.filled<u8>(4096, 0)
+    let size: u32 = 66000 // a path has at most 32767 units
+    let data = Vec.filled<u8>(size.to_u64(), 0)
     if winsys.sys.W.RegQueryValueExW(key, winsys.sys.wide(NAME), 0, mut kind, mut data, mut size) != 0 { return .None }
     data.truncate(size.to_u64())
     .Some(data)
@@ -27,31 +32,35 @@ priv fn remove(sub: str) needs { winsys.sys.W } fails { winsys.sys.Failed } {
     let _ = winsys.sys.W.RegCloseKey(key)
     if d != 0 && d != 2 { fail winsys.sys.Failed { what: "RegDeleteValueW", code: d.to_u32() } }
 }
-priv fn write(exe: str) needs { winsys.sys.W } fails { winsys.sys.Failed } {
+/// `kind`: 1 text, 3 bytes.
+pub fn write(sub: str, kind: u32, v: Vec<u8>) needs { winsys.sys.W } fails { winsys.sys.Failed } {
     let key: u64 = 0
-    let e = winsys.sys.W.RegCreateKeyExW(HKCU, winsys.sys.wide(RUN), 0, 0, 0, 2, 0, mut key, 0) // KEY_SET_VALUE
+    let e = winsys.sys.W.RegCreateKeyExW(HKCU, winsys.sys.wide(sub), 0, 0, 0, 2, 0, mut key, 0) // KEY_SET_VALUE
     if e != 0 { fail winsys.sys.Failed { what: "RegCreateKeyExW", code: e.to_u32() } }
-    let v = winsys.sys.wide_bytes(command(exe))
-    let s = winsys.sys.W.RegSetValueExW(key, winsys.sys.wide(NAME), 0, 1, v, v.len().to_u32()) // REG_SZ
+    let s = winsys.sys.W.RegSetValueExW(key, winsys.sys.wide(NAME), 0, kind, v, v.len().to_u32())
     let _ = winsys.sys.W.RegCloseKey(key)
     if s != 0 { fail winsys.sys.Failed { what: "RegSetValueExW", code: s.to_u32() } }
 }
 pub fn command(exe: str) -> str { "\"$exe\" --hidden" }
+/// The program Windows would start; empty without an entry.
+pub fn entry(k: Keys) -> str needs { winsys.sys.W } { match read(k.run) { .Some(b) => winsys.sys.text_of(winsys.sys.units(b)), .None => "" } }
 /// Task Manager and Settings write a first byte with bit 0 set for "disabled".
-priv fn switched_off() -> bool needs { winsys.sys.W } {
-    match read(APPROVED) { .Some(b) => b.len() > 0 && (b[0] & 1) == 1, .None => false }
+priv fn switched_off(k: Keys) -> bool needs { winsys.sys.W } {
+    match read(k.approved) { .Some(b) => b.len() > 0 && (b[0] & 1) == 1, .None => false }
 }
-pub fn is_enabled() -> bool needs { winsys.sys.W } { read(RUN) is .Some(_) && !switched_off() }
-pub fn set_enabled(on: bool, exe: str) needs { winsys.sys.W } fails { winsys.sys.Failed } {
+pub fn is_enabled(k: Keys) -> bool needs { winsys.sys.W } { entry(k).len() > 0 && !switched_off(k) }
+pub fn set_enabled(k: Keys, on: bool, exe: str) needs { winsys.sys.W } fails { winsys.sys.Failed } {
     if on {
-        write(exe)?
-        if switched_off() { remove(APPROVED)? }
+        write(k.run, 1, winsys.sys.wide_bytes(command(exe)))?
+        if switched_off(k) { remove(k.approved)? }
     } else {
-        remove(RUN)?
-        remove(APPROVED)?
+        remove(k.run)?
+        remove(k.approved)?
     }
 }
-/// At start: re-point an existing entry only. Leaves the user's switch alone.
-pub fn sync(exe: str) needs { winsys.sys.W } fails { winsys.sys.Failed } {
-    if read(RUN) is .Some(v) { if winsys.sys.text_of(v) != command(exe) { write(exe)? } }
+/// At start: re-point an existing entry only. Leaves the user's switch alone. True when it was changed.
+pub fn sync(k: Keys, exe: str) -> bool needs { winsys.sys.W } fails { winsys.sys.Failed } {
+    if read(k.run) is .None || entry(k) == command(exe) { return false }
+    write(k.run, 1, winsys.sys.wide_bytes(command(exe)))?
+    true
 }

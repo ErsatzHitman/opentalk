@@ -1,0 +1,123 @@
+/// Speakers and other players: the layers over [[winsys.mute]] and [[winsys.media]].
+namespace winsys
+
+/// The token is the endpoint id of the device, which stays the same over restarts and unplugging.
+pub layer WinOutput: plat.Output needs { winsys.sys.W, winsys.com.V } {
+    let com: u64 = winsys.com.keep()
+    defer winsys.com.let_go(com)
+
+    fn mute(mark: |str| -> ()) -> Option<str> {
+        let id = winsys.mute.default_output() ?? return .None
+        if winsys.mute.is_muted(id) ?? true { return .None }
+        mark(id)
+        if (try winsys.mute.set_muted(id, true)) is .Ok(_) { .Some(id) } else { .None }
+    }
+    /// False also when Windows refuses the change: the caller then tries again.
+    fn unmute(token: str) -> bool {
+        let muted = winsys.mute.is_muted(token) ?? return false
+        !muted || (try winsys.mute.set_muted(token, false)) is .Ok(_)
+    }
+    /// The Rust app keeps one id in the file; more than one, one to a line, appear when a device was gone at the end of
+    /// a recording and another one was muted since.
+    fn tokens(file: str) -> Vec<str> { [kit.trim(l) for l in file.lines() if kit.trim(l).len() > 0] }
+    fn file(tokens: Vec<str>) -> str { std.text.join(tokens, "\n") }
+    fn margin_ms() -> u64 { 60 }
+}
+
+priv enum MediaOrder { Warm, Pause { id: u64, deadline: u64 }, Resume { id: u64 } }
+/// Which request still has somebody waiting for it. `id` counts requests; `answer` belongs to it. `pausing`: a pause is
+/// queued or running, perhaps for a player that never answers.
+priv struct Desk { id: u64 = 0, waiting: bool = false, answer: Option<bool> = .None, pausing: bool = false }
+priv struct MediaJob { orders: std.sync.Channel<MediaOrder>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, bell: std.sync.Sink<u64> }
+
+/// One thread owns the session manager and the list of what we paused. It starts with the first order.
+pub layer WinPlayers(): plat.Players needs { winsys.sys.W, winsys.media.Sessions, std.sys.Threads } {
+    let crew: std.sync.Channel<std.sys.Thread<()>> = std.sync.Channel.new(0)
+    defer winsys.sys.disband(move crew)
+    let line: std.sync.Mutex<Vec<std.sync.Sink<MediaOrder>>> = std.sync.Mutex.new([])
+    // After the last order, so that a resume shortly before the end is still carried out.
+    defer hang_up(move line)
+    let desk: std.sync.Shared<std.sync.Mutex<Desk>> = std.sync.Shared.new_mutex(Desk {})
+    defer end_desk(move desk)
+    let bell: std.sync.Channel<u64> = std.sync.Channel.new(0)
+    defer end_bell(move bell)
+
+    fn warm() { post(line, crew, desk, bell, .Warm) }
+    fn pause() -> bool {
+        // A player that does not answer must not cost every dictation the whole budget.
+        let id = desk.with_mutex { mut d =>
+            if d.pausing { return Option.None }
+            d = Desk { id: d.id + 1, waiting: true, pausing: true }
+            .Some(d.id)
+        } ?? return false
+        post(line, crew, desk, bell, .Pause { id, deadline: now_ms() + winsys.media.BUDGET_MS })
+        hear(desk, bell, id, winsys.media.BUDGET_MS)
+    }
+    /// Waits a moment, because the app may end right after it.
+    fn resume() {
+        let id = desk.with_mutex { mut d => d.id += 1; d.waiting = true; d.answer = .None; d.id }
+        post(line, crew, desk, bell, .Resume { id })
+        let _ = hear(desk, bell, id, 300)
+    }
+}
+priv fn end_desk(move d: std.sync.Shared<std.sync.Mutex<Desk>>) { d.release_mutex() }
+priv fn end_bell(move b: std.sync.Channel<u64>) { let _ = b.into_vec() }
+priv fn hang_up(move line: std.sync.Mutex<Vec<std.sync.Sink<MediaOrder>>>) {
+    let sinks = line.into_inner()
+    for s in move sinks { s.close(); s.release() }
+}
+priv fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+
+priv fn post(line: std.sync.Mutex<Vec<std.sync.Sink<MediaOrder>>>, crew: std.sync.Channel<std.sys.Thread<()>>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, bell: std.sync.Channel<u64>, order: MediaOrder)
+    needs { winsys.sys.W, winsys.media.Sessions, std.sys.Threads } {
+    line.with { mut l =>
+        if l.is_empty() {
+            let orders: std.sync.Channel<MediaOrder> = std.sync.Channel.new(0)
+            l.push(orders.sink())
+            let job = MediaJob { orders: move orders, desk: desk.share(), bell: bell.sink() }
+            if winsys.sys.start("ot-players", crew, move job, { move j => media_thread(move j) }) is .Some(j) { j.drop() }
+        }
+        let _ = l[0].send(order.clone())
+    }
+}
+/// The answer to request `id`; `false` also when there is none within `ms`.
+priv fn hear(desk: std.sync.Shared<std.sync.Mutex<Desk>>, bell: std.sync.Channel<u64>, id: u64, ms: u64) -> bool {
+    let until = now_ms() + ms
+    while true {
+        let now = now_ms()
+        if now >= until { break }
+        if bell.recv_timeout((until - now) * 1_000_000) == Result.Ok(id) { break }
+    }
+    // Decided under the lock: either the thread's answer counts, or it learns that it came too late.
+    desk.with_mutex { mut d => if d.id != id { return false }; d.waiting = false; d.answer ?? false }
+}
+
+priv fn MediaJob.drop(move j: MediaJob) { let MediaJob { orders, desk, bell } = move j; let _ = orders.into_vec(); desk.release_mutex(); bell.release() }
+/// False: nobody waits for `id` any more.
+priv fn MediaJob.tell(j: MediaJob, id: u64, answer: bool) -> bool {
+    let heard = j.desk.with_mutex { mut d => if d.id != id || !d.waiting { return false }; d.answer = .Some(answer); true }
+    let _ = j.bell.send(id)
+    heard
+}
+priv fn media_thread(move job: MediaJob) needs { winsys.sys.W, winsys.media.Sessions } {
+    winsys.com.inside(false) { => serve(job) }
+    job.drop()
+}
+priv fn serve(job: MediaJob) needs { winsys.media.Sessions } {
+    let paused: Vec<u64> = []
+    let boss: u64 = 0
+    while (try job.orders.recv()) is .Ok(o) {
+        match o {
+            .Warm => winsys.media.ready(mut boss)
+            .Pause { id, deadline } => {
+                let n = winsys.media.pause_playing(mut boss, mut paused, deadline)
+                job.desk.with_mutex { mut d => d.pausing = false }
+                // Answered in the last moment, and nobody heard it: undone, like any late pause.
+                if !job.tell(id, n > 0) && n > 0 { winsys.media.resume(mut paused) }
+            }
+            .Resume { id } => { winsys.media.resume(mut paused); let _ = job.tell(id, true) }
+        }
+    }
+    for s in paused { winsys.media.Sessions.drop(s) }
+    winsys.media.Sessions.drop(boss)
+}
