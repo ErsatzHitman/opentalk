@@ -126,6 +126,20 @@ test "an error keeps its status and loses the key" {
     }
 }
 
+test "an enterprise provider gets the same prompt, and its answer the same checks" { // after llm-enterprise
+    provide { std.sys.Host, fake.Secrets(), net.Http.Scripted([net.answer(200, chat("\"$CLEAN\"")), net.answer(200, chat("$SHORT $SHORT"))]), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live } {
+        fake.SecretsCtl.has("azure_openai", SECRET)
+        let c = settings(.AzureOpenai, "gpt-4.1")
+        c.ai_cleanup.azure_endpoint = "https://r.openai.azure.com"
+        c.ai_cleanup.azure_deployment = "dep"
+        assert cleanup(1, SPOKEN, c, "en")? == CLEAN
+        let (system, text) = messages()
+        assert system == system_prompt("", "en", []) && text == cleanup_message(SPOKEN)
+        assert told(try rewrite(2, WORDY, .None, c)).ends_with("AI rewrite repeated the transcript")
+        assert requests()[1].url.starts_with("https://r.openai.azure.com/openai/deployments/dep/chat/completions")
+    }
+}
+
 // --- what is missing
 
 priv fn not_ready(c: conf.Config, task: conf.LlmTask) -> str needs { plat.Secrets } {
