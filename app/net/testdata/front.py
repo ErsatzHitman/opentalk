@@ -16,7 +16,9 @@ CA_CONF = '[ca]\ndefault_ca=x\n[x]\ndatabase=index\nserial=serial\nnew_certs_dir
 
 def make_certificates(folder):
     def openssl(*args):
-        subprocess.run(['openssl', *args], cwd=folder, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        done = subprocess.run(['openssl', *args], cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if done.returncode != 0:
+            sys.exit('front.py: openssl ' + ' '.join(args) + ': ' + str(done.returncode) + '\n' + done.stdout.decode(errors='replace'))
 
     def write(name, text):
         with open(os.path.join(folder, name), 'w') as f:
@@ -30,7 +32,7 @@ def make_certificates(folder):
     write('index', '')
     write('serial', '01')
     for name, san, dates in (('good', SAN, ['-days', '30']), ('wronghost', 'DNS:other.example.test', ['-days', '30']),
-                             ('expired', SAN, ['-startdate', '20200101000000Z', '-enddate', '20210101000000Z'])):
+                             ('expired', SAN, ['-startdate', '200101000000Z', '-enddate', '210101000000Z'])):
         write(name + '.ext', 'subjectAltName=' + san + '\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n')
         openssl('req', '-config', 'req.cnf', *KEY, '-keyout', name + '.key', '-out', name + '.csr', '-subj', '/CN=' + name)
         openssl('ca', '-batch', '-config', 'ca.cnf', '-cert', 'ca.pem', '-keyfile', 'ca.key', '-in', name + '.csr', '-extfile', name + '.ext', *dates, '-out', name + '.crt', '-notext')
