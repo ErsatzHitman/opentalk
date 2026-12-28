@@ -30,6 +30,9 @@ pub layer LinuxHost(): plat.Host needs { linsys.os.Libc, HostEntry, dbus.Sys, li
     defer linsys.os.disband(move crew)
     let events: std.sync.Channel<plat.HostEvent> = std.sync.Channel.new(0)
     defer forget(move events)
+    // A channel closes with its last sink, and the threads may be started again.
+    let tell: std.sync.Sink<plat.HostEvent> = std.sync.Channel.sink(events)
+    defer end_tell_host(move tell)
     let phase: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0)
     defer end_phase(move phase)
     let ears: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
@@ -45,7 +48,7 @@ pub layer LinuxHost(): plat.Host needs { linsys.os.Libc, HostEntry, dbus.Sys, li
             let .Some((stop_read, stop_write)) = linsys.os.pipe() else { linsys.instance.release(held, dir); return .Failed }
             l = Live { dir, held, stop_read, stop_write, up: true }
             catch_signals(mut l)
-            open_threads(l, crew, events, phase, ears)
+            open_threads(l, crew, tell, phase, ears)
             .First
         }
     }
@@ -63,9 +66,9 @@ pub layer LinuxHost(): plat.Host needs { linsys.os.Libc, HostEntry, dbus.Sys, li
     fn release() { shutdown(live, crew, ears) }
 }
 
-priv fn open_threads(l: Live, crew: std.sync.Channel<std.sys.Thread<()>>, events: std.sync.Channel<plat.HostEvent>, phase: std.sync.Shared<std.sync.Atomic<u64>>, ears: std.sync.Shared<std.sync.Mutex<u64>>)
+priv fn open_threads(l: Live, crew: std.sync.Channel<std.sys.Thread<()>>, tell: std.sync.Sink<plat.HostEvent>, phase: std.sync.Shared<std.sync.Atomic<u64>>, ears: std.sync.Shared<std.sync.Mutex<u64>>)
     needs { linsys.os.Libc, dbus.Sys, linsys.mute.Sys, linsys.mute.Entry, std.sys.Threads } {
-    let out = events.sink()
+    let out = tell.share()
     let a = Doorman { stop: l.stop_read, listener: l.held.listener, signals: l.sig_read, uid: linsys.os.Libc.uid(), phase: phase.share(), out: out.share() }
     let b = Watcher { stop: l.stop_read, phase: phase.share(), out: out.share() }
     let c = linsys.changes.Job { stop: l.stop_read, lp: ears.share(), out: move out }
@@ -73,6 +76,7 @@ priv fn open_threads(l: Live, crew: std.sync.Channel<std.sys.Thread<()>>, events
     if linsys.os.start("ot-bus", crew, move b, { move j => watch(move j) }) is .Some(j) { j.drop() }
     if linsys.os.start("ot-sound", crew, move c, { move j => linsys.changes.run(move j) }) is .Some(j) { j.drop() }
 }
+priv fn end_tell_host(move t: std.sync.Sink<plat.HostEvent>) { t.release() }
 priv fn end_phase(move p: std.sync.Shared<std.sync.Atomic<u64>>) { p.release_atomic() }
 priv fn end_ears(move e: std.sync.Shared<std.sync.Mutex<u64>>) { e.release_mutex() }
 priv fn forget(move events: std.sync.Channel<plat.HostEvent>) { let _ = events.into_vec() }

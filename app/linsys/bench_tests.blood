@@ -133,3 +133,65 @@ pub fn player(st: std.sync.Mutex<Playing>) needs { dbus.Sys, std.sys.Clock } {
         let _ = try b.reply(move m, out)
     }
 }
+
+// --- a Secret Service
+
+/// `items`: secrets of 32 bytes in base64, all with our attributes. `ask_ms`: how long the user thinks; `agree`:
+/// what they do then. `home`: is there a keyring at all? `asked`, `shut`: dialogs shown and closed from outside.
+/// `sleepy`: does not answer at all.
+pub struct Ring { pub items: Vec<str> = [], pub locked: bool = false, pub home: bool = true, pub agree: bool = true, pub ask_ms: u64 = 0, pub sleepy: bool = false
+    pub asked: u64 = 0, pub shut: u64 = 0, pub looks: u64 = 0, pub label: str = "", pub kind: str = "", pub up: bool = false, pub quit: bool = false }
+priv const COLLECTION: str = "/org/freedesktop/secrets/collection/login"
+priv const DIALOG: str = "/org/freedesktop/secrets/prompt/p1"
+
+pub fn keyring(st: std.sync.Mutex<Ring>) needs { dbus.Sys } {
+    let b = dbus.Bus.session() catch { _ => return }
+    defer b.close()
+    let _ = try b.own_name("org.freedesktop.secrets")
+    st.with { mut s => s.up = true }
+    let due: u64 = 0
+    while !(st.with { mut s => s.quit }) {
+        if due > 0 && linsys.os.now_ms() >= due {
+            due = 0
+            let yes = st.with { mut s => if s.agree { s.locked = false; s.home = true }; s.agree }
+            let _ = try b.emit(DIALOG, "org.freedesktop.Secret.Prompt", "Completed", [.Bool(!yes), dbus.variant(.Str(""))])
+        }
+        let .Some(m) = b.next(5) else { continue }
+        if !(m.kind is .Call) || (st.with { mut s => s.sleepy }) { m.drop(); continue }
+        match m.member {
+            "Prompt" => { st.with { mut s => s.asked += 1 }; due = linsys.os.now_ms() + st.with { mut s => s.ask_ms } + 1; let _ = try b.reply(move m, []) }
+            "Dismiss" => { if due > 0 { st.with { mut s => s.shut += 1 } }; due = 0; let _ = try b.reply(move m, []) }
+            _ => { let out = st.with { mut s => serve(mut s, m) }; let _ = try b.reply(move m, out) }
+        }
+    }
+}
+priv fn paths(p: Vec<str>) -> dbus.Val { .Arr { of: "o", items: [dbus.Val.Path(x.clone()) for x in p] } }
+priv fn serve(mut s: Ring, m: dbus.Msg) -> Vec<dbus.Val> {
+    let none: dbus.Val = paths([])
+    match m.member {
+        "OpenSession" => [dbus.variant(.Str("")), .Path("/org/freedesktop/secrets/session/s1")]
+        "SearchItems" => {
+            s.looks += 1
+            let want = m.args[0].items().len() == 3
+            let all: Vec<str> = []
+            for i in 0..s.items.len() { if want { all.push("$COLLECTION/$i") } }
+            if s.locked { [none, paths(all)] } else { [paths(all), none] }
+        }
+        "Unlock" => if s.locked { [none, .Path(DIALOG)] } else { [m.args[0].clone(), .Path("/")] }
+        "ReadAlias" => [.Path(if s.home { COLLECTION } else { "/" })]
+        "CreateCollection" => [.Path("/"), .Path(DIALOG)]
+        "Get" => [dbus.variant(.Bool(s.locked))]
+        "CreateItem" => {
+            let secret = m.args[1].items()
+            s.items.push(std.text.from_utf8_lossy(secret[2].bytes()))
+            s.kind = secret[3].text() ?? ""
+            for e in m.args[0].items() { if e is .Entry { key, value } { if key.view().text() == Option.Some("org.freedesktop.Secret.Item.Label") { s.label = value.view().text() ?? "" } } }
+            [.Path("$COLLECTION/${s.items.len() - 1}"), .Path("/")]
+        }
+        "GetSecret" => {
+            let n = std.text.parse_u64(std.path.file_name(m.path) ?? "") ?? 0
+            [.Struct([.Path("/org/freedesktop/secrets/session/s1"), .Bytes([]), dbus.byte_array(std.bytes.of_str(s.items[n])), .Str("text/plain")])]
+        }
+        _ => []
+    }
+}

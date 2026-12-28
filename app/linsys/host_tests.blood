@@ -45,7 +45,10 @@ test "a second start hands its order over and leaves" {
             assert status == child
             plat.Host.release()
             assert !std.sys.Fs.exists("$dir/data/daemon.sock")?
+            // Once more: everything works again.
             assert plat.Host.claim() is .First
+            assert plat.Host.send(.Reload, 1000) == Option.Some(0)
+            assert heard(1000) == Option.Some(.Order { order: .Reload })
         }
         assert !std.sys.Fs.exists("$dir/data/daemon.sock")?
     }
