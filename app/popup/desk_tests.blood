@@ -55,16 +55,11 @@ pub fn Desk.key(mut x: Desk, name: str, mods: u8 = 0) -> Vec<Out> {
     if name == "Escape" { return x.ui(.Escape { win: 1, token: page_token }) }
     if typing && name != "Tab" { return [] }
     let out: Vec<Out> = []
-    if at.starts_with("i") { out.append_move(x.ui(.Key { win: 1, token: x.token(at), mods, name: name.clone() })) }
+    if token_of(at) != page_token { out.append_move(x.ui(.Key { win: 1, token: token_of(at), mods, name: name.clone() })) }
     out.append_move(x.ui(.Key { win: 1, token: page_token, mods, name: name.clone() }))
     if name == "Tab" && moves { out.append_move(x.tab(mods == SHIFT)) }
     if name == " " && token_of(at) != page_token { out.append_move(x.ui(.Press { win: 1, token: token_of(at), clicks: 1 })) }
     out
-}
-/// The token that the control asked its keys to come with.
-pub fn Desk.token(x: Desk, key: str) -> u64 {
-    let id = look.from_token(token_of(key)).0
-    if x.p.stops().row(id) is .Some(i) && x.p.stack[x.p.stack.len() - 1].sheet.row(i, x.p.c, x.p.d).trailing is .Delete { look.token(id, .Delete) } else { token_of(key) }
 }
 /// Rune goes on to the next control by itself, round over the back button.
 priv fn Desk.tab(mut x: Desk, back: bool) -> Vec<Out> {
@@ -129,7 +124,7 @@ pub fn draws(p: Popup, texts: Vec<str>) -> bool {
     let from: u64 = 0
     for t in texts {
         let one = tree.Ui.new()
-        one.text(t) { mut u => () }
+        one.text(t) { mut _ => () }
         let want = one.bytes()
         // The last byte ends the node, whose style comes before that.
         let n = want.len() - 1

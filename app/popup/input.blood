@@ -40,14 +40,17 @@ priv fn Popup.page_event(mut p: Popup, mut t: Todo, e: tree.Event) {
         // The hook of the system has the keyboard while a hotkey is recorded.
         .Escape { .. } => if p.capture is .None { p.escaped(mut t) }
         .Key { token, mods, name, .. } => if p.capture is .None {
-            if token == look.token(look.PAGE, .Frame) { p.page_key(mut t, name, mods) } else { p.pressed(mut t, e, look.from_token(token).0) }
+            if token == look.token(look.PAGE, .Frame) { p.page_key(mut t, name, mods) } else { p.control(mut t, e, token) }
         }
-        .Press { token, .. } => {
-            let (id, part) = look.from_token(token)
-            if part is .Frame { if id == look.BACK { p.run(mut t, [.Back]) } } else { p.pressed(mut t, e, id) }
-        }
+        .Press { token, .. } => p.control(mut t, e, token)
         _ => ()
     }
+}
+
+/// A press, or a key while the control has the keys: Return presses too.
+priv fn Popup.control(mut p: Popup, mut t: Todo, e: tree.Event, token: u64) {
+    let (id, part) = look.from_token(token)
+    if !(part is .Frame) { p.pressed(mut t, e, id) } else if id == look.BACK && look.pressed(e) is .Some(_) { p.run(mut t, [.Back]) }
 }
 
 priv fn Popup.focus_moved(mut p: Popup, mut t: Todo, token: u64, on: bool) {
@@ -106,7 +109,7 @@ priv fn Popup.answer(p: Popup, id: u32, e: tree.Event) -> Option<(u32, page.Even
     .None
 }
 
-/// Keys that no control wanted.
+/// Keys that nobody else has a use for.
 priv fn Popup.page_key(mut p: Popup, mut t: Todo, name: str, mods: u8) {
     if p.window_key(mut t, name, mods) { return }
     let typing = p.editing()
@@ -119,7 +122,7 @@ priv fn Popup.page_key(mut p: Popup, mut t: Todo, name: str, mods: u8) {
         ("Home", 0) | ("End", 0) => if !typing { p.step(mut t, name) }
         ("Home", CTRL) | ("Up", CMD) => if !typing && mods == (if name == "Up" { jump } else { CTRL }) { t.scroll = .Some(TOP) }
         ("End", CTRL) | ("Down", CMD) => if !typing && mods == (if name == "Down" { jump } else { CTRL }) { t.scroll = .Some(END) }
-        ("Enter", 0) => if !typing { p.choose_spot(mut t) }
+        ("Enter", 0) => if p.parked() && p.spot() is .Item { id } { let fx = p.go_to(mut t, .Item { id }); p.run(mut t, fx) }
         ("Backspace", 0) => if !typing { p.run(mut t, [.Back]) }
         ("Left", ALT) => if !typing || !mac { p.run(mut t, [.Back]) }
         ("Left", CMD) | ("[", CMD) | ("cmd:[", _) => if mac && !typing { p.run(mut t, [.Back]) }
@@ -134,16 +137,6 @@ priv fn Popup.step(mut p: Popup, mut t: Todo, name: str) {
     let at: Option<u64> = if p.spot() is .Item { id } { s.place(id) } else { .None }
     if look.walk(s.count(), at, name) is .Some(i) && s.at(i) is .Some(id) { let fx = p.go_to(mut t, .Item { id }); p.run(mut t, fx) }
 }
-/// Enter: Rune presses only with Space.
-priv fn Popup.choose_spot(mut p: Popup, mut t: Todo) {
-    match p.spot() {
-        .None => ()
-        .Back => p.run(mut t, [.Back])
-        .Item { id } => if p.parked() { let fx = p.go_to(mut t, .Item { id }); p.run(mut t, fx) }
-            else { p.pressed(mut t, .Press { win: 0, token: look.token(id, .Main), clicks: 1 }, id) }
-    }
-}
-
 // --- text
 
 pub fn Popup.typed(mut p: Popup, mut t: Todo, id: u32, text: str) {
