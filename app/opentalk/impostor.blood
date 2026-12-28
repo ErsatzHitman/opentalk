@@ -115,15 +115,16 @@ priv fn record(client: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } {
     if listen_for(client, mut r, 5) && listen_for(client, mut r, 5 + two(r, 3)) { .Some(r.view_of().to_vec()) } else { .None }
 }
 
-/// AES-128-GCM for one message each way, which is all that a handshake takes (RFC 5246, RFC 5288).
+/// AES-128-GCM for one message each way, which is all that a handshake takes (RFC 5246, RFC 5288). The
+/// ciphers of Blood are not audited, but here nothing is secret: the key above is public and our half of the other is 1.
 priv struct Keys { master: Vec<u8>, client: Vec<u8>, server: Vec<u8>, client_salt: Vec<u8>, server_salt: Vec<u8> }
-priv fn Keys.new(secret: [u8], client_random: [u8], server_random: [u8]) -> Keys {
+priv fn Keys.new(secret: [u8], client_random: [u8], server_random: [u8]) -> Keys needs { crypt.Crypt } {
     let master = stretch(secret, "master secret", both(client_random, server_random), 48)
     let all = stretch(master, "key expansion", both(server_random, client_random), 40)
     Keys { master, client: all[0..16].to_vec(), server: all[16..32].to_vec(), client_salt: all[32..36].to_vec(), server_salt: all[36..40].to_vec() }
 }
 /// The message Finished: a digest of all messages before it, under the secret that only the two of them know.
-priv fn Keys.finished(k: Keys, who: str, said: Vec<u8>) -> Vec<u8> { message(20, stretch(k.master, who, std.crypto.sha256(said).to_vec(), 12)) }
+priv fn Keys.finished(k: Keys, who: str, said: Vec<u8>) -> Vec<u8> needs { crypt.Crypt } { message(20, stretch(k.master, who, crypt.Crypt.sha256(said).to_vec(), 12)) }
 priv fn Keys.open(k: Keys, sealed: Vec<u8>) -> Option<Vec<u8>> {
     if sealed.len() < 5 + 8 + 16 { return .None }
     let nonce = both(k.client_salt, sealed[5..13])
@@ -150,12 +151,12 @@ priv fn first_message(length: u64) -> Vec<u8> {
 }
 priv fn both(a: [u8], b: [u8]) -> Vec<u8> { let all = a.to_vec(); all.append_cloned(b.to_vec()); all }
 /// `PRF` of RFC 5246 with SHA-256.
-priv fn stretch(secret: [u8], label: str, about: Vec<u8>, length: u64) -> Vec<u8> {
+priv fn stretch(secret: [u8], label: str, about: Vec<u8>, length: u64) -> Vec<u8> needs { crypt.Crypt } {
     let seed = both(std.bytes.of_str(label), about)
     let (out, a): (Vec<u8>, Vec<u8>) = ([], seed.clone())
     while out.len() < length {
-        a = std.crypto.hmac_sha256(secret, a).to_vec()
-        out.append_cloned(std.crypto.hmac_sha256(secret, both(a, seed)).to_vec())
+        a = crypt.Crypt.hmac_sha256(secret, a).to_vec()
+        out.append_cloned(crypt.Crypt.hmac_sha256(secret, both(a, seed)).to_vec())
     }
     out[0..length].to_vec()
 }
