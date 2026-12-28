@@ -1,0 +1,173 @@
+/// Prompts, requests, answers and checks against those of the Rust app.
+namespace llm
+
+priv const KEY: str = "sk-test-key-12345"
+priv const BASE: str = "http://127.0.0.1:1"
+
+priv fn given(x: std.json.Value, key: str) -> str fails { std.NotFound } { golden.text(x, key)? }
+priv fn strings(x: std.json.Value, key: str) -> Vec<str> { [v.as_str() ?? "" for v in list(x, key)] }
+priv fn json(s: str) -> str { std.json.encode(s) }
+priv fn maybe(s: Option<str>) -> str { if s is .Some(x) { json(x) } else { "null" } }
+
+priv fn fault_json(f: api.Fault) -> str {
+    if f.status is .Some(s) { return "{\"err\":{\"Http\":{\"status\":$s,\"detail\":${json(f.detail)}}}}" }
+    "{\"err\":{${json(if f.code is .Other { "InvalidOutput" } else { "${f.code}" })}:${json(f.detail)}}}"
+}
+priv fn result_json(move r: Result<str, api.Fault>) -> str { match move r { .Ok(s) => "{\"ok\":${json(s)}}", .Err(f) => fault_json(f) } }
+
+test "the prompts are those of the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("llm/llm.prompt.system_prompt.json", { x => json(system_prompt(given(x, "custom")?, given(x, "language")?, strings(x, "hints"))) })? == ""
+        assert golden.mismatches("llm/llm.prompt.rewrite_system_prompt.json", { x => json(rewrite_prompt(given(x, "language")?, strings(x, "hints"))) })? == ""
+        assert golden.mismatches("llm/llm.prompt.language_instruction.json", { x => json(language_note(given(x, "language")?)) })? == ""
+        assert golden.mismatches("llm/llm.prompt.push_rewrite_instructions.json", { x => json(with_instructions(given(x, "prompt")?, given(x, "instructions")?)) })? == ""
+        assert golden.mismatches("llm/llm.prompt.user_message.json", { x => json(cleanup_message(given(x, "text")?)) })? == ""
+        assert golden.mismatches("llm/llm.prompt.rewrite_user_message.json", { x => json(rewrite_message(given(x, "text")?)) })? == ""
+        assert golden.mismatches("llm/llm.prompt.rewrite_user_message_with_instructions.json", { x => json(guided_message(given(x, "text")?)) })? == ""
+    }
+}
+
+test "every language of the settings has a note" {
+    let codes = [l.code.clone() for l in catalog.languages()]
+    assert codes.len() == 61
+    for code in codes { assert language_note(code).starts_with("LANGUAGE CONTEXT: ") && !language_note(code).contains("{{") }
+}
+
+test "model names are read as in the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("llm/llm.providers.bare_model.json", { x => json(bare_model(given(x, "model")?)) })? == ""
+        assert golden.mismatches("llm/llm.providers.gpt_major.json", { x => if gpt_major(given(x, "bare")?) is .Some(n) { "$n" } else { "null" } })? == ""
+        assert golden.mismatches("llm/llm.providers.openai_rejects_temperature.json", { x => "${openai_thinks(given(x, "model")?)}" })? == ""
+        assert golden.mismatches("llm/llm.providers.openai.is_reasoning.json", { x => "${openai_thinks(given(x, "model")?)}" })? == ""
+        assert golden.mismatches("llm/llm.providers.openai.reasoning_effort.json", { x => maybe(openai_effort(given(x, "model")?)) })? == ""
+        assert golden.mismatches("llm/llm.providers.anthropic.rejects_temperature.json", { x => "${claude_refuses_temperature(given(x, "model")?)}" })? == ""
+        assert golden.mismatches("llm/llm.providers.gemini.thinking_config.json", { x => if gemini_thinking(given(x, "model")?) is .Some(t) { std.json.encode(t) } else { "null" } })? == ""
+        assert golden.mismatches("llm/llm.providers.max_tokens.json", { x => "${max_tokens(golden.uint(x, "text_chars")?, part(x, "reasoning").as_bool() == .Some(true))}" })? == ""
+        assert golden.mismatches("llm/llm.providers.chat.endpoint.json", { x => json(chat_url(given(x, "base_url")?)) })? == ""
+    }
+}
+
+@derive(std.Json) priv struct GivenRequest { base_url: str, key: str, max_tokens: u32, model: str, provider: conf.LlmProvider, system: str, timeout_ms: u64, user: str }
+
+priv fn headers_json(r: net.Request, skip: str) -> str { std.text.join(["[${json(h.name)},${json(h.value)}]" for h in r.headers if h.name != skip], ",") }
+
+/// The request for a case of the `build` files.
+priv fn built(x: std.json.Value) -> str fails { std.NotFound, std.json.Bad } {
+    let g = std.json.decode<GivenRequest>(x.get("req")?.encode())?
+    let r = request(Login { provider: g.provider, base: g.base_url, key: g.key }, Ask { system: g.system, user: g.user, model: g.model, max_tokens: g.max_tokens, timeout_ms: g.timeout_ms })
+    "{\"body\":${std.text.from_utf8_lossy(r.body)},\"headers\":[${headers_json(r, "Content-Type")}],\"url\":${json(r.url)}}"
+}
+
+test "each provider is sent what the Rust app sent" {
+    provide { std.sys.Host } {
+        for name in ["openai", "anthropic", "gemini", "chat"] { assert golden.mismatches("llm/llm.providers.$name.build.json", { x => built(x)? })? == "" }
+    }
+}
+
+priv fn parsed(p: conf.LlmProvider, x: std.json.Value) -> str fails { std.NotFound } {
+    let v = x.get("v")?
+    result_json(try answer_text(p, v, v.encode(), [given(x, "key")?]))
+}
+
+test "answers are read as in the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("llm/llm.providers.openai.parse.json", { x => parsed(.Openai, x)? })? == ""
+        assert golden.mismatches("llm/llm.providers.anthropic.parse.json", { x => parsed(.Anthropic, x)? })? == ""
+        assert golden.mismatches("llm/llm.providers.gemini.parse.json", { x => parsed(.Gemini, x)? })? == ""
+        assert golden.mismatches("llm/llm.providers.chat.parse.json", { x => parsed(.Openrouter, x)? })? == ""
+    }
+}
+
+// --- the whole way
+
+@derive(std.Json) priv struct GivenCall {
+    config: conf.Config, hints: Vec<str>, @std.Json(omit_empty) instructions: Option<str> = .None, key: str
+    reply: std.json.Value, task: str, text: str
+}
+
+priv fn result_of(g: GivenCall) -> str needs { net.Http, api.Cancels } {
+    let how = kit.trim(g.instructions ?? "")
+    let a = if g.task == "cleanup" { cleanup_ask(g.text, g.config, g.config.language) } else { rewrite_ask(g.text, how, g.config, g.hints) }
+    let r = try {
+        let said = complete(1, Login { provider: g.config.ai_cleanup.provider, base: BASE, key: g.key.clone() }, a)?
+        if g.task == "cleanup" { checked_cleanup(g.text, said)? } else if how == "" { checked_rewrite(g.text, said)? } else { checked_guided_rewrite(g.text, said)? }
+    }
+    result_json(r)
+}
+
+/// The answer to a case of `llm.requests.json`, `.None` for a provider with a login of its own.
+priv fn called(case: golden.Case) -> Option<str> fails { std.json.Bad, std.Malformed } {
+    let g = std.json.decode<GivenCall>(case.given)?
+    if catalog.llm(g.config.ai_cleanup.provider).enterprise { return .None }
+    provide { net.Http.Scripted([net.answer(200, g.reply.encode())]), api.Cancels.Live() } {
+        let result = result_of(g)
+        let sent: Vec<str> = []
+        for s in net.Script.sent() {
+            if s.what != .Request { continue }
+            let r = s.request
+            let path = r.url.strip_prefix(BASE) ?? "elsewhere"
+            sent.push("{\"body\":${std.text.from_utf8_lossy(r.body)},\"headers\":[${headers_json(r, "")}],\"method\":${json(r.method)},\"path\":${json(path)}}")
+        }
+        .Some("{\"requests\":[${std.text.join(sent, ",")}],\"result\":$result}")
+    }
+}
+
+test "from the settings to the checked text as in the Rust app" {
+    provide { std.sys.Host } {
+        let tried = 0u64
+        for case in golden.cases("llm/llm.requests.json")? {
+            let .Some(got) = called(case)? else { continue }
+            if !golden.same(got, case.want)? { assert "got $got, want ${case.want}" == "" }
+            tried += 1
+        }
+        assert tried == 72
+    }
+}
+
+@derive(std.Json) priv struct GivenAnswer { body: str, model: str, provider: conf.LlmProvider, status: u32 }
+
+test "bad answers end as in the Rust app" {
+    provide { std.sys.Host } {
+        let tried = 0u64
+        for case in golden.cases("llm/llm.error_answers.json")? {
+            let g = std.json.decode<GivenAnswer>(case.given)?
+            if catalog.llm(g.provider).enterprise { continue }
+            provide { net.Http.Scripted([net.answer(g.status, g.body)]), api.Cancels.Live() } {
+                let a = Ask { system: "s", user: "u", model: g.model, max_tokens: 256, timeout_ms: 1_000 }
+                let got = result_json(try complete(1, Login { provider: g.provider, base: BASE, key: KEY }, a))
+                if !golden.same(got, case.want)? { assert "${case.given}: got $got, want ${case.want}" == "" }
+            }
+            tried += 1
+        }
+        assert tried == 36
+    }
+}
+
+// --- the checks
+
+test "wrappers come off as in the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("llm/llm.providers.sanitize.sanitize.json", { x => json(bare_text(given(x, "output")?, given(x, "raw")?)) })? == ""
+        assert golden.mismatches("llm/llm.providers.sanitize.strip_thinking.json", { x => json(without_thoughts(given(x, "text")?)) })? == ""
+        assert golden.mismatches("llm/llm.providers.sanitize.strip_fence.json", { x => json(without_fence(given(x, "s")?)) })? == ""
+        assert golden.mismatches("llm/llm.providers.sanitize.strip_transcript_tags.json", { x => json(without_tags(given(x, "s")?)) })? == ""
+        assert golden.mismatches("llm/llm.providers.sanitize.strip_wrapping_quotes.json", { x => json(without_quotes(given(x, "s")?, given(x, "raw_trim")?)) })? == ""
+    }
+}
+
+test "texts are compared as in the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("llm/llm.providers.sanitize.comparison_tokens.json", { x => std.json.encode(tokens(given(x, "text")?)) })? == ""
+        assert golden.mismatches("llm/llm.providers.sanitize.stem.json", { x => json(stem(given(x, "token")?)) })? == ""
+        assert golden.mismatches("llm/llm.providers.sanitize.is_cleanup_label.json", { x => "${is_cleanup_label(given(x, "line")?)}" })? == ""
+        assert golden.mismatches("llm/llm.providers.sanitize.is_duplicated_transcript.json", { x => "${says_twice(given(x, "raw")?, given(x, "output")?)}" })? == ""
+    }
+}
+
+test "answers are accepted and refused as in the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("llm/llm.providers.sanitize.validate.json", { x => result_json(try checked_cleanup(given(x, "raw")?, given(x, "output")?)) })? == ""
+        assert golden.mismatches("llm/llm.providers.sanitize.validate_rewrite.json", { x => result_json(try checked_rewrite(given(x, "input")?, given(x, "output")?)) })? == ""
+        assert golden.mismatches("llm/llm.providers.sanitize.validate_guided_rewrite.json", { x => result_json(try checked_guided_rewrite(given(x, "input")?, given(x, "output")?)) })? == ""
+    }
+}

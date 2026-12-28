@@ -1,0 +1,154 @@
+/// Whether the answer of a model can be what was asked for. If not, the dictation goes in as it was spoken: a strange
+/// text in the user's document is worse than an untidy one.
+namespace llm
+
+/// Answers to shorter texts vary too much in length for a rule.
+priv const LENGTH_COUNTS_FROM: u64 = 8
+
+/// The text of a cleanup, "" if it had only filler words to clean. Refused: nothing where something was said, the
+/// text twice, and a text that is much shorter or longer.
+priv fn checked_cleanup(raw: str, answer: str) -> str fails { api.Fault } {
+    let s = bare_text(answer, raw)
+    let said = tokens(raw)
+    if s.is_empty() {
+        if said.count({ w => !FILLERS.any({ f => f == w }) }) >= 3 { fail api.ai_invalid("empty output for non-empty input") }
+        return ""
+    }
+    if says_twice(raw, s) { fail api.ai_invalid("AI cleanup repeated the transcript") }
+    if said.len() >= LENGTH_COUNTS_FROM {
+        let ratio = tokens(s).len().to_f64() / said.len().to_f64()
+        if ratio < 0.3 || ratio > 3.0 { fail api.ai_invalid("output/input word ratio ${kit.fixed(ratio, 2)} outside 0.3..3") }
+    }
+    s
+}
+
+priv const FILLERS: [str; 16] = ["um", "umm", "uh", "uhh", "uhm", "er", "erm", "ah", "eh", "hm", "hmm", "mm", "mmm", "like", "you", "know"]
+
+/// The text of a rewrite: never empty, never longer (a word more, for "gonna"), not shrunk to nothing, and about the
+/// same things: a question in the dictation must not come back answered.
+priv fn checked_rewrite(raw: str, answer: str) -> str fails { api.Fault } {
+    let s = usable_rewrite(raw, answer)?
+    let (said, got) = (tokens(raw), tokens(s))
+    let (i, o) = (said.len(), got.len())
+    if o.to_f64() > (i.to_f64() * 1.05).ceil() + 1.0 { fail api.ai_invalid("rewrite has $o words, more than the $i it started from") }
+    if i >= LENGTH_COUNTS_FROM && o.to_f64() < (i.to_f64() * 0.08).ceil() { fail api.ai_invalid("rewrite collapsed from $i words to $o") }
+    if o >= 6 && !shares_words(said, got) { fail api.ai_invalid("the output does not look like a rewrite of the dictation") }
+    s
+}
+
+/// With instructions such as "as an email" or "in Spanish" neither length nor words say much; only an endless answer
+/// is refused.
+priv fn checked_guided_rewrite(raw: str, answer: str) -> str fails { api.Fault } {
+    let s = usable_rewrite(raw, answer)?
+    let (i, o) = (tokens(raw).len(), tokens(s).len())
+    if o > i * 4 + 60 { fail api.ai_invalid("rewrite has $o words from $i") }
+    s
+}
+
+/// How a model begins that declines or answers.
+priv const REFUSALS: [str; 17] = [
+    "i'm sorry", "i’m sorry", "i am sorry", "sorry,", "sorry.", "i can't", "i can’t", "i cannot", "i'm unable", "i’m unable"
+    "i am unable", "as an ai", "as a language model", "i won't", "i won’t", "i apologize", "unfortunately, i",
+]
+
+priv fn usable_rewrite(raw: str, answer: str) -> str fails { api.Fault } {
+    let s = bare_text(answer, raw)
+    if s.is_empty() { fail api.ai_invalid("empty rewrite") }
+    let (low, said) = (kit.lower(kit.trim_start(s)), kit.lower(kit.trim_start(raw)))
+    for r in REFUSALS {
+        if low.starts_with(r) {
+            // Then the speaker may have dictated an apology
+            if !said.starts_with(r) { fail api.ai_invalid("the model declined to rewrite") }
+            break
+        }
+    }
+    if says_twice(raw, s) { fail api.ai_invalid("AI rewrite repeated the transcript") }
+    s
+}
+
+/// A fifth of the longer words of the answer begins like a word that was said. Texts without blanks between the words
+/// and very short ones pass.
+priv fn shares_words(said: Vec<str>, got: Vec<str>) -> bool {
+    if got.any({ t => is_cjk(t.decode_char(0).c) }) { return true }
+    let stems: std.Set<str> = std.Set.new()
+    for t in said { if t.char_count() >= 4 { stems.insert(stem(t)) } }
+    let long = [stem(t) for t in got if t.char_count() >= 4]
+    if long.len() < 3 { return true }
+    let shared = long.count() { t => stems.contains(t) }
+    shared.to_f64() >= long.len().to_f64() * 0.2
+}
+
+/// The first four characters: "shipping" and "shipped" both begin with "ship".
+priv fn stem(word: str) -> str {
+    let n = 0u64
+    for (at, _) in word.char_indices() {
+        if n == 4 { return word[..at].clone() }
+        n += 1
+    }
+    word.clone()
+}
+
+/// The answer is the text and the text again, and the speaker did not say it twice. Halves below six words do not count.
+priv fn says_twice(raw: str, answer: str) -> bool {
+    let got: Vec<str> = []
+    for line in answer.split("\n") { if !is_cleanup_label(line) { got.append_move(tokens(line)) } }
+    let half = got.len() / 2
+    if got.len() % 2 != 0 || half < 6 { return false }
+    for i in 0..half { if got[i] != got[half + i] { return false } }
+    // Who says a thing twice says most of its words twice; "the the" is a stutter and counts once
+    let heard: Map<str, u64> = Map.new()
+    let last = ""
+    for t in tokens(raw) {
+        if t != last { heard.insert(t.clone(), (heard.get(t) ?? 0) + 1) }
+        last = t.clone()
+    }
+    let twice = 0u64
+    for i in 0..half {
+        let n = heard.get(got[i]) ?? 0
+        if n >= 2 { heard.insert(got[i].clone(), n - 2); twice += 1 }
+    }
+    twice * 2 <= half
+}
+
+priv fn is_cleanup_label(line: str) -> bool {
+    let t = kit.trim(line)
+    ["cleaned transcript:", "**cleaned transcript:**", "**cleaned transcript**:"].any() { label => t.eq_ignore_ascii_case(label) }
+}
+
+/// The words in lower case and without marks, to count and compare: "don't" is one word, each Chinese or Japanese
+/// character is one, full-width letters are as good as others.
+priv fn tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for wide in s.chars() {
+        let c = narrow(wide)
+        if c is '\'' | '\u{2019}' | '\u{2018}' | '`' | '\u{02BC}' { continue }
+        let alone = is_cjk(c)
+        if !alone && (kit.is_alphanumeric(c) || (is_mark(c) && !word.is_empty())) { word.push(lower_char(c)); continue }
+        if !word.is_empty() { out.push(word.clone()); word = "" }
+        if alone { let t = ""; t.push_char(c); out.push(t) }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+/// "Ａ" and "１" as they are in ASCII.
+priv fn narrow(c: std.text.Char) -> std.text.Char { if c >= 0xFF01 && c <= 0xFF5E { std.text.Char(c - 0xFEE0) } else { c } }
+
+priv fn lower_char(c: std.text.Char) -> str { let s = ""; s.push_char(c); kit.lower(s) }
+
+priv fn is_cjk(c: std.text.Char) -> bool {
+    (c >= 0x3040 && c <= 0x30FF) || (c >= 0x31F0 && c <= 0x31FF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF)
+        || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x20000 && c <= 0x2FFFF)
+}
+
+/// Accents and joiners that go on with a word: first and last of each range.
+priv const MARKS: [u32; 24] = [
+    0x0300, 0x036F, 0x0483, 0x0489, 0x0591, 0x05C7, 0x064B, 0x065F, 0x0670, 0x0670, 0x0900, 0x0DFF, 0x0E31, 0x0E31, 0x0E34, 0x0E3A
+    0x0E47, 0x0E4E, 0x200C, 0x200D, 0x20D0, 0x20FF, 0xFE00, 0xFE0F,
+]
+priv fn is_mark(c: std.text.Char) -> bool {
+    if c < 0x0300 { return false }
+    for i in 0..MARKS.len() / 2 { if c >= MARKS[i * 2] && c <= MARKS[i * 2 + 1] { return true } }
+    false
+}
