@@ -1,0 +1,30 @@
+/// The rewrite phrase, judged by the text rules of `clean`.
+namespace setpages.trigger_test
+
+priv fn page_now() -> setpages.desk.Desk { setpages.desk.Desk.at(.Settings { section: .Cleanup }) }
+priv fn why(phrase: str) -> str { setpages.cleanup.trigger_error(phrase, .Standard, "auto") ?? "" }
+
+test "a phrase is saved with single blanks, and only once" {
+    let x = page_now()
+    assert x.commit(setpages.cleanup.TRIGGER, "  make   this\tshort  ") == [.Saved] && x.c.rewrite_trigger == "make this short"
+    assert !x.has("error:") && x.commit(setpages.cleanup.TRIGGER, "make this short") == []
+}
+
+test "a refused phrase stays in the field with the reason and is not saved" {
+    let x = page_now()
+    for (bad, reason) in [("rewrite", "at least two words"), ("a b c", "six letters"), ("word ".repeat(30), "at most 80")] {
+        assert x.commit(setpages.cleanup.TRIGGER, bad) == [] && x.c.rewrite_trigger == conf.DEFAULT_REWRITE_TRIGGER
+        let (shown, _) = x.field(setpages.cleanup.TRIGGER)
+        assert shown == setpages.cleanup.normalize_trigger(bad) && x.has("error: ") && x.has(reason)
+        assert x.enabled(setpages.cleanup.TRIGGER_RESET)
+    }
+    // The reason goes while a good one is typed
+    let _ = x.edit(setpages.cleanup.TRIGGER, "tighten this up")
+    assert !x.has("error:")
+    assert x.commit(setpages.cleanup.TRIGGER, "tighten this up") == [.Saved] && x.c.rewrite_trigger == "tighten this up"
+}
+
+test "which phrases can end a dictation" {
+    for fine in ["", "rewrite this concisely", "请用简洁的方式改写", "re-write this", "make it short", "um, rewrite this"] { assert why(fine) == "" }
+    assert why("rewrite").contains("two words") && why("ab cd").contains("six letters") && why("x".repeat(81)).contains("80") && why("um uh") != ""
+}

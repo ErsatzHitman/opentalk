@@ -1,0 +1,13 @@
+# Bring your own key
+  choice #1 Provider > OpenAI
+  tools #104 API key -- sk-...wxyz [Replace key] [Remove key]
+
+## Model
+  (*) #40 GPT-4o Mini Transcribe -- Recommended · Streaming · Fast, low cost
+  ( ) #41 GPT-4o Transcribe -- Streaming · Highest accuracy
+  ( ) #42 GPT Transcribe -- Latest, keyword biasing
+  ( ) #43 Whisper -- Classic Whisper
+  [ ] #30 Prefer streaming -- Text is ready sooner
+
+## Test
+  tools #31 Test transcription -- Transcribes a short sample [Run the test]
