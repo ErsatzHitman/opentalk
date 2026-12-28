@@ -1,5 +1,4 @@
 crypto	app/net/ws.blood	let digest = std.crypto.sha1("$key$WS_GUID")
-lint assertless_test	work.stop ends a lane that waits for a packet
 lint empty_catch_swallow	linsys.keyring.file_key
 lint empty_catch_swallow	net.drop_at
 lint empty_catch_swallow	net.put
@@ -16,10 +15,11 @@ lint silent_catch	mic.Cues.Live
 lint silent_catch	mic.Speaker.Pulse
 lint silent_catch	portal.Portal.next
 lint silent_catch	portal.Portal.read
-lint silent_catch	work.Sessions.Live
 lint unused_local	mic.Capture.CoreAudio
 lint unwired_export	local.options
+lint unwired_export	local.problem
 text	app/crypt/crypt.blood	for line in pem.lines() { if !line.starts_with("-----") { text.push_str(line.trim()) } }
 text	app/tearkit/host.blood	let r = std.num.parse_u64(parts[0].trim()) ?? 0
 text	app/tearkit/host.blood	let w = std.num.parse_u64(parts[1].trim()) ?? 0
 text	app/tearkit/pbt.blood	if line.trim().is_empty() { continue }
+text	app/work/work.blood	job.audio = mic.trim(std.mem.replace(mut job.audio, mic.Audio.empty()), PAD_MS)
