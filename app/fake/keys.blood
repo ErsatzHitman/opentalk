@@ -26,6 +26,7 @@ priv struct KeysState {
     route: plat.KeyRoute = .Direct
     told: Vec<plat.KeyCommand> = []
     swallowed: u64 = 0
+    stopped: bool = false
 }
 
 priv fn release_events(move c: std.sync.Channel<plat.KeyEvent>) { std.sync.Channel.release(move c) }
@@ -74,6 +75,16 @@ priv fn KeysState.key(mut s: KeysState, name: str, down: bool) -> Vec<plat.KeyEv
     out
 }
 
+/// Keys that are down now count, and a press of the last hotkey gets its `Up`.
+priv fn KeysState.start(mut s: KeysState, spec: hotkey.Spec) -> Option<hotkey.Event> {
+    let cut: Option<hotkey.Event> = if s.m is .Some(old) && old.is_active() { .Some(.Up) } else { .None }
+    let m = hotkey.Matcher.new(hotkey.Os.current(), spec)
+    let _ = m.reset(s.held(m.main_key()))
+    s.m = .Some(m)
+    s.stopped = false
+    cut
+}
+
 /// The `Up` of a press that this command cut short.
 priv fn KeysState.obey(mut s: KeysState, c: plat.KeyCommand) -> Option<hotkey.Event> {
     s.told.push(c.clone())
@@ -98,16 +109,18 @@ pub layer Keys(): plat.Keys, KeysCtl {
     let events: std.sync.Channel<plat.KeyEvent> = std.sync.Channel.new(0)
     defer release_events(move events)
     fn start(spec: hotkey.Spec, allow_injected: bool) {
-        state.with { mut s => s.m = .Some(hotkey.Matcher.new(hotkey.Os.current(), spec)) }
+        if state.with({ mut s => s.start(spec) }) is .Some(e) { let _ = events.send(.Key { event: e, at_ns: std.perf.now_ns() }) }
         let _ = events.send(.Live)
     }
     fn tell(c: plat.KeyCommand) {
         if state.with({ mut s => s.obey(c) }) is .Some(e) { let _ = events.send(.Key { event: e, at_ns: std.perf.now_ns() }) }
     }
-    fn next(wait_ms: u64) -> Option<plat.KeyEvent> { match events.recv_timeout(wait_ms * 1000000) { .Ok(e) => .Some(e), .Err(_) => .None } }
+    fn next(wait_ms: u64) -> Option<plat.KeyEvent> {
+        match events.recv_timeout(wait_ms * 1000000) { .Ok(e) => if state.with({ mut s => s.stopped }) { .None } else { .Some(e) }, .Err(_) => .None }
+    }
     fn front() -> Option<plat.Target> { state.with { mut s => s.front.clone() } }
     fn route() -> plat.KeyRoute { state.with { mut s => s.route.clone() } }
-    fn stop() { state.with { mut s => s.m = .None } }
+    fn stop() { state.with { mut s => { s.m = .None; s.stopped = true } } }
 
     fn type_keys(script: str) {
         for tok in script.split(" ") {
