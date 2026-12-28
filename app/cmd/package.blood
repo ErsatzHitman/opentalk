@@ -16,6 +16,6 @@ Package {
         Dep { name: "net", allow_ffi: true }
         Dep { name: "plat" }
         Dep { name: "stt", allow_ffi: true }
-        Dep { name: "work", allow_ffi: true }
+        Dep { name: "work", caps: [.Clock, .Fs], allow_ffi: true }
     ]
 }

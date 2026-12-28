@@ -2,7 +2,7 @@
 namespace runner
 
 pub bundle System = { plat.Keys, plat.Board, plat.Host, plat.Shell, plat.Consent, plat.Secrets, plat.Login, plat.Apps }
-pub bundle Inside = { Queues, mic.Mic, mic.Cues, room.Room, api.Cancels, stt.Speech, local.Engine, store.Log, std.sys.Clock }
+pub bundle Inside = { Queues, mic.Mic, mic.Cues, room.Room, api.Cancels, stt.Speech, work.Servers, local.Engine, store.Log, std.sys.Clock }
 
 priv struct Due { timer: core.Timer, turn: u64, at_ns: u64 }
 

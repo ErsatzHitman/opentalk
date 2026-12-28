@@ -1,0 +1,36 @@
+/// One line of the log per dictation; `--bench latency` and the scripts in `bench/` read it. All times in ms.
+namespace work
+
+@derive(Eq, Show)
+pub struct Sample {
+    pub seq: u64 = 0
+    /// Key seen by the hook until the pill was told to show; -1 for a recording sent again.
+    pub pill: f64 = -1.0
+    /// Key seen by the hook until the first sound; -1 when there was none.
+    pub sound: f64 = -1.0
+    /// Stop until the request goes out.
+    pub prep: f64 = 0.0
+    /// Request until the transcript.
+    pub speech: f64 = 0.0
+    /// All work on the text, the model included.
+    pub cleanup: f64 = 0.0
+    pub paste: f64 = 0.0
+    /// Stop until the text was delivered.
+    pub total: f64 = 0.0
+    /// Length of the recording that was sent.
+    pub audio_ms: u64 = 0
+    /// Size of the upload; 0 when a live session answered.
+    pub bytes: u64 = 0
+    pub streamed: bool = false
+    pub provider: str = ""
+    pub model: str = ""
+}
+
+pub fn Sample.line(s: Sample) -> str {
+    let out = "latency seq=${s.seq}"
+    for (name, ms) in [("hotkey_pill", s.pill), ("hotkey_audio", s.sound), ("prep", s.prep), ("stt", s.speech), ("cleanup", s.cleanup), ("paste", s.paste), ("total", s.total)] {
+        out.push(" $name=${kit.fixed(ms, 1)}")
+    }
+    out.push(" audio_ms=${s.audio_ms} bytes=${s.bytes} streamed=${if s.streamed { 1u8 } else { 0 }} provider=${s.provider} model=${s.model.replace(" ", "_")}")
+    out
+}
