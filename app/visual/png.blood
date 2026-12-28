@@ -7,11 +7,11 @@ pub struct Picture { pub w: u64, pub h: u64, pub rgba: Vec<u8> }
 /// The largest side that is read or written: a file cannot ask for more memory than that takes.
 priv const MOST: u64 = 16384
 
-/// Reads 8 bit pictures with or without alpha that are not interlaced, which is what the bridge writes.
+/// Reads 8 bit pictures in grey or colour that are not interlaced, which is what the bridge writes.
 pub fn read_png(file: [u8]) -> Picture fails { Failed } {
     if file.len() < 33 || file[..4] != b"\x89PNG" { fail Failed { why: "not a PNG file" } }
     let (w, h) = (std.bytes.load_u32_be(file, 16).to_u64(), std.bytes.load_u32_be(file, 20).to_u64())
-    let step: u64 = if file[25] == 6 { 4 } else if file[25] == 2 { 3 } else { 0 }
+    let step: u64 = match file[25] { 0 => 1, 2 => 3, 6 => 4, _ => 0 }
     if step == 0 || file[24] != 8 || file[28] != 0 || w == 0 || h == 0 || w > MOST || h > MOST { fail Failed { why: "a kind of PNG that is not supported" } }
     let packed: Vec<u8> = []
     let r = std.bytes.Reader.new(file[8..])
@@ -29,7 +29,7 @@ pub fn read_png(file: [u8]) -> Picture fails { Failed } {
     for y in 0..h {
         let row = raw[y * (line + 1) + 1..(y + 1) * (line + 1)]
         if step == 4 { rgba.push_bytes(row); continue }
-        for x in 0..w { rgba.push_bytes(row[x * 3..x * 3 + 3]); rgba.push(255) }
+        for x in 0..w { for c in 0u64..3 { rgba.push(row[x * step + if step == 1 { 0 } else { c }]) }; rgba.push(255) }
     }
     Picture { w, h, rgba }
 }

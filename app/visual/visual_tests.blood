@@ -1,0 +1,48 @@
+/// The two render modes as somebody calls them: arguments, exit codes, and the file.
+namespace visual
+
+test "arguments that are wrong end with 2, before Rune starts" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        for a in [
+            "", "idle", "idle 0", "sleeping 0 x.png", "idle soon x.png", "idle -1 x.png", "idle nan x.png", "idle 600001 x.png"
+        ] {
+            let list = if a == "" { [] } else { a.split(" ") }
+            assert render_pill(list) == 2
+        }
+        assert render_popup([]) == 2 && render_popup(["--dark"]) == 2
+        assert pill_trouble(Args { list: ["sleeping", "0", "x.png"] }).starts_with("unknown state 'sleeping' (expected one of: idle, hover")
+        assert pill_trouble(Args { list: ["idle", "soon", "x.png"] }) == "invalid t_ms 'soon' (expected 0..=600000)"
+        for s in states() { assert pill_trouble(Args { list: [s.clone(), "600000", "x.png"] }) == "" }
+    }
+}
+test "arguments are read as in the Rust app" {
+    let a = Args { list: ["--scale", "99", "--hover", "12", "--focus", "row:1", "--level", "inf", "--os", "mac", "--dark", "--edit"] }
+    assert a.scale() == 8.0 && a.id("--hover") == .Some(12) && a.id("--focus") is .None && a.number("--level") is .None
+    assert a.os() == .Mac && a.has("--dark") && a.value("--edit") is .None && a.value("--type") is .None
+    assert Args { list: ["--scale", "much"] }.scale() == 1.0 && natural("4294967296") is .None && natural("-1") is .None && whole("-7") == .Some(-7)
+    assert after("entry:5", "entry:") == .Some("5") && after("entry", "entry:") is .None
+}
+test "the pill is written to a file" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/pill.png"
+        assert render_pill(["idle", "0", file.clone(), "--scale", "2", "--os", "windows"]) == 0
+        let p = read_picture(file)?
+        assert p.w > 100 && p.h > 50
+        // Around the pill there is nothing, and the pill is not clear.
+        assert p.rgba[3] == 0 && [1u8 for i in 0..p.w * p.h if p.rgba[i * 4 + 3] == 255].len() > 1000
+    }
+}
+test "a page of an empty data folder is written to a file" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/page.png"
+        assert render_popup([file.clone(), "--page", "settings:about", "--os", "windows"], "9.9.9") == 0
+        assert read_picture(file)?.w == 412
+    }
+}
+test "a file that cannot be written ends with 1" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert render_pill(["idle", "0", "/nowhere/at/all.png"]) == 1 }
+}

@@ -1,0 +1,50 @@
+/// PNG files, clearness and walls.
+namespace visual
+
+priv fn dot(r: u8, g: u8, b: u8, a: u8) -> Picture { Picture { w: 1, h: 1, rgba: [r, g, b, a] } }
+
+test "a picture is the same after it was written and read" {
+    provide { std.sys.Host } {
+        // The writer of the Rust app packs lines in all five ways.
+        let was = read_picture("../tests/ref/pill/copied_light.png")?
+        assert (was.w, was.h) == (416, 240) && was.rgba.len() == 416 * 240 * 4
+        let now = read_png(write_png(was))?
+        assert (now.w, now.h) == (416, 240) && now.rgba == was.rgba
+    }
+}
+test "files that are broken are refused" {
+    let good = write_png(Picture { w: 3, h: 2, rgba: Vec.filled(24, 9) })
+    assert read_png(good)?.rgba == Vec.filled(24, 9)
+    for n in 0..good.len() - 16 { assert (read_png(good[..n]) catch { _ => dot(1, 2, 3, 4) }).w == 1 }
+    for i in 0..good.len() {
+        let bad = good.clone()
+        bad[i] = 255 - bad[i]
+        // Whatever it takes this for, it has as many pixels as it says.
+        let p = read_png(bad) catch { _ => continue }
+        assert p.rgba.len() == p.w * p.h * 4
+    }
+}
+test "how clear a point is comes from a black and a white wall" {
+    assert between(dot(0, 0, 0, 255), dot(255, 255, 255, 255))?.rgba == [0, 0, 0, 0]
+    assert between(dot(7, 8, 9, 255), dot(7, 8, 9, 255))?.rgba == [7, 8, 9, 255]
+    // Half clear red
+    assert between(dot(128, 0, 0, 255), dot(255, 127, 127, 255))?.rgba == [255, 0, 0, 128]
+    assert (between(dot(0, 0, 0, 255), Picture { w: 0, h: 0, rgba: [] }) catch { Failed { why } => { assert why.contains("size"); dot(1, 1, 1, 1) } }).w == 1
+}
+test "a wall and a colour show where the picture is clear" {
+    let p = Picture { w: 3, h: 1, rgba: [255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 128] }
+    p.on_color(0x204060)
+    assert p.rgba == [255, 0, 0, 255, 0x20, 0x40, 0x60, 255, 16, 32, 48, 255]
+    // Four points of a wall that is twice as large and begins one point further left; beyond it its edge goes on.
+    let q = Picture { w: 6, h: 1, rgba: Vec.filled(24, 0) }
+    q.on_wall(Picture { w: 2, h: 1, rgba: [1, 1, 1, 255, 2, 2, 2, 255] }, -1, 0, 2.0)
+    assert [q.rgba[i * 4] for i in 0u64..6] == [1, 2, 2, 2, 2, 2]
+}
+test "a part is no larger than what there is" {
+    let p = Picture { w: 2, h: 2, rgba: [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4] }
+    let q = p.part(1, 1, 9, 9)
+    assert (q.w, q.h) == (1, 1) && q.rgba == [4, 4, 4, 4]
+    assert p.part(5, 0, 1, 1).rgba.is_empty()
+    let l = dot(1, 2, 3, 4).larger(2)
+    assert (l.w, l.h) == (2, 2) && l.rgba == [1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4]
+}

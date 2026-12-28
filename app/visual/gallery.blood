@@ -44,7 +44,7 @@ pub fn all_kinds() -> Vec<page.Item> {
         row(21, "Speech-to-Text", 44.0, .Value { text: "OpenRouter" })
         row(22, "AI cleanup", 44.0, .Badge { text: "On", tone: .Ok })
         row(23, "kubernetes", 32.0, .Delete)
-        .Line { row: page.Row { id: 24, primary: "brb", secondary: "be right back, give me a minute", height: 48.0, trailing: .Chevron } }
+        .Line { row: page.Row { id: 24, primary: "brb", secondary: "be right back, give me a minute", height: 44.0, trailing: .Chevron } }
         .Line { row: dictation(25, 0) }
         .Group { text: "Notices" }
         .Banner { tone: .Info, text: "History is stored on this computer only." }

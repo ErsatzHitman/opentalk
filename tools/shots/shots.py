@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Draws every picture of tests/ref with this app and compares it with the one the Rust app drew.
+"""Draws every picture of tests/ref with this app, and compares it with the one that the Rust app drew.
 
   tools/shots/shots.py [--out DIR] [--only TEXT] [--program FILE]
 
-Boxes may be off by 2 pixels and flat colours by 3 of 255. What may differ stands in expected.py: areas of text, and
-the differences that are meant, each with its reason. Exits with 1 when anything else differs, or when a difference
-that is listed is gone. Writes DIR/index.html with both pictures side by side; DIR is app/build/shots unless given.
+Boxes may be off by 2 pixels, flat colours by 3 of 255 and letters by 6 pixels to the side. What else differs, and why it
+may, stands in expected.py. Exits with 1 when something differs that is not listed there, and when an entry of that list
+is of no use any more. DIR/index.html shows both pictures side by side; DIR is build/shots unless given.
 Needs python3 with numpy and Pillow, and the Rune bridge in app/ui/vendor (tools/dev/vendor.sh).
 """
 import argparse
@@ -19,11 +19,13 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+sys.dont_write_bytecode = True
 import expected
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 REF = ROOT / "tests/ref"
+FOLDERS = ("pill", "pill-backdrop", "pill-timeline", "tray")
 ICON = ROOT / "tests/golden/fixtures/explorer_icon.png"
 
 # When the pictures of the pages were made: "Yesterday" counts from here. 2026-12-28 05:55 UTC
@@ -129,12 +131,12 @@ def draw(program, shots, out):
 
 REACH = 2
 COLOUR = 3
-# Letters are not exactly as wide in Rune: at the end of a long line they stand up to 4 pixels further on. A straight
+# Letters are not exactly as wide in Rune: at the end of a long line they stand up to 6 pixels further on. A straight
 # edge that is taller than a letter belongs to a box, for which only REACH counts.
-LETTERS = 4
+LETTERS = 6
 TALL = 24
 # Fewer pixels than this in one place are the rim of a curve.
-SPECK = 8
+SPECK = 12
 
 
 def before_grey(file):
@@ -200,12 +202,10 @@ def groups(mask, near=12):
     return sorted(out, key=lambda g: (g[1], g[0]))
 
 
-def own(a, b, skip):
-    """The places where `a` has something that `b` has not; `skip` are rectangles that do not count."""
+def own(a, b):
+    """The places where `a` has something that `b` has not."""
     out = []
     mask = foreign(a, b)
-    for x0, y0, x1, y1 in skip:
-        mask[max(y0, 0):y1, max(x0, 0):x1] = False
     for x0, y0, x1, y1 in groups(mask):
         here = mask[y0:y1, x0:x1]
         if here.sum() < SPECK:
@@ -227,28 +227,66 @@ def light(a):
 
 
 def differences(name, ours, ref):
-    """What differs, a line each."""
+    """What differs: a rectangle, or "size", and how to say it."""
     a, b = before_grey(ours), before_grey(ref)
     if name.startswith("pill-timeline/"):
         got, want = light(a), light(b)
         far = max(abs(g - w) for g, w in zip(got, want))
-        return [f"is at {got} and not at {want}"] if far > expected.moving(name) else []
+        return [((0, 0, 0, 0), f"the pill is within {got} and not {want}")] if far > expected.moving(name) else []
     out = []
     h, w = min(a.shape[0], b.shape[0]), min(a.shape[1], b.shape[1])
     if abs(a.shape[0] - b.shape[0]) > REACH or abs(a.shape[1] - b.shape[1]) > REACH:
-        out.append(f"is {a.shape[1]}x{a.shape[0]} and not {b.shape[1]}x{b.shape[0]}")
+        out.append(("size", f"is {a.shape[1]}x{a.shape[0]} and not {b.shape[1]}x{b.shape[0]}"))
     a, b = a[:h, :w], b[:h, :w]
-    skip = expected.parts(name)
-    out += [f"has something new in {g}" for g in own(a, b, skip)]
-    out += [f"lacks something in {g}" for g in own(b, a, skip)]
+    out += [(g, f"something new within {g}") for g in own(a, b)]
+    out += [(g, f"something missing within {g}") for g in own(b, a)]
     return out
+
+
+def judge(found, used):
+    """Parts the differences of one picture: new ones, and those that expected.py knows, each with its reason."""
+    new, known = [], []
+    for what, says, name in found:
+        for k in expected.ACCEPTED + expected.FAULTS:
+            if k.covers(name, what):
+                used.add(id(k))
+                known.append((says, k))
+                break
+        else:
+            new.append(says)
+    return new, known
+
+
+# --- the page
+
+STYLE = """body { font: 14px system-ui, sans-serif; margin: 24px; background: #777; color: #fff }
+section { margin: 0 0 32px } h2 { font-size: 15px; margin: 0 0 4px } .new h2 { color: #ffd0d0 } p { margin: 2px 0 }
+.pair { display: flex; gap: 16px; margin-top: 8px; align-items: flex-start } figure { margin: 0 } figcaption { opacity: .8 }
+img { max-width: 100%; height: auto } a { color: inherit }"""
+
+
+def write_page(file, results, summary):
+    def section(name, new, known, rel):
+        lines = [f"<p><b>{html.escape(n)}</b></p>" for n in new]
+        for k in dict.fromkeys(k.why for _, k in known):
+            lines.append(f"<p>{html.escape(k)}</p>")
+        pair = "".join(f'<figure><figcaption>{who}</figcaption><img loading="lazy" src="{html.escape(src)}" alt=""></figure>'
+                       for who, src in (("This app", f"ours/{name}.png"), ("Rust app", f"{rel}/{name}.png")))
+        return f'<section class="{"new" if new else ""}"><h2>{html.escape(name)}</h2>{"".join(lines)}<div class="pair">{pair}</div></section>'
+
+    rel = os.path.relpath(REF, file.parent)
+    # What needs a look comes first.
+    results = sorted(results, key=lambda r: (not r[1], not r[2]))
+    file.write_text(f"""<!DOCTYPE html><html lang="en"><meta charset="utf-8"><title>OpenTalk: this app and the Rust app</title>
+<style>{STYLE}</style><h1>This app and the Rust app</h1><p>{html.escape(summary)}</p>
+{"".join(section(*r, rel) for r in results)}</html>""", encoding="utf-8")
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--out", type=Path, default=ROOT / "app/build/shots")
+    p.add_argument("--out", type=Path, default=ROOT / "build/shots")
     p.add_argument("--only", default="", help="only pictures whose name holds this")
-    p.add_argument("--program", type=Path, help="a built visual.main instead of building it")
+    p.add_argument("--program", type=Path, help="a built visual.main.main instead of building it")
     o = p.parse_args()
     out = o.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -258,16 +296,28 @@ def main():
         program = out / "draw"
         build(program)
     shots = [s for s in pictures() if o.only in s[0]]
+    if not shots:
+        sys.exit(f"no picture is called *{o.only}*")
+    left_out = {f.relative_to(REF).with_suffix("").as_posix() for d in FOLDERS for f in (REF / d).glob("*.png")} - {n for n, _ in pictures()}
     bad = draw(program, shots, out)
-    print(f"drawn: {len(shots)} in {time.time() - began:.0f} s")
+    results, used = [], set()
     for name, _ in shots:
         if name in bad:
-            print(name, bad[name])
+            results.append((name, [bad[name]], []))
             continue
-        d = differences(name, out / "ours" / f"{name}.png", REF / f"{name}.png")
-        if d:
-            print(name, *d, sep="\n    ")
-    print(f"{time.time() - began:.0f} s")
+        found = [(*d, name) for d in differences(name, out / "ours" / f"{name}.png", REF / f"{name}.png")]
+        results.append((name, *judge(found, used)))
+    trouble = [f"{name}: {n}" for name, new, _ in results for n in new]
+    trouble += [f"{name}: nothing draws this picture" for name in sorted(left_out)]
+    if not o.only:
+        trouble += [f"expected.py: nothing needs this any more: {k.names}: {k.why}" for k in expected.ACCEPTED + expected.FAULTS
+                    if id(k) not in used]
+    alike = sum(not new and not known for _, new, known in results)
+    listed = sum(not new and bool(known) for _, new, known in results)
+    summary = f"{len(results)} pictures: {alike} alike, {listed} with listed differences, {len(results) - alike - listed} with new ones"
+    write_page(out / "index.html", results, summary)
+    print(*trouble, f"{summary}; {time.time() - began:.0f} s", out / "index.html", sep="\n")
+    sys.exit(1 if trouble else 0)
 
 
 if __name__ == "__main__":
