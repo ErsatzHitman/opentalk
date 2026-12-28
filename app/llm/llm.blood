@@ -1,15 +1,40 @@
 /// Prompts, providers and the checks on what they answer (07, sections 5 and 6.3).
 namespace llm
 
-/// AI cleanup of a dictation. The answer passed `check`; any failure means "use the text as it is".
+/// AI cleanup of a dictation. An answer of odd length, with the text twice or without any is a failure too, and any
+/// failure means "use the text as it is". `language` is the one of the settings, "auto" included: the model is told
+/// what the user prefers, not what was heard. Lasts `cleanup_timeout_ms` of the settings at most, and is not asked twice.
 pub fn cleanup(seq: u64, text: str, c: conf.Config, language: str) -> str
-    needs { net.Http, api.Cancels, crypt.Crypt, plat.Secrets, std.sys.Clock } fails { api.Fault } { fail api.Fault { code: .Other, message: "" } } // STUB llm-core
-/// The spoken rewrite command: `instructions` are what the user said about how.
+    needs { net.Http, api.Cancels, api.Tokens, crypt.Crypt, plat.Secrets, std.sys.Clock } fails { api.Fault } {
+    if kit.trim(text).is_empty() { return "" }
+    checked_cleanup(text, answer(seq, cleanup_ask(text, c, language), c, .Cleanup)?)?
+}
+
+/// The spoken rewrite command: `instructions` are what the user said about how. A failure means the same as for
+/// [[cleanup]], and `api.ai_card` has the words for it. Lasts `rewrite_timeout_ms` of the settings at most.
 pub fn rewrite(seq: u64, text: str, instructions: Option<str>, c: conf.Config) -> str
-    needs { net.Http, api.Cancels, crypt.Crypt, plat.Secrets, std.sys.Clock } fails { api.Fault } { fail api.Fault { code: .Other, message: "" } } // STUB llm-core
+    needs { net.Http, api.Cancels, api.Tokens, crypt.Crypt, plat.Secrets, std.sys.Clock } fails { api.Fault } {
+    if kit.trim(text).is_empty() { fail api.ai_invalid("nothing to rewrite") }
+    let how = kit.trim(instructions ?? "")
+    // Snippet triggers too: the snippets are filled in after the rewrite and must still find them
+    let a = rewrite_ask(text, how, c, clean.hint_words(c.dictionary, c.snippets))
+    let said = answer(seq, a, c, .Rewrite)?
+    if how.is_empty() { checked_rewrite(text, said)? } else { checked_guided_rewrite(text, said)? }
+}
+
 /// Key, address and model for `task` are there; the fault has the words for the user.
-pub fn ready(c: conf.Config, task: conf.LlmTask) needs { plat.Secrets } fails { api.Fault } {} // STUB llm-core
-pub fn warm(c: conf.Config) needs { net.Http } {} // STUB llm-core
+pub fn ready(c: conf.Config, task: conf.LlmTask) needs { plat.Secrets } fails { api.Fault } {
+    if catalog.llm(c.ai_cleanup.provider).enterprise { enterprise_ready(c, task)? } else { let _ = login(c, task)? }
+}
+
+/// Connects ahead to the provider of `c`, so that the request after the dictation finds an open connection. Reads no
+/// key: only for a task that is [[ready]]. Does nothing for a server without `https://`, which is near, for the
+/// enterprise providers, or when neither cleanup nor rewrite is on.
+pub fn warm(c: conf.Config) needs { net.Http } {
+    let info = catalog.llm(c.ai_cleanup.provider)
+    if info.enterprise || (!c.ai_cleanup.enabled && c.rewrite_trigger_effective() is .None) { return }
+    if (try address(c)) is .Ok(base) && base.starts_with("https://") { net.Http.prewarm(base) }
+}
 
 /// One chat request without the provider's details.
 @derive(Eq)

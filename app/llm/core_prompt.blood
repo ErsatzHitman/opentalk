@@ -1,0 +1,37 @@
+/// What the model is told. The dictated text goes into a message of its own, between tags, and the system prompt
+/// says that nothing in it is meant for the model.
+namespace llm
+
+/// The instructions of the cleanup: `custom`, or the built-in ones if it is blank, then a note on the language of the
+/// settings and the words to spell as they are. With no `custom` and no `words` it is what the prompt editor shows.
+pub fn system_prompt(custom: str, language: str, words: Vec<str>) -> str {
+    let task = if kit.trim(custom).is_empty() { CLEANUP_PROMPT.clone() } else { custom.replace("{{agentName}}", "Assistant") }
+    with_notes(task, language, words)
+}
+
+/// The same for the spoken rewrite; the user's own prompt is only for the cleanup.
+priv fn rewrite_prompt(language: str, words: Vec<str>) -> str { with_notes(REWRITE_PROMPT, language, words) }
+
+priv fn with_notes(task: str, language: str, words: Vec<str>) -> str {
+    let out = task.clone()
+    let note = language_note(language)
+    if note != "" { out.push("\n\n$note") }
+    let spelled = [w.clone() for w in words if !kit.trim(w).is_empty()]
+    if !spelled.is_empty() { out.push("$WORDS_NOTE${std.text.join(spelled, ", ")}") }
+    out
+}
+
+/// For "auto", "de", "zh-CN"; "" for a blank code.
+priv fn language_note(language: str) -> str {
+    let code = kit.trim(language)
+    if code.is_empty() { return "" }
+    for (own, note) in LANGUAGE_NOTES { if own == code { return note.clone() } }
+    ANY_LANGUAGE.replace("{{code}}", code)
+}
+
+/// What the user said after the rewrite phrase: the only words of a dictation that the model is to follow.
+priv fn with_instructions(prompt: str, instructions: str) -> str { "$prompt$EXTRA_BEFORE${kit.trim(instructions)}$EXTRA_AFTER" }
+
+priv fn cleanup_message(text: str) -> str { "$TEXT_BEFORE$text$CLEANUP_AFTER" }
+priv fn rewrite_message(text: str) -> str { "$TEXT_BEFORE$text$REWRITE_AFTER" }
+priv fn guided_message(text: str) -> str { "$TEXT_BEFORE$text$GUIDED_AFTER" }

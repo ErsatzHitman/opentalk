@@ -12,7 +12,7 @@ priv fn bedrock(mut e: Errand, base: str, a: Ask, c: conf.Config) -> str
     if !is_host_label(area) { fail not_set_up("no usable AWS region") }
     if model == "" { fail not_set_up("no Bedrock model") }
     let l = AwsLogin { access: login_secret("aws_access_key_id")?, secret: login_secret("aws_secret_access_key")? }
-    l.session = kit.trim(plat.Secrets.get("aws_session_token") ?? "").clone()
+    l.session = stored("aws_session_token")
     for s in [l.access.clone(), l.secret.clone(), l.session.clone()] { if s != "" { e.hidden.push(s.clone()) } }
     let origin = if base != "" { base } else { "https://bedrock-runtime.$area.amazonaws.com" }
     let r = bedrock_request(origin, area, model, l, crypt.amz_date(unix_now()), bedrock_body(model, a.system, a.user))

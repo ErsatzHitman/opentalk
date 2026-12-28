@@ -30,16 +30,11 @@ priv fn safe_base(url: str) -> str fails { api.Fault } {
 /// `what` is for the log: which setting or key is missing or unusable, never its content.
 priv fn not_set_up(what: str) -> api.Fault { let f = api.ai_not_configured(); f.detail = what.clone(); f }
 
-/// A stored key without blanks around it. The detail of the fault has the system's words when keys are out of reach.
+/// A key that must be there. Out of reach counts as missing, and the detail has the system's words for it.
 priv fn login_secret(name: str) -> str needs { plat.Secrets } fails { api.Fault } {
-    let v = kit.trim(plat.Secrets.get(name) ?? "").clone()
-    if v != "" { return v }
-    match plat.Secrets.state() {
-        .Asking { say } => fail not_set_up(say)
-        .Refused { say } => fail not_set_up(say)
-        .Broken { say } => fail not_set_up(say)
-        .Ready | .FileOnly => fail not_set_up("no $name is stored")
-    }
+    let v = stored(name)
+    if v == "" { fail not_set_up(no_key(name).message) }
+    v
 }
 
 /// The requests of one completion: they share one limit, and what `hidden` holds never shows up in an error.
@@ -50,15 +45,7 @@ priv fn ask_cloud(e: Errand, move r: net.Request) -> net.Response needs { net.Ht
     let now = std.perf.now_ns()
     if now >= e.end_ns { fail api.ai_broken(.Timeout, []) }
     r.timeout_ms = (e.end_ns - now) / 1_000_000 + 1
-    match move try api.call(e.seq, "The AI provider", move r) {
-        .Ok(answer) => answer
-        .Err(f) => {
-            let code: api.Code = match f.code { .Timeout => .Timeout, .Cancelled => .Cancelled, _ => .Unreachable }
-            let g = api.Fault { code, message: "", detail: api.redact(f.detail, e.hidden) }
-            g.message = api.ai_card(g).0
-            fail g
-        }
-    }
+    match move try api.call(e.seq, "The AI provider", move r) { .Ok(answer) => answer, .Err(f) => fail unanswered(f, e.hidden) }
 }
 
 /// The JSON of a 2xx answer; `what` names it when it is none.

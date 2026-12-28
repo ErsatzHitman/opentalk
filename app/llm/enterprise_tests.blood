@@ -57,11 +57,11 @@ test "the addresses of the clouds" {
 test "what is not set up" {
     provide { std.sys.Host, std.tasks.PoolTasks, crypt.Crypt.Os, crypt.Crypt.Live, fake.Secrets(), api.Cancels.Live(), api.Tokens.Live(), net.Http.Scripted([]) } {
         let (a, b, v) = (cloud_config(.AzureOpenai), cloud_config(.Bedrock), cloud_config(.Vertex))
-        assert why_not(try ask_enterprise(1, cloud_ask(), a, .Cleanup)) == "no azure_openai is stored"
-        assert why_not(try ask_enterprise(1, cloud_ask(), b, .Cleanup)) == "no aws_access_key_id is stored"
+        assert why_not(try ask_enterprise(1, cloud_ask(), a, .Cleanup)) == "No API key is set for azure_openai. Add it in Settings."
+        assert why_not(try ask_enterprise(1, cloud_ask(), b, .Cleanup)) == "No API key is set for aws_access_key_id. Add it in Settings."
         fake.SecretsCtl.has("aws_access_key_id", "AKIDEXAMPLE")
-        assert why_not(try ask_enterprise(1, cloud_ask(), b, .Cleanup)) == "no aws_secret_access_key is stored"
-        assert why_not(try ask_enterprise(1, cloud_ask(), v, .Cleanup)) == "no vertex_service_account_json is stored"
+        assert why_not(try ask_enterprise(1, cloud_ask(), b, .Cleanup)) == "No API key is set for aws_secret_access_key. Add it in Settings."
+        assert why_not(try ask_enterprise(1, cloud_ask(), v, .Cleanup)) == "No API key is set for vertex_service_account_json. Add it in Settings."
         cloud_keys()?
         assert why_not(try ask_enterprise(1, cloud_ask(), cloud_config(.Openai), .Cleanup)) == "not an enterprise provider"
         for typed in ["", "http://contoso.openai.azure.com", "https://"] {
@@ -301,7 +301,6 @@ test "no secret is left in any error" {
             (.Vertex, [PLANTED_TOKEN.clone(), pem.clone(), one_line, an_account(pem)]),
         ]
         for (p, said) in cases {
-            let secrets = if p is .Vertex { of_google.clone() } else { said.clone() }
             for s in said {
                 let token = a_token(PLANTED_TOKEN, "")
                 for (status, body) in echoes(s) {
@@ -315,14 +314,14 @@ test "no secret is left in any error" {
                     for replies in scripts {
                         provide { api.Tokens.Live(), net.Http.Scripted(replies) } {
                             let r = try ask_enterprise(1, cloud_ask(), cloud_config(p), .Cleanup)
-                            assert r is .Err(f) && found_in(f, secrets) == ""
+                            assert r is .Err(f) && found_in(f, if p is .Vertex { of_google } else { said }) == ""
                             n += 1
                         }
                     }
                 }
                 let broken = net.no_answer(.Network { msg: "cannot send $s to host" })
                 provide { api.Tokens.Live(), net.Http.Scripted(if p is .Vertex { [token.clone(), broken.clone()] } else { [broken.clone()] }) } {
-                    assert (try ask_enterprise(1, cloud_ask(), cloud_config(p), .Cleanup)) is .Err(f) && f.code == .Unreachable && found_in(f, secrets) == ""
+                    assert (try ask_enterprise(1, cloud_ask(), cloud_config(p), .Cleanup)) is .Err(f) && f.code == .Unreachable && found_in(f, if p is .Vertex { of_google } else { said }) == ""
                 }
             }
         }

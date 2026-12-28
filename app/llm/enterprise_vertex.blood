@@ -36,8 +36,12 @@ priv fn service_account(file: str) -> ServiceAccount fails { api.Fault } {
     match move try std.json.decode<ServiceAccount>(file) { .Ok(a) => a, .Err(_) => fail not_set_up("the service account is not the JSON file that Google hands out") }
 }
 
-/// Without the lines around it. One by one they are found in every notation of a line break.
-priv fn key_lines(pem: str) -> Vec<str> { [kit.trim(l).clone() for l in pem.split("\n") if kit.trim(l) != "" && !l.contains("-----")] }
+/// The key without its first and last line. Piece by piece it is found in every notation of a line break.
+priv fn key_lines(pem: str) -> Vec<str> {
+    let lines = [kit.trim(l).clone() for l in pem.replace("-----", "\n").split("\n")]
+    lines.retain { l => l != "" && !l.starts_with("BEGIN ") && !l.starts_with("END ") }
+    lines
+}
 
 priv fn vertex_origin(place: str) -> str { if place == "global" { "https://aiplatform.googleapis.com" } else { "https://$place-aiplatform.googleapis.com" } }
 

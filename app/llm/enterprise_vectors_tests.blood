@@ -1,54 +1,32 @@
-/// Requests to Azure, Bedrock and Vertex, their answers and errors against those of the Rust app. The texts of the
-/// prompts are taken from the requests themselves.
+/// Requests to Azure, Bedrock and Vertex, their answers and errors against those of the Rust app.
 namespace llm
-
-/// Where the Rust app's own test server was.
-priv const CLOUD_BASE: str = "http://127.0.0.1:1"
-
-/// An error as the Rust app had it.
-priv fn rust_error(f: api.Fault) -> str {
-    let detail = std.json.encode(f.detail)
-    if f.status is .Some(s) { return "{\"Http\":{\"detail\":$detail,\"status\":$s}}" }
-    match f.code {
-        .NotConfigured => "\"NotConfigured\""
-        .Timeout => "\"Timeout\""
-        .Other => "{\"InvalidOutput\":$detail}"
-        _ => "{\"Network\":$detail}"
-    }
-}
-priv fn rust_result(r: Result<str, api.Fault>) -> str {
-    match r { .Ok(text) => "{\"ok\":${std.json.encode(text)}}", .Err(f) => "{\"err\":${rust_error(f)}}" }
-}
-
-priv fn or_null(s: Option<str>) -> str { if s is .Some(x) { std.json.encode(x) } else { "null" } }
-priv fn yes_no(x: std.json.Value, key: str) -> bool { part(x, key).as_bool() == .Some(true) }
 
 test "azure requests and answers as in rust" {
     provide { std.sys.Host } {
-        assert golden.mismatches("llm/llm.enterprise.azure.accepts_temperature.json", { x => "${!openai_thinks(golden.text(x, "deployment")?)}" })? == ""
-        assert golden.mismatches("llm/llm.enterprise.azure.normalize_endpoint.json", { x => or_null(azure_endpoint(golden.text(x, "raw")?)) })? == ""
-        assert golden.mismatches("llm/llm.enterprise.azure.supports_reasoning_effort.json", { x => "${azure_knows_effort(golden.text(x, "version")?)}" })? == ""
+        assert golden.mismatches("llm/llm.enterprise.azure.accepts_temperature.json", { x => "${!openai_thinks(given(x, "deployment")?)}" })? == ""
+        assert golden.mismatches("llm/llm.enterprise.azure.normalize_endpoint.json", { x => maybe(azure_endpoint(given(x, "raw")?)) })? == ""
+        assert golden.mismatches("llm/llm.enterprise.azure.supports_reasoning_effort.json", { x => "${azure_knows_effort(given(x, "version")?)}" })? == ""
         assert golden.mismatches("llm/llm.enterprise.azure.body_for.json", { x =>
-            azure_body(yes_no(x, "reasoning"), azure_effort(golden.text(x, "model")?, golden.text(x, "version")?), golden.text(x, "system")?, golden.text(x, "user")?)
+            azure_body(part(x, "reasoning").as_bool() == .Some(true), azure_effort(given(x, "model")?, given(x, "version")?), given(x, "system")?, given(x, "user")?)
         })? == ""
         assert golden.mismatches("llm/llm.enterprise.azure.request_body.json", { x =>
-            let model = golden.text(x, "model")?
-            azure_body(openai_thinks(model), azure_effort(model, golden.text(x, "version")?), golden.text(x, "system")?, golden.text(x, "user")?)
+            let model = given(x, "model")?
+            azure_body(openai_thinks(model), azure_effort(model, given(x, "version")?), given(x, "system")?, given(x, "user")?)
         })? == ""
         assert golden.mismatches("llm/llm.enterprise.azure.shape_switch.json", { x =>
-            let next = azure_switch(golden.uint(x, "status")?.to_u32(), golden.text(x, "body")?, yes_no(x, "tried_reasoning"))
+            let next = azure_switch(golden.uint(x, "status")?.to_u32(), given(x, "body")?, part(x, "tried_reasoning").as_bool() == .Some(true))
             if next is .Some(b) { "$b" } else { "null" }
         })? == ""
-        assert golden.mismatches("llm/llm.enterprise.azure.rejects_reasoning_effort.json", { x => "${azure_refuses_effort(golden.uint(x, "status")?.to_u32(), golden.text(x, "body")?)}" })? == ""
-        assert golden.mismatches("llm/llm.enterprise.azure.extract.json", { x => rust_result(try azure_text(part(x, "v"))) })? == ""
+        assert golden.mismatches("llm/llm.enterprise.azure.rejects_reasoning_effort.json", { x => "${azure_refuses_effort(golden.uint(x, "status")?.to_u32(), given(x, "body")?)}" })? == ""
+        assert golden.mismatches("llm/llm.enterprise.azure.extract.json", { x => result_json(try azure_text(part(x, "v"))) })? == ""
     }
 }
 
 test "bedrock bodies and answers as in rust" {
     provide { std.sys.Host } {
-        assert golden.mismatches("llm/llm.enterprise.bedrock.request_body.json", { x => bedrock_body(golden.text(x, "model")?, golden.text(x, "system")?, golden.text(x, "user")?) })? == ""
-        assert golden.mismatches("llm/llm.enterprise.bedrock.extract.json", { x => rust_result(try bedrock_text(part(x, "v"))) })? == ""
-        assert golden.mismatches("llm/llm.enterprise.max_tokens_for.json", { x => "${output_budget(golden.text(x, "user")?)}" })? == ""
+        assert golden.mismatches("llm/llm.enterprise.bedrock.request_body.json", { x => bedrock_body(given(x, "model")?, given(x, "system")?, given(x, "user")?) })? == ""
+        assert golden.mismatches("llm/llm.enterprise.bedrock.extract.json", { x => result_json(try bedrock_text(part(x, "v"))) })? == ""
+        assert golden.mismatches("llm/llm.enterprise.max_tokens_for.json", { x => "${output_budget(given(x, "user")?)}" })? == ""
     }
 }
 
@@ -63,7 +41,7 @@ test "bedrock signatures as in rust" {
     provide { std.sys.Host, crypt.Crypt.Os, crypt.Crypt.Live } {
         for c in golden.cases("llm/llm.enterprise.bedrock.sign.json")? {
             let g = std.json.decode<GivenSign>(c.given)?
-            let want = golden.text(std.json.decode<std.json.Value>(c.want)?, "authorization")?
+            let want = given(std.json.decode<std.json.Value>(c.want)?, "authorization")?
             if g.service != "bedrock" {
                 let headers: Vec<(str, str)> = [(h[0].clone(), h[1].clone()) for h in g.headers]
                 assert crypt.sigv4(g.method, g.path, g.query, headers, g.body, g.r#region, g.service, g.amz_date, g.creds.access_key, g.creds.secret_key).authorization == want
@@ -91,11 +69,11 @@ test "bedrock signatures as in rust" {
 
 test "vertex bodies answers and tokens as in rust" {
     provide { std.sys.Host, crypt.Crypt.Os, crypt.Crypt.Live } {
-        assert golden.mismatches("llm/llm.enterprise.vertex.build_body.json", { x => vertex_body(golden.text(x, "model")?, golden.text(x, "system")?, golden.text(x, "user")?) })? == ""
-        assert golden.mismatches("llm/llm.enterprise.vertex.extract.json", { x => rust_result(try vertex_text(part(x, "v"), [])) })? == ""
+        assert golden.mismatches("llm/llm.enterprise.vertex.build_body.json", { x => vertex_body(given(x, "model")?, given(x, "system")?, given(x, "user")?) })? == ""
+        assert golden.mismatches("llm/llm.enterprise.vertex.extract.json", { x => result_json(try vertex_text(part(x, "v"), [])) })? == ""
         assert golden.mismatches("llm/llm.enterprise.vertex.build_jwt.json", { x =>
             let account = std.json.decode<ServiceAccount>(part(x, "sa").encode())?
-            if google_jwt(account, golden.text(x, "aud")?, golden.uint(x, "iat")?) is .Some(jwt) { "{\"ok\":\"$jwt\"}" } else { "{\"err\":\"NotConfigured\"}" }
+            if google_jwt(account, given(x, "aud")?, golden.uint(x, "iat")?) is .Some(jwt) { "{\"ok\":\"$jwt\"}" } else { "{\"err\":\"NotConfigured\"}" }
         })? == ""
     }
 }
@@ -103,7 +81,7 @@ test "vertex bodies answers and tokens as in rust" {
 /// The throwaway key of the Rust app's own tests; it protects nothing.
 priv fn a_private_key() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
     for c in golden.cases("llm/llm.enterprise.vertex.build_jwt.json")? {
-        let key = golden.text(part(std.json.decode<std.json.Value>(c.given)?, "sa"), "private_key")?
+        let key = given(part(std.json.decode<std.json.Value>(c.given)?, "sa"), "private_key")?
         if key.starts_with("-----BEGIN PRIVATE KEY-----") { return key }
     }
     fail std.NotFound {}
@@ -128,78 +106,62 @@ priv fn cloud_request_json(r: net.Request) -> str {
         let value = match h.name { "x-amz-date" => "<yyyymmddThhmmssZ>", "authorization" => "<SigV4, see llm.enterprise.bedrock.sign>", _ => h.value.clone() }
         headers.push("[${std.json.encode(h.name)},${std.json.encode(value)}]")
     }
-    let path = r.url.strip_prefix(CLOUD_BASE) ?? "elsewhere: ${r.url}"
+    let path = r.url.strip_prefix(BASE) ?? "elsewhere: ${r.url}"
     "{\"body\":$body,\"headers\":[${std.text.join(headers, ",")}],\"method\":\"${r.method}\",\"path\":${std.json.encode(path)}}"
 }
 
-/// The prompts inside a request of the Rust app.
-priv fn ask_of(p: conf.LlmProvider, body: std.json.Value, model: str) -> Ask {
-    let (system, user) = match p {
-        .AzureOpenai => (text_at(first(body, "messages"), "content"), text_at(part(body, "messages").at(1) ?? .Null, "content"))
-        .Bedrock => (text_at(first(body, "system"), "text"), text_at(first(first(body, "messages"), "content"), "text"))
-        _ => (text_at(first(part(body, "systemInstruction"), "parts"), "text"), text_at(first(first(body, "contents"), "parts"), "text"))
+/// What the clouds are asked in a case, and what came of it.
+priv fn cloud_called(g: GivenCall) -> str needs { crypt.Crypt, plat.Secrets, std.sys.Clock } {
+    let task: conf.LlmTask = if g.task == "cleanup" { .Cleanup } else { .Rewrite }
+    let how = kit.trim(g.instructions ?? "")
+    let a = if task is .Cleanup { cleanup_ask(g.text, g.config, g.config.language) } else { rewrite_ask(g.text, how, g.config, g.hints) }
+    provide { net.Http.Scripted([net.answer(200, "{\"access_token\":\"ya29.test\",\"expires_in\":3600}").at("/token"), net.answer(200, g.reply.encode())]), api.Cancels.Live(), api.Tokens.Live() } {
+        let r = try {
+            let said = ask_enterprise_at(BASE, 1, a, g.config, task)?
+            if task is .Cleanup { checked_cleanup(g.text, said)? } else if how == "" { checked_rewrite(g.text, said)? } else { checked_guided_rewrite(g.text, said)? }
+        }
+        let result = result_json(r)
+        let sent = [cloud_request_json(s.request) for s in net.Script.sent() if s.what == .Request]
+        "{\"requests\":[${std.text.join(sent, ",")}],\"result\":$result}"
     }
-    let words = user ?? ""
-    let cut = words.rfind("\n\n<transcript>") ?? 0
-    // Gemma was given both in one.
-    if system is .None {
-        let before = words[..cut].clone()
-        let after = words[cut + 2..].clone()
-        return Ask { system: before, user: after, model: model.clone(), max_tokens: 0, timeout_ms: 5_000 }
-    }
-    Ask { system: system ?? "", user: words, model: model.clone(), max_tokens: 0, timeout_ms: 5_000 }
 }
 
-priv fn is_cloud(p: conf.LlmProvider) -> bool { p is .AzureOpenai | .Bedrock | .Vertex }
-
-test "whole requests to the clouds as in rust" {
-    let n = 0u64
+test "from the settings to the answer of a cloud as in rust" {
+    let tried = 0u64
     provide { std.sys.Host, std.tasks.PoolTasks, crypt.Crypt.Os, crypt.Crypt.Live, fake.Secrets() } {
         cloud_keys()?
-        for c in golden.cases("llm/llm.requests.json")? {
-            let given = std.json.decode<std.json.Value>(c.given)?
-            let (cfg, _) = conf.read(part(given, "config").encode())?
-            if !is_cloud(cfg.ai_cleanup.provider) { continue }
-            let task: conf.LlmTask = if text_at(given, "task") == .Some("cleanup") { .Cleanup } else { .Rewrite }
-            let want = std.json.decode<std.json.Value>(c.want)?
-            let requests = list(want, "requests")
-            let a = ask_of(cfg.ai_cleanup.provider, part(requests[requests.len() - 1], "body"), catalog.llm_model(cfg, task))
-            let replies: Vec<net.Reply> = [net.answer(200, "{\"access_token\":\"ya29.test\",\"expires_in\":3600}").at("/token"), net.answer(200, part(given, "reply").encode())]
-            provide { net.Http.Scripted(replies), api.Cancels.Live(), api.Tokens.Live() } {
-                let r = try ask_enterprise_at(CLOUD_BASE, 1, a, cfg, task)
-                let sent = [cloud_request_json(s.request) for s in net.Script.sent() if s.what == .Request]
-                assert golden.same("[${std.text.join(sent, ",")}]", part(want, "requests").encode())?
-                // The Rust app's result is that of the checks on it, which leave these answers as they are.
-                assert golden.same(rust_result(r), part(want, "result").encode())?
-            }
-            n += 1
+        for case in golden.cases("llm/llm.requests.json")? {
+            let g = std.json.decode<GivenCall>(case.given)?
+            if !catalog.llm(g.config.ai_cleanup.provider).enterprise { continue }
+            let got = cloud_called(g)
+            if !golden.same(got, case.want)? { assert "got $got, want ${case.want}" == "" }
+            tried += 1
         }
     }
-    assert n == 18
+    assert tried == 18
 }
 
 test "error answers of the clouds as in rust" {
-    let n = 0u64
+    let tried = 0u64
     provide { std.sys.Host, std.tasks.PoolTasks, crypt.Crypt.Os, crypt.Crypt.Live, fake.Secrets() } {
         cloud_keys()?
-        for c in golden.cases("llm/llm.error_answers.json")? {
-            let given = std.json.decode<std.json.Value>(c.given)?
-            let p = std.json.decode<conf.LlmProvider>(part(given, "provider").encode())?
-            if !is_cloud(p) { continue }
-            let cfg = conf.Config {}
-            cfg.ai_cleanup.provider = p
-            let (model, body) = (golden.text(given, "model")?, golden.text(given, "body")?)
-            if p is .AzureOpenai { cfg.ai_cleanup.azure_deployment = model.clone() }
-            let answer = net.answer(golden.uint(given, "status")?.to_u32(), body)
+        for case in golden.cases("llm/llm.error_answers.json")? {
+            let g = std.json.decode<GivenAnswer>(case.given)?
+            if !catalog.llm(g.provider).enterprise { continue }
+            let c = conf.Config {}
+            c.ai_cleanup.provider = g.provider
+            c.ai_cleanup.azure_deployment = g.model.clone()
+            let answer = net.answer(g.status, g.body)
             let token = net.answer(200, "{\"access_token\":\"ya29.test\"}")
-            let replies: Vec<net.Reply> = [token.clone().at("/token"), answer.clone().at("/v1/"), token.clone().at("/token"), answer.clone()]
-            provide { net.Http.Scripted(if p is .Vertex { replies } else { [answer.clone()] }), api.Cancels.Live(), api.Tokens.Live() } {
-                let r = try ask_enterprise_at(CLOUD_BASE, 1, Ask { system: "s", user: "u", model, max_tokens: 0, timeout_ms: 5_000 }, cfg, .Cleanup)
+            let replies: Vec<net.Reply> = if g.provider is .Vertex { [token.clone().at("/token"), answer.clone().at("/v1/"), token.clone().at("/token"), answer.clone()] } else { [answer.clone()] }
+            provide { net.Http.Scripted(replies), api.Cancels.Live(), api.Tokens.Live() } {
+                let got = result_json(try ask_enterprise_at(BASE, 1, Ask { system: "s", user: "u", model: g.model, max_tokens: 256, timeout_ms: 5_000 }, c, .Cleanup))
                 // On purpose: the Rust app logged what looks like a key.
-                assert golden.same(rust_result(r), c.want.replace("sk-test-key-12345", "[redacted]"))?
+                let want = case.want.replace("sk-test-key-12345", "[redacted]")
+                if !golden.same(got, want)? { assert "${case.given}: got $got, want $want" == "" }
             }
-            n += 1
+            tried += 1
         }
     }
-    assert n == 18
+    assert tried == 18
 }
