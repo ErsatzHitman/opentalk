@@ -1,32 +1,33 @@
-/// `models <name>` speaks tear's protocol for that model on standard input and output.
+/// `models <name>` plays that model for `tear test --host`; `models list` says which there are, each with its
+/// planted bugs.
 namespace models
 
-priv fn counter(o: tearkit.host.Open) needs { tearkit.host.Stage } {
-    let n = 0u64
-    let t = tearkit.host.Turn {}
-    loop {
-        t.choices.op(3, "Up")
-        t.choices.op(1, "Down")
-        t.check.that(n < 4 || o.bug.is_empty(), "small", "n is $n")
-        if n > 5 { t.check.label("big") }
-        t.seen = "$n"
-        let a = tearkit.host.Stage.turn(move t) ?? return
-        t = tearkit.host.Turn {}
-        if a.op() == "Up" { n += 1 } else if n > 0 { n -= 1 }
-    }
-}
+priv fn cover(label: str, min_percent: u64) -> tearkit.host.Cover { tearkit.host.Cover { label: label.clone(), min_percent } }
+
+/// Name and planted bugs of each model.
+priv const MODELS: [str; 1] = [
+    "dictation stale-result old-timer late-microphone forgotten-room",
+]
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        try { serve()?; 0 } catch { e => { std.sys.Stdio.eprintln("$e"); 3 } }
+        let name = std.sys.Env.arg(0) ?? "list"
+        if name == "list" {
+            for line in MODELS { std.sys.Stdio.write_out("$line\n") ?? () }
+            return 0
+        }
+        try { serve(name)?; 0 } catch { e => { std.sys.Stdio.eprintln("models $name: $e"); 3 } }
     }
 }
 
-priv fn serve() needs { std.sys.Fs, std.sys.Net, std.sys.Env } fails { tearkit.host.HostError } {
+priv fn serve(name: str) needs { std.sys.Fs, std.sys.Net, std.sys.Env } fails { tearkit.host.HostError } {
     let ch = tearkit.host.Channel.connect()?
     defer ch.close()
     let why: Option<tearkit.host.HostError> = provide { tearkit.host.Stage.On(ch) } {
-        while tearkit.host.Stage.begin(tearkit.host.Info { id: "counter", max_steps: 30, bug: "x", cover: [tearkit.host.Cover { label: "big", min_percent: 5 }] }) is .Some(o) { counter(o) }
+        match name {
+            "dictation" => while tearkit.host.Stage.begin(dictation_info()) is .Some(o) { dictation(o) }
+            _ => ()
+        }
         tearkit.host.Stage.problem()
     }
     if why is .Some(e) { fail e.clone() }

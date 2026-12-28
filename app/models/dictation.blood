@@ -1,0 +1,352 @@
+/// The core against the world it drives: any order of keys, clicks, timers, answers of the microphone and of the
+/// workers, late ones included, and settings that change meanwhile.
+namespace models
+
+/// A job as its worker sees it, and what the user has forbidden since it began.
+priv struct Work { seq: u64, ticket: core.Ticket, cancelled: bool = false, may_log: bool, may_keep: bool }
+@derive(Copy)
+priv struct Alarm { timer: core.Timer, turn: u64 }
+
+priv struct Desk {
+    s: core.State
+    bug: str
+    /// The recording the microphone is open for, and whether it said that it hears.
+    mic: Option<u64> = .None
+    live: bool = false
+    /// Recordings whose microphone still has to answer; some were dropped meanwhile.
+    answers: Vec<u64> = []
+    /// One of each name; `old` ones were replaced or have fired.
+    timers: Vec<Alarm> = []
+    old: Vec<Alarm> = []
+    jobs: Vec<Work> = []
+    /// Recordings the runner holds for "Retry".
+    sounds: Vec<u64> = []
+    /// Speakers and players are taken for this recording, and whether the speakers are off.
+    room: Option<u64> = .None
+    muted: bool = false
+    /// Mute and pause as they were when the microphone was opened; "mute off" clears the first.
+    mute: bool = false
+    pause: bool = false
+    esc: bool = false
+    shown: core.Phase = .Idle
+    pill: core.PillMode = .Idle
+    /// Where the text goes, and whether that moves with the front window.
+    target: Option<plat.Target> = .None
+    follows: bool = false
+    /// The newest number of a recording or retry.
+    newest: u64 = 0
+    capped: bool = false
+    over: bool = false
+}
+
+priv fn dictation_info() -> tearkit.host.Info {
+    tearkit.host.Info {
+        id: "dictation", description: "The dictation core in any order of events", max_steps: 40, bug: "stale-result"
+        cover: [
+            cover("done", 20), cover("answer after cancel", 10), cover("microphone answers late", 5), cover("held key", 20)
+            cover("limit reached", 1), cover("sent again", 2), cover("stopped before live", 10), cover("muted", 10)
+        ]
+    }
+}
+
+priv fn dictation(o: tearkit.host.Open) needs { tearkit.host.Stage } {
+    let c = conf.Config { activation_mode: if o.seed % 2 == 0 { .Tap } else { .Hold }, pause_media: o.seed % 3 == 0 }
+    let w = Desk { s: core.State.new(c, .Linux), bug: o.bug.clone() }
+    let t = tearkit.host.Turn {}
+    let first = w.s.begin()
+    for x in first { if x is .Phase { .. } { w.shown = .Thinking } }
+    w.obey(first, mut t.check)
+    loop {
+        w.rules(mut t.check)
+        w.offer(mut t.choices)
+        t.seen = "{\"phase\":\"${w.s.phase}\",\"mic\":${w.mic.is_some()},\"live\":${w.live},\"jobs\":${w.jobs.len()},\"kept\":${w.sounds.len()},\"muted\":${w.muted}}"
+        let a = tearkit.host.Stage.turn(move t) ?? return
+        t = tearkit.host.Turn {}
+        w.happens(a, mut t)
+    }
+}
+
+priv fn Desk.offer(w: Desk, mut out: tearkit.host.Choices) {
+    let hold = w.s.cfg.activation_mode is .Hold
+    out.op(12, "KeyDown")
+    out.op(if hold { 6 } else { 1 }, "KeyUp")
+    for name in ["Escape", "Interrupted", "PillClick", "CancelClick", "Toggle", "Start", "Stop", "Cancel", "Sleeping"] { out.op(1, name) }
+    out.op(if w.sounds.is_empty() { 1 } else { 20 }, "Retry")
+    for seq in w.answers { out.with(16, "MicLive", "seq", seq); out.with(1, "MicFailed", "seq", seq); out.with(1, "Refused", "seq", seq) }
+    for x in w.timers { out.add(match x.timer { .Arm => 20u64, .Cap => 2, .Prune => 1 }, "{\"op\":\"Timer\",\"name\":\"${x.timer}\",\"turn\":${x.turn}}") }
+    for j in w.jobs {
+        for (weight, how) in [(10u64, "Pasted"), (2, "Copied"), (2, "Nothing"), (6, "Kept"), (2, "Failed")] { out.add(weight, "{\"op\":\"Job\",\"seq\":${j.seq},\"how\":\"$how\"}") }
+        if j.cancelled { out.add(6, "{\"op\":\"Job\",\"seq\":${j.seq},\"how\":\"Cancelled\"}") }
+    }
+    for name in ["mute", "pause", "cues", "history", "audio", "hold", "bubble"] { out.add(1, "{\"op\":\"Switch\",\"name\":\"$name\"}") }
+    out.op(1, "ClearHistory")
+    out.op(1, "ShowPill")
+    out.op(1, "HidePill")
+    out.upto(3, "Front", "id", 5)
+    for x in w.old { if !(x.timer is .Prune) { out.add(2, "{\"op\":\"Timer\",\"name\":\"${x.timer}\",\"turn\":${x.turn}}") } }
+    if w.newest > 0 { out.op(1, "Quit") }
+}
+
+/// Turns an action into a message, sends it and checks what the core makes of it.
+priv fn Desk.happens(mut w: Desk, a: tearkit.host.Action, mut t: tearkit.host.Turn) {
+    let seq = a.num("seq")
+    let card = core.Card { title: "x" }
+    let msg: core.Msg = match a.op() {
+        "KeyDown" => .KeyDown, "KeyUp" => .KeyUp, "Escape" => .Escape, "Interrupted" => .Interrupted, "PillClick" => .PillClick
+        "CancelClick" => .CancelClick, "Toggle" => .Toggle, "Start" => .Start, "Stop" => .Stop, "Cancel" => .Cancel, "Retry" => .Retry
+        "Sleeping" => .Sleeping, "ClearHistory" => .ClearHistory, "ShowPill" => .ShowPill { on: true }, "HidePill" => .ShowPill { on: false }
+        "Quit" => .Quit
+        "MicLive" | "MicFailed" | "Refused" => {
+            w.answers.retain() { x => x != seq }
+            if w.mic != .Some(seq) { t.check.label("microphone answers late") }
+            match a.op() { "MicLive" => .MicLive { seq: seq }, "MicFailed" => .MicFailed { seq, card }, _ => .Refused { seq, card } }
+        }
+        "Timer" => w.fires(a)
+        "Job" => { w.job_ends(a, mut t); return }
+        "Switch" => w.switched(a.text("name"))
+        "Front" => { w.front(a.num("id"), mut t); return }
+        _ => { t.check.that(false, "model", "no action ${a.op()}"); return }
+    }
+    w.tell(move msg, mut t)
+}
+
+/// What reaches the core: with a planted bug the number in an answer or a timer is not looked at.
+priv fn Desk.planted(w: Desk, move m: core.Msg) -> core.Msg {
+    match move m {
+        .MicLive { seq } => .MicLive { seq: if w.bug == "late-microphone" { w.s.current() ?? seq } else { seq } }
+        .TimerFired { timer, turn } => .TimerFired { timer, turn: if w.bug == "old-timer" { w.newest_turn(timer) ?? turn } else { turn } }
+        other => other
+    }
+}
+
+priv fn Desk.fires(mut w: Desk, a: tearkit.host.Action) -> core.Msg {
+    let turn = a.num("turn")
+    let timer: core.Timer = match a.text("name") { "Timer.Arm" => .Arm, "Timer.Cap" => .Cap, _ => .Prune }
+    for x in w.timers { if x.turn == turn { w.old.push(x) } }
+    w.timers.retain() { x => x.turn != turn }
+    .TimerFired { timer, turn }
+}
+priv fn Desk.newest_turn(w: Desk, timer: core.Timer) -> Option<u64> { if (w.timers.find({ x => x.timer == timer })) is .Some(x) { .Some(x.turn) } else { .None } }
+
+priv fn Desk.switched(mut w: Desk, name: str) -> core.Msg {
+    let c = w.s.cfg.clone()
+    match name {
+        "mute" => { c.mute_system_audio = !c.mute_system_audio; if !c.mute_system_audio { w.mute = false } }
+        "pause" => c.pause_media = !c.pause_media
+        "cues" => c.audio_cues = !c.audio_cues
+        "history" => c.history_enabled = !c.history_enabled
+        "audio" => c.keep_failed_audio = !c.keep_failed_audio
+        "hold" => c.activation_mode = if c.activation_mode is .Hold { .Tap } else { .Hold }
+        _ => c.show_app_bubble = !c.show_app_bubble
+    }
+    for i in 0..w.jobs.len() {
+        if !c.history_enabled { w.jobs[i].may_log = false }
+        if !c.keep_failed_audio { w.jobs[i].may_keep = false }
+    }
+    .Settings { cfg: c, save: true }
+}
+
+/// The table of phases, written down a second time.
+priv fn Desk.expected(w: Desk, m: core.Msg) -> core.Phase {
+    let p = w.s.phase
+    if w.over { return .Idle }
+    if m is .Quit { return .Idle }
+    let ends = m is .Escape || m is .Cancel || m is .Interrupted
+    match p {
+        .Idle => if m is .KeyDown && w.s.cfg.activation_mode is .Hold { .Arming }
+            else if m is .KeyDown || m is .PillClick || m is .Toggle || m is .Start { .Recording { hold: false } }
+            else if m is .Retry && !w.sounds.is_empty() { .Thinking } else { p }
+        .Arming => if ends || m is .KeyUp || m is .Sleeping { .Idle } else if m is .TimerFired { timer: .Arm, .. } && w.current(m) { .Recording { hold: true } } else { p }
+        .Recording { hold } => if ends || m is .CancelClick || w.is_no_microphone(m) { .Idle }
+            else if m is .PillClick || m is .Toggle || m is .Stop || m is .Sleeping || (m is .TimerFired { timer: .Cap, .. } && w.current(m)) { .Thinking }
+            else if (hold && m is .KeyUp) || (!hold && m is .KeyDown) { .Thinking } else { p }
+        .Thinking => if m is .Escape || m is .Cancel || m is .CancelClick || w.is_no_microphone(m) { .Idle } else { p }
+    }
+}
+priv fn Desk.is_no_microphone(w: Desk, m: core.Msg) -> bool { if m is .Refused { seq, .. } | .MicFailed { seq, .. } { w.mic == .Some(seq) } else { false } }
+/// Whether a timer that fires is the one that was set last: [[Desk.fires]] has put that one into `old` a moment ago.
+priv fn Desk.current(w: Desk, m: core.Msg) -> bool {
+    if m is .TimerFired { timer, turn } {
+        let newest = 0u64
+        for x in w.old { if x.timer == timer && x.turn > newest { newest = x.turn } }
+        return w.newest_turn(timer) is .None && turn == newest
+    }
+    false
+}
+
+priv fn Desk.tell(mut w: Desk, move m: core.Msg, mut t: tearkit.host.Turn) {
+    w.s.at_ns += 1
+    let want = w.expected(m)
+    let p = w.s.phase
+    if (p is .Idle || p is .Arming) && (want is .Recording { .. } || want is .Thinking) {
+        w.target = w.s.front.clone()
+        w.follows = w.s.cfg.show_app_bubble
+        w.capped = false
+        if want is .Thinking { t.check.label("sent again") }
+        if want is .Recording { hold: true } { t.check.label("held key") }
+    }
+    if p is .Recording { .. } && want is .Thinking {
+        w.capped = m is .TimerFired { .. }
+        if !w.live { t.check.label("stopped before live") }
+    }
+    if m is .MicLive { seq } && w.mic == .Some(seq) { w.live = true }
+    if m is .MicFailed { seq, .. } | .Refused { seq, .. } && w.mic == .Some(seq) { w.mic = .None }
+    if m is .ClearHistory { for i in 0..w.jobs.len() { w.jobs[i].may_log = false } }
+    let (is_stale, is_quit) = (w.is_stale(m), m is .Quit)
+    let again = m is .Start && p is .Recording { .. } || m is .Stop && p is .Thinking
+    let sent = w.planted(move m)
+    let out = core.step(mut w.s, move sent)
+    t.reply = std.json.encode("$out")
+    t.check.that(w.s.phase == want, "phase", "expected $want, got ${w.s.phase}")
+    t.check.that(!w.over || out.is_empty(), "silent-after-quit", "$out")
+    t.check.that(!is_stale || out.is_empty(), "old-answer-changes-nothing", "$out")
+    t.check.that(!again || out.is_empty(), "twice-is-once", "$out")
+    if is_quit && !w.over {
+        w.over = true
+        t.check.that(!out.is_empty() && out[out.len() - 1] is .Shutdown, "shutdown-is-last", "$out")
+    }
+    w.obey(out, mut t.check)
+}
+/// It answers something that is over.
+priv fn Desk.is_stale(w: Desk, m: core.Msg) -> bool {
+    match m {
+        .MicLive { seq } | .MicFailed { seq, .. } | .Refused { seq, .. } => w.s.current() != .Some(seq)
+        .TimerFired { .. } => !w.current(m)
+        _ => false
+    }
+}
+
+/// The front window changes. Two windows each belong to one program; the last two do not tell theirs.
+priv fn Desk.front(mut w: Desk, id: u64, mut t: tearkit.host.Turn) {
+    let seen = plat.Target { id, pid: (id / 2).to_u32(), path: if id < 4 { "C:\\App${id / 2}.exe" } else { "" } }
+    let moves = w.follows && w.s.cfg.show_app_bubble && w.s.current().is_some()
+    let same_app = w.target is .Some(old) && old.pid == seen.pid
+    if moves { w.target = .Some(seen.clone()) }
+    let out = core.step(mut w.s, .Front { target: seen })
+    let want = if moves && !same_app && !w.over { 1u64 } else { 0u64 }
+    t.check.that(out.len() == want, "bubble-shows-the-app", "$out")
+    w.obey(out, mut t.check)
+}
+
+priv fn Desk.job_ends(mut w: Desk, a: tearkit.host.Action, mut t: tearkit.host.Turn) {
+    let seq = a.num("seq")
+    let at = w.jobs.find_index({ x => x.seq == seq }) ?? return
+    let j = w.jobs.remove(at) ?? return
+    let how = a.text("how")
+    let mine = w.s.current() == .Some(seq)
+    let kept = how == "Kept"
+    if kept { w.sounds.push(seq) }
+    let card = core.Card { title: "failed" }
+    let outcome: core.Outcome = match how {
+        "Pasted" => .Done { card: .None, copied: false }, "Copied" => .Done { card: .None, copied: true }, "Nothing" => .Nothing, "Cancelled" => .Cancelled
+        _ => .Failed { card, kept }
+    }
+    let entry: Option<hist.Entry> = if how == "Cancelled" { .None } else { .Some(hist.Entry { id: seq.to_i64() }) }
+    let logged = entry.is_some() && j.may_log && !w.over
+    let limit = mine && w.capped && (how == "Pasted" || how == "Copied")
+    let out = core.step(mut w.s, .JobDone { seq: if w.bug == "stale-result" { w.s.current() ?? seq } else { seq }, ticket: j.ticket, outcome, entry })
+    t.reply = std.json.encode("$out")
+    let (entries, limits, toasts, others) = (0u64, 0u64, 0u64, 0u64)
+    for x in out {
+        match x {
+            .AddEntry { .. } => entries += 1
+            .Toast { card, .. } => { toasts += 1; if card.title == "Recording limit reached" { limits += 1 } }
+            .DropKept { .. } => {}
+            _ => others += 1
+        }
+    }
+    let c = t.check
+    c.that(entries == (if logged { 1u64 } else { 0 }), "history-as-allowed", "$entries entries for job $seq ($how), allowed: ${j.may_log}")
+    c.that(mine || toasts + others == 0, "cancelled-never-shows", "job $seq is not the current one: $out")
+    c.that(!mine || w.s.phase is .Idle, "phase", "${w.s.phase} after the answer")
+    c.that(limits == (if limit { 1u64 } else { 0 }), "limit-is-told", "$limits times")
+    c.that(toasts < 2, "one-toast", "$out")
+    if kept && !w.over { c.that((w.s.kept == .Some(seq)) == (mine && j.may_keep), "kept-as-allowed", "kept: ${w.s.kept}") }
+    if mine && how == "Pasted" { c.label("done") }
+    if limit { c.label("limit reached") }
+    if !mine { c.label("answer after cancel") }
+    if kept && w.over { w.sounds.retain() { x => x != seq } }
+    t.check = c
+    w.obey(out, mut t.check)
+}
+
+/// Does what the runner would do, and checks that the command makes sense now.
+priv fn Desk.obey(mut w: Desk, cmds: Vec<core.Cmd>, mut c: tearkit.host.Check) {
+    for x in cmds {
+        match x {
+            .EscCapture { on } => { c.that(w.esc != on, "escape-told-once", "$on again"); w.esc = on }
+            .Phase { phase } => { c.that(w.shown != phase, "phase-told-once", "$phase again"); w.shown = phase }
+            .Pill { mode } => w.pill = mode
+            .SetTimer { timer, turn, ms } => {
+                let want = match timer { .Arm => core.ARM_MS, .Cap => core.MAX_RECORDING_MS, .Prune => core.PRUNE_MS }
+                c.that(ms == want, "timer-length", "$timer of $ms ms")
+                for old in w.timers { if old.timer == timer { w.old.push(old) } }
+                w.timers.retain() { old => old.timer != timer }
+                w.timers.push(Alarm { timer, turn })
+            }
+            .OpenMic { seq } => {
+                c.that(w.mic is .None && w.pill is .Preparing, "microphone-opened-once", "for $seq while ${w.mic} is open")
+                c.that(seq > w.newest, "numbers-grow", "$seq after ${w.newest}")
+                w.newest = seq
+                w.mic = .Some(seq)
+                w.live = false
+                w.answers.push(seq)
+                w.mute = w.s.cfg.mute_system_audio
+                w.pause = w.s.cfg.pause_media
+            }
+            .CloseMic { seq } => { c.that(w.mic == .Some(seq) && w.live, "only-a-live-microphone-is-closed", "$seq"); w.mic = .None }
+            .DropMic { seq } => { c.that(w.mic == .Some(seq), "only-an-open-microphone-is-dropped", "$seq"); w.mic = .None }
+            .RoomBegin { seq, cue, pause, mute } => {
+                c.that(w.room is .None && w.mic == .Some(seq) && w.pill is .Recording, "room-taken-once", "for $seq while ${w.room} has it")
+                c.that(cue == w.s.cfg.audio_cues && pause == w.pause && mute == w.mute && (cue || pause || mute), "room-as-set", "$cue $pause $mute")
+                w.room = .Some(seq)
+                w.muted = mute
+                if mute { c.label("muted") }
+            }
+            .RoomUnmute { seq } => { c.that(w.room == .Some(seq) && w.muted, "only-muted-is-unmuted", "$seq"); w.muted = false }
+            .RoomEnd { cue, .. } => {
+                c.that(w.room.is_some() || cue, "room-given-back-once", "")
+                if !(w.bug == "forgotten-room" && !cue) { w.room = .None; w.muted = false }
+            }
+            .RunJob { seq, source, ticket, target } => {
+                c.that(w.mic is .None && w.room is .None, "job-after-microphone", "job $seq")
+                if source is .Kept { seq: old } {
+                    c.that(w.sounds.contains(old) && seq > w.newest, "sent-again-from-kept", "$old")
+                    w.sounds.retain() { s => s != old }
+                    w.newest = seq
+                } else { c.that(seq == w.newest, "job-of-the-recording", "$seq, not ${w.newest}") }
+                c.that(!w.jobs.any({ j => j.seq == seq }), "one-job-each", "$seq")
+                c.that(target == w.target, "text-goes-to-the-front", "$target, not ${w.target}")
+                c.that(ticket.history == w.s.cfg.history_enabled && ticket.audio == w.s.cfg.keep_failed_audio, "ticket-as-set", "$ticket")
+                w.jobs.push(Work { seq, ticket, may_log: ticket.history, may_keep: ticket.audio })
+            }
+            .CancelJob { seq } => for i in 0..w.jobs.len() { if w.jobs[i].seq == seq { w.jobs[i].cancelled = true } }
+            .PillApp { seq, target } => c.that(w.s.current() == .Some(seq) && w.follows && w.target == .Some(target.clone()), "bubble-shows-the-app", "$target")
+            .DropKept { seq } => { c.that(w.sounds.contains(seq), "only-kept-is-dropped", "$seq"); w.sounds.retain() { s => s != seq } }
+            .Toast { retry, .. } => c.that(!w.s.phase.busy() && (!retry || w.s.can_retry()), "toast-when-idle", "")
+            _ => ()
+        }
+    }
+}
+
+/// What holds after every step.
+priv fn Desk.rules(w: Desk, mut c: tearkit.host.Check) {
+    let p = w.s.phase
+    c.that(w.esc == p.busy(), "escape-is-ours-while-busy", "$p, taken: ${w.esc}")
+    c.that(w.shown == p, "phase-is-told", "told ${w.shown}, is $p")
+    c.that(!(p is .Recording { .. }) || w.mic.is_some(), "recording-has-a-microphone", "")
+    c.that(p.busy() || w.mic is .None, "microphone-only-while-recording", "open for ${w.mic} in $p")
+    c.that(p is .Recording { .. } || (w.room is .None && !w.muted), "speakers-come-back", "still taken in $p")
+    c.that(w.muted == (w.room.is_some() && w.mute), "muted-as-set", "muted: ${w.muted}")
+    c.that(!(p is .Arming) || w.newest_turn(.Arm).is_some(), "arming-has-a-timer", "")
+    c.that(!(p is .Recording { .. }) || w.newest_turn(.Cap).is_some(), "recording-has-a-limit", "")
+    if p is .Thinking {
+        let seq = w.s.current() ?? 0
+        c.that(w.jobs.any({ j => j.seq == seq && !j.cancelled }) || (w.mic == .Some(seq) && w.answers.contains(seq)), "thinking-will-end", "nobody will answer for $seq")
+    }
+    let resting = if w.s.pill_hidden { core.PillMode.Hidden } else { core.PillMode.Idle }
+    let want = match p { .Idle | .Arming => resting, .Recording { .. } => if w.live { core.PillMode.Recording } else { core.PillMode.Preparing }, .Thinking => core.PillMode.Thinking }
+    c.that(w.pill == want, "pill-shows-the-phase", "${w.pill} in $p")
+    c.that(w.over || w.sounds.len() == (if w.s.can_retry() { 1u64 } else { 0 }), "newest-failure-is-kept", "${w.sounds} kept, can retry: ${w.s.can_retry()}")
+    c.that((p is .Idle || p is .Arming) == (w.s.current() is .None), "current-matches-phase", "${w.s.current()} in $p")
+}
