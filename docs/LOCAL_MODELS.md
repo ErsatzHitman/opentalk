@@ -1,6 +1,6 @@
 # Local speech-to-text models
 
-OpenTalk can transcribe on your PC instead of a cloud provider: **Settings → Speech-to-Text → Use a local model**.
+OpenTalk can transcribe on your own computer instead of a cloud provider: **Settings → Speech-to-Text → Use a local model**.
 There is no API key, and the audio never leaves the machine. A model is downloaded once. It then runs in a
 background process, kept loaded so dictations don't wait for it.
 
@@ -15,16 +15,41 @@ background process, kept loaded so dictations don't wait for it.
   - **`onnxruntime.dll` renamed:** it is installed as `ot-onnxrt.dll`, and the executables' import tables are patched
     to load it. This avoids the older `onnxruntime.dll` that Windows 11 ships in System32, a fix taken from
     OpenWhispr.
+  - **macOS** is different: see [On a Mac](#on-a-mac). **Linux** works like the Mac, with the wheels for Linux (30 MB)
+    and `ot-net.so`.
 - **Models:** the official int8 exports of the sherpa-onnx `asr-models` release.
   - Qwen3-ASR 1.7B is the exception: it is a community export on Hugging Face, because GitHub cannot host its files.
-  - Archives are unpacked with Windows' own `tar.exe`, and only the files the model uses are kept.
+  - Every download is checked against a SHA-256 in the app before it is unpacked, and only the files the model uses are kept.
 - **Inference:** sherpa-onnx's websocket server on `127.0.0.1`, started for the chosen model and kept warm.
-  - The server is in a kill-on-close job object, so it ends with OpenTalk.
+  - On Windows the server is in a kill-on-close job object, so it ends with OpenTalk.
   - Long dictations are cut at pauses: 28 s pieces for Whisper, 120 s for Parakeet and Qwen.
   - Nemotron streams while you speak.
-- **Files:** everything lives under `%APPDATA%\OpenTalk\local`. Delete a model from its row (the × on hover).
+- **Files:** everything lives under `%APPDATA%\OpenTalk\local`, on a Mac under
+  `~/Library/Application Support/OpenTalk/local`, on Linux under `~/.local/share/opentalk/local`. Delete a model from its row (the × on hover).
 - **Mirror:** `OPENTALK_LOCAL_MIRROR=https://your.mirror/folder` downloads the same file names from a mirror, for
   offline or managed installs.
+
+## On a Mac
+
+The models, the servers and the protocol are the same. What differs:
+
+- **Engine:** two PyPI wheels of the same release, `sherpa-onnx-bin` (the servers) and `sherpa-onnx-core`
+  (`libonnxruntime.dylib`), pinned by SHA-256: about 22 MB on Apple silicon, 25 MB on Intel. The files are used exactly
+  as published, because macOS ends a modified arm64 executable. The engine follows the Mac's own CPU, also when the
+  Intel half of OpenTalk runs under Rosetta.
+- **Loopback only:** the servers have no bind-address option and would listen on every interface. OpenTalk starts them
+  with a small library of its own (`ot-net.dylib`, from `tools/loopback/socket_macos.c`) that redirects every listener
+  to 127.0.0.1 and reports itself on the first line. A server that does not report it is ended before it opens a
+  socket. For the same reason the macOS firewall never asks about incoming connections.
+- **Ends with OpenTalk:** the same library watches OpenTalk and ends the server when OpenTalk quits, crashes or is
+  force-quit.
+- **CPU only:** no Core ML. The models are int8-quantized with operations that ONNX Runtime's Core ML provider does not
+  support, so most of the work would stay on the CPU and be cut into small pieces.
+- **Threads:** as many as the Mac has fast (performance) cores, at most four. An efficiency core would hold up the others.
+- **Backups:** the folder is excluded from Time Machine, because everything in it can be downloaded again.
+- **A new Mac:** Migration Assistant copies the models, but an Intel Mac's engine does not suit Apple silicon. OpenTalk
+  downloads the right engine at the next start and deletes the other one. An engine of an older version is deleted the
+  same way.
 
 ## The tags, and why each model got its tag
 

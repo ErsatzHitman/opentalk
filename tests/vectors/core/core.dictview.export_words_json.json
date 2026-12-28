@@ -1,0 +1,3 @@
+{"fn":"core.dictview.export_words_json","cases":[
+{"in":{"words":["A","B c"]},"out":"{\n  \"dictionary\": [\n    \"A\",\n    \"B c\"\n  ]\n}"}
+]}

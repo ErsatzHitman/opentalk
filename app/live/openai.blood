@@ -1,0 +1,138 @@
+/// OpenAI Realtime, for transcription only. The server cuts the sound into items and each gets its text.
+namespace live
+
+pub struct Realtime {
+    priv url: str
+    priv key: str
+    /// `session.update`
+    priv setup: str
+    priv setup_sent: bool = false
+    priv ready: bool = false
+    /// In the order the server committed them, which is the order of the text.
+    priv items: Vec<Item> = []
+    priv finalize_sent: bool = false
+    /// The last commit was answered, if only with "there was nothing left".
+    priv commit_answered: bool = false
+    /// Items the server ends by itself, after a pause: their commit is no answer to ours.
+    priv cut: Vec<str> = []
+    /// The server's words about an item it has no text for.
+    priv failed: Option<str> = .None
+    priv fault: Option<api.Fault> = .None
+}
+priv struct Item {
+    id: str
+    text: str = ""
+    partial: str = ""
+    /// Committed, and its text has neither come nor failed.
+    waiting: bool = false
+}
+
+priv const REALTIME_MODEL: str = "gpt-4o-mini-transcribe"
+priv const TRANSCRIPTION: str = "conversation.item.input_audio_transcription."
+
+pub fn Realtime.new(o: stt.Options, l: stt.Login) -> Realtime fails { api.Fault } {
+    let model = kit.trim(o.model)
+    Realtime {
+        key: key_of(l, "OpenAI")?, url: "${server(l, "wss://api.openai.com")}/v1/realtime?intent=transcription"
+        setup: session_update(if model == "" { REALTIME_MODEL } else { model }, chosen_language(o))
+    }
+}
+
+/// Lower rates than 24 kHz are refused. The threshold is above the usual 0.5, so that the noise of a
+/// room does not open an item.
+priv fn session_update(model: str, language: Option<str>) -> str {
+    let spoken = match language { .Some(l) => ",\"language\":${std.json.encode(base_language(l))}", .None => "" }
+    let head = r#"{"type":"session.update","session":{"type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"#
+    let tail = r#"},"turn_detection":{"type":"server_vad","threshold":0.6,"silence_duration_ms":600,"prefix_padding_ms":500}}}}}"#
+    "$head${std.json.encode(model)}$spoken$tail"
+}
+
+/// Where the item is in `items`; a new one goes to the end.
+priv fn Realtime.item(mut r: Realtime, id: str) -> u64 {
+    for i in 0..r.items.len() { if r.items[i].id == id { return i } }
+    r.items.push(Item { id: id.clone() })
+    r.items.len() - 1
+}
+
+priv fn Realtime.transcription(mut r: Realtime, what: str, v: std.json.Value) -> bool {
+    let id = words_at(v, ["item_id"])
+    match what {
+        "delta" => {
+            let more = words_at(v, ["delta"])
+            if more == "" { return false }
+            let i = r.item(id)
+            r.items[i].partial.push(more)
+            true
+        }
+        "completed" => {
+            let i = r.item(id)
+            let text = kit.trim(words_at(v, ["transcript"])).clone()
+            if text != "" { r.items[i].text = text }
+            r.items[i].partial = ""
+            r.items[i].waiting = false
+            true
+        }
+        "failed" => {
+            for i in 0..r.items.len() { if r.items[i].id == id { r.items[i].partial = ""; r.items[i].waiting = false } }
+            r.failed = .Some(words_at(v, ["error", "message"]))
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn Realtime.trouble(mut r: Realtime, v: std.json.Value) {
+    let why = words_at(v, ["error", "message"])
+    if r.finalize_sent { r.commit_answered = true }
+    // The server had already taken all of the sound.
+    if words_at(v, ["error", "code"]) == "input_audio_buffer_commit_empty" || why.contains("buffer too small") || why.contains("commit_empty") { return }
+    r.fault = .Some(told(r, "OpenAI Realtime reported an error.", if why == "" { "OpenAI error" } else { why }))
+}
+
+impl Protocol for Realtime {
+    fn name(x: Self) -> str { "OpenAI" }
+    fn secrets(x: Self) -> Vec<str> { [x.key.clone()] }
+    fn request(x: Self) -> net.Request { net.Request.get(x.url).with("Authorization", "Bearer ${x.key}") }
+    fn ready(x: Self) -> bool { x.ready }
+    fn frame(mut x: Self, pcm: [i16]) -> Act {
+        .Send { text: "{\"type\":\"input_audio_buffer.append\",\"audio\":\"${std.enc.base64_str(pcm_bytes(to_24k(pcm)), .Standard)}\"}" }
+    }
+    fn heard(mut x: Self, v: std.json.Value, mut out: Vec<Act>) -> bool {
+        let kind = words_at(v, ["type"])
+        if kind.starts_with(TRANSCRIPTION) { return x.transcription(kind[TRANSCRIPTION.len()..], v) }
+        match kind {
+            "session.created" => {
+                if !x.setup_sent { out.push(.Send { text: x.setup.clone() }) }
+                x.setup_sent = true
+                false
+            }
+            "session.updated" => { x.ready = true; true }
+            "input_audio_buffer.speech_stopped" => {
+                let id = words_at(v, ["item_id"])
+                if id != "" { x.cut.push(id) }
+                false
+            }
+            "input_audio_buffer.committed" => {
+                let id = words_at(v, ["item_id"])
+                if id != "" { let i = x.item(id); x.items[i].waiting = true }
+                // Its own commit may cross ours. Ours is answered after it, if only with "there was nothing left".
+                if x.finalize_sent && (id == "" || !x.cut.contains(id)) { x.commit_answered = true }
+                true
+            }
+            "error" => { x.trouble(v); true }
+            _ => false
+        }
+    }
+    fn finalize(mut x: Self) -> Act { x.finalize_sent = true; .Send { text: r#"{"type":"input_audio_buffer.commit"}"# } }
+    fn finalized(x: Self) -> bool { x.finalize_sent }
+    fn done(x: Self) -> bool { x.finalize_sent && x.commit_answered && !x.items.any() { i => i.waiting } }
+    fn pending(x: Self) -> bool { x.items.any() { i => i.waiting || i.partial != "" } }
+    fn hole(x: Self) -> Option<str> { x.failed.clone() }
+    fn text(x: Self) -> str {
+        let all: Vec<str> = []
+        for i in x.items { let t = if i.text != "" { i.text.clone() } else { kit.trim(i.partial).clone() }; if t != "" { all.push(t) } }
+        std.text.join(all, " ")
+    }
+    fn fault(x: Self) -> Option<api.Fault> { x.fault.clone() }
+    fn set_fault(mut x: Self, f: api.Fault) { x.fault = .Some(f.clone()) }
+}

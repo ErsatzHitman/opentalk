@@ -1,0 +1,402 @@
+/// The same as the tests of `popup`, with a real Rune: that its events are what those tests take for granted.
+namespace popupscreen
+
+priv const CLEANUP: nav.Route = nav.Route.Settings { section: .Cleanup }
+priv fn history(n: u64) -> page.Data { let d = data(); d.history = hist.Recent { entries: entries(n) }; d }
+
+test "home is drawn, walked with the keys and left for a page" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { scope {
+        let ran = fork { rune() }
+        let x = Desk.new(conf.Config {}, history(3))
+        x.order(.Toggle)
+        let home = x.dump()
+        assert focused(home) == "f7"
+        assert names(home) == "OpenTalk|Ready|Ready|Start dictation: Ctrl + Win|History|Dictionary|Settings|Recent|Copy: Dictation 1|Copy: Dictation 2|Hide floating pill|Quit OpenTalk|OpenTalk"
+        x.keys(["Tab", "Tab"])
+        assert focused(x.dump()) == "f22"
+        x.keys(["Up", "Up"])
+        assert focused(x.dump()) == "f29"
+        x.keys(["Home", "Down", "Enter"])
+        let page = x.dump()
+        assert x.p.route() == .History && focused(page) == "f7" && names(page).contains("|3 dictations ")
+        x.key("Escape")
+        assert x.p.route() == .Home && focused(x.dump()) == "f7"
+        x.key("Escape")
+        assert !x.p.is_open()
+        // Again, right after; what still comes of the first window does not close the second
+        x.now += 400
+        x.order(.Toggle)
+        assert x.p.is_open() && focused(x.dump()) == "f7"
+        x.press("f27")
+        assert !x.p.is_open() && x.outs.any({ o => o is .ShowPill { on: false } })
+        // Rune has long said that this one is closed, and the third one closes when the keys go elsewhere
+        x.now += 5000
+        x.order(.Toggle)
+        assert x.p.is_open()
+        x.tell(.Ui { event: .Window { win: WIN, state: 4 } })
+        assert !x.p.is_open()
+        x.quit()
+        assert std.tasks.Task.join_ok(move ran) == 0
+    } }
+}
+
+test "a page comes back where it was scrolled to" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { scope {
+        let ran = fork { rune() }
+        let x = Desk.new(conf.Config {}, history(100))
+        x.order(.Open { route: .History })
+        x.wheel("page1", -900.0)
+        let before = x.dump()
+        assert !there(before, "i100") && there(before, "i116")
+        x.press("i116")
+        assert x.p.route() is .HistoryEntry { .. }
+        x.key("Escape")
+        let after = x.dump()
+        assert x.p.route() == .History && focused(after) == "i116" && bounds(after, "i118") == bounds(before, "i118")
+        // Far away with the keys: the last row, which nobody has drawn yet
+        x.keys(["End", "Up"])
+        assert focused(x.dump()) == "i199"
+        x.key("Down"); x.key("Down")
+        let top = x.dump()
+        assert focused(top) == "i1" && bounds(top, "i1") != "not there"
+        x.key("Escape")
+        x.key("End", 2)
+        assert there(x.dump(), "i199")
+        x.key("Home", 2)
+        assert there(x.dump(), "i100")
+        x.quit()
+        assert std.tasks.Task.join_ok(move ran) == 0
+    } }
+}
+
+test "fields keep, restore and save what is typed" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { scope {
+        let ran = fork { rune() }
+        let x = Desk.new(conf.Config {}, data())
+        x.order(.Open { route: CLEANUP })
+        x.press("i2")
+        assert focused(x.dump()) == "i2"
+        x.chord("a")
+        x.typed("shorten this")
+        assert value(x.dump(), "i2") == "shorten this"
+        x.key("Escape")
+        assert value(x.dump(), "i2") == "rewrite this concisely" && focused(x.dump()) == "i2"
+        x.key("Escape")
+        assert focused(x.dump()) == "f7" && x.p.route() == CLEANUP
+        x.key("Enter")
+        assert focused(x.dump()) == "i2"
+        x.chord("a")
+        x.typed("shorten this")
+        x.key("Tab")
+        assert saved(x) is .Some(c) && c.rewrite_trigger == "shorten this"
+        // Another page in between, whose field has the same number
+        x.press("i21")
+        assert x.p.route() == (nav.Route.Pick { picker: .LlmProvider })
+        x.key("Escape")
+        let there = x.dump()
+        assert value(there, "i2") == "shorten this" && focused(there) == "i21"
+        x.press("i2")
+        x.typed(" it")
+        x.order(.Close)
+        assert saved(x) is .Some(c) && c.rewrite_trigger.contains(" it")
+        x.quit()
+        assert std.tasks.Task.join_ok(move ran) == 0
+    } }
+}
+priv const PHRASE: str = "rewrite this concisely"
+
+/// The trigger phrase after these keys, pressed one after the other with the caret behind it. One of more than one
+/// character without a name of its own is typed.
+priv fn Desk.phrase(mut x: Desk, keys: [(str, u8)]) -> str needs { ui.Raw, std.sys.Stdio } {
+    x.order(.Open { route: .Dictionary })
+    x.order(.Open { route: CLEANUP })
+    x.press("i2")
+    x.key("End")
+    for (k, mods) in keys { x.key(k, mods) }
+    let now = value(x.dump(), "i2")
+    // The next one begins with the same text
+    x.key("Escape")
+    now
+}
+
+test "a field knows the shortcuts of the system" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { scope {
+        let ran = fork { rune() }
+        let twice = "$PHRASE$PHRASE"
+        for os in [hotkey.Os.Windows, .Mac, .Linux] {
+            let x = Desk.new(conf.Config {}, data_on(os))
+            let mac = os is .Mac
+            let main = popup.main_key(os)
+            // What the other systems use for the same is no shortcut here
+            let other = if mac { popup.CTRL } else { WINKEY }
+            let word = if mac { popup.ALT } else { popup.CTRL }
+            assert x.phrase([("a", main), ("x", 0)]) == "x"
+            assert x.phrase([("a", main), ("x", main)]) == ""
+            assert x.phrase([("a", main), ("x", main), ("v", main), ("v", main)]) == twice
+            assert x.phrase([("a", main), ("c", main), ("End", 0), ("v", main)]) == twice
+            assert x.phrase([("a", main), ("x", 0), ("z", main)]) == PHRASE
+            assert x.phrase([("a", main), ("x", 0), ("z", main), ("z", main | popup.SHIFT)]) == "x"
+            assert x.phrase([("a", main), ("x", 0), ("z", main), ("y", main)]) == (if mac { PHRASE } else { "x" })
+            assert x.phrase([("a", main), ("x", 0), ("z", other)]) != PHRASE
+            assert x.phrase([("Left", word), ("x", 0)]) == "rewrite this xconcisely"
+            assert x.phrase([("Left", word | popup.SHIFT), ("x", 0)]) == "rewrite this x"
+            assert x.phrase([("Home", 0), ("Right", word), ("x", 0)]) == (if mac { "rewritex this concisely" } else { "rewrite xthis concisely" })
+            assert x.phrase([("Backspace", word)]) == "rewrite this "
+            assert x.phrase([("Home", 0), ("Delete", word)]) == (if mac { " this concisely" } else { "this concisely" })
+            if mac {
+                assert x.phrase([("Left", popup.CMD), ("x", 0)]) == "x$PHRASE"
+                assert x.phrase([("Left", popup.CMD), ("Right", popup.CMD), ("x", 0)]) == "${PHRASE}x"
+                assert x.phrase([("Up", popup.CMD), ("x", 0)]) == "x$PHRASE"
+                assert x.phrase([("Left", popup.CMD | popup.SHIFT), ("x", 0)]) == "x"
+                assert x.phrase([("Backspace", popup.CMD)]) == ""
+                // Those of every text on a Mac
+                assert x.phrase([("a", popup.CTRL), ("x", 0)]) == "x$PHRASE"
+                assert x.phrase([("a", popup.CTRL), ("e", popup.CTRL), ("x", 0)]) == "${PHRASE}x"
+                assert x.phrase([("a", popup.CTRL), ("k", popup.CTRL)]) == ""
+            } else {
+                assert x.phrase([("Home", popup.CTRL), ("x", 0)]) == "x$PHRASE"
+                assert x.phrase([("Home", popup.SHIFT), ("x", 0)]) == "x"
+            }
+            x.order(.Close)
+        }
+        let last = Desk.new(conf.Config {}, data())
+        last.quit()
+        assert std.tasks.Task.join_ok(move ran) == 0
+    } }
+}
+
+/// As the bridge tells of the keys: none of these work if it names one of them otherwise.
+test "the shortcuts of a page are those of the system" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { scope {
+        let ran = fork { rune() }
+        for os in [hotkey.Os.Windows, .Mac, .Linux] {
+            let d = data_on(os)
+            d.history = hist.Recent { entries: entries(100) }
+            let x = Desk.new(conf.Config {}, d)
+            let mac = os is .Mac
+            let (top, end) = if mac { ("Up", "Down") } else { ("Home", "End") }
+            x.order(.Open { route: .History })
+            x.keys(["Escape"])
+            x.order(.Open { route: .History })
+            assert there(x.dump(), "i100")
+            x.chord(end)
+            assert there(x.dump(), "i199")
+            x.chord(top)
+            assert there(x.dump(), "i100") && !there(x.dump(), "i199")
+            x.order(.Open { route: .Dictionary })
+            x.press("i10")
+            x.typed("Rune")
+            let before = x.p.route()
+            if mac {
+                x.key(" ", popup.CTRL | popup.CMD)
+                assert x.pickers == 1 && value(x.dump(), "i10") == "Rune"
+                x.chord("[")
+                assert x.p.route() != before
+                x.order(.Open { route: .History })
+                x.chord(",")
+                assert x.p.route() == .SettingsIndex
+                x.chord("Left")
+                assert x.p.route() == .Home
+                x.chord("Down")
+                assert focused(x.dump()) == "f29"
+                x.chord("Up")
+                assert focused(x.dump()) != "f29"
+                x.chord("w")
+                assert !x.p.is_open()
+            } else {
+                x.chord("[")
+                assert x.p.route() == before
+                x.key("Left", popup.ALT)
+                assert x.p.route() != before
+                x.chord("w")
+                assert x.p.is_open()
+                x.order(.Close)
+            }
+        }
+        let last = Desk.new(conf.Config {}, data())
+        last.quit()
+        assert std.tasks.Task.join_ok(move ran) == 0
+    } }
+}
+
+test "up and down lead out of a field at its first and its last line" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { scope {
+        let ran = fork { rune() }
+        for os in [hotkey.Os.Windows, .Mac, .Linux] {
+            let c = conf.Config {}
+            c.ai_cleanup.enabled = true
+            let x = Desk.new(c, data_on(os))
+            x.order(.Open { route: CLEANUP })
+            x.press("i2")
+            x.chord("a")
+            x.typed("shorten this")
+            x.key("Down")
+            let below = focused(x.dump())
+            assert below != "i2" && saved(x) is .Some(c) && c.rewrite_trigger == "shorten this"
+            x.key("Up")
+            assert focused(x.dump()) == "i2"
+            x.press(PROMPT)
+            x.chord("a")
+            x.typed("one"); x.key("Enter"); x.typed("two")
+            x.key("Up")
+            assert focused(x.dump()) == PROMPT
+            x.key("Up")
+            assert focused(x.dump()) != PROMPT && value(x.dump(), PROMPT) == "one\\ntwo"
+            x.order(.Close)
+        }
+        let last = Desk.new(conf.Config {}, data())
+        last.quit()
+        assert std.tasks.Task.join_ok(move ran) == 0
+    } }
+}
+priv const PROMPT: str = "i40"
+priv const WINKEY: u8 = 16
+priv fn saved(x: Desk) -> Option<conf.Config> {
+    let last: Option<conf.Config> = .None
+    for o in x.outs { if o is .Effect { effect: .Saved, cfg: .Some(c) } { last = .Some(c.clone()) } }
+    last
+}
+
+test "words are added one after the other, and removed with delete" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { scope {
+        let ran = fork { rune() }
+        let x = Desk.new(conf.Config {}, data())
+        x.order(.Open { route: .Dictionary })
+        x.press("i10")
+        for w in ["Rune", "Blood", "Tear"] {
+            x.typed(w)
+            x.key("Enter")
+            let now = x.dump()
+            assert value(now, "i10") == "" && focused(now) == "i10"
+        }
+        x.press("i101")
+        let now = x.dump()
+        assert value(now, "i10") == "Blood" && focused(now) == "i10"
+        x.typed("x"); x.key("Enter")
+        assert saved(x) is .Some(c) && c.dictionary == ["Rune", "Bloodx", "Tear"]
+        // Out of the field, up to the last row, and gone
+        x.keys(["Escape", "Up", "Up", "Up", "Up", "Up", "Delete"])
+        assert saved(x) is .Some(c) && c.dictionary == ["Rune", "Bloodx"]
+        x.quit()
+        assert std.tasks.Task.join_ok(move ran) == 0
+    } }
+}
+
+test "a question holds the keys until it is answered" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { scope {
+        let ran = fork { rune() }
+        let x = Desk.new(conf.Config {}, history(5))
+        x.order(.Open { route: .Settings { section: .About } })
+        x.press("i4")
+        assert focused(x.dump()) == "f2"
+        x.key("Tab")
+        assert focused(x.dump()) == "f3"
+        x.key("Left")
+        assert focused(x.dump()) == "f2"
+        x.key("Escape")
+        let after = x.dump()
+        assert focused(after) == "i4" && !there(after, "f2") && x.p.is_open()
+        x.keys(["Enter", "Right", "Enter"])
+        assert x.outs.any({ o => o is .Effect { effect: .Reset, .. } })
+        assert names(x.dump()).contains("App data reset")
+        x.step(3.0)
+        assert !names(x.dump()).contains("App data reset")
+        x.quit()
+        assert std.tasks.Task.join_ok(move ran) == 0
+    } }
+}
+
+test "a recording of keys ends with a press on nothing, and starts with one on its field" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { scope {
+        let ran = fork { rune() }
+        let x = Desk.new(conf.Config {}, data())
+        x.order(.Open { route: .Settings { section: .Hotkeys } })
+        x.press("i1")
+        assert x.p.capture is .Some(_) && x.outs.len() > 0 && x.outs[x.outs.len() - 1] is .Effect { effect: .BeginCapture { .. }, .. }
+        x.step(1.0)
+        assert x.p.capture is .Some(_)
+        x.press("end")
+        assert x.p.capture is .None && x.outs.any({ o => o is .Effect { effect: .EndCapture, .. } })
+        x.quit()
+        assert std.tasks.Task.join_ok(move ran) == 0
+    } }
+}
+
+test "a press leaves no ring, and nothing beside a question answers it" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { scope {
+        let ran = fork { rune() }
+        let x = Desk.new(conf.Config {}, data())
+        x.order(.Open { route: .Settings { section: .Preferences } })
+        x.keys(["Tab", "Tab"])
+        assert x.p.known().ring
+        x.press("i3")
+        assert focused(x.dump()) == "i3" && !x.p.known().ring
+        x.order(.Open { route: .Settings { section: .About } })
+        x.press("i4")
+        x.press("f1")
+        assert x.p.ask is .Some(_) && x.p.route() == (nav.Route.Settings { section: .About })
+        x.quit()
+        assert std.tasks.Task.join_ok(move ran) == 0
+    } }
+}
+
+test "space and enter press once" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { scope {
+        let ran = fork { rune() }
+        let x = Desk.new(conf.Config {}, data())
+        x.order(.Open { route: .Settings { section: .Preferences } })
+        x.keys(["Down", "Down"])
+        assert focused(x.dump()) == "i2"
+        for k in ["Enter", " "] {
+            x.outs = []
+            x.key(k)
+            assert x.outs.len() == 1
+        }
+        x.key("Up")
+        x.outs = []
+        x.key("Left")
+        assert x.outs.len() == 1 && saved(x) is .Some(c) && c.theme is .Dark
+        x.quit()
+        assert std.tasks.Task.join_ok(move ran) == 0
+    } }
+}
+
+test "after any keys the focus is where the popup thinks" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { scope {
+        let ran = fork { rune() }
+        let c = conf.Config { dictionary: ["word$i" for i in 0..40] }
+        let x = Desk.new(c, history(60))
+        let s: u64 = 88172645463325252
+        for _ in 0..250 {
+            if !x.p.is_open() { x.now += 1000; x.order(.Toggle) }
+            let k = KEYS[random(mut s, KEYS.len())]
+            x.key(k, if k == "Tab" && random(mut s, 3) == 0 { 1 } else { 0 })
+            if x.p.is_open() {
+                let at = focused(x.dump())
+                assert at == x.p.keys_at()
+            }
+        }
+        x.quit()
+        assert std.tasks.Task.join_ok(move ran) == 0
+    } }
+}
+priv const KEYS: [str; 16] = ["Tab", "Tab", "Tab", "Down", "Down", "Down", "Down", "Up", "End", "Home", "Enter", "Enter", " ", "Left", "Escape", "Delete"]
+priv fn random(mut state: u64, below: u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    (state >> 11) % below
+}
+
+test "without a tray it is an ordinary window with the same content" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { scope {
+        let ran = fork { rune() }
+        let d = data()
+        d.tray = false
+        let x = Desk.new(conf.Config {}, d)
+        x.order(.Toggle)
+        assert bounds(x.dump(), "f20").starts_with("6.0,50.0,368.0,40.0")
+        x.quit()
+        assert std.tasks.Task.join_ok(move ran) == 0
+    } }
+}

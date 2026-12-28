@@ -1,0 +1,85 @@
+/// What pointer and keys mean for a control. The frame's own controls are the popup's business.
+namespace look
+
+/// The control that `e` presses, by the pointer, Space or Return: `BACK` and `Part.Frame` as well.
+pub fn pressed(e: tree.Event) -> Option<(u32, Part)> {
+    let t = match e { .Press { token: t, .. } => t, .Key { token: t, mods: 0, name: "Enter", .. } => t, _ => return .None }
+    // These two hear the keys of all that lies in them.
+    if t == token(PAGE, .Frame) || t == token(DISMISS, .Frame) { .None } else { .Some(from_token(t)) }
+}
+/// The name of a key without Ctrl, Shift and the like, pressed while item `id` has the keys.
+priv fn key_on(e: tree.Event, id: u32) -> str { if e is .Key { token: t, mods: 0, name, .. } && t == token(id, .Main) { name.clone() } else { "" } }
+
+/// What the page hears when `e` comes for `i`: the number the event is for, which in a line of
+/// tools is the tool's, and the event. `.None`: it is not for `i`, or means nothing.
+pub fn answer(i: page.Item, e: tree.Event) -> Option<(u32, page.Event)> {
+    let on = pressed(e)
+    match i {
+        .Toggle { id, on: now, .. } => if is_on(on, id) { .Some((id, .Toggled { on: !now })) } else { .None }
+        .Radio { id, on: now, .. } => if is_on(on, id) && !now { .Some((id, .Toggled { on: true })) } else { .None }
+        .Segmented { id, options, selected, .. } => picked(e, id, options.len().to_u32(), selected)
+        .Choice { id, .. } => if is_on(on, id) { .Some((id, .Pressed)) } else { .None }
+        .Press { id, enabled, .. } => if enabled && is_on(on, id) { .Some((id, .Pressed)) } else { .None }
+        .Tools { tools, .. } => {
+            for t in tools { if t.enabled && is_on(on, t.id) { return .Some((t.id, .Pressed)) } }
+            .None
+        }
+        .Field { id, kind, .. } => match e {
+            .Edit { token: t, text, .. } => if t == token(id, .Main) { .Some((id, .Edited { text: text.clone() })) } else { .None }
+            .Submit { token: t, text, .. } => if t == token(id, .Main) { .Some((id, .Committed { text: text.clone() })) } else { .None }
+            _ => if kind is .Hotkey && is_on(on, id) { .Some((id, .Pressed)) } else { .None }
+        }
+        .Line { row } => answer_row(row, e)
+        _ => .None
+    }
+}
+priv fn is_on(on: Option<(u32, Part)>, id: u32) -> bool { on == Option<(u32, Part)>.Some((id, .Main)) }
+
+pub fn answer_row(r: page.Row, e: tree.Event) -> Option<(u32, page.Event)> {
+    if r.trailing is .Delete && key_on(e, r.id) == "Delete" { return .Some((r.id, .Deleted)) }
+    let (id, part) = pressed(e)?
+    if id != r.id { return .None }
+    match part { .Main => .Some((id, .Pressed)), .Delete => .Some((id, .Deleted)), .Copy => .Some((id, .Copy)), _ => .None }
+}
+
+/// A press picks what it is on, Return and Space the next one round, the arrows stop at the ends.
+priv fn picked(e: tree.Event, id: u32, count: u32, selected: u32) -> Option<(u32, page.Event)> {
+    let to: u32 = match key_on(e, id) {
+        "Left" => if selected > 0 { selected - 1 } else { return .None }
+        "Right" => selected + 1
+        _ => {
+            let (at, part) = pressed(e)?
+            if at != id { return .None }
+            match part { .Option { index } => index, .Main => if selected + 1 < count { selected + 1 } else { 0 }, _ => return .None }
+        }
+    }
+    if to == selected || to >= count { .None } else { .Some((id, .Picked { index: to })) }
+}
+
+/// The controls of a page in the order of Tab, as keys for `tree.focus`; rows of a list have
+/// `key(row id, .Main)`.
+pub fn stops(items: Vec<page.Item>) -> Vec<str> {
+    let all: Vec<str> = []
+    for i in items {
+        match i {
+            .Toggle { id, .. } | .Segmented { id, .. } | .Choice { id, .. } | .Radio { id, .. } | .Field { id, .. } => all.push(key(id, .Main))
+            .Press { id, enabled, .. } => if enabled { all.push(key(id, .Main)) }
+            .Tools { tools, .. } => for t in tools { if t.enabled { all.push(key(t.id, .Main)) } }
+            .Line { row } => all.push(key(row.id, .Main))
+            _ => ()
+        }
+    }
+    all
+}
+/// Where Up, Down, Home and End lead from place `at` of `count` stops: round at the ends, and into
+/// the first or the last from nowhere.
+pub fn walk(count: u64, at: Option<u64>, name: str) -> Option<u64> {
+    if count == 0 { return .None }
+    match name {
+        "Home" => .Some(0)
+        "End" => .Some(count - 1)
+        "Down" => .Some(if at is .Some(n) && n + 1 < count { n + 1 } else { 0 })
+        "Up" => .Some(if at is .Some(n) && n > 0 && n < count { n - 1 } else { count - 1 })
+        _ => .None
+    }
+}

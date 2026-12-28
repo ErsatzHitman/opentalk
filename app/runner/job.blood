@@ -1,0 +1,195 @@
+/// From the microphone to the job: which sound belongs to which job, and how long everything took.
+namespace runner
+
+/// How long a job waits for its sound. A driver that hangs gives none; then what was heard so far has to do.
+priv const SOUND_MS: u64 = 2000
+
+/// A recording that is over, for its job or for "Retry".
+priv struct Sound { seq: u64, audio: mic.Audio, vad: Option<mic.VadInfo> = .None, silence: str = "" }
+
+/// `source`: the number its sound has: that of the job, or of the failed one it repeats. `until_ns` 0: for ever.
+priv struct Wanted { job: work.Job, source: u64, until_ns: u64 = 0 }
+
+/// For the latency line of recording `seq`; -1: not yet.
+@derive(Copy)
+priv struct Pace { seq: u64 = 0, pill_ms: f64 = -1.0, sound_ms: f64 = -1.0 }
+
+priv fn ms_since(from_ns: u64) -> f64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_sub(from_ns).to_f64() / 1000000.0 }
+
+/// A recording that is to begin, and until when it has to be known whether it may.
+@derive(Copy)
+priv struct Asked { seq: u64, until_ns: u64 }
+/// A keyring that does not answer, or a key that cannot be saved, must not leave the pill waiting for ever.
+priv const START_MS: u64 = 5000
+
+/// The pill first: it is the feedback, and what follows takes time.
+pub fn App.open_mic(mut a: App, seq: u64) needs { System, Inside } {
+    a.send()
+    a.live = seq
+    a.pace = Pace { seq, pill_ms: ms_since(a.core.times.started_ns) }
+    a.asked = .Some(Asked { seq, until_ns: std.sys.Clock.now() + START_MS * 1000000 })
+    if a.gate.may_open(seq) { Queues.give(.Check { seq, cfg: a.core.cfg.clone() }) }
+}
+
+/// The lane has looked whether everything is there for recording `seq`.
+pub fn App.checked(mut a: App, seq: u64, move refused: Option<core.Card>, setup: bool) needs { System, Inside } {
+    // Cancelled meanwhile, or already another one.
+    if a.live != seq { return }
+    a.asked = .None
+    if move refused is .Some(card) {
+        a.live = 0
+        if setup { a.open(.Setup) }
+        a.tell(.Refused { seq, card })
+        return
+    }
+    let stream = stt.Speech.begin(seq, a.core.cfg)
+    mic.Mic.start(mic.Start { seq, device: a.core.cfg.mic_device_id.clone(), stream })
+}
+
+/// Nobody has said within [[START_MS]] whether the recording may begin. An answer that comes later does nothing.
+pub fn App.give_up_start(mut a: App, now: u64) needs { System, Inside } {
+    let .Some(s) = a.asked else { return }
+    if s.until_ns > now { return }
+    a.asked = .None
+    if a.live != s.seq { return }
+    a.live = 0
+    a.gate.forget(s.seq)
+    store.Log.warn("dictation", "recording #${s.seq}: no answer within $START_MS ms whether it may begin")
+    a.tell(.Refused { seq: s.seq, card: core.Card { title: "Something went wrong", body: "OpenTalk could not start recording." } })
+}
+
+pub fn App.hear_mic(mut a: App, move e: mic.Event) needs { System, Inside } {
+    match move e {
+        .Live { seq, activation_ms } => {
+            if a.pace.seq == seq { a.pace.sound_ms = ms_since(a.core.times.pressed_ns) }
+            store.Log.say("dictation", "recording #$seq started (pill ${kit.fixed(a.pace.pill_ms, 1)} ms, mic ${kit.fixed(activation_ms, 1)} ms)")
+            a.tell(.MicLive { seq })
+        }
+        .Failed { seq, error } => a.mic_failed(seq, error)
+        .Done { seq, audio, stats } => a.heard(seq, move audio, stats)
+        // One that was on its way when the recording ended would keep the bars busy until the next one.
+        .LevelMoved => if a.core.phase is .Recording { .. } { Queues.wave(true) }
+    }
+}
+
+priv fn App.mic_failed(mut a: App, seq: u64, error: mic.MicError) needs { System, Inside } {
+    stt.Speech.drop(seq)
+    store.Log.warn("microphone", "recording #$seq: $error")
+    if a.live == seq {
+        a.live = 0
+        if error is .NotAsked { Queues.give(.AskPermission { microphone: true }) }
+        if error is .NotAllowed && a.core.os is .Mac { a.open(.Setup) }
+    }
+    let (title, body) = error.card()
+    a.tell(.MicFailed { seq, card: core.Card { title, body } })
+}
+
+/// The sound of a recording. One that nobody waits for was cancelled.
+priv fn App.heard(mut a: App, seq: u64, move audio: mic.Audio, stats: mic.Stats) needs { System, Inside } {
+    mic.Mic.hold(a.core.cfg.mic_warm_hold_secs)
+    store.Log.say("dictation", "recording #$seq stopped: ${audio.duration_ms()} ms, ${stats.packets} packets, device_lost=${stats.device_lost}, gap mean ${kit.fixed(stats.mean_gap_ms, 1)} max ${kit.fixed(stats.max_gap_ms, 1)} ms, ${stats.gaps} holes, gate open ${kit.fixed(stats.gate_open_pct.to_f64(), 0)}%, noise floor ${kit.fixed(stats.floor_dbfs.to_f64(), 0)} dBFS")
+    let ended_itself = a.live == seq
+    if !ended_itself && !a.waiting.any({ w => w.source == seq }) { return }
+    a.sounds.push(Sound { seq, audio: move audio, silence: stats.silence.clone() })
+    if ended_itself {
+        // The microphone went away. What was said until then counts.
+        a.tell(.MicLive { seq })
+        a.tell(.Stop)
+    }
+    a.start_waiting()
+}
+
+pub fn App.want_job(mut a: App, seq: u64, source: core.Source, ticket: core.Ticket, target: Option<plat.Target>) needs { System, Inside } {
+    let known = a.pace.seq == seq
+    let job = work.Job {
+        seq, audio: mic.Audio.empty(), cfg: a.core.cfg.clone(), ticket, target: target.clone(), again: source is .Kept { .. }
+        stopped_at_ns: a.core.times.stopped_ns, pill_ms: if known { a.pace.pill_ms } else { -1.0 }, sound_ms: if known { a.pace.sound_ms } else { -1.0 }
+    }
+    a.waiting.push(match source {
+        .Live => Wanted { job, source: seq, until_ns: std.sys.Clock.now() + SOUND_MS * 1000000 }
+        .Kept { seq: old } => Wanted { job, source: old }
+    })
+    a.start_waiting()
+}
+
+priv fn App.sound_of(a: App, seq: u64) -> Option<u64> { for i in 0..a.sounds.len() { if a.sounds[i].seq == seq { return .Some(i) } }; .None }
+
+/// Gives the jobs whose sound is there to the lane.
+priv fn App.start_waiting(mut a: App) needs { Queues } {
+    let i: u64 = 0
+    while i < a.waiting.len() {
+        let source = a.waiting[i].source
+        let at = a.sound_of(source)
+        if at is .None && a.waiting[i].until_ns > 0 { i += 1; continue }
+        let w = a.waiting.remove(i) ?? { return }
+        let (seq, ticket) = (w.job.seq, w.job.ticket)
+        let sound: Option<Sound> = if at is .Some(n) { (try a.sounds.remove(n)).ok() } else { .None }
+        match move sound {
+            .Some(s) => a.give_later(.Job { job: work.Job { audio: move s.audio, vad: move s.vad, silence: move s.silence, ..move w.job } })
+            // The kept sound is gone. The core waits for an answer all the same.
+            .None => Queues.post(.Job { seq, ticket, done: work.Done { outcome: .Cancelled } })
+        }
+    }
+}
+
+/// The recorder does not answer: the job gets what was heard. A live session has not heard all of that, so it ends.
+pub fn App.salvage(mut a: App, now: u64) needs { System, Inside } {
+    for i in 0..a.waiting.len() {
+        let w = a.waiting[i]
+        if w.until_ns == 0 || w.until_ns > now { continue }
+        let seq = w.source
+        store.Log.warn("microphone", "recording #$seq did not end within $SOUND_MS ms; taking what was heard")
+        stt.Speech.drop(seq)
+        a.sounds.push(Sound { seq, audio: mic.Mic.salvage() })
+        a.start_waiting()
+        return
+    }
+}
+
+pub fn App.job_done(mut a: App, seq: u64, ticket: core.Ticket, move done: work.Done) needs { System, Inside } {
+    if done.latency != "" { store.Log.say("", done.latency) }
+    if move done.keep is .Some(audio) { a.sounds.push(Sound { seq, audio, vad: move done.vad }) }
+    a.tell(.JobDone { seq, ticket, outcome: move done.outcome, entry: move done.entry })
+}
+
+/// Nobody will ask for this recording any more.
+pub fn App.drop_mic(mut a: App, seq: u64) needs { System, Inside } {
+    if a.live == seq { a.live = 0; a.asked = .None }
+    a.gate.forget(seq)
+    stt.Speech.drop(seq)
+    mic.Mic.stop(seq)
+    a.sounds.retain() { s => s.seq != seq }
+}
+
+pub fn App.cancel_job(mut a: App, seq: u64) needs { System, Inside } {
+    stt.Speech.drop(seq)
+    let source: u64 = 0
+    for w in a.waiting { if w.job.seq == seq { source = w.source } }
+    if source > 0 {
+        a.waiting.retain() { w => w.job.seq != seq }
+        a.sounds.retain() { s => s.seq != source }
+        return
+    }
+    api.Cancels.cancel(seq)
+    plat.Board.cancel(seq)
+}
+
+/// Orders that read keys wait for a key that is being saved.
+pub fn App.give_later(mut a: App, move o: Order) needs { Queues } { if a.gate.pass(move o) is .Some(now) { Queues.give(move now) } }
+
+/// The lane has saved a key, or not: what waited for it goes on.
+pub fn App.secret_saved(mut a: App, name: str, move why: Option<str>) needs { System, Inside } {
+    match why {
+        .None => ()
+        .Some(w) => {
+            store.Log.warn("keys", "cannot store '$name': $w")
+            if !a.data.secrets_failed.contains(name) { a.data.secrets_failed.push(name.clone()) }
+            a.news = true
+            a.tell_popup(.Say { text: "Could not save the key: $w" })
+        }
+    }
+    Queues.give(.Fetch { need: .KeyState })
+    let (seq, orders) = a.gate.saved()
+    if seq is .Some(s) { Queues.give(.Check { seq: s, cfg: a.core.cfg.clone() }) }
+    Vec.drain_with(move orders, { move o => Queues.give(move o) })
+}

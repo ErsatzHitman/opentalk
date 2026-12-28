@@ -1,0 +1,7 @@
+{"fn":"stt.errors.bad_response_with","cases":[
+{"in":{"body":"{}","provider":"OpenRouter","secrets":[],"self_hosted":false,"what":"no choices[0].message.content"},"out":{"code":"Other","detail":"no choices[0].message.content: {}","message":"OpenRouter returned an unexpected response.","status":null}},
+{"in":{"body":"not json","provider":"OpenAI","secrets":[],"self_hosted":false,"what":"invalid JSON (expected ident at line 1 column 2)"},"out":{"code":"Other","detail":"invalid JSON (expected ident at line 1 column 2): not json","message":"OpenAI returned an unexpected response.","status":null}},
+{"in":{"body":"{\"results\":{\"channels\":[]}}","provider":"Deepgram","secrets":["dg-key-12345"],"self_hosted":false,"what":"no transcript"},"out":{"code":"Other","detail":"no transcript: {\"results\":{\"channels\":[]}}","message":"Deepgram returned an unexpected response.","status":null}},
+{"in":{"body":"{\"echo\":\"dg3f9a1c77b25e0d84aa6c1e\"}","provider":"Deepgram","secrets":["dg3f9a1c77b25e0d84aa6c1e"],"self_hosted":false,"what":"no transcript"},"out":{"code":"Other","detail":"no transcript: {\"echo\":\"[redacted]\"}","message":"Deepgram returned an unexpected response.","status":null}},
+{"in":{"body":"{\"note\":\"mi9Zq3Lw7Tn2Vb8Xc5Rd1Fh4Jk6Pa0Sy\"}","provider":"Mistral","secrets":["mi9Zq3Lw7Tn2Vb8Xc5Rd1Fh4Jk6Pa0Sy"],"self_hosted":false,"what":"no `text` field"},"out":{"code":"Other","detail":"no `text` field: {\"note\":\"[redacted]\"}","message":"Mistral returned an unexpected response.","status":null}}
+]}

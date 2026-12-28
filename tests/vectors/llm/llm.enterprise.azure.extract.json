@@ -1,0 +1,9 @@
+{"fn":"llm.enterprise.azure.extract","cases":[
+{"in":{"v":{}},"out":{"err":{"InvalidOutput":"empty completion"}}},
+{"in":{"v":{"error":{"code":404,"message":"No endpoints"}}},"out":{"err":{"InvalidOutput":"empty completion"}}},
+{"in":{"v":{"choices":[{"finish_reason":"stop","message":{"content":"Can you send me the report by Friday?","role":"assistant"}}]}},"out":{"ok":"Can you send me the report by Friday?"}},
+{"in":{"v":{"choices":[{"message":{"content":""}}]}},"out":{"err":{"InvalidOutput":"empty completion"}}},
+{"in":{"v":{"choices":[{"message":{"content":"Hello, world.","role":"assistant"}}]}},"out":{"ok":"Hello, world."}},
+{"in":{"v":{"choices":[{"message":{"content":[{"text":"a","type":"text"},{"text":"b","type":"text"}]}}]}},"out":{"ok":"ab"}},
+{"in":{"v":{"choices":[{"finish_reason":"stop","message":{"content":"Can we move the meeting from Thursday to Friday afternoon? The client is out on Thursday.","role":"assistant"}}]}},"out":{"ok":"Can we move the meeting from Thursday to Friday afternoon? The client is out on Thursday."}}
+]}

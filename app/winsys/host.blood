@@ -1,0 +1,282 @@
+/// The process among others: one instance, orders from a second start, and what Windows announces. Everything
+/// arrives at one hidden window, on a thread of its own. Its class, its messages and the name of the mutex are the
+/// Rust app's, so an old version still running during an update understands us, and we it.
+namespace winsys
+
+priv const MUTEX: str = "Local\\OpenTalk.Daemon"
+priv const CLASS: str = "OpenTalkDaemon"
+/// What the window procedure needs, as properties of the window: it can reach nothing else.
+priv const P_PHASE: str = "OpenTalk.Phase"
+priv const P_NEWS: str = "OpenTalk.News"
+priv const P_LEFT: str = "OpenTalk.Left"
+priv const P_HOOK: str = "OpenTalk.ShellHook"
+/// Our own messages, above all that other processes may send.
+priv const M_DEVICES: u32 = 0x8100
+priv const M_STOP: u32 = 0x8101
+/// One plugged headset is a dozen announcements; the app hears of them once, this long after the last.
+priv const DEVICES_MS: u32 = 250
+/// Windows waits about five seconds at a log-off before it offers to end the program, and two before it sleeps.
+priv const LEAVE_MS: u32 = 4000
+priv const SLEEP_MS: u64 = 1500
+
+/// The addresses of the functions Windows calls.
+pub shareable extern service HostEntry {
+    @c_symbol("ot_wnd_proc") priv fn wnd_proc() -> std.ffi.CFn<u64>
+    @c_symbol("ot_mm_query") priv fn mm_query() -> std.ffi.CFn<u64>
+    @c_symbol("ot_mm_ref") priv fn mm_ref() -> std.ffi.CFn<u64>
+    @c_symbol("ot_mm_news") priv fn mm_news() -> std.ffi.CFn<u64>
+    @c_symbol("ot_mm_quiet") priv fn mm_quiet() -> std.ffi.CFn<u64>
+}
+
+/// What runs between `claim` and `release`; all zero before and after.
+@derive(Copy) priv struct Live { mutex: u64 = 0, window: u64 = 0, left: u64 = 0, up: bool = false }
+
+pub layer WinHost(): plat.Host needs { winsys.sys.W, winsys.com.V, HostEntry, std.sys.Threads } {
+    let live: std.sync.Mutex<Live> = std.sync.Mutex.new(Live {})
+    let crew: std.sync.Channel<std.sys.Thread<()>> = std.sync.Channel.new(0)
+    defer winsys.sys.disband(move crew)
+    let events: std.sync.Channel<plat.HostEvent> = std.sync.Channel.new(0)
+    defer forget(move events)
+    // A channel closes with its last sink, and the window may be made again.
+    let tell: std.sync.Sink<plat.HostEvent> = std.sync.Channel.sink(events)
+    defer end_tell(move tell)
+    defer shutdown(live, crew)
+
+    fn claim() -> plat.Claim {
+        live.with { mut l =>
+            if l.up { return .First }
+            let .Mine(mutex) = acquire(MUTEX) else { return .Taken }
+            let left = winsys.sys.W.CreateEventW(0, 1, 0, 0)
+            l = Live { mutex, left, window: open_window(left, crew, tell), up: true }
+            .First
+        }
+    }
+    fn next(wait_ms: u64) -> Option<plat.HostEvent> {
+        match move events.recv_timeout(wait_ms * 1_000_000) { .Ok(e) => .Some(e), .Err(_) => .None }
+    }
+    fn set_phase(code: u64) {
+        let h = live.with { mut l => l.window }
+        if h != 0 { let _ = winsys.sys.W.SetPropW(h, winsys.sys.wide(P_PHASE), code) }
+    }
+    fn send(order: nav.Order, wait_ms: u64) -> Option<u64> { send_to(CLASS, order, wait_ms) }
+    fn release() { shutdown(live, crew) }
+}
+priv fn forget(move events: std.sync.Channel<plat.HostEvent>) { let _ = events.into_vec() }
+priv fn end_tell(move t: std.sync.Sink<plat.HostEvent>) { t.release() }
+
+priv enum Lock { Mine(u64), Taken }
+/// The handle stays open until `release`. Access denied: an elevated instance holds it. Any other error starts
+/// anyway, so a broken session never locks the user out.
+priv fn acquire(name: str) -> Lock needs { winsys.sys.W } {
+    let h = winsys.sys.W.CreateMutexW(0, 0, winsys.sys.wide(name))
+    let e = winsys.sys.W.GetLastError()
+    if h == 0 { return if e == 5 { .Taken } else { .Mine(0) } }
+    if e == 183 { let _ = winsys.sys.W.CloseHandle(h); return .Taken } // ERROR_ALREADY_EXISTS
+    .Mine(h)
+}
+
+/// `left` is set when everything is saved; a log-off waits for it.
+priv struct WindowJob { left: u64, out: std.sync.Sink<plat.HostEvent>, made: std.sync.Sink<u64> }
+
+/// The window, once it can be found by others. 0: it could not be made. The app then runs without orders from other
+/// processes and without news of the system.
+priv fn open_window(left: u64, crew: std.sync.Channel<std.sys.Thread<()>>, tell: std.sync.Sink<plat.HostEvent>) -> u64 needs { winsys.sys.W, winsys.com.V, HostEntry, std.sys.Threads } {
+    let made: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    let job = WindowJob { left, out: tell.share(), made: made.sink() }
+    if winsys.sys.start("ot-host", crew, move job, { move j => window_thread(move j) }) is .Some(j) { j.drop() }
+    let h = made.recv() ?? 0
+    made.release()
+    h
+}
+priv fn WindowJob.drop(move j: WindowJob) { let WindowJob { out, made, .. } = move j; out.release(); made.release() }
+
+/// Ends the thread, then lets go of the mutex. A log-off that waits for us goes on at once.
+priv fn shutdown(live: std.sync.Mutex<Live>, crew: std.sync.Channel<std.sys.Thread<()>>) needs { winsys.sys.W } {
+    live.with { mut l =>
+        if !l.up { return }
+        let _ = winsys.sys.W.SetEvent(l.left)
+        if l.window != 0 { let _ = winsys.sys.W.PostMessageW(l.window, M_STOP, 0, 0) }
+        winsys.sys.gather(crew)
+        for h in [l.left, l.mutex] { if h != 0 { let _ = winsys.sys.W.CloseHandle(h) } }
+        l = Live {}
+    }
+}
+
+priv fn window_thread(move job: WindowJob) needs { winsys.sys.W, winsys.com.V, HostEntry } {
+    let WindowJob { left, out, made } = move job
+    let inst = winsys.sys.W.GetModuleHandleW(0)
+    match move std.hot.try_box_new_shared<std.sync.Sink<plat.HostEvent>>(move out) {
+        .Err(sink) => { sink.release(); let _ = made.send(0) }
+        .Ok(news) => {
+            let h = make_window(inst, news, left)
+            let _ = made.send(h)
+            if h != 0 { winsys.com.inside(false) { => run_window(h) } }
+            let _ = winsys.sys.W.UnregisterClassW(winsys.sys.wide(CLASS), inst)
+            // The window is gone, so nobody uses the box any more.
+            std.hot.box_into_inner<std.sync.Sink<plat.HostEvent>>(news).release()
+        }
+    }
+    made.release()
+}
+
+priv fn make_window(inst: u64, news: u64, left: u64) -> u64 needs { winsys.sys.W, HostEntry } {
+    let name = winsys.sys.wide_bytes(CLASS)
+    let p = winsys.sys.W.LocalAlloc(0x40, name.len()) // the class keeps no pointer to it, but the struct needs one
+    if p == 0 { return 0 }
+    defer { let _ = winsys.sys.W.LocalFree(p) }
+    winsys.sys.W.copy_in(p, name, name.len())
+    if winsys.sys.W.RegisterClassW(winsys.sys.WndClass { proc: HostEntry.wnd_proc().raw(), instance: inst, name: p }) == 0 { return 0 }
+    // Top-level and never shown: only such a window hears of sleep, the theme and the log-off. WS_POPUP.
+    let h = winsys.sys.W.CreateWindowExW(0, winsys.sys.wide(CLASS), winsys.sys.wide("OpenTalk Daemon"), 0x80000000, 0, 0, 0, 0, 0, 0, inst, 0)
+    if h == 0 { return 0 }
+    let hook = winsys.sys.W.RegisterWindowMessageW(winsys.sys.wide("SHELLHOOK"))
+    for (name, value) in [(P_LEFT, left), (P_HOOK, hook.to_u64()), (P_PHASE, 1), (P_NEWS, news)] { let _ = winsys.sys.W.SetPropW(h, winsys.sys.wide(name), value) }
+    // An elevated instance still gets orders from a normal one.
+    for id in 0x8001u32..0x800Eu32 { let _ = winsys.sys.W.ChangeWindowMessageFilterEx(h, id, 1, 0) }
+    let _ = winsys.sys.W.WTSRegisterSessionNotification(h, 0) // NOTIFY_FOR_THIS_SESSION
+    let _ = winsys.sys.W.RegisterShellHookWindow(h)
+    h
+}
+priv fn run_window(h: u64) needs { winsys.sys.W, winsys.com.V, HostEntry } {
+    let ear = listen_for_devices(h)
+    let m = winsys.sys.Message {}
+    while winsys.sys.W.GetMessageW(mut m, 0, 0, 0) > 0 { let _ = winsys.sys.W.DispatchMessageW(m) }
+    stop_listening(ear)
+    let _ = winsys.sys.W.DeregisterShellHookWindow(h)
+    let _ = winsys.sys.W.WTSUnRegisterSessionNotification(h)
+    let _ = winsys.sys.W.DestroyWindow(h)
+}
+
+/// Runs on the window's thread, also for messages sent by other processes and by Windows. Blocks only while
+/// Windows itself waits: before sleep and at the end of the session.
+@target(os: "windows") @c_fn("ot_wnd_proc") pub fn wnd_proc(h: u64, id: u32, w: u64, l: u64) -> u64 {
+    provide { winsys.sys.W } {
+        if id >= 0x8001 && id <= 0x800D { return on_order(h, id, w) }
+        match id {
+            // WM_CLOSE: `taskkill` or an installer asks us to end. The window stays until the app has left.
+            0x10 => { news(h, .SessionEnds); return 0 }
+            0x11 => return 1 // WM_QUERYENDSESSION: yes
+            0x16 => { // WM_ENDSESSION: once this returns, the process may be gone at any moment
+                if w != 0 { news(h, .SessionEnds); let _ = winsys.sys.W.WaitForSingleObject(prop(h, P_LEFT), LEAVE_MS) }
+                return 0
+            }
+            0x218 => { // WM_POWERBROADCAST
+                if w == 4 { news(h, .Sleeping); let_recording_end(h) } // PBT_APMSUSPEND
+                if w == 0x12 { news(h, .Woke) } // PBT_APMRESUMEAUTOMATIC
+                return 1
+            }
+            0x2B1 => { // WM_WTSSESSION_CHANGE
+                if w == 7 { news(h, .Locked) }
+                if w == 8 { news(h, .Unlocked) }
+                return 0
+            }
+            0x1A => if l != 0 && winsys.sys.W.lstrcmpW(l, winsys.sys.wide("ImmersiveColorSet")) == 0 { news(h, .ThemeChanged) } // WM_SETTINGCHANGE
+            0x51 => news(h, .LayoutChanged) // WM_INPUTLANGCHANGE
+            0x113 => { let _ = winsys.sys.W.KillTimer(h, w); news(h, .DevicesChanged); return 0 } // WM_TIMER
+            M_DEVICES => { let _ = winsys.sys.W.SetTimer(h, 1, DEVICES_MS, 0); return 0 }
+            M_STOP => { winsys.sys.W.PostQuitMessage(0); return 0 }
+            _ => if id >= 0xC000 && id.to_u64() == prop(h, P_HOOK) && (w & 0x7FFF) == 8 { news(h, .LayoutChanged) } // HSHELL_LANGUAGE
+        }
+        winsys.sys.W.DefWindowProcW(h, id, w, l)
+    }
+}
+priv fn prop(h: u64, name: str) -> u64 needs { winsys.sys.W } { winsys.sys.W.GetPropW(h, winsys.sys.wide(name)) }
+
+priv fn on_order(h: u64, id: u32, w: u64) -> u64 needs { winsys.sys.W } {
+    match nav.Order.decode(id, w) {
+        .Some(.QueryPhase) => return prop(h, P_PHASE)
+        .Some(o) => news(h, .Order { order: o })
+        // "Open a page" with a page this version does not know still opens the window.
+        .None => if id == 0x800B { news(h, .Order { order: .OpenHome }) }
+    }
+    0
+}
+/// Hands an event to the app. The channel has no limit, so this never waits.
+priv fn news(h: u64, e: plat.HostEvent) needs { winsys.sys.W } {
+    let at = prop(h, P_NEWS)
+    if at == 0 { return }
+    if (move std.hot.try_box_claim<std.sync.Sink<plat.HostEvent>>(at)) is .Claimed(sink) {
+        let _ = sink.send(e.clone())
+        std.hot.box_put<std.sync.Sink<plat.HostEvent>>(at, move sink)
+    }
+}
+/// The app ends its recording when it hears `Sleeping`; Windows goes to sleep once this returns.
+priv fn let_recording_end(h: u64) needs { winsys.sys.W } {
+    let until = winsys.sys.W.GetTickCount64() + SLEEP_MS
+    while prop(h, P_PHASE) >= 2 && prop(h, P_PHASE) <= 3 && winsys.sys.W.GetTickCount64() < until { winsys.sys.W.Sleep(20) }
+}
+
+// --- microphones and speakers
+
+/// `IMMNotificationClient`, made by hand: its vtable, then the window that gets the news. `memory` 0: not listening.
+priv struct Ear { memory: u64, devices: u64 }
+priv fn listen_for_devices(h: u64) -> Ear needs { winsys.sys.W, winsys.com.V, HostEntry } {
+    let deaf = Ear { memory: 0, devices: 0 }
+    let devices = winsys.mute.devices() ?? return deaf
+    let p = winsys.sys.W.LocalAlloc(0x40, 80)
+    if p == 0 { winsys.com.release(devices); return deaf }
+    let (query, count, tell, quiet) = (HostEntry.mm_query().raw(), HostEntry.mm_ref().raw(), HostEntry.mm_news().raw(), HostEntry.mm_quiet().raw())
+    // The object is two words, its table the eight behind them: state changed, added, removed, default changed, and
+    // property changed, which comes with every step of the volume and says nothing new.
+    let words: [u64; 10] = [p + 16, h, query, count, count, tell, tell, tell, tell, quiet]
+    for i in 0..10u64 { winsys.sys.put_word(p + i * 8, words[i]) }
+    if winsys.com.tell(devices, 6, p) { return Ear { memory: p, devices } } // RegisterEndpointNotificationCallback
+    let _ = winsys.sys.W.LocalFree(p)
+    winsys.com.release(devices)
+    deaf
+}
+/// After the unregistration, which waits for calls under way, nobody calls the object any more.
+priv fn stop_listening(e: Ear) needs { winsys.sys.W, winsys.com.V } {
+    if e.memory == 0 { return }
+    let gone = winsys.com.tell(e.devices, 7, e.memory)
+    winsys.com.release(e.devices)
+    if gone { let _ = winsys.sys.W.LocalFree(e.memory) }
+}
+/// It is `IUnknown` and `IMMNotificationClient`, and lives as long as the window: references are not counted.
+@target(os: "windows") @c_fn("ot_mm_query") pub fn mm_query(me: u64, iid: u64, out: u64) -> i32 {
+    provide { winsys.sys.W } {
+        let (a, b) = (winsys.sys.word_at(iid), winsys.sys.word_at(iid + 8))
+        let known = (a == 0 && b == 0x46000000000000C0) || (a == 0x4D857E897991EEC9 && b == 0xC060EC3C706C9083)
+        winsys.sys.put_word(out, if known { me } else { 0 })
+        if known { 0 } else { -2147467262 } // E_NOINTERFACE
+    }
+}
+@target(os: "windows") @c_fn("ot_mm_ref") pub fn mm_ref(_me: u64) -> u32 { 1 }
+@target(os: "windows") @c_fn("ot_mm_news") pub fn mm_news(me: u64) -> i32 {
+    provide { winsys.sys.W } { let _ = winsys.sys.W.PostMessageW(winsys.sys.word_at(me + 8), M_DEVICES, 0, 0) }
+    0
+}
+@target(os: "windows") @c_fn("ot_mm_quiet") pub fn mm_quiet(_me: u64) -> i32 { 0 }
+
+// --- the other side: a second start
+
+priv fn find(class: str) -> u64 needs { winsys.sys.W } {
+    let c = winsys.sys.wide(class)
+    let h = winsys.sys.W.FindWindowW(c, 0)
+    if h != 0 { h } else { winsys.sys.W.FindWindowExW(0xFFFFFFFFFFFFFFFD, 0, c, 0) } // HWND_MESSAGE
+}
+/// Waits at most `wait_ms`, for a window that a starting instance has not made yet and for the phase together.
+priv fn send_to(class: str, order: nav.Order, wait_ms: u64) -> Option<u64> needs { winsys.sys.W } {
+    let until = winsys.sys.W.GetTickCount64() + wait_ms
+    let h = find(class)
+    while h == 0 {
+        if winsys.sys.W.GetTickCount64() >= until { return .None }
+        winsys.sys.W.Sleep(20)
+        h = find(class)
+    }
+    let (id, word) = order.encode()
+    if order is .QueryPhase {
+        let reply: u64 = 0
+        let now = winsys.sys.W.GetTickCount64()
+        let ms = std.num.max(if until > now { until - now } else { 0 }, 1).to_u32()
+        // SMTO_ABORTIFHUNG. A Rust version that is busy just now answers 0.
+        return if winsys.sys.W.SendMessageTimeoutW(h, id, word, 0, 2, ms, mut reply) == 0 || reply == 0 { .None } else { .Some(reply) }
+    }
+    // Windows gives the front only to the process the user works with, or to one that process names.
+    if order is .OpenHome || order is .OpenPage { .. } {
+        let pid: u32 = 0
+        let _ = winsys.sys.W.GetWindowThreadProcessId(h, mut pid)
+        if pid != 0 { let _ = winsys.sys.W.AllowSetForegroundWindow(pid) }
+    }
+    if winsys.sys.W.PostMessageW(h, id, word, 0) != 0 { .Some(0) } else { .None }
+}

@@ -1,0 +1,6 @@
+{"fn":"local.pe_rename","cases":[
+{"in":{"file":"fixtures/pe_small.exe","from":"user32.dll","to":"u.dll"},"out":{"changed_bytes":[[3288,117],[3289,46],[3290,100],[3291,108],[3292,108],[3293,0],[3294,0],[3295,0],[3296,0],[3297,0]],"result":{"ok":1}}},
+{"in":{"file":"fixtures/pe_small.exe","from":"WS2_32.dll","to":"ot-net.dll"},"out":{"changed_bytes":[],"result":{"ok":0}}},
+{"in":{"file":"fixtures/pe_small.exe","from":"KERNEL32.dll","to":"kernel33.dll"},"out":{"changed_bytes":[[3268,107],[3269,101],[3270,114],[3271,110],[3272,101],[3273,108],[3275,51]],"result":{"ok":1}}},
+{"in":{"file":"fixtures/pe_small.exe","from":"user32.dll","to":"a-much-longer-name.dll"},"out":{"changed_bytes":[],"result":{"err":"a-much-longer-name.dll cannot replace user32.dll in place"}}}
+]}

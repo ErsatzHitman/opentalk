@@ -1,0 +1,71 @@
+/// The three system libraries. Only the one of the target OS ends up in the program: code reaches
+/// them behind `std.os.target_os()`, which the compiler folds.
+namespace crypt
+
+/// Linux: OpenSSL 3 `libcrypto`.
+pub shareable extern service OpenSsl {
+    priv fn sha256(data: [u8], @ptr mut out: [u8]) -> u64 = "SHA256"
+    priv fn evp_sha256() -> u64 = "EVP_sha256"
+    priv fn hmac(md: u64, @ptr key: [u8], key_len: i32, data: [u8], @ptr mut out: [u8], mut out_len: u32) -> u64 = "HMAC"
+    priv fn ctx_new() -> u64 = "EVP_MD_CTX_new"
+    priv fn ctx_free(c: u64) = "EVP_MD_CTX_free"
+    priv fn digest_init(c: u64, md: u64, engine: u64) -> i32 = "EVP_DigestInit_ex"
+    priv fn digest_update(c: u64, data: [u8]) -> i32 = "EVP_DigestUpdate"
+    priv fn digest_final(c: u64, @ptr mut out: [u8], mut out_len: u32) -> i32 = "EVP_DigestFinal_ex"
+    priv fn bio_new(@ptr buf: [u8], len: i32) -> u64 = "BIO_new_mem_buf"
+    priv fn bio_free(b: u64) -> i32 = "BIO_free"
+    priv fn pem_key(b: u64, out: u64, cb: u64, arg: u64) -> u64 = "PEM_read_bio_PrivateKey"
+    priv fn key_free(k: u64) = "EVP_PKEY_free"
+    priv fn key_bits(k: u64) -> i32 = "EVP_PKEY_get_bits"
+    priv fn sign_init(c: u64, pctx: u64, md: u64, engine: u64, key: u64) -> i32 = "EVP_DigestSignInit"
+    priv fn sign(c: u64, @ptr mut sig: [u8], mut sig_len: u64, data: [u8]) -> i32 = "EVP_DigestSign"
+}
+
+/// macOS: CommonCrypto (in libSystem) and Security.framework.
+pub shareable extern service Apple {
+    priv fn cc_init(@ptr mut ctx: [u64]) -> i32 = "CC_SHA256_Init"
+    priv fn cc_update(@ptr mut ctx: [u64], @ptr data: [u8], len: u32) -> i32 = "CC_SHA256_Update"
+    priv fn cc_final(@ptr mut out: [u8], @ptr mut ctx: [u64]) -> i32 = "CC_SHA256_Final"
+    priv fn cc_hmac(alg: u32, key: [u8], data: [u8], @ptr mut out: [u8]) = "CCHmac"
+    priv fn cf_data(alloc: u64, @ptr bytes: [u8], len: i64) -> u64 = "CFDataCreate"
+    priv fn cf_data_len(d: u64) -> i64 = "CFDataGetLength"
+    priv fn cf_data_ptr(d: u64) -> std.ffi.Ptr<u8> = "CFDataGetBytePtr"
+    priv fn cf_release(o: u64) = "CFRelease"
+    priv fn cf_dict(alloc: u64, @ptr keys: [u64], @ptr values: [u64], n: i64, kcb: std.ffi.Ptr<u8>, vcb: std.ffi.Ptr<u8>) -> u64 = "CFDictionaryCreate"
+    priv fn key_from_der(data: u64, attrs: u64, err: u64) -> u64 = "SecKeyCreateWithData"
+    priv fn key_sign(key: u64, alg: u64, data: u64, err: u64) -> u64 = "SecKeyCreateSignature"
+    // Addresses of exported constants; the CFStringRef itself is behind them.
+    @c_symbol("kCFTypeDictionaryKeyCallBacks") priv fn key_cbs() -> std.ffi.Ptr<u8>
+    @c_symbol("kCFTypeDictionaryValueCallBacks") priv fn value_cbs() -> std.ffi.Ptr<u8>
+    @c_symbol("kSecAttrKeyType") priv fn attr_type() -> std.ffi.Ptr<u8>
+    @c_symbol("kSecAttrKeyTypeRSA") priv fn type_rsa() -> std.ffi.Ptr<u8>
+    @c_symbol("kSecAttrKeyClass") priv fn attr_class() -> std.ffi.Ptr<u8>
+    @c_symbol("kSecAttrKeyClassPrivate") priv fn class_private() -> std.ffi.Ptr<u8>
+    @c_symbol("kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA256") priv fn alg_rs256() -> std.ffi.Ptr<u8>
+}
+
+/// Windows 10+: CNG (bcrypt.dll) with its pseudo-handles, so nothing has to be opened.
+pub shareable extern service Cng {
+    /// `BCryptHash(alg, secret, cbSecret, input, cbInput, out, cbOut)`. A plain hash must get `key: .None`, which is
+    /// NULL: the pointer of an empty slice is not, and Windows then refuses the call (Wine does not).
+    priv fn hash(alg: u64, @ptr key: Option<[u8]>, key_len: u32, @ptr data: [u8], len: u32, @ptr mut out: [u8], out_len: u32) -> i32 = "BCryptHash"
+    priv fn create(alg: u64, mut h: u64, obj: u64, obj_len: u32, key: u64, key_len: u32, flags: u32) -> i32 = "BCryptCreateHash"
+    priv fn update(h: u64, @ptr data: [u8], len: u32, flags: u32) -> i32 = "BCryptHashData"
+    priv fn finish(h: u64, @ptr mut out: [u8], len: u32, flags: u32) -> i32 = "BCryptFinishHash"
+    priv fn destroy(h: u64) -> i32 = "BCryptDestroyHash"
+    priv fn import_key(alg: u64, imp: u64, @ptr kind: [u16], mut key: u64, @ptr blob: [u8], len: u32, flags: u32) -> i32 = "BCryptImportKeyPair"
+    /// `pad` is `BCRYPT_PKCS1_PADDING_INFO`: one pointer to the hash name.
+    priv fn sign(key: u64, pad: PadInfo, @ptr hash: [u8], hash_len: u32, @ptr mut sig: [u8], sig_cap: u32, mut sig_len: u32, flags: u32) -> i32 = "BCryptSignHash"
+    priv fn destroy_key(k: u64) -> i32 = "BCryptDestroyKey"
+}
+
+/// `BCRYPT_PKCS1_PADDING_INFO`
+@derive(Copy) @repr(C)
+priv struct PadInfo { name: std.ffi.Ptr<u8> }
+
+pub shareable extern service Mem {
+    priv fn memcpy(@ptr mut dst: [u8], src: std.ffi.Ptr<u8>, n: std.ffi.CSize) -> u64 = "memcpy"
+    /// `memcpy` of nothing, for its return value: the address of `dst`. Keep `dst` alive with
+    /// `defer keep(..)` while C uses it.
+    priv fn address(@ptr mut dst: [u16], @ptr src: [u8], n: std.ffi.CSize) -> std.ffi.Ptr<u8> = "memcpy"
+}

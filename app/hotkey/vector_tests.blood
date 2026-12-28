@@ -1,0 +1,110 @@
+/// Every case recorded from the Rust app. The recordings were made with the rules of Windows.
+namespace hotkey
+
+@derive(std.Json) struct SpecIn { spec: str }
+@derive(std.Json) struct AccelIn { accel: str }
+@derive(std.Json) struct VkIn { vk: u32 }
+@derive(std.Json) struct SpecOut { alt: bool, ctrl: bool, shift: bool, vk: Option<u32>, win: bool }
+@derive(std.Json) struct ParseOut { ok: Option<SpecOut> = .None, err: Option<str> = .None }
+
+test "parse, label, key_name and validate answer as recorded" {
+    provide { std.sys.Host } {
+        for c in golden.cases("daemon/daemon.hotkey.parse.json")? {
+            let given = std.json.decode<SpecIn>(c.given)?
+            let want = std.json.decode<ParseOut>(c.want)?
+            match try parse(given.spec, .Windows) {
+                .Ok(s) => {
+                    let .Some(w) = want.ok else { assert c.given == "an error"; continue }
+                    assert s == Spec { ctrl: w.ctrl, alt: w.alt, shift: w.shift, win: w.win, vk: w.vk ?? 0 }
+                },
+                .Err(e) => { assert c.given.len() > 0 && Option.Some(e.reason.clone()) == want.err },
+            }
+        }
+        for c in golden.cases("daemon/daemon.hotkey.label.json")? {
+            assert label(std.json.decode<SpecIn>(c.given)?.spec, .Windows) == std.json.decode<str>(c.want)?
+        }
+        for c in golden.cases("daemon/daemon.hotkey.key_name.json")? {
+            assert key_name(std.json.decode<VkIn>(c.given)?.vk, .Windows) == std.json.decode<Option<str>>(c.want)?
+        }
+        for c in golden.cases("daemon/daemon.hotkey.validate.json")? {
+            assert validate(std.json.decode<AccelIn>(c.given)?.accel, .Windows) == std.json.decode<Option<str>>(c.want)?
+        }
+    }
+}
+
+@derive(std.Json) struct StampOut { decoded: Option<f64>, word_hex: str }
+
+test "stamps keep every bit" {
+    provide { std.sys.Host } {
+        for c in golden.cases("hotkey/hotkey.stamp.json")? {
+            let want = std.json.decode<StampOut>(c.want)?
+            let word = encode_stamp(std.json.decode<f64>(c.given)?)
+            let digits = hex((word & 0xFFFF_FFFF).to_u32())
+            let high = hex((word >> 32).to_u32())
+            assert "${pad8(high)}${pad8(digits)}" == want.word_hex.upper() // ascii
+            assert decode_stamp(word) == want.decoded
+        }
+    }
+}
+
+fn pad8(s: str) -> str {
+    let out = s.clone()
+    while out.len() < 8 { out = "0$out" }
+    out
+}
+
+@derive(std.Json) struct TraceIn { capture: bool, esc_capture: bool, run: u32, spec: str, start_menu_mask: bool }
+/// A key event, or (`missed_up`) a release that only the system's key state saw.
+@derive(std.Json) struct TraceStep {
+    vk: u32 = 0, down: bool = false, injected: bool = false, swallow: bool = false, mask: bool = false, active: bool = false
+    events: Vec<str> = []
+    missed_up: Option<u32> = .None
+}
+@derive(std.Json) struct CaptureOut { preview: str, result: Option<str> }
+@derive(std.Json) struct TraceOut { capture_state: Option<CaptureOut>, trace: Vec<TraceStep> }
+
+fn held_of(down: Vec<u32>, main: u32) -> Held {
+    let mods: u32 = 0
+    for vk in down { mods = mods | mod_bit(vk) }
+    Held { mods, main: down.contains(main) }
+}
+
+fn trace_line(e: TraceStep) -> str { "${e.vk} ${e.down} ${e.injected}: ${std.text.join(e.events, ",")} ${e.swallow} ${e.mask} ${e.active}" }
+
+test "all recorded key scripts give the same events, swallows and masks" {
+    provide { std.sys.Host } {
+        let n: u32 = 0
+        let mended: u32 = 0
+        for c in golden.cases("hotkey/hotkey.matcher_trace.json")? {
+            let given = std.json.decode<TraceIn>(c.given)?
+            let want = std.json.decode<TraceOut>(c.want)?
+            let m = Matcher.new(.Windows, parse(given.spec, .Windows)?)
+            m.esc_capture = given.esc_capture
+            m.mask_enabled = given.start_menu_mask
+            if given.capture { let _ = m.begin_capture(Held {}, 0.0) }
+            let down: Vec<u32> = []
+            for e in want.trace {
+                if e.missed_up is .Some(vk) { down.retain({ x => x != vk }); continue }
+                let o = m.step(e.vk, e.down, e.injected, held_of(down, m.main_key()), 1.0)
+                down.retain({ x => x != e.vk })
+                if e.down && !o.swallow { down.push(e.vk) }
+                let events: Vec<str> = []
+                for x in o.events() { events.push("$x".replace("Event.", "")) }
+                let got = TraceStep { vk: e.vk, down: e.down, injected: e.injected, swallow: o.swallow, mask: o.mask, active: m.is_active(), events }
+                if !e.down && e.swallow && !o.swallow {
+                    // The one wanted difference: the apps saw this key go down, so they see it come up. The Rust app kept
+                    // the release, and the key stayed down for them.
+                    mended += 1
+                    assert trace_line(TraceStep { swallow: true, ..got }) == trace_line(e)
+                } else { assert trace_line(got) == trace_line(e) }
+            }
+            if want.capture_state is .Some(w) {
+                assert m.capture_preview() == w.preview
+                let result: Option<str> = if m.cap.done is .Cancelled { .Some("Cancelled") } else if m.capture_result() is .Some(a) { .Some("Combo(\"$a\")") } else { .None }
+                assert result == w.result
+            }
+            n += 1
+        }
+        assert n == 275 && mended == 3
+    }
+}

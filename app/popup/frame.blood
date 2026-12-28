@@ -1,0 +1,319 @@
+/// The window: what it shows, where it is, and the orders that make it so.
+namespace popup
+
+/// The list store of the bridge that the rows of a page are in.
+pub const LIST: u32 = 7000
+/// The number of the question for the displays that `send` asks with every opening.
+pub const DISPLAYS: u32 = 7000
+/// Between the tray icon and the card.
+priv const GAP: f32 = 12.0
+priv const GAP_MAC: f32 = 8.0
+/// Zero-high nodes at both ends of a page.
+pub const TOP: str = "top"
+pub const END: str = "end"
+
+@derive(Copy, Eq, Show)
+priv struct Listed { page: u32 = 0, count: u32 = 0 }
+
+/// What is known about the window and the screen.
+pub struct Shown {
+    /// Width of the window; 0 while it is closed.
+    w: f32 = 0.0
+    /// Height and scale as the bridge last told them, for the window that is open now.
+    h: f32 = 0.0
+    scale: f32 = 0.0
+    /// Where the tray icon is, in pixels; zeros where the desktop does not say (Linux).
+    icon: Option<(i32, i32, i32, i32)> = .None
+    /// The highest a card may be.
+    room: f32 = look.PAGE_MOST
+    /// No overlay can be shown here, for want of a graphics driver: an ordinary window has to do.
+    plain: bool = false
+    /// X11 without a compositor: nothing shows through an overlay.
+    opaque: bool = false
+    // --- for `send`
+    made: bool = false
+    /// It has not been shown yet: that comes after its first tree.
+    hidden: bool = false
+    /// Windows of ours that are closing. Until the bridge says so, their events must not count for a new one.
+    closing: u32 = 0
+    serial: u32 = 0
+    /// Page and number of rows that the list store was made for.
+    listed: Listed = Listed {}
+}
+
+/// One of the bridge's list, in pixels.
+@derive(std.Json)
+priv struct Display { x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0, scale: f64 = 1.0, primary: bool = false, work: Vec<i32> = [] }
+
+priv fn read_displays(json: str) -> Vec<Display> { try { std.json.decode<Vec<Display>>(json)? } catch { std.json.Bad { .. } => [] } }
+
+/// How high a card may be on the display with the tray icon, else on the primary one.
+pub fn Shown.displays(mut s: Shown, json: str) {
+    let all = read_displays(json)
+    if all.is_empty() { return }
+    let best: u64 = 0
+    for i in 0..all.len() { if all[i].primary { best = i } }
+    if s.icon is .Some((x, y, w, h)) && w > 0 && h > 0 {
+        for i in 0..all.len() { let d = all[i]; if x >= d.x && y >= d.y && x.to_i64() < d.x.to_i64() + d.w.to_i64() && y.to_i64() < d.y.to_i64() + d.h.to_i64() { best = i } }
+    }
+    let d = all[best]
+    if d.work.len() < 4 || d.work[3] <= 0 || !(d.scale > 0.1) { return }
+    s.room = std.num.clamp((d.work[3].to_f64() / d.scale).to_f32() - 2.0 * GAP, look.PAGE_LEAST, look.PAGE_MOST)
+}
+
+/// The window that is closing speaks last with "closed": until then nothing counts that a window says.
+pub fn Shown.is_past(mut s: Shown, e: tree.Event) -> bool {
+    if s.closing == 0 || e is .Displays { .. } | .TrayActivate { .. } { return false }
+    if e is .Window { state: 0, .. } { s.closing -= 1 }
+    true
+}
+
+/// True: it was about the window and there is nothing more to it.
+pub fn Popup.window_event(mut p: Popup, mut t: Todo, e: tree.Event) -> bool {
+    match e {
+        .Window { state, .. } => {
+            match state {
+                0 => { p.win.made = false; p.close(mut t) }
+                3 => p.emoji = false
+                // Whoever has the keyboard now must get its keys.
+                4 => if p.stays_open() || p.emoji { p.end_capture(mut t) } else { p.close(mut t) }
+                5 => if p.stays_open() { p.end_capture(mut t) } else { p.close(mut t) }
+                _ => ()
+            }
+        }
+        .Geometry { h, scale, .. } => {
+            let moved = p.win.scale > 0.0 && p.win.scale != scale
+            let grown = p.win.h > 0.0 && p.win.h != h
+            p.win.h = h; p.win.scale = scale
+            if p.framed() { return true }
+            if moved { p.close(mut t) } else if grown { t.out.push(.Place) }
+        }
+        .OverlayFailed { .. } => if !p.win.plain {
+            p.win.plain = true
+            t.out.push(.Hide)
+            p.show(mut t)
+        }
+        .Able { overlay, .. } => {
+            let opaque = overlay is .Opaque
+            if opaque == p.win.opaque { return true }
+            p.win.opaque = opaque
+            // Its size changes with the room for the shadow.
+            if p.is_open() && !p.framed() { t.out.push(.Hide); p.show(mut t) }
+        }
+        // The answer to a question has its number; 0 means that they changed.
+        .Displays { req, .. } => if req == 0 && !p.framed() { p.close(mut t) } else { t.draw = true }
+        _ => { return false }
+    }
+    true
+}
+/// An ordinary window, with the frame of the desktop.
+priv fn Popup.framed(p: Popup) -> bool { !p.d.tray || p.win.plain }
+/// An ordinary window stays where the user left it. The permissions of macOS are given in System
+/// Settings, which takes the keys, so their page waits beside it.
+priv fn Popup.stays_open(p: Popup) -> bool { p.framed() || (p.route() is .Setup && p.needs_setup()) }
+
+priv fn Popup.palette(p: Popup) -> look.Palette { look.Palette { flat: p.win.opaque, ..look.palette(p.dark, p.d.os) } }
+pub fn Popup.home_w(p: Popup) -> f32 { if p.framed() { look.PAGE_W } else { look.HOME_W } }
+/// The room for the shadow. An ordinary window has none of its own.
+pub fn Popup.margin(p: Popup) -> f32 { if p.framed() { 0.0 } else { look.margin(p.palette()) } }
+/// The content of the window, whichever kind it is.
+pub fn Popup.card(p: Popup, mut u: tree.Ui, c: look.Palette, name: str, w: f32, least: f32, most: f32, f: |mut tree.Ui| -> ()) {
+    if !p.framed() { look.card(mut u, c, name, w, least, most, f); return }
+    let t = look.token(look.PAGE, .Frame)
+    u.col { mut u =>
+        u.key(look.key(look.PAGE, .Frame)); u.role("group"); u.label(name); u.focusable(); u.no_tab(); u.focus_ring(0.0, 0.0, 0)
+        u.on_key(t, false); u.on_escape(t)
+        u.fill_w(); u.bg(c.card); u.items(.Center)
+        u.col { mut u => u.w(w); u.min_h(least); u.max_h(most); f(mut u) }
+    }
+}
+/// Width and height of the window. The height is a guess on a page, for the first frame: with
+/// `FIT_HEIGHT` the bridge measures the content.
+pub fn Popup.size(p: Popup) -> (f32, f32) {
+    let around = 2.0 * p.margin()
+    if p.stack.is_empty() { return (p.home_w() + around, p.home_height() + around) }
+    let b = p.body()
+    let h: f32 = 49.0 + 23.0 + b.rows.to_f32() * b.row_h
+    for part in [b.head, b.tail] { for i in part { h += guess(i) } }
+    (look.PAGE_W + around, std.num.clamp(h, look.PAGE_LEAST, p.win.room) + around)
+}
+priv fn lines_of(text: str) -> f32 { (text.len() / 58 + 1).to_f32() }
+priv fn guess(i: page.Item) -> f32 {
+    match i {
+        .Group { .. } => 32.0
+        .Note { text } | .Text { text } => 10.0 + 16.0 * lines_of(text)
+        .Banner { text, .. } => 24.0 + 17.0 * lines_of(text)
+        .Toggle { desc, .. } => if desc.is_empty() { 44.0 } else { 37.0 + 16.0 * lines_of(desc) }
+        .Segmented { label, .. } => if label.is_empty() { 40.0 } else { 62.0 }
+        .Choice { .. } | .Press { .. } => 44.0
+        .Radio { .. } => 36.0
+        .Field { label, kind, error, .. } => {
+            let box: f32 = match kind { .Multiline { rows } => rows.to_f32() * 17.0 + 16.0, .Hotkey => 36.0, _ => 34.0 }
+            box + 12.0 + (if label.is_empty() { 0.0 } else { 21.0 }) + if error is .Some(_) { 19.0 } else { 0.0 }
+        }
+        .Tools { sub, .. } => if sub.is_empty() { 40.0 } else { 46.0 }
+        .Result { text, .. } => 39.0 + 16.0 * lines_of(text)
+        .Line { row } => row.height
+        .Divider => 13.0
+        .Space { h } => std.num.max(h, 0.0)
+    }
+}
+
+/// How the window is opened. Beside the tray icon it is an overlay without a frame; where the
+/// desktop does not say where the icon is, the bridge takes the corner on the panel's side. On a
+/// desktop without a tray it is an ordinary window.
+pub fn Popup.window(p: Popup, win: u32, w: f32, h: f32) -> tree.Open {
+    if p.framed() {
+        // Rune fits a window to its content only if the user may resize it, and forgets a new width
+        // over that: Home and the pages are equally wide here.
+        let flags = tree.HIDDEN | tree.FIT_HEIGHT | tree.RESIZABLE
+        return tree.Open { win, title: "OpenTalk", w, h, min_w: look.PAGE_W, min_h: look.PAGE_LEAST, flags, place: .Center }
+    }
+    tree.Open { win, overlay: true, title: "OpenTalk", w, h, flags: tree.HIDDEN | tree.KEYS | tree.FIT_HEIGHT | tree.OUTSIDE, place: p.place() }
+}
+/// The window holds the card and its shadow, so its edge comes nearer to the icon than the card.
+pub fn Popup.place(p: Popup) -> tree.Place { .Tray { gap: (if p.d.os is .Mac { GAP_MAC } else { GAP }) - p.margin() } }
+
+/// Writes the window orders among `outs` for window `win`, and returns what is left for the runner.
+pub fn Popup.send(mut p: Popup, mut u: tree.Ui, win: u32, outs: Vec<Out>) -> Vec<Out> {
+    let rest: Vec<Out> = []
+    for o in outs {
+        match o {
+            .Show { w, h } => if p.win.made { u.show(win, true) } else {
+                u.displays(DISPLAYS)
+                u.open(p.window(win, w, h))
+                p.win.made = true; p.win.hidden = true; p.win.h = 0.0; p.win.scale = 0.0; p.win.listed = Listed {}
+            }
+            .Hide => if p.win.made { u.close(win); p.win.made = false; p.win.closing += 1 }
+            .Resize { w, h } => if p.win.made { u.resize(win, w, h) }
+            .Place => if p.win.made { u.move_to(win, p.place()) }
+            .Draw => if p.win.made { p.send_tree(mut u, win) }
+            .Rows { from, to } => if p.win.made { p.rows(mut u, from, to) }
+            .Scroll { key } => if p.win.made { u.scroll_to(win, key) }
+            .Focus { key } => if p.win.made { u.focus(win, key) }
+            .Symbols => u.symbols()
+            _ => rest.push(o.clone())
+        }
+    }
+    rest
+}
+priv fn Popup.send_tree(mut p: Popup, mut u: tree.Ui, win: u32) {
+    if !p.stack.is_empty() {
+        let top = p.stack.len() - 1
+        let count = p.body().rows
+        if count > 0 {
+            let known = Listed { page: p.stack[top].serial, count }
+            if p.win.listed != known { p.win.listed = known; u.rows_reset(LIST, count) }
+            // Rows change with the pointer and the keys as items do.
+            let Span { from, to } = p.stack[top].rows
+            p.rows(mut u, from, to)
+        }
+    }
+    p.win.serial += 1
+    u.tree_at_once(win, p.win.serial) { mut u => p.draw(mut u) }
+    if p.win.hidden { p.win.hidden = false; u.show(win, true) }
+}
+
+// --- content
+
+pub fn Popup.draw(p: Popup, mut u: tree.Ui) {
+    let c = p.palette()
+    if p.stack.is_empty() { p.draw_home(mut u, c) } else { p.draw_page(mut u, c) }
+}
+
+/// The rows the bridge asked for with `Visible`.
+pub fn Popup.rows(p: Popup, mut u: tree.Ui, from: u32, to: u32) {
+    if p.stack.is_empty() { return }
+    let count = p.body().rows
+    let (c, now) = (p.palette(), p.known())
+    for i in from..std.num.min(to, count) { look.put_row(mut u, c, LIST, i, p.stack[p.stack.len() - 1].sheet.row(i, p.c, p.d), now) }
+}
+
+/// What the page in sight does not know about its items.
+pub fn Popup.known(p: Popup) -> look.Now {
+    let top = p.stack.len() - 1
+    if p.ask is .Some(q) { return look.Now { frame: .Some(if q.sure { look.CONFIRM } else { look.CANCEL }), ring: true, pictures: p.pictures() } }
+    look.Now {
+        focused: if p.stack[top].at is .Item { id } { .Some(id) } else { .None }
+        frame: if p.stack[top].at is .Back { .Some(look.BACK) } else { .None }
+        ring: p.stack[top].ring, hovered: p.stack[top].hovered, hotkey: p.capture.clone(), pictures: p.pictures()
+    }
+}
+
+priv fn Popup.draw_page(p: Popup, mut u: tree.Ui, c: look.Palette) {
+    let top = p.stack.len() - 1
+    let title = p.stack[top].sheet.title()
+    let now = p.known()
+    let b = p.body()
+    let least = if p.ask is .Some(q) { std.num.min(look.dialog_room(q.body), p.win.room) } else { std.num.min(look.PAGE_LEAST, p.win.room) }
+    p.card(mut u, c, title, look.PAGE_W, least, p.win.room) { mut u =>
+        look.header(mut u, c, now, title)
+        u.col { mut u =>
+            u.key(place_of(p.stack[top].serial)); u.scroll(); u.shrink(); u.min_h(0.0); u.fill_w(); u.pad4(14.0 - look.INSET, 12.0, 14.0 - look.INSET, 11.0)
+            end(mut u, TOP)
+            for i in 0..b.head.len() {
+                if i == 0 && b.head[0] is .Group { text } { look.group(mut u, c, text, false) } else { look.item_now(mut u, c, p.with_text(b.head[i]), now) }
+            }
+            if b.rows > 0 { u.list(LIST, b.row_h) { mut u => u.fill_w(); u.on_visible(look.token(look.ROWS, .Frame)) } }
+            for i in b.tail { look.item_now(mut u, c, p.with_text(i), now) }
+            end(mut u, END)
+        }
+        // A low page leaves the rest of the card empty, so that the strip stays at the bottom.
+        look.gap(mut u)
+        for i in 0..top { covered(mut u, p.stack[i].serial) }
+        if p.toast is .Some((text, _)) { look.strip(mut u, c, text) }
+        if p.ask is .Some(q) { look.dialog(mut u, c, now, q.title, q.body, q.action, q.destructive) }
+    }
+}
+pub fn place_of(serial: u32) -> str { "page$serial" }
+pub fn end(mut u: tree.Ui, key: str) { u.box { mut u => u.key(key); u.h(0.0); u.fill_w() } }
+/// Rune forgets how far a node was scrolled when it leaves the tree. A covered page leaves only this
+/// behind: the same node, a point high, over a content that is higher than any page.
+priv fn covered(mut u: tree.Ui, serial: u32) {
+    u.col { mut u =>
+        u.key(place_of(serial)); u.scroll(); u.inert(); u.opacity(0.0); u.pin(.Some(0.0), .Some(0.0), .None, .None); u.size(1.0, 1.0)
+        u.box { mut u => u.size(1.0, 60000000.0) }
+    }
+}
+/// The item with the text that the bridge should have, and when it has to take that over.
+priv fn Popup.with_text(p: Popup, i: page.Item) -> page.Item {
+    if i is .Field { id, label, hint, kind, error, max, .. } {
+        for x in p.stack[p.stack.len() - 1].texts {
+            if x.id == id { return .Field { id, label: label.clone(), hint: hint.clone(), value: x.text.clone(), rev: x.rev, kind, error: error.clone(), max } }
+        }
+    }
+    i.clone()
+}
+
+// --- pictures of apps
+
+/// The apps in sight: number of the row and what it shows.
+priv fn Popup.apps(p: Popup) -> Vec<(u32, plat.Target)> {
+    let v: Vec<(u32, plat.Target)> = []
+    let top = p.stack.len() - 1
+    let b = p.body()
+    for part in [b.head, b.tail] { for i in part { if i is .Line { row } && row.lead is .App { target, .. } { v.push((row.id, target.clone())) } } }
+    let Span { from, to } = p.stack[top].rows
+    for i in from..std.num.min(to, b.rows) {
+        let r = p.stack[top].sheet.row(i, p.c, p.d)
+        if r.lead is .App { target, .. } { v.push((r.id, target.clone())) }
+    }
+    v
+}
+pub fn Popup.pictures(p: Popup) -> Vec<(u32, u32)> {
+    let v: Vec<(u32, u32)> = []
+    for (id, app) in p.apps() { for (known, picture) in p.icons { if picture > 0 && known == app { v.push((id, picture)) } } }
+    v
+}
+pub fn Popup.ask_pictures(mut p: Popup, mut t: Todo) {
+    for (_, app) in p.apps() {
+        if p.icons.any({ x => x.0 == app }) { continue }
+        if p.icons.len() >= 200 { p.icons = [] }
+        // Asked for; no picture until the answer.
+        p.icons.push((app.clone(), 0))
+        t.out.push(.Icon { target: app.clone() })
+    }
+}
+pub fn Popup.pictured(mut p: Popup, mut t: Todo, target: plat.Target, picture: u32) {
+    for i in 0..p.icons.len() { if p.icons[i].0 == target { p.icons[i] = (target.clone(), picture); t.draw = true } }
+}

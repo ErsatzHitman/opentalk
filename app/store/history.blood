@@ -1,0 +1,203 @@
+/// File operations on `history.jsonl` in the data folder `dir`. The Rust app can work on the same file: an
+/// entry is appended in one write, everything else replaces the file, and readers take no lock because an
+/// open file stays what it was.
+namespace store
+
+/// The interprocess lock: a named mutex on Windows, `flock` on `history.lock` elsewhere, both given
+/// up after 2 s. The layer lives in the system packages.
+pub shareable service Guard { fn enter() -> bool
+    fn leave() }
+
+/// Without the lock work goes on, as in the Rust app: a stuck process must not cost a dictation.
+priv fn leave(entered: bool) needs { Guard } { if entered { Guard.leave() } }
+
+/// What readers look at first. Most questions are about the newest entries, and those are at the end.
+priv const WINDOW: u64 = 65_536
+/// The end of the year 9999. A larger id was typed in by hand and would leave no room for the next ones.
+priv const LAST_ID: i64 = 253_402_300_799_999
+priv const DAY_MS: i64 = 86_400_000
+
+priv fn history_file(dir: str) -> str { std.path.join(dir, "history.jsonl") }
+
+/// Appends; returns the entry with its final `id`, larger than every id before.
+pub fn append(dir: str, move e: hist.Entry) -> hist.Entry needs { std.sys.Fs, Guard } fails { std.sys.IoError } {
+    let entry = move e
+    let entered = Guard.enter()
+    defer leave(entered)
+    entry.id = std.num.max(entry.ts, highest_id(history_file(dir))? + 1)
+    add_line(dir, hist.line(entry))?
+    entry
+}
+
+/// The caller holds the lock.
+priv fn add_line(dir: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = history_file(dir)
+    // A crash can have cut the last line: a new one keeps the damage to that line
+    let text = if ends_open(path)? { "\n$line\n" } else { "$line\n" }
+    append_text(path, text)?
+}
+
+/// Whether the last line has no end.
+priv fn ends_open(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let last = last_bytes(path, 1)?.text
+    last.len() > 0 && last.byte(0) != '\n'
+}
+
+/// 0 without entries. Reads the whole file: a clock that was set back, or the Rust app, can have put a
+/// smaller id behind a larger one.
+priv fn highest_id(path: str) -> i64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let top = 0i64
+    each_line(path) { line =>
+        let id = first_id(line) ?? if entry_in(line) is .Some(e) { e.id } else { 0 }
+        if id > top && id <= LAST_ID { top = id }
+    }?
+    top
+}
+
+/// The number in a line that starts with `{"id":`, as all our lines do. It says nothing about the rest.
+priv fn first_id(line: [u8]) -> Option<i64> {
+    let start = b"{\"id\":"
+    if !std.bytes.starts_with(line, start) { return .None }
+    let id = 0i64
+    let at = start.len()
+    while at < line.len() && line[at] >= '0' && line[at] <= '9' {
+        // With one more digit it might not fit
+        if at == start.len() + 18 { return .None }
+        id = id * 10 + (line[at] - '0').to_i64()
+        at += 1
+    }
+    if at > start.len() && at < line.len() && line[at] is ',' | '}' { .Some(id) } else { .None }
+}
+
+/// The newest `n` of any status, newest first, reading only the end of the file.
+pub fn recent(dir: str, n: u64) -> hist.Recent needs { std.sys.Fs } {
+    // About 1 KB for an entry; the window grows until it holds one more than asked for
+    let window = std.num.max(n.saturating_mul(1024), WINDOW)
+    loop {
+        let end = tail(history_file(dir), window) ?? return hist.Recent {}
+        let all = entries_in(end.text.view_of())
+        if end.whole || all.len() > n {
+            let more = all.len() > n || !end.whole
+            if all.len() > n { all.drop_front(all.len() - n) }
+            hist.newest_first(mut all)
+            return hist.Recent { entries: move all, more }
+        }
+        window = window.saturating_mul(2)
+    }
+}
+
+/// The newest `n` successful ones (Home and "Recent").
+pub fn recent_ok(dir: str, n: u64) -> Vec<hist.Entry> needs { std.sys.Fs } {
+    if n == 0 { return [] }
+    let window = WINDOW
+    loop {
+        let end = tail(history_file(dir), window) ?? return []
+        let good = [e.clone() for e in entries_in(end.text.view_of()) if e.status == .Ok && !kit.trim(e.text).is_empty()]
+        if end.whole || good.len() >= n {
+            hist.newest_first(mut good)
+            good.truncate(n)
+            return good
+        }
+        window = window.saturating_mul(2)
+    }
+}
+
+pub fn find(dir: str, id: i64) -> Option<hist.Entry> needs { std.sys.Fs } {
+    let mark = std.bytes.of_str("\"id\":$id")
+    let window = WINDOW * 4
+    loop {
+        let end = tail(history_file(dir), window) ?? return .None
+        let text = end.text.view_of()
+        let spans = lines_of(text)
+        for i in 0..spans.len() {
+            let (from, to) = spans[spans.len() - 1 - i]
+            let line = text[from..to]
+            if std.bytes.rfind(line, mark.view_of()) is .None { continue }
+            if entry_in(line) is .Some(e) && e.id == id { return .Some(e.clone()) }
+        }
+        if end.whole { return .None }
+        window = window.saturating_mul(2)
+    }
+}
+
+/// Whole-file search, newest first, at most `cap`.
+pub fn search(dir: str, query: str, cap: u64) -> hist.Recent needs { std.sys.Fs } {
+    let words = hist.query_words(query)
+    let kept: std.VecDeque<hist.Entry> = std.VecDeque.new()
+    let more = false
+    each_entry(history_file(dir)) { move e =>
+        if hist.has_words(e, words) {
+            // The newest are at the end of the file
+            kept.push_back(move e)
+            if kept.len() > cap { let _ = kept.pop_front(); more = true }
+        }
+    }
+    let entries: Vec<hist.Entry> = []
+    while kept.pop_front() is .Some(e) { entries.push(move e) }
+    hist.newest_first(mut entries)
+    hist.Recent { entries: move entries, more }
+}
+
+pub fn totals(dir: str) -> hist.Totals needs { std.sys.Fs } {
+    let sum = hist.Sum {}
+    each_entry(history_file(dir)) { move e => sum.add(e) }
+    sum.totals()
+}
+
+pub fn delete(dir: str, id: i64) needs { std.sys.Fs, Guard } fails { std.sys.IoError } {
+    let _ = drop_lines(dir) { line =>
+        // Most lines need not be read as a whole
+        let other = first_id(line) is .Some(x) && x != id
+        !other && entry_in(line) is .Some(e) && e.id == id
+    }?
+}
+
+pub fn clear(dir: str) needs { std.sys.Fs, Guard } fails { std.sys.IoError } {
+    let entered = Guard.enter()
+    defer leave(entered)
+    remove_if_there(history_file(dir))?
+}
+
+/// Drops entries older than `days`; returns how many. 0 days: all are kept.
+pub fn prune(dir: str, days: u32, now_ms: i64) -> u64 needs { std.sys.Fs, Guard } fails { std.sys.IoError } {
+    if days == 0 { return 0 }
+    let oldest = now_ms.saturating_sub(days.to_i64() * DAY_MS)
+    drop_lines(dir) { line => entry_in(line) is .Some(e) && e.ts < oldest }?
+}
+
+/// Writes the file anew without the lines that are `gone`; returns their number. Lines that are no entries
+/// stay as they are: they may be those of a newer version.
+priv fn drop_lines(dir: str, gone: |[u8]| -> bool) -> u64 needs { std.sys.Fs, Guard } fails { std.sys.IoError } {
+    let entered = Guard.enter()
+    defer leave(entered)
+    let path = history_file(dir)
+    let old = read_if_there(path)? ?? return 0
+    let text = old.view_of()
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let count = 0u64
+    for (from, to) in lines_of(text) {
+        let line = text[from..to]
+        if blank(line) { continue }
+        if gone(line) { count += 1; continue }
+        out.push_bytes(if line[line.len() - 1] == '\r' { line[..line.len() - 1] } else { line })
+        out.push_byte('\n')
+    }
+    if count > 0 { write_file(path, out.view_of())? }
+    count
+}
+
+priv fn entry_in(line: [u8]) -> Option<hist.Entry> {
+    let text: Option<str> = try std.bytes.to_str(line)
+    if text is .Some(t) { hist.parse_line(t) } else { .None }
+}
+
+priv fn entries_in(text: [u8]) -> Vec<hist.Entry> {
+    let out: Vec<hist.Entry> = []
+    for (from, to) in lines_of(text) { if entry_in(text[from..to]) is .Some(e) { out.push(e.clone()) } }
+    out
+}
+
+/// Every entry in the order of the file. A file that cannot be read has none.
+priv fn each_entry(path: str, f: |move hist.Entry| -> ()) needs { std.sys.Fs } {
+    each_line(path) { line => match move entry_in(line) { .Some(e) => f(move e), .None => () } } ?? ()
+}

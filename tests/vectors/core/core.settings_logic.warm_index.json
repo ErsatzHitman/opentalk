@@ -1,0 +1,6 @@
+{"fn":"core.settings_logic.warm_index","cases":[
+{"in":{"secs":0},"out":0},
+{"in":{"secs":60},"out":2},
+{"in":{"secs":100},"out":2},
+{"in":{"secs":900},"out":4}
+]}

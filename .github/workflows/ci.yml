@@ -1,0 +1,120 @@
+# Tests on every system, for each push to main and each pull request.
+#   scripts         shell scripts, workflows, PowerShell, the publishing rules
+#   linux           types, our rules, all Blood tests, machine code for all systems, generated files unchanged
+#   windows         the Blood tests there
+#   bridge          the Rust crate around Rune
+#   android         the Rust library of the Android app; the app itself is built and tested by hand (android/README.md)
+#   build           the packages for Windows and Linux, started on clean systems
+#   macos           macos.yml, everything on a Mac: the package, signed ad hoc, and its start on every system; an update
+#                   signed with a self-signed certificate keeps the permissions; the Blood tests; two programs that are
+#                   driven against the real system; the on-device models
+# release.yml publishes; this only checks.
+name: ci
+
+on:
+  # Not for other branches: with a pull request open, each push would run everything twice, and the two
+  # runs would compete for the few macOS runners until GitHub drops some jobs.
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/ci/install_actionlint.sh
+      - run: tools/ci/scripts.sh
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo tools/linux/build_packages.sh --tests
+      - uses: ./.github/actions/native
+        with: { tests: "true" }
+      - name: Types, rules, tests, machine code for all systems
+        run: xvfb-run -a dbus-run-session -- tools/dev/check.sh
+      - name: Keep the pictures that are not as in the Rust app
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with: { name: pictures-linux, path: build/pictures, if-no-files-found: ignore }
+      # Also after a failure, because each run costs half an hour
+      - name: Generated files
+        if: ${{ !cancelled() }}
+        run: tools/ci/generated.sh
+      - name: The library that confines the speech server
+        if: ${{ !cancelled() }}
+        run: tools/loopback/test.sh build/native/loopback
+        env: { NEED_IPV6: "1" }
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 90 # the tests that draw take long there, and say nothing before the last of them has ended
+    steps:
+      - run: git config --global core.autocrlf false # the test data are LF
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native
+        with: { tests: "true" }
+      - name: The library that confines the speech server
+        shell: bash
+        run: tools/loopback/test.sh build/native/loopback
+        env: { NEED_IPV6: "1" }
+      - name: Blood tests
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: tools\ci\blood_test.ps1
+      - name: Keep the pictures that are not as in the Rust app
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with: { name: pictures-windows, path: build/pictures, if-no-files-found: ignore }
+
+  bridge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo tools/linux/build_packages.sh --bridge
+      - run: tools/ci/install_rust.sh
+      - run: rustup component add clippy
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: bridge }
+      - run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: bridge
+      - run: cargo test --locked --no-fail-fast
+        if: ${{ !cancelled() }}
+        working-directory: bridge
+
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: tools/ci/install_rust.sh
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: android/rust }
+      - run: android/scripts/test-rust.sh
+
+  # On main the release workflow builds and starts the same packages
+  build:
+    if: github.event_name != 'push'
+    uses: ./.github/workflows/build.yml
+
+  # On main the release workflow does all of this, so that two workflows do not wait for the same few Macs
+  macos:
+    if: github.event_name != 'push'
+    uses: ./.github/workflows/macos.yml
+    with: { tests: true }

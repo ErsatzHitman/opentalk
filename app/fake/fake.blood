@@ -1,0 +1,41 @@
+/// In-memory systems. Each layer gives one service of `plat` and beside it a service whose name ends
+/// in `Ctl`: with that a test makes things happen and reads what the app did.
+///
+///     provide { fake.Keys(), fake.Board() } { fake.KeysCtl.type_keys("+LC +LW -LW -LC") }
+///
+/// All of them may be used from several forks. `next` and `changed` really wait, as the real ones do.
+namespace fake
+
+/// Nothing works and nothing fails: the base for tests that care about another service.
+pub layer NoOutput: plat.Output {
+    fn mute(mark: |str| -> ()) -> Option<str> { .None }
+    fn unmute(token: str) -> bool { true }
+    fn tokens(file: str) -> Vec<str> { [] }
+    fn file(tokens: Vec<str>) -> str { "" }
+    fn margin_ms() -> u64 { 0 }
+}
+pub layer NoPlayers: plat.Players {
+    fn warm() {}
+    fn pause() -> bool { false }
+    fn resume() {}
+}
+pub layer Granted: plat.Consent {
+    fn now() -> plat.Permissions { plat.Permissions { microphone: .Granted, control: .Granted, pane: "" } }
+    fn ask_microphone() {}
+    fn ask_control() {}
+    fn open_pane(microphone: bool) {}
+}
+pub layer NoLogin: plat.Login {
+    fn state() -> plat.LoginState { .Unsupported }
+    fn set(on: bool) fails { plat.Failed } { fail plat.Failed { what: "no login items" } }
+    fn sync() {}
+    fn open_settings() {}
+}
+
+/// Sleeps without a clock service.
+priv fn nap(ms: u64) {
+    if ms == 0 { return }
+    let c: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    let _ = c.recv_timeout(ms * 1000000)
+    std.sync.Channel.release(move c)
+}

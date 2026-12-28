@@ -1,0 +1,184 @@
+namespace opentalk
+
+/// Another app that runs, or none. `told` counts the orders it was sent.
+priv layer Other(claim_: plat.Claim, answers: bool, told: std.sync.Atomic<u32>): plat.Host {
+    fn claim() -> plat.Claim { claim_ }
+    fn next(_wait_ms: u64) -> Option<plat.HostEvent> { .None }
+    fn set_phase(_code: u64) {}
+    fn send(_order: nav.Order, _wait_ms: u64) -> Option<u64> { let _ = told.fetch_add(1, .Relaxed); if answers { .Some(1) } else { .None } }
+    fn release() {}
+}
+priv layer Quiet: store.Log {
+    fn say(_area: str, _text: str) {}
+    fn warn(_area: str, _text: str) {}
+    fn error(_area: str, _text: str) {}
+    fn debug(_area: str, _text: str) {}
+    fn show_debug(_on: bool) {}
+    fn flush() {}
+}
+/// How a start ends beside that app, and how many orders went over. -1: it is the app now.
+priv fn beside_other(c: plat.Claim, answers: bool, order: Option<nav.Order>) -> (i32, u32) needs { std.sys.Stdio, store.Log } {
+    let told: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
+    let code = started(told, c, answers, order)
+    (code, std.sync.Atomic.into_inner(move told))
+}
+priv fn started(told: std.sync.Atomic<u32>, c: plat.Claim, answers: bool, order: Option<nav.Order>) -> i32 needs { std.sys.Stdio, store.Log } {
+    provide { Other(c, answers, told) } {
+        match move claim(Start { launch: runner.Launch {} }, order) { .Go(_) => -1, .Over(n) => n }
+    }
+}
+
+test "only one app runs, and a second start hands over its order" {
+    provide { std.sys.Host, Quiet } {
+        assert beside_other(.First, false, .Some(.Toggle)) == (-1, 0)
+        assert beside_other(.Taken, true, .Some(.Toggle)) == (0, 1)
+        // At login: there is nothing to say.
+        assert beside_other(.Taken, true, .None) == (0, 0)
+        assert beside_other(.Taken, false, .Some(.OpenPage { route: .Home })).0 == 1
+        assert beside_other(.Failed, false, .None) == (1, 0)
+    }
+}
+
+test "the log has the name of the mode, and that of the app is empty" {
+    assert log_name(.App { page: .None }, []) == "" && log_name(.Background, ["--hidden"]) == ""
+    assert log_name(.Tell { order: .Toggle, start: true }, ["--toggle"]) == "" && log_name(.SelfTest, ["--selftest"]) == "--selftest"
+}
+
+test "only what prints something takes the terminal it was started from" {
+    assert !speaks([])
+    for line in ["--hidden", "--settings", "--settings stt", "--toggle", "--start", "--press"] { assert !speaks(line.split(" ")) }
+    for line in ["--help", "--version", "--nix", "--stop", "--bench", "--bench start", "--transcribe-file", "--transcribe-file a.wav", "--selftest", "--mock-stt"] { assert speaks(line.split(" ")) }
+}
+
+priv fn there(win: u32) -> tree.Event { .Geometry { win, w: 9.0, h: 9.0, scale: 1.0 } }
+/// Whether the pill counts as open after `event`.
+priv fn sees(event: tree.Event) -> bool needs { runner.Queues, Checks } { runner.Queues.post(.Ui { event: event.clone() }); Checks.sees(PILL) }
+test "a window that could not be drawn does not count as open, and one in its place does" {
+    provide { std.sys.Host } { provide { runner.Queues.Live(), Checks.Live("") } { provide { Watched } {
+        // A window is announced before the system has made it.
+        assert !sees(.Window { win: PILL, state: 1 }) && sees(there(PILL)) && sees(.Window { win: PILL, state: 4 })
+        assert !sees(.OverlayFailed { win: PILL, why: "no driver" }) && !sees(.Window { win: PILL, state: 1 })
+        assert sees(there(PILL)) && !sees(.Window { win: PILL, state: 2 }) && sees(.Window { win: PILL, state: 1 })
+        assert !sees(.Window { win: PILL, state: 0 }) && !sees(.Window { win: PILL, state: 1 })
+        assert runner.Queues.next(0) is .Some(.Ui { event: .Window { win: PILL, state: 1, .. } })
+    } } }
+}
+
+test "the windows have to stay, not only to come" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { runner.Queues.Live(), Checks.Live("") } { provide { Watched } { scope {
+        let desktop = fork {
+            for win in [runner.POPUP, PILL] { let _ = sees(.Window { win, state: 1 }); let _ = sees(there(win)) }
+            nap(200)
+            let _ = sees(.OverlayFailed { win: PILL, why: "no driver" })
+            nap(1200)
+            let _ = sees(.Window { win: PILL, state: 1 })
+            let _ = sees(there(PILL))
+        }
+        await_windows(1300)
+        assert !Checks.sees(PILL)
+        await_windows(20000)
+        assert Checks.sees(PILL) && Checks.sees(runner.POPUP)
+        std.tasks.Task.join_ok(move desktop)
+    } } } }
+}
+
+test "seconds and words of the demos" {
+    assert duration(["idle", "2.5"]) == .Some(2500) && duration(["idle", "99999"]) == .Some(600000)
+    assert duration(["idle"]) is .None && duration(["idle", "-1"]) is .None && duration(["idle", "x"]) is .None && duration(["idle", "nan"]) is .None
+    assert after_word(["a", "--level", "1"], "--level") == .Some("1") && after_word(["--level"], "--level") is .None
+}
+
+test "a server with a certificate of its own is refused before anything is sent to it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, net.Curl, crypt.Crypt.Os } { provide { crypt.Crypt.Live, net.Http.Live(net.Config {}) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let refused = scope {
+            let wires = fork { net.Http.run() }
+            let server = fork { impostor(listener) }
+            let answer = try net.send(net.Request.get("https://localhost:$port/").timeout(5000))
+            net.Http.stop()
+            let how = std.tasks.Task.join_ok(move server)
+            std.tasks.Task.join_ok(move wires)
+            assert how == LEFT || how == COMPLETE || std.sys.Env.var("OPENTALK_WINE") is .Some(_)
+            match move answer { .Err(.Certificate { msg }) => msg.clone(), .Err(e) => "other: $e ($how)", .Ok(_) => "accepted" }
+        }
+        assert refused == "the certificate is not from an authority that this computer trusts" || std.sys.Env.var("OPENTALK_WINE") is .Some(_)
+    } }
+}
+
+test "a server that nobody comes to, or that hears something else, does not hang" {
+    provide { std.sys.Host, crypt.Crypt.Os } { provide { crypt.Crypt.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.send(client, b"GET / HTTP/1.1\r\n\r\n")?
+        std.sys.Net.shutdown_write(client)?
+        assert impostor(listener) == NO_HELLO
+        let said = std.bytes.Bytes.new()
+        assert (std.sys.Net.recv_upto(client, mut said, 100) ?? 0) == 0
+    } }
+}
+
+/// A client that takes every certificate, and says one thing if it is given one.
+priv const CARELESS: str = """
+import socket, ssl, sys
+with ssl._create_unverified_context().wrap_socket(socket.create_connection(("127.0.0.1", int(sys.argv[1])))) as s:
+    print(s.version(), s.cipher()[0], flush=True)
+    if sys.argv[2]: s.sendall(sys.argv[2].encode())
+"""
+/// Needs python3, as the tests of [[net]] do.
+test "a client can complete the handshake, and what it sends then is noticed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypt.Crypt.Os } { provide { crypt.Crypt.Live } {
+        for (words, end) in [("", COMPLETE), ("GET / HTTP/1.1", TRUSTED)] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let client = std.sys.Command { args: ["-I", "-c", CARELESS, "$port", words.clone()], ..std.sys.command("python3") }
+            scope {
+                let server = fork { impostor(listener) }
+                let said = try std.sys.Process.run_status(client)
+                assert std.tasks.Task.join_ok(move server) == end
+                let heard = match move said { .Ok(o) => "${o.stderr}${o.stdout}", .Err(e) => "$e" }
+                assert kit.trim(heard) == "TLSv1.2 ECDHE-RSA-AES128-GCM-SHA256"
+            }
+        }
+    } }
+}
+
+/// As long as the hello of OpenSSL 3.5, which has a key against quantum computers in it. This one has nothing in it.
+priv fn long_hello(size: u64) -> Vec<u8> {
+    let body: Vec<u8> = [3, 3]
+    body.append_cloned(Vec.filled<u8>(32, 7))
+    body.append_cloned(Vec.filled<u8>(size - 5 - 4 - 34, 0))
+    let r: Vec<u8> = [22, 3, 1]
+    r.append_cloned(sized(message(1, body), 2))
+    r
+}
+test "a hello longer than a packet, in pieces, is heard to its end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, crypt.Crypt.Os } { provide { crypt.Crypt.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let hello = long_hello(1569)
+        assert hello.len() == 1569
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        scope {
+            let server = fork { impostor(listener) }
+            for (from_, to) in [(0u64, 3u64), (3, 700), (700, 1568)] { std.sys.Net.send(client, hello[from_..to]) ?? (); nap(30) }
+            let said = std.bytes.Bytes.new()
+            // One byte is missing, so there is no answer yet.
+            assert (try std.sys.Net.recv_upto(client, mut said, 1)) is .Err(_)
+            std.sys.Net.send(client, hello[1568..]) ?? ()
+            let flight = record(client) ?? []
+            // Its whole answer, ServerHello first and ServerHelloDone last.
+            assert flight.len() > 1000 && flight[0] == 22 && flight[5] == 2 && flight[flight.len() - 4..] == [14, 0, 0, 0]
+            std.sys.Net.shutdown_write(client) ?? ()
+            assert std.tasks.Task.join_ok(move server) == LEFT
+        }
+    } }
+}

@@ -1,0 +1,5 @@
+{"fn":"core.settings_logic.position_index","cases":[
+{"in":{"p":"bottom-left"},"out":2},
+{"in":{"p":"bottom-right"},"out":0},
+{"in":{"p":"bottom-center"},"out":1}
+]}

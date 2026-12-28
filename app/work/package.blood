@@ -1,0 +1,28 @@
+/// A dictation from its sound to its paste, and the choice between cloud, live and local.
+Package {
+    name: "work"
+    deps: [
+        Dep { name: "api", allow_ffi: true }
+        Dep { name: "catalog" }
+        Dep { name: "clean" }
+        Dep { name: "conf" }
+        Dep { name: "core" }
+        Dep { name: "flow" }
+        Dep { name: "hist" }
+        Dep { name: "kit" }
+        Dep { name: "live", allow_ffi: true }
+        Dep { name: "llm", allow_ffi: true }
+        Dep { name: "local", allow_ffi: true }
+        Dep { name: "mic", allow_ffi: true }
+        Dep { name: "net", allow_ffi: true }
+        Dep { name: "crypt", allow_ffi: true }
+        Dep { name: "plat" }
+        Dep { name: "store", caps: [.Clock, .Fs] }
+        Dep { name: "stt", allow_ffi: true }
+    ]
+    test_deps: [
+        Dep { name: "fake", caps: [.Clock, .Fs] }
+        Dep { name: "golden", caps: [.Env, .Fs] }
+        Dep { name: "hotkey" }
+    ]
+}

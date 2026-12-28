@@ -3,7 +3,7 @@ package com.opentalk.android.access
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
-/** Port of the smart-spacing tests of desktop `src/daemon/paste.rs`. */
+/** Port of the smart-spacing tests of the desktop app in Rust (`daemon/paste.rs`). */
 class SmartSpacingTest {
     @Test
     fun latinGetsOneTrailingSpace() {

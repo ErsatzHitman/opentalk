@@ -1,0 +1,102 @@
+/// Where the news of the system comes from: C functions that macOS calls and that write one record each into the
+/// pipe of [[macsys.news]].
+namespace macsys.events
+
+pub shareable extern service N {
+    priv fn everyone() -> u64 = "CFNotificationCenterGetDistributedCenter"
+    priv fn observe(c: u64, observer: u64, cb: std.ffi.CFn<fn(u64, u64, u64, u64, u64)>, name: u64, object: u64, behaviour: i64) = "CFNotificationCenterAddObserver"
+    priv fn on_main(queue: u64, context: u64, work: std.ffi.CFn<fn(u64)>) = "dispatch_async_f"
+    priv fn note_fd(name: std.ffi.CStr, mut fd: i32, flags: i32, mut token: i32) -> u32 = "notify_register_file_descriptor"
+    priv fn note_end(token: i32) -> u32 = "notify_cancel"
+    priv fn listen(object: u32, a: macsys.mute.Addr, f: std.ffi.CFn<fn(u32, u32, u64, u64) -> i32>, client: u64) -> i32 = "AudioObjectAddPropertyListener"
+    priv fn deaf(object: u32, a: macsys.mute.Addr, f: std.ffi.CFn<fn(u32, u32, u64, u64) -> i32>, client: u64) -> i32 = "AudioObjectRemovePropertyListener"
+}
+pub shareable extern service Entry {
+    @c_symbol("ot_mac_all") priv fn on_all() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64)>
+    @c_symbol("ot_mac_note") priv fn on_note() -> std.ffi.CFn<fn(u64, macsys.oc.Obj)>
+    @c_symbol("ot_mac_main") priv fn on_main() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("ot_mac_devices") priv fn on_devices() -> std.ffi.CFn<fn(u32, u32, u64, u64) -> i32>
+    @c_symbol("ot_mac_signal") priv fn on_signal() -> std.ffi.CFn<fn(i32)>
+}
+
+/// The center never looks into `observer`, so it carries the code.
+@target(os: "macos") @c_fn("ot_mac_all") pub fn on_all(_center: u64, observer: u64, _name: u64, _object: u64, _info: u64) needs { macsys.os.Libc } {
+    macsys.news.post(observer.to_u32(), 0)
+}
+/// The one block for all notes of NSWorkspace: which it is, only its name tells.
+@target(os: "macos") @c_fn("ot_mac_note") pub fn on_note(_block: u64, note: macsys.oc.Obj) needs { macsys.os.Libc, macsys.cf.C, macsys.oc.O } {
+    let name = macsys.oc.pooled() { => macsys.cf.text(macsys.oc.O.name_of(note)) }
+    for (n, code) in macsys.news.OF_WORKSPACE { if n == name { macsys.news.post(code, 0) } }
+}
+/// On a thread of Core Audio. `addresses`: `n` times selector, scope, element.
+@target(os: "macos") @c_fn("ot_mac_devices") pub fn on_devices(_object: u32, n: u32, addresses: u64, _client: u64) -> i32 needs { macsys.os.Libc, macsys.cf.C } {
+    let restarted = false
+    for i in 0..n.to_u64() { if (macsys.cf.word_at(addresses + i * 12) & 0xFFFFFFFF).to_u32() == RESTARTED { restarted = true } }
+    macsys.news.post(if restarted { macsys.news.SOUND_RESTARTED } else { macsys.news.DEVICES }, 0)
+    0
+}
+/// SIGTERM and SIGINT. A handler may do nothing but write.
+@target(os: "macos") @c_fn("ot_mac_signal", signal_safe: true) pub fn on_signal(_sig: i32) needs { macsys.os.Libc } {
+    let _ = macsys.os.Libc.write(macsys.news.FD, b"\x07\x90\0\0\0\0\0\0\0\0\0\0", std.ffi.CSize.from_u64(12)) // ENDING
+}
+@target(os: "macos") @c_fn("ot_mac_main") pub fn on_main(_context: u64) needs { N, Entry, macsys.cf.C, macsys.oc.O } { register() }
+
+/// Listen from now on, for as long as the process lives. The registering itself waits for the main run loop,
+/// because that is where the notes arrive.
+pub fn watch() needs { N, Entry, macsys.cf.C } { N.on_main(macsys.cf.address(c"_dispatch_main_q"), 0, Entry.on_main()) }
+priv fn register() needs { N, Entry, macsys.cf.C, macsys.oc.O } {
+    for (name, code) in macsys.news.TO_ALL {
+        let n = macsys.cf.string(name)
+        N.observe(N.everyone(), code.to_u64(), Entry.on_all(), n, 0, 4) // DeliverImmediately: also while we are in the background
+        macsys.cf.C.CFRelease(n)
+    }
+    macsys.oc.pooled() { =>
+        let block = macsys.oc.block(Entry.on_note().raw())
+        let center = macsys.oc.O.center_of(macsys.oc.O.workspace(macsys.oc.O.ns_workspace()))
+        for (name, _) in macsys.news.OF_WORKSPACE {
+            let n = macsys.cf.string(name)
+            let _ = macsys.oc.O.observe(center, n, 0, 0, block)
+            macsys.cf.C.CFRelease(n)
+        }
+    }
+}
+
+priv const RESTARTED: u32 = 0x73727374 // 'srst'
+/// Microphones and speakers that come and go. Again after coreaudiod was started anew, which forgets its listeners.
+pub fn watch_sound() needs { N, Entry } {
+    for selector in [0x64496e20u32, 0x64657623, RESTARTED] { // 'dIn ', 'dev#'
+        let a = macsys.mute.Addr { selector, scope: 0x676c6f62 } // 'glob'
+        let _ = N.deaf(1, a, Entry.on_devices(), 0)
+        let _ = N.listen(1, a, Entry.on_devices(), 0)
+    }
+}
+pub fn unwatch_sound() needs { N, Entry } {
+    for selector in [0x64496e20u32, 0x64657623, RESTARTED] {
+        let _ = N.deaf(1, macsys.mute.Addr { selector, scope: 0x676c6f62 }, Entry.on_devices(), 0)
+    }
+}
+
+/// (descriptor, token): the descriptor turns readable, with 4 bytes, when any privacy permission of any app
+/// changes. The name is undocumented. -1 when refused.
+pub fn permission_changes() -> (i32, i32) needs { N } {
+    let fd: i32 = -1
+    let token: i32 = 0
+    if N.note_fd(c"com.apple.tcc.access.changed", mut fd, 0, mut token) == 0 { (fd, token) } else { (-1, 0) }
+}
+/// Closes the descriptor too.
+pub fn no_more(changes: (i32, i32)) needs { N } { if changes.0 >= 0 { let _ = N.note_end(changes.1) } }
+
+priv const SIGNALS: Vec<i32> = [15, 2] // TERM, INT
+/// What the signals did before. One the parent ignores for us (`nohup`) keeps being ignored.
+pub fn catch_signals() -> Vec<u64> needs { macsys.os.Libc, Entry } {
+    let old: Vec<u64> = []
+    for s in SIGNALS {
+        let was = macsys.os.Libc.signal(s, Entry.on_signal().raw())
+        if was == 1 { let _ = macsys.os.Libc.signal(s, 1) } // SIG_IGN
+        old.push(was)
+    }
+    old
+}
+pub fn restore_signals(old: Vec<u64>) needs { macsys.os.Libc } {
+    for i in 0..old.len() { let _ = macsys.os.Libc.signal(SIGNALS[i], old[i]) }
+}

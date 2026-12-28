@@ -1,0 +1,12 @@
+/// Page names and the numbers sent between processes. Pure.
+Package {
+    name: "nav"
+    caps: []
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "kit" }
+    ]
+    test_deps: [
+        Dep { name: "golden", caps: [.Fs, .Env] }
+    ]
+}

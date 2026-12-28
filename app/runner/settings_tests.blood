@@ -1,0 +1,500 @@
+/// Settings, keys, history and the other things the pages ask for.
+namespace runner
+
+priv const KEY: u32 = setpages.cloud.KEY_A + setpages.keyfield.FIELD
+priv const SAVE: u32 = setpages.cloud.KEY_A + setpages.keyfield.SAVE
+
+/// Types a key and presses Save.
+priv fn Rig.saves_key(mut r: Rig, value: str) needs { System, Inside, std.sys.Clock.TestControl, LinesCtl, Diary } {
+    // The field was emptied by the save before; the popup drops late events of the old text for a moment.
+    r.wait(1000)
+    r.types(KEY, value)
+    r.click(SAVE)
+}
+/// On the page with the keys, and it knows which are there.
+priv fn Rig.on_keys(mut r: Rig) needs { System, Inside, LinesCtl, Diary, fake.HostCtl } { r.page(.SttCloud); r.rest() }
+
+test "whatever writes goes through the lane with one worker" {
+    assert Lane.Files.workers() == 1 && Lane.Clicks.workers() == 1
+    for o in [Order.SetSecret { name: "a", value: .None }, .Login { on: true }, .SyncLogin, .Reset, .SaveConfig { cfg: conf.Config {} }, .Reload { saves: 0 }
+        .AddEntry { entry: hist.Entry {} }, .DeleteEntry { id: 1 }, .ClearHistory, .Prune { days: 1 }] { assert o.lane() == .Files }
+}
+
+test "keys are saved in the order given, and a reset comes after them" {
+    provide { Stand, std.sys.Clock.Live } { scope {
+        let lane = fork { lane_files("/d") }
+        fake.SecretsCtl.takes_ms(30)
+        Queues.give(.SetSecret { name: "openai", value: .Some("old") })
+        Queues.give(.SetSecret { name: "openai", value: .Some("new") })
+        Queues.give(.Reset)
+        Queues.end(.Files)
+        assert Queues.wait_left(.Files, 5000)
+        std.tasks.Task.join_ok(move lane)
+        assert fake.SecretsCtl.calls() == ["set openai", "set openai"] && fake.SecretsCtl.stored_value("openai") == .Some("new")
+        assert Queues.next(0) is .Some(.SecretSaved { why: .None, .. })
+        assert Queues.next(0) is .Some(.SecretSaved { why: .None, .. })
+        assert Queues.next(0) is .Some(.Core { msg: .WasReset })
+    } }
+}
+
+test "a dictation and a test wait for the key that is being saved" {
+    let g = Gate {}
+    assert g.may_open(1)
+    assert g.pass(.Reset) is .Some(_)
+    g.saving(); g.saving()
+    assert !g.may_open(2)
+    assert g.pass(.Probe { token: 7, kind: .Speech, cfg: conf.Config {} }) is .None
+    let (mic, orders) = g.saved()
+    assert mic is .None && orders.is_empty()
+    let (mic2, orders2) = g.saved()
+    assert mic2 == .Some(2) && orders2.len() == 1
+    g.saving()
+    assert !g.may_open(3)
+    g.forget(3)
+    let (mic3, orders3) = g.saved()
+    assert mic3 is .None && orders3.is_empty()
+    assert g.may_open(4)
+}
+
+test "a setting is saved, applied and seen by every part" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        r.page(.Settings { section: .Preferences })
+        r.click(setpages.prefs.PAUSE)
+        assert r.a.core.cfg.pause_media && did("room open true true")
+        r.until({ _ => { let (c, _) = store.load_config("/d"); c.pause_media } })
+        // Another microphone is opened, with the time it is kept.
+        let c = r.a.core.cfg.clone()
+        c.mic_device_id = .Some("usb"); c.mic_warm_hold_secs = 60; c.hotkey = "F9"
+        r.a.tell(.Settings { cfg: move c, save: true })
+        assert did("mic prepare usb 60") && fake.KeysCtl.listens_for() is .Some(s) && s.vk != 0
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "a test right after a slow save uses the new key" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        fake.SecretsCtl.has("openai", "old")
+        let r = Rig.new(conf.Config {})
+        r.on_keys()
+        fake.SecretsCtl.takes_ms(60)
+        r.click(setpages.cloud.KEY_A + setpages.keyfield.REPLACE)
+        r.saves_key("new")
+        r.click(setpages.cloud.TEST)
+        assert r.a.data.testing is .Some(.Speech)
+        r.until({ a => a.data.result is .Some(_) })
+        assert did("probe key=new") && !did("probe key=old") && r.a.data.testing is .None && r.a.data.answers == 1
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "the answer of a test with the old key does not count" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        fake.SecretsCtl.has("openai", "old")
+        let r = Rig.new(conf.Config {})
+        r.on_keys()
+        RulesCtl.holds(true)
+        r.click(setpages.cloud.TEST)
+        r.sees("probe key=old")
+        r.click(setpages.cloud.KEY_A + setpages.keyfield.REPLACE)
+        r.saves_key("new")
+        RulesCtl.holds(false)
+        r.until({ a => a.data.secrets == ["openai"] && fake.SecretsCtl.stored_value("openai") == .Some("new") })
+        r.rest()
+        assert r.a.data.result is .None && r.a.data.testing is .None
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "a dictation right after a slow save uses the new key, and a second value wins" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        r.on_keys()
+        fake.SecretsCtl.takes_ms(400)
+        r.saves_key("first")
+        r.wants(.SetSecret { name: "openai", value: .Some("second") })
+        r.press()
+        assert r.a.core.phase is .Recording { .. } && !did("mic start 1")
+        r.sees("mic start 1")
+        assert did("check 1 key=second") && fake.SecretsCtl.calls() == ["set openai", "set openai"]
+        r.press()
+        r.phase(.Idle)
+        assert did("job 1 key=second again=false samples=3")
+        // A recording that is given up while it waits for the key.
+        r.wants(.SetSecret { name: "openai", value: .Some("third") })
+        r.press()
+        fake.KeysCtl.type_keys("+Esc -Esc")
+        r.phase(.Idle)
+        r.until({ _ => fake.SecretsCtl.stored_value("openai") == .Some("third") })
+        r.rest()
+        assert !did("mic start 2") && !did("check 2 key=third")
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "a key that cannot be saved shows its line, and what waited goes on" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        r.on_keys()
+        fake.SecretsCtl.takes_ms(20)
+        fake.SecretsCtl.fails_with(.Some("the keyring is locked"))
+        r.saves_key("sk-secret")
+        r.press()
+        r.until({ a => a.data.secrets_failed == ["openai"] })
+        assert StageCtl.showed("Could not save the key: the keyring is locked")
+        r.sees("check 1 key=")
+        fake.KeysCtl.type_keys("+Esc -Esc")
+        r.phase(.Idle)
+        // The next try starts clean.
+        fake.SecretsCtl.fails_with(.None)
+        r.saves_key("sk-secret")
+        assert r.a.data.secrets_failed.is_empty()
+        r.until({ a => a.data.secrets == ["openai"] })
+        assert !logged("sk-secret") && logged("the keyring is locked")
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "a reset right after a slow save leaves no settings and no history" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        r.records(); r.press(); r.phase(.Idle)
+        r.until({ a => a.data.history.entries.len() == 1 })
+        fake.LoginCtl.state_is(.On)
+        fake.SecretsCtl.takes_ms(40)
+        r.wants(.SetSecret { name: "openai", value: .Some("k") })
+        let c = r.a.core.cfg.clone()
+        c.audio_cues = false
+        r.saves(c)
+        r.wants(.Reset)
+        r.until({ a => a.core.cfg.audio_cues && a.data.history.entries.is_empty() })
+        assert store.recent("/d", 9).entries.is_empty() && fake.LoginCtl.calls().contains("off")
+        r.until({ a => a.data.login is .Off })
+        // One that fails changes nothing.
+        r.records(); r.press(); r.phase(.Idle)
+        r.until({ a => a.data.history.entries.len() == 1 })
+        RulesCtl.full(true)
+        StageCtl.forget()
+        r.page(.Settings { section: .About })
+        r.wants(.Reset)
+        r.until({ _ => StageCtl.showed("Reset failed") })
+        RulesCtl.full(false)
+        assert store.recent("/d", 9).entries.len() == 1
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "what was written behind a reset does not outlive it" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        RulesCtl.holds(true)
+        r.press()
+        r.sees("check 1 key=")
+        RulesCtl.holds(false)
+        r.sees("room begin 1")
+        fake.SecretsCtl.takes_ms(80)
+        r.wants(.SetSecret { name: "openai", value: .Some("k") })
+        r.wants(.Reset)
+        // Both come while the lane is still busy with the key.
+        r.saves(conf.Config { audio_cues: false })
+        r.a.tell(.JobDone { seq: 99, ticket: core.Ticket { history: true, audio: true, history_epoch: 0, audio_epoch: 0 }, outcome: .Cancelled, entry: .Some(hist.Entry { ts: 5, text: "said before" }) })
+        r.until({ _ => logged("app data was deleted") })
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+        let (c, _) = store.load_config("/d")
+        assert c.audio_cues && store.recent("/d", 9).entries.is_empty()
+    } }
+}
+
+test "a new test ends the one before, so that tests never take the workers of a dictation" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        fake.SecretsCtl.has("openai", "k")
+        let r = Rig.new(conf.Config {})
+        RulesCtl.holds(true)
+        r.a.tell(.RunTest { kind: .Speech })
+        r.sees("probe key=k")
+        for _ in 0..4 { r.wants(.SetSecret { name: "openai", value: .Some("other") }); r.a.tell(.RunTest { kind: .Speech }) }
+        // The last one is on its way, the others are not.
+        r.until({ _ => times("probe key=other") == 1 })
+        r.rest()
+        assert times("probe key=other") == 1 && r.a.data.testing is .Some(.Speech) && r.a.data.result is .None
+        r.press()
+        r.sees("check 1 key=other")
+        fake.KeysCtl.type_keys("+Esc -Esc")
+        r.phase(.Idle)
+        RulesCtl.holds(false)
+        r.until({ a => a.data.result is .Some(_) })
+        assert r.a.data.answers == 1 && r.a.data.testing is .None
+        // And there can be another one.
+        r.a.tell(.RunTest { kind: .Ai })
+        r.until({ a => a.data.answers == 2 })
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "what the popup is to hear reaches it in order" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        r.page(.Settings { section: .Preferences })
+        r.a.later = [.Say { text: "the first line" }, .Say { text: "the second line" }]
+        r.a.news = true
+        r.a.tell_news()
+        let sent = std.text.from_utf8_lossy(r.a.out.bytes())
+        assert (sent.find("the first line") ?? sent.len()) < (sent.find("the second line") ?? 0)
+        assert r.a.later.is_empty()
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "settings that cannot be written show their line, and count all the same" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        r.page(.Settings { section: .Preferences })
+        RulesCtl.full(true)
+        r.click(setpages.prefs.SOUNDS)
+        r.until({ _ => StageCtl.showed("Could not save settings") })
+        assert !r.a.core.cfg.audio_cues && logged("cannot save config.json")
+        RulesCtl.full(false)
+        fake.LoginCtl.fails_with(.Some("not allowed"))
+        r.wants(.Login { on: true })
+        r.until({ _ => StageCtl.showed("Could not change startup: not allowed") })
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "a file changed by another process counts, unless the user has changed something since" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        assert (try store.save_config("/d", conf.Config { mic_warm_hold_secs: 60 })) is .Ok(_)
+        fake.HostCtl.say(.Order { order: .Reload })
+        r.until({ a => a.core.cfg.mic_warm_hold_secs == 60 })
+        assert did("mic prepare default 60")
+        // Read before the newer save, heard after it.
+        r.a.tell(.Settings { cfg: conf.Config { mic_warm_hold_secs: 30 }, save: true })
+        r.a.hear(.Reloaded { cfg: conf.Config { mic_warm_hold_secs: 5 }, notes: ["config.json: hotkey"], saves: r.a.saves - 1 })
+        assert r.a.core.cfg.mic_warm_hold_secs == 30 && logged("config.json: hotkey")
+        r.rest()
+        let (saved, _) = store.load_config("/d")
+        assert r.a.core.cfg.mic_warm_hold_secs == 30 && saved.mic_warm_hold_secs == 30
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "a new hotkey is recorded while the old one rests" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        r.page(.Settings { section: .Hotkeys })
+        r.click(setpages.hotkeys.HOTKEY)
+        assert r.a.capturing && fake.KeysCtl.told().contains(.BeginCapture)
+        fake.KeysCtl.type_keys("+LC +F9 -F9 -LC")
+        r.until({ a => a.core.cfg.hotkey == "Control+F9" })
+        r.until({ a => !a.capturing })
+        assert r.a.core.phase is .Idle && fake.KeysCtl.told().contains(.EndCapture)
+        fake.KeysCtl.type_keys("+LC +F9 -F9 -LC")
+        r.until({ a => a.core.phase is .Recording { .. } })
+        fake.KeysCtl.say(.Lost { why: "No access to the keyboard" })
+        r.until({ a => a.data.key_trouble == .Some("No access to the keyboard.") })
+        fake.KeysCtl.say(.NotSwallowed)
+        r.until({ a => a.data.key_trouble is .Some(t) && t.starts_with("Another program") })
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "the history pages get their windows one by one, and Home the newest again" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        for i in 1..6 { assert (try store.append("/d", hist.Entry { ts: 1000 * i.to_i64(), text: if i == 3 { "needle" } else { "line $i" } })) is .Ok(_) }
+        let r = Rig.new(conf.Config {})
+        assert r.a.data.history.entries.len() == 5 && r.a.data.entry_offsets.len() == 5
+        r.page(.History)
+        r.wants(.Fetch { need: .History { limit: 2, query: "" } })
+        r.until({ a => a.data.history_limit == 2 })
+        assert r.a.data.history.entries.len() == 2
+        r.wants(.Fetch { need: .History { limit: 20, query: "needle" } })
+        r.until({ a => a.data.query == "needle" })
+        assert r.a.data.history.entries.len() == 1
+        r.wants(.Fetch { need: .Totals })
+        r.until({ a => a.data.totals is .Some(_) })
+        let id = r.a.data.history.entries[0].id
+        r.wants(.DeleteEntry { id })
+        r.until({ a => a.data.query == "" })
+        assert !r.a.data.history.entries.any({ e => e.id == id })
+        r.wants(.Fetch { need: .History { limit: 20, query: "line" } })
+        r.until({ a => a.data.query == "line" })
+        r.ui(.Escape { win: POPUP, token: look.token(look.PAGE, .Frame) })
+        r.a.tell_popup(.Order { order: .Close })
+        r.until({ a => a.data.query == "" && a.data.history_limit == NEWEST })
+        assert r.a.data.history.entries.len() == 4
+        // Nobody waits for this one any more.
+        r.a.hear(.Facts { facts: .History { recent: hist.Recent {}, offsets: [], query: "late", limit: 20 } })
+        assert r.a.data.query == ""
+        r.wants(.ClearHistory)
+        r.until({ a => a.data.history.entries.is_empty() })
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "what other programs answer happens in the order of the clicks" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        r.page(.Settings { section: .About })
+        r.wants(.CopyText { text: "copied" })
+        r.wants(.Open { target: "https://example.org" })
+        r.wants(.Open { target: "nonsense" })
+        r.wants(.OpenLoginSettings)
+        r.wants(.AskForKeys)
+        r.wants(.OpenPermission { microphone: true })
+        r.wants(.Install { model: "small" })
+        r.wants(.CancelInstall { model: "big" })
+        r.until({ a => a.data.installed == ["small"] })
+        assert fake.BoardCtl.holds().0 == .Some("copied") && fake.ShellCtl.opened() == ["https://example.org"]
+        r.until({ _ => StageCtl.showed("Could not open it") })
+        assert fake.LoginCtl.calls().contains("settings") && fake.SecretsCtl.asked() == 1 && fake.ConsentCtl.calls().contains("open microphone")
+        r.wants(.RemoveModel { model: "small" })
+        r.until({ a => a.data.installed.is_empty() })
+        assert place_of("install small") < place_of("cancel big") && place_of("cancel big") < place_of("remove small")
+        fake.BoardCtl.locked(true)
+        r.wants(.CopyText { text: "more" })
+        r.until({ _ => logged("cannot copy") })
+        r.wants(.Fetch { need: .ClipboardText })
+        r.until({ a => a.data.clipboard_count == 1 })
+        r.wants(.Fetch { need: .Devices })
+        r.until({ a => a.data.devices is .Some(l) && l.len() == 1 && l[0].name == "USB microphone" })
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "a keyring that opens late brings its keys" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        fake.SecretsCtl.state_is(.Asking { say: "Unlock your keyring" })
+        let r = Rig.new(conf.Config {})
+        r.until({ a => a.data.key_state is .Asking { .. } })
+        fake.SecretsCtl.has("openai", "k")
+        fake.SecretsCtl.state_is(.Ready)
+        r.until({ a => a.data.key_state is .Ready && a.data.secrets == ["openai"] })
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "a permission that is given later opens what it was missing for" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        fake.ConsentCtl.is(plat.Permissions { microphone: .NotAsked, control: .NotAsked, pane: "" })
+        fake.ConsentCtl.user_grants(true)
+        let r = Rig { a: App.new(conf.Config {}, .Mac, blank(.Mac)) }
+        r.a.launch.hidden = true
+        r.a.begin()
+        r.until({ a => a.popup.route() is .Setup })
+        // Why there are no keys stands on that page.
+        fake.KeysCtl.say(.Lost { why: "OpenTalk may not read the keyboard" })
+        r.until({ a => a.data.key_trouble is .Some(_) })
+        assert !StageCtl.showed("Hotkey unavailable")
+        let ready = times("mic prepare default 300")
+        r.wants(.AskPermission { microphone: true })
+        r.until({ a => a.data.permissions is .Some(p) && p.microphone is .Granted })
+        assert times("mic prepare default 300") == ready + 1
+        let resets = fake.KeysCtl.told().count({ c => c is .Reset })
+        r.wants(.AskPermission { microphone: false })
+        r.until({ a => a.data.permissions is .Some(p) && p.control is .Granted })
+        assert fake.KeysCtl.told().count({ c => c is .Reset }) == resets + 1
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "the first page where a key is missing is the one for keys" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        let r = Rig { a: App.new(conf.Config {}, .Linux, blank()) }
+        r.a.begin()
+        r.until({ a => a.keys_known })
+        assert !r.a.popup.is_open()
+        // The tray says that it is there: the popup opens beside it.
+        r.ui(.TrayHost { shown: true })
+        r.until({ a => a.popup.is_open() })
+        assert r.a.popup.route() == .Settings { section: .SpeechToText }
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "the first page is Home when a key is there, and waits 1.5 s at most for its place" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        fake.SecretsCtl.has("deepgram", "k")
+        let r = Rig { a: App.new(conf.Config {}, .Linux, blank()) }
+        r.a.begin()
+        r.until({ a => a.keys_known })
+        // No desktop answers: it does not wait for ever.
+        r.wait(1501)
+        assert r.a.popup.is_open() && r.a.popup.route() == .Home
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "at login no page opens" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        let r = Rig { a: App.new(conf.Config {}, .Windows, blank(.Windows)) }
+        r.a.launch = Launch { page: .Some(.Dictionary), hidden: true }
+        r.a.begin()
+        r.rest(); r.wait(3000)
+        assert !r.a.popup.is_open()
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}
+
+test "the desktop's own events: theme, tray, keys after sleep, other devices" {
+    provide { Stand, std.sys.Clock.Test } { scope {
+        let world = fork { around("/d") }
+        let r = Rig.new(conf.Config {})
+        StageCtl.forget()
+        r.ui(.Theme { dark: false, reduced: true })
+        assert !r.a.dark && r.a.still && StageCtl.showed("")
+        r.ui(.TrayHost { shown: true })
+        assert r.a.tray is .Some(_)
+        // The menu of a desktop that opens only menus.
+        r.ui(.MenuItem { win: 0, id: 1 })
+        assert r.a.core.phase is .Recording { .. } && r.a.tray == .Some(r.a.core.phase)
+        r.ui(.MenuItem { win: 0, id: 1 })
+        r.phase(.Idle)
+        r.ui(.MenuItem { win: 0, id: 2 })
+        assert r.a.popup.is_open()
+        let resets = fake.KeysCtl.told().count({ c => c is .Reset })
+        fake.HostCtl.say(.Locked); fake.HostCtl.say(.Unlocked); fake.HostCtl.say(.Woke); fake.HostCtl.say(.LayoutChanged); fake.HostCtl.say(.DevicesChanged)
+        r.until({ _ => times("room devices") == 2 })
+        assert fake.KeysCtl.told().count({ c => c is .Reset }) == resets + 4 && times("mic revalidate") == 3
+        assert r.leaves() == .Some(0)
+        std.tasks.Task.join_ok(move world)
+    } }
+}

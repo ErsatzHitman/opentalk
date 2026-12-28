@@ -1,0 +1,5 @@
+{"fn":"core.settings_logic.stored_prompt","cases":[
+{"in":{"default":"DEF","edited":""},"out":""},
+{"in":{"default":"DEF","edited":"DEF\n"},"out":""},
+{"in":{"default":"DEF","edited":"changed"},"out":"changed"}
+]}

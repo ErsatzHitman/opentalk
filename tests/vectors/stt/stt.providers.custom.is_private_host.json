@@ -1,0 +1,8 @@
+{"fn":"stt.providers.custom.is_private_host","cases":[
+{"in":{"h":"127.0.0.1"},"out":true},
+{"in":{"h":"localhost"},"out":true},
+{"in":{"h":"192.168.1.5"},"out":true},
+{"in":{"h":"example.com"},"out":false},
+{"in":{"h":"127.example.com"},"out":false},
+{"in":{"h":"stt.example.com"},"out":false}
+]}

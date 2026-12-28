@@ -1,0 +1,107 @@
+/// Which files of a model are found and kept, and when it counts as installed.
+namespace local
+
+priv fn fill_dir(dir: str, files: Vec<str>) needs { std.sys.Fs } {
+    for f in files {
+        let to = std.path.join(dir, f)
+        std.sys.Fs.make_dir_all(above(to)) ?? ()
+        std.sys.Fs.write(to, b"x".to_vec()) ?? ()
+    }
+}
+/// The parts of a kind in `files`, as `role=file`, and what stays after [[prune]].
+priv fn sorted_out(k: catalog.LocalKind, files: Vec<str>) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    fill_dir("/m", files)
+    let parts = match resolve(k, list_files("/m")) { .Ok(p) => p, .Err(why) => return ([why.clone()], []) }
+    prune("/m", list_files("/m"), parts.values())
+    let named = ["${p.0}=${p.1}" for p in parts.entries()]
+    named.sort()
+    (named, list_files("/m"))
+}
+
+test "whisper files are found by their endings, int8 first, and the rest goes" {
+    provide { std.sys.MemFs } {
+        let (parts, left) = sorted_out(.Whisper, ["turbo-encoder.onnx", "turbo-encoder.int8.onnx", "turbo-decoder.onnx", "turbo-decoder.int8.onnx", "turbo-tokens.txt", "test_wavs/0.wav", "README.md"])
+        assert parts == ["decoder=turbo-decoder.int8.onnx", "encoder=turbo-encoder.int8.onnx", "tokens=turbo-tokens.txt"]
+        // The networks in full precision and the samples are gone
+        assert left == ["README.md", "turbo-decoder.int8.onnx", "turbo-encoder.int8.onnx", "turbo-tokens.txt"]
+    }
+}
+
+test "the files of transducers, Moonshine and Qwen" {
+    provide { std.sys.MemFs } {
+        let (parts, _) = sorted_out(.NemoTransducer, ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"])
+        assert parts == ["decoder=decoder.int8.onnx", "encoder=encoder.int8.onnx", "joiner=joiner.int8.onnx", "tokens=tokens.txt"]
+    }
+    provide { std.sys.MemFs } {
+        assert sorted_out(.Moonshine, ["preprocess.onnx", "encode.int8.onnx", "uncached_decode.int8.onnx", "cached_decode.int8.onnx", "tokens.txt"]).0.len() == 5
+    }
+    provide { std.sys.MemFs } {
+        // The weights of a decoder can lie in a file of their own
+        let (parts, left) = sorted_out(.Qwen3Asr, ["conv_frontend.onnx", "encoder.int8.onnx", "decoder.int8.onnx", "decoder.int8.onnx.data", "tokenizer/vocab.json", "tokenizer/merges.txt"])
+        assert parts.contains("tokenizer=tokenizer")
+        assert left.contains("decoder.int8.onnx.data") && left.contains("tokenizer/merges.txt")
+    }
+}
+
+test "a missing part is named" {
+    provide { std.sys.MemFs } {
+        assert sorted_out(.NemoTransducer, ["encoder.int8.onnx", "decoder.int8.onnx", "tokens.txt"]).0 == ["the model is missing its joiner file"]
+    }
+}
+
+test "a model that comes file by file has every part and nothing else" {
+    for m in catalog.local_models() {
+        let files = match m.source { .HuggingFace { files, .. } => files.clone(), .Release { .. } => { continue } }
+        let names = [f.path.clone() for f in files]
+        let parts = match resolve(m.kind, names) { .Ok(p) => p, .Err(why) => { assert why == ""; continue } }
+        for n in names { assert !is_surplus(n, parts.values()) }
+    }
+}
+
+test "installed means: a note that is whole, and every file it names" {
+    provide { std.sys.MemFs } {
+        let all: Vec<catalog.LocalModel> = [catalog.LocalModel { id: "m", name: "M", kind: .Whisper, size_mb: 1, languages: "", tags: [], recommended: false, community: false, source: .Release { archive: "", dir: "", sha256: "", size: 0 } }]
+        assert installed_in("/r", all).is_empty()
+        fill_dir("/r/models/m", ["tokens.txt"])
+        assert installed_in("/r", all).is_empty()
+        // As the Rust app wrote it
+        let text = "{\n  \"id\": \"m\",\n  \"files\": {\n    \"encoder\": \"e.onnx\",\n    \"tokens\": \"tokens.txt\"\n  }\n}"
+        std.sys.Fs.write("/r/models/m/manifest.json", std.bytes.of_str(text))?
+        // A file is missing
+        assert installed_in("/r", all).is_empty()
+        fill_dir("/r/models/m", ["e.onnx"])
+        assert installed_in("/r", all) == ["m"]
+        let m = manifest("/r", "m") ?? { fail std.NotFound {} }
+        assert m.file("encoder") == .Some("e.onnx") && m.file("joiner") is .None
+        // The same bytes as the Rust app writes
+        assert std.json.encode_pretty(m) == text
+        for bad in ["", "{", "{\"id\":\"other\",\"files\":{\"tokens\":\"tokens.txt\"}}", "{\"id\":\"m\",\"files\":{\"tokens\":\"../m/tokens.txt\"}}", "{\"id\":\"m\",\"files\":{\"tokens\":\"/r/models/m/tokens.txt\"}}"] {
+            std.sys.Fs.write("/r/models/m/manifest.json", std.bytes.of_str(bad))?
+            assert installed_in("/r", all).is_empty()
+        }
+    }
+}
+
+priv fn tone(ms: u64) -> Vec<i16> { [(std.f64.sin(i.to_f64() * 0.2) * 3000.0).to_i16() for i in 0..ms * 16] }
+
+test "long audio is cut in the pauses" {
+    let pause = Vec.filled<i16>(16 * 400, 0)
+    let pcm = tone(20_000)
+    let first = pcm.len()
+    for more in [pause.clone(), tone(22_000)] { pcm.append_copy(more) }
+    let second = pcm.len()
+    for more in [pause.clone(), tone(10_000)] { pcm.append_copy(more) }
+    let parts = segment.split(pcm, 16_000, .Some(28.0))
+    assert parts.len() == 3 && parts[0].0 == 0 && parts[2].1 == pcm.len() && parts[0].1 == parts[1].0 && parts[1].1 == parts[2].0
+    for p in parts { assert p.1 - p.0 <= 28 * 16_000 }
+    assert parts[0].1 >= first && parts[0].1 <= first + pause.len() && parts[1].1 >= second && parts[1].1 <= second + pause.len()
+}
+
+test "short audio is one piece, speech without pauses is still bounded" {
+    assert segment.split(tone(5000), 16_000, .Some(28.0)) == [(0, 80_000)] && segment.split(tone(95_000), 16_000, .None).len() == 1
+    let pcm = tone(95_000)
+    let parts = segment.split(pcm, 16_000, .Some(28.0))
+    let sum: u64 = 0
+    for p in parts { assert p.1 > p.0 && p.1 - p.0 <= 28 * 16_000; sum += p.1 - p.0 }
+    assert parts.len() >= 4 && sum == pcm.len()
+}

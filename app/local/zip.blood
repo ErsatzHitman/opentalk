@@ -1,0 +1,76 @@
+/// One file out of a zip or a tar in memory: enough for the packages of the runtime.
+namespace local
+
+priv fn damaged_zip(why: str) -> Unpacked { .Damaged { why: "the package is damaged ($why)" } }
+
+/// Where the list of files begins, and how many there are.
+priv fn zip_list(d: [u8]) -> Option<(u64, u64)> {
+    if d.len < 22 { return .None }
+    let least = if d.len > 65_557 { d.len - 65_557 } else { 0 }
+    let at = d.len - 22
+    loop {
+        if d[at] == 'P' && d[at + 1] == 'K' && d[at + 2] == 5 && d[at + 3] == 6 { return .Some((le32(d, at + 16)?, le16(d, at + 10)?)) }
+        if at == least { return .None }
+        at -= 1
+    }
+}
+priv fn le16(d: [u8], at: u64) -> Option<u64> {
+    if at > d.len || d.len - at < 2 { return .None }
+    .Some(d[at].to_u64() | d[at + 1].to_u64() << 8)
+}
+priv fn le32(d: [u8], at: u64) -> Option<u64> { .Some(le16(d, at)? | le16(d, at + 2)? << 16) }
+
+/// The content of `name`; `.None` when the zip has no such file.
+priv fn zip_member(d: [u8], name: str) -> Option<Vec<u8>> fails { Unpacked } {
+    let (at, count) = zip_list(d) ?? { fail damaged_zip("no list of files") }
+    let want = std.bytes.of_str(name)
+    for _ in 0..count {
+        if le32(d, at) != .Some(0x02014B50) { fail damaged_zip("the list of files") }
+        let entry = zip_entry(d, at) ?? { fail damaged_zip("the list of files") }
+        let end = at + 46 + entry.name
+        if end > d.len { fail damaged_zip("the list of files") }
+        if std.bytes.eq(d[at + 46..end], want) { return .Some(zip_open(d, entry)?) }
+        at = end + entry.rest
+    }
+    .None
+}
+
+priv struct Zipped { flags: u64, method: u64, crc: u64, packed: u64, size: u64, name: u64, rest: u64, header: u64 }
+
+priv fn zip_entry(d: [u8], at: u64) -> Option<Zipped> {
+    .Some(Zipped {
+        flags: le16(d, at + 8)?, method: le16(d, at + 10)?, crc: le32(d, at + 16)?, packed: le32(d, at + 20)?, size: le32(d, at + 24)?
+        name: le16(d, at + 28)?, rest: le16(d, at + 30)? + le16(d, at + 32)?, header: le32(d, at + 42)?
+    })
+}
+
+priv fn zip_open(d: [u8], e: Zipped) -> Vec<u8> fails { Unpacked } {
+    if le32(d, e.header) != .Some(0x04034B50) { fail damaged_zip("a file header") }
+    let skip = le16(d, e.header + 26) ?? 0
+    let extra = le16(d, e.header + 28) ?? 0
+    let from = e.header + 30 + skip + extra
+    if from > d.len || d.len - from < e.packed { fail damaged_zip("cut short") }
+    if e.flags & 1 != 0 || e.size > MEMBER_MAX { fail damaged_zip("a file that cannot be read") }
+    let packed = d[from..from + e.packed]
+    let out = match e.method {
+        0 => std.slice.to_vec(packed)
+        8 => std.compress.deflate.inflate(packed, std.compress.deflate.Options { max_out: e.size, size_hint: e.size }) ?? { fail damaged_zip("a file that cannot be read") }
+        _ => { fail damaged_zip("an unknown packing") }
+    }
+    if out.len() != e.size || std.hash.crc32(out).to_u64() != e.crc { fail damaged_zip("wrong checksum") }
+    out
+}
+
+/// The content of a plain file of an unpacked tar.
+priv fn tar_member(d: [u8], name: str) -> Option<Vec<u8>> {
+    let at: u64 = 0
+    while at + TAR_BLOCK <= d.len {
+        let h = d[at..at + TAR_BLOCK]
+        let size = number(h[124..136])?
+        at += TAR_BLOCK
+        if size > d.len - at { return .None }
+        if (h[156] == '0' || h[156] == 0) && size > 0 && field(h[0..100]) == name { return .Some(std.slice.to_vec(d[at..at + size])) }
+        at += (size + TAR_BLOCK - 1) / TAR_BLOCK * TAR_BLOCK
+    }
+    .None
+}

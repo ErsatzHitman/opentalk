@@ -1,0 +1,5 @@
+{"fn":"core.histview.stats_line","cases":[
+{"in":{"s":{"avg_latency_ms":null,"dictations":0,"failed":0,"words":0}},"out":"0 dictations · 0 words"},
+{"in":{"s":{"avg_latency_ms":null,"dictations":1,"failed":0,"words":1}},"out":"1 dictation · 1 word"},
+{"in":{"s":{"avg_latency_ms":1200,"dictations":1204,"failed":2,"words":15300}},"out":"1,204 dictations · 15,300 words · avg 1.2 s · 2 failed"}
+]}

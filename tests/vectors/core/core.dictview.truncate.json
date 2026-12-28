@@ -1,0 +1,4 @@
+{"fn":"core.dictview.truncate","cases":[
+{"in":{"max":4,"s":"abc"},"out":"abc"},
+{"in":{"max":4,"s":"abcdef"},"out":"abc..."}
+]}

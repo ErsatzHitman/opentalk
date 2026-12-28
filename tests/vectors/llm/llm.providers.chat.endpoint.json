@@ -1,0 +1,13 @@
+{"fn":"llm.providers.chat.endpoint","cases":[
+{"in":{"base_url":"http://127.0.0.1:1"},"out":"http://127.0.0.1:1/chat/completions"},
+{"in":{"base_url":"https://g"},"out":"https://g/chat/completions"},
+{"in":{"base_url":"https://o"},"out":"https://o/chat/completions"},
+{"in":{"base_url":"https://g/v1"},"out":"https://g/v1/chat/completions"},
+{"in":{"base_url":"http://lan/v1"},"out":"http://lan/v1/chat/completions"},
+{"in":{"base_url":"http://lan:8080/v1/"},"out":"http://lan:8080/v1/chat/completions"},
+{"in":{"base_url":"http://127.0.0.1:1/v1"},"out":"http://127.0.0.1:1/v1/chat/completions"},
+{"in":{"base_url":"http://127.0.0.1:1/api/v1"},"out":"http://127.0.0.1:1/api/v1/chat/completions"},
+{"in":{"base_url":"https://openrouter.ai/api/v1"},"out":"https://openrouter.ai/api/v1/chat/completions"},
+{"in":{"base_url":"http://lan/v1/chat/completions"},"out":"http://lan/v1/chat/completions"},
+{"in":{"base_url":"https://api.groq.com/openai/v1"},"out":"https://api.groq.com/openai/v1/chat/completions"}
+]}

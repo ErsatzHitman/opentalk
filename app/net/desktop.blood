@@ -1,0 +1,81 @@
+/// The proxy settings of Linux desktops. Windows and macOS are asked in `proxy.blood`.
+namespace net
+
+/// Where a Linux desktop keeps its proxies: a file of KDE, or a program that says them (GNOME, and desktops that keep
+/// its settings). Both empty on other systems.
+@derive(Eq, Show)
+pub struct Desktop { file: str = "", program: str = "" }
+
+pub fn Desktop.here() -> Desktop needs { std.sys.Env } {
+    if !(std.os.target() is .Linux) { return Desktop {} }
+    if !lower_ascii(std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "").contains("kde") { return Desktop { program: "gsettings" } }
+    Desktop { file: "${std.sys.Env.var("XDG_CONFIG_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/.config"}/kioslaverc" }
+}
+
+/// What the desktop says. Only used while the environment names no proxy. A script that decides cannot be run here.
+/// Takes a few milliseconds, two seconds at most: see [[Http.Desktop]].
+priv fn desktop_proxies(from: Desktop) -> Proxies needs { std.sys.Fs, std.sys.Process } {
+    if from.file != "" { return kde_text(std.sys.Fs.read_text(from.file) ?? "") }
+    if from.program == "" { return Proxies {} }
+    let ask = std.sys.Command {
+        args: ["list-recursively", "org.gnome.system.proxy"], timeout_ns: 2_000_000_000, ..std.sys.command(from.program)
+    }
+    // Without gsettings, or without such settings, there is no proxy to know of.
+    let out: Option<std.sys.Output> = try std.sys.Process.run(ask)
+    match out { .Some(o) => gnome_text(o.stdout), .None => Proxies {} }
+}
+
+/// Lines such as `org.gnome.system.proxy.https host 'proxy.corp'`.
+priv fn gnome_text(text: str) -> Proxies {
+    if gnome(text, " mode") != "manual" { return Proxies {} }
+    let socks = gnome_server(text, ".socks")
+    if socks != "" { socks = "socks5h://$socks" }
+    let p = Proxies { http: gnome_server(text, ".http"), https: gnome_server(text, ".https"), bypass: gnome(text, " ignore-hosts") }
+    if p.http == "" { p.http = socks.clone() }
+    if p.https == "" { p.https = socks }
+    p
+}
+
+priv fn gnome_server(text: str, kind: str) -> str {
+    let host = gnome(text, "$kind host")
+    let port = gnome(text, "$kind port")
+    if host == "" { "" } else if port == "" || port == "0" { host } else { "$host:$port" }
+}
+
+/// The value of a setting; the parts of a list separated by `;`.
+priv fn gnome(text: str, key: str) -> str {
+    let start = "org.gnome.system.proxy$key "
+    for line in text.lines() { if line.starts_with(start) { return std.text.join(split_at(line[start.len()..], "'\"[], "), ";") } }
+    ""
+}
+
+/// The section `[Proxy Settings]` of `kioslaverc`. `ProxyType=1`: entered by hand; the other types
+/// are a script, the environment, or none.
+priv fn kde_text(text: str) -> Proxies {
+    let p = Proxies {}
+    let kind = ""
+    let socks = ""
+    let inside = false
+    for line in text.lines() {
+        if line.starts_with("[") { inside = line.starts_with("[Proxy Settings]"); continue }
+        let at = line.find("=") ?? continue
+        if !inside { continue }
+        let value = line[at + 1..].clone()
+        // "http://proxy.corp 3128" in older versions
+        let server = std.text.join(split_at(value, " \t"), ":")
+        if server.ends_with("/") { server = server[..server.len() - 1].clone() }
+        match line[..at] {
+            "ProxyType" => kind = value
+            "httpProxy" => p.http = server
+            "httpsProxy" => p.https = server
+            "socksProxy" => socks = server
+            "NoProxyFor" => p.bypass = value
+            _ => {}
+        }
+    }
+    if kind != "1" { return Proxies {} }
+    if socks.starts_with("socks://") { socks = "socks5h${socks[5..]}" }
+    if p.http == "" { p.http = socks.clone() }
+    if p.https == "" { p.https = socks }
+    p
+}

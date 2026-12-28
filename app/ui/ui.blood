@@ -1,0 +1,67 @@
+/// The C calls into the Rune bridge.
+namespace ui
+
+pub shareable extern service Raw {
+    fn abi_version() -> u32 = "rb_abi_version"
+    fn run(opts: [u8]) -> i32 = "rb_run"
+    fn submit(batch: [u8]) -> i64 = "rb_submit"
+    fn live(entries: [u8]) -> i64 = "rb_live"
+    fn next_event(mut out: [u8], timeout_ms: i64) -> i64 = "rb_next_event"
+    fn wake() = "rb_wake"
+}
+
+/// Sends what was written, and starts again. Whole or not at all; a refusal is a bug in `tree`.
+pub fn send(mut u: tree.Ui) needs { Raw } {
+    if u.is_empty() { return }
+    let r = Raw.submit(u.bytes())
+    assert r == 0
+    u.clear()
+}
+
+/// The next event, waiting up to `timeout_ms` (negative: until there is one). `buf` is scratch.
+pub fn next(mut buf: std.bytes.Bytes, timeout_ms: i64) -> tree.Event needs { Raw } {
+    if buf.len() < 4096 { buf.resize(4096, 0) }
+    let n: i64 = 0
+    loop {
+        let size = buf.len()
+        n = Raw.next_event(mut buf.slice_mut(0, size), timeout_ms)
+        if n >= -1 || n == PANICKED { break }
+        buf.resize((-2 - n).to_u64(), 0)
+    }
+    if n == 0 { return tree.Event.Woken }
+    if n < 0 { return tree.Event.Closed }
+    tree.read_event(buf.view_range(0, n.to_u64()))
+}
+
+/// The protocol this package and `tree` speak.
+pub const ABI: u32 = 3
+/// Returned by `run` when the library beside the program is of another version.
+pub const WRONG_LIBRARY: i32 = 90
+/// What `submit` and `next_event` answer after an error inside the bridge.
+priv const PANICKED: i64 = -9223372036854775807 - 1
+
+/// `accessory`: macOS shows no Dock icon. `x11_overlays`: on Wayland without layer-shell (GNOME)
+/// overlays that take no keys go through X11. `sans` and `mono` are CSS lists; empty: Rune's own.
+pub struct Options { headless: bool = false, accessory: bool = false, x11_overlays: bool = false, app_id: str, name: str, sans: str = "", mono: str = "", fonts: Vec<Vec<u8>> = [] }
+
+/// Runs the UI on this thread, which must be the main one, until `quit`. Not 0: it never started,
+/// or it ended by itself; standard error has the reason.
+pub fn run(headless: bool, app_id: str, name: str) -> i32 needs { Raw } {
+    run_with(Options { headless, app_id: app_id.clone(), name: name.clone() })
+}
+pub fn run_with(o: Options) -> i32 needs { Raw } {
+    if Raw.abi_version() != ABI { return WRONG_LIBRARY }
+    let b = tree.Ui.new()
+    b.u32(ABI)
+    for on in [o.headless, o.accessory, o.x11_overlays] { b.u8(if on { 1 } else { 0 }) }
+    b.s(o.app_id); b.s(o.name); b.s(o.sans); b.s(o.mono); b.u32(o.fonts.len().to_u32())
+    for f in o.fonts { b.block(f) }
+    Raw.run(b.bytes())
+}
+
+/// Sets live values, `(id, a, b)`; from any thread, without a tree.
+pub fn set_live(mut scratch: std.bytes.Bytes, values: [(u32, f32, f32)]) needs { Raw } {
+    scratch.clear()
+    for (id, a, b) in values { scratch.push_u32_le(id); scratch.push_u32_le(a.to_bits()); scratch.push_u32_le(b.to_bits()) }
+    let _ = Raw.live(scratch.view_of())
+}

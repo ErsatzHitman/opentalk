@@ -1,0 +1,248 @@
+/// The part of XCB we use. Replies and events are copied into Blood bytes at once, so nothing here
+/// needs `std.Unsafe`: the only raw pointer reads are `memcpy`s of sizes the wire format states.
+namespace x11
+
+/// `xcb_connection_t *`. XCB is thread-safe: several threads may use one connection.
+@derive(Copy) @repr(transparent) pub struct Conn { priv raw: u64 }
+/// A malloc'ed reply or event.
+@derive(Copy) @repr(transparent) pub struct Block { priv raw: u64 }
+/// `const xcb_extension_t *` / `const xcb_setup_t *`: owned by XCB, never freed.
+@derive(Copy) @repr(transparent) pub struct Static { priv raw: u64 }
+
+@repr(C) @derive(Copy) pub struct PollFd { fd: i32, events: i16, revents: i16 }
+
+/// Cookies are `struct { unsigned sequence; }`, which both x86-64 and arm64 pass as a plain u32.
+/// Only libxcb itself is linked: every desktop has it, but not the libraries for extensions. Their
+/// few requests are written by hand, see [[Display.request]].
+/// A call that waits for an answer waits until the server gives one or the connection breaks.
+pub shareable extern service Xcb {
+    @target(os: "linux") priv fn connect(name: Option<std.ffi.Ptr<u8>>, screen: Option<std.ffi.MutPtr<i32>>) -> Conn = "xcb_connect"
+    @target(os: "linux") priv fn disconnect(c: Conn) = "xcb_disconnect"
+    @target(os: "linux") priv fn has_error(c: Conn) -> i32 = "xcb_connection_has_error"
+    @target(os: "linux") priv fn fd(c: Conn) -> i32 = "xcb_get_file_descriptor"
+    @target(os: "linux") priv fn flush(c: Conn) -> i32 = "xcb_flush"
+    @target(os: "linux") priv fn new_id(c: Conn) -> u32 = "xcb_generate_id"
+    @target(os: "linux") priv fn setup(c: Conn) -> Option<Static> = "xcb_get_setup"
+    @target(os: "linux") priv fn max_request_length(c: Conn) -> u32 = "xcb_get_maximum_request_length"
+    @target(os: "linux") priv fn poll_event(c: Conn) -> Option<Block> = "xcb_poll_for_event"
+    /// Null = the request succeeded.
+    @target(os: "linux") priv fn check(c: Conn, cookie: u32) -> Option<Block> = "xcb_request_check"
+    @target(os: "linux") priv fn send(c: Conn, flags: i32, vector: u64, request: u64) -> u32 = "xcb_send_request"
+    @target(os: "linux") priv fn wait_reply(c: Conn, cookie: u32, err: Option<std.ffi.MutPtr<u64>>) -> Option<Block> = "xcb_wait_for_reply"
+
+    @target(os: "linux") priv fn intern(c: Conn, only_if_exists: u8, n: u16, @ptr name: [u8]) -> u32 = "xcb_intern_atom"
+    @target(os: "linux") priv fn atom_name(c: Conn, atom: u32) -> u32 = "xcb_get_atom_name"
+    @target(os: "linux") priv fn get_property(c: Conn, del: u8, win: u32, prop: u32, ty: u32, off: u32, len: u32) -> u32 = "xcb_get_property"
+    @target(os: "linux") priv fn change_property(c: Conn, mode: u8, win: u32, prop: u32, ty: u32, format: u8, n: u32, @ptr data: [u8]) -> u32 = "xcb_change_property"
+    @target(os: "linux") priv fn delete_property(c: Conn, win: u32, prop: u32) -> u32 = "xcb_delete_property"
+    @target(os: "linux") priv fn create_window(c: Conn, depth: u8, id: u32, parent: u32, x: i16, y: i16, w: u16, h: u16, border: u16, class: u16, visual: u32, mask: u32, @ptr values: [u32]) -> u32 = "xcb_create_window"
+    @target(os: "linux") priv fn change_attributes(c: Conn, win: u32, mask: u32, @ptr values: [u32]) -> u32 = "xcb_change_window_attributes"
+    @target(os: "linux") priv fn send_event(c: Conn, propagate: u8, dest: u32, mask: u32, @ptr event: [u8]) -> u32 = "xcb_send_event"
+    @target(os: "linux") priv fn query_tree(c: Conn, win: u32) -> u32 = "xcb_query_tree"
+
+    @target(os: "linux") priv fn mapping(c: Conn, first: u8, count: u8) -> u32 = "xcb_get_keyboard_mapping"
+    @target(os: "linux") priv fn modifiers(c: Conn) -> u32 = "xcb_get_modifier_mapping"
+    @target(os: "linux") priv fn query_keymap(c: Conn) -> u32 = "xcb_query_keymap"
+    @target(os: "linux") priv fn grab_key(c: Conn, owner_events: u8, win: u32, mods: u16, key: u8, pointer_mode: u8, keyboard_mode: u8) -> u32 = "xcb_grab_key_checked"
+    @target(os: "linux") priv fn ungrab_key(c: Conn, key: u8, win: u32, mods: u16) -> u32 = "xcb_ungrab_key"
+    @target(os: "linux") priv fn grab_keyboard(c: Conn, owner_events: u8, win: u32, time: u32, pointer_mode: u8, keyboard_mode: u8) -> u32 = "xcb_grab_keyboard"
+    @target(os: "linux") priv fn ungrab_keyboard(c: Conn, time: u32) -> u32 = "xcb_ungrab_keyboard"
+    @target(os: "linux") priv fn get_focus(c: Conn) -> u32 = "xcb_get_input_focus"
+    @target(os: "linux") priv fn set_focus(c: Conn, revert: u8, win: u32, time: u32) -> u32 = "xcb_set_input_focus_checked"
+
+    @target(os: "linux") priv fn set_owner(c: Conn, owner: u32, selection: u32, time: u32) -> u32 = "xcb_set_selection_owner"
+    @target(os: "linux") priv fn get_owner(c: Conn, selection: u32) -> u32 = "xcb_get_selection_owner"
+    @target(os: "linux") priv fn convert(c: Conn, requestor: u32, selection: u32, target: u32, prop: u32, time: u32) -> u32 = "xcb_convert_selection"
+    @target(os: "linux") priv fn extension(c: Conn, n: u16, @ptr name: [u8]) -> u32 = "xcb_query_extension"
+
+    @target(os: "linux") priv fn copy_block(@ptr mut dst: [u8], src: Block, n: std.ffi.CSize) -> u64 = "memcpy"
+    @target(os: "linux") priv fn copy_static(@ptr mut dst: [u8], src: Static, n: std.ffi.CSize) -> u64 = "memcpy"
+    @target(os: "linux") priv fn copy_out(dst: u64, @ptr src: [u8], n: std.ffi.CSize) -> u64 = "memcpy"
+    @target(os: "linux") priv fn malloc(n: std.ffi.CSize) -> u64 = "malloc"
+    @target(os: "linux") priv fn free_at(p: u64) = "free"
+    @target(os: "linux") priv fn free(b: Block) = "free"
+    @target(os: "linux") priv fn poll(@ptr mut fds: [PollFd], n: u64, ms: i32) -> i32 = "poll"
+    @target(os: "linux") priv fn usleep(us: u32) -> i32 = "usleep"
+}
+
+/// Numbers of the wire format; 0 behind the end, so that a short message cannot end the program.
+pub fn u16_at(b: [u8], at: u64) -> u32 { if at + 2 > b.len() { 0 } else { b[at].to_u32() | (b[at + 1].to_u32() << 8) } }
+pub fn u32_at(b: [u8], at: u64) -> u32 { u16_at(b, at) | (u16_at(b, at + 2) << 16) }
+/// `b[from..to]`, as much of it as there is.
+priv fn cut(b: Vec<u8>, from: u64, to: u64) -> Vec<u8> { let end = std.num.min(to, b.len()); if from >= end { [] } else { b.slice(from, end) } }
+
+pub fn put_u32(mut v: Vec<u8>, x: u32) { for i in 0u32..4u32 { v.push(((x >> (8 * i)) & 255).to_u8()) } }
+pub fn put_u16(mut v: Vec<u8>, x: u32) { v.push((x & 255).to_u8()); v.push(((x >> 8) & 255).to_u8()) }
+
+/// Copies a reply out of C memory and frees it. All replies are 32 bytes plus 4 * `length`.
+priv fn take_reply(b: Option<Block>) -> Option<Vec<u8>> needs { Xcb } {
+    let .Some(b) = b else { return .None }
+    let head = Vec.filled<u8>(32, 0)
+    let _ = Xcb.copy_block(mut head.items.slice_mut(0, head.len()), b, std.ffi.CSize.from_u64(32))
+    let n = 32 + 4 * u32_at(head, 4).to_u64()
+    let all = Vec.filled<u8>(n, 0)
+    let _ = Xcb.copy_block(mut all.items.slice_mut(0, all.len()), b, std.ffi.CSize.from_u64(n))
+    Xcb.free(b)
+    .Some(all)
+}
+
+/// The first 32 bytes of an event. (XCB inserts 4 bytes after them, so a longer event cannot be read
+/// as on the wire; raw key events fit.)
+priv fn take_event(b: Option<Block>) -> Option<[u8; 32]> needs { Xcb } {
+    let .Some(b) = b else { return .None }
+    let ev: [u8; 32] = [0u8; 32]
+    let _ = Xcb.copy_block(mut ev, b, std.ffi.CSize.from_u64(32))
+    Xcb.free(b)
+    .Some(ev)
+}
+
+/// A connection with what every user of it needs. One thread uses it.
+@derive(Copy)
+pub struct Display {
+    c: Conn
+    root: u32
+    min_key: u32
+    max_key: u32
+    /// The bits of an id that a client chooses; the others say which client.
+    id_mask: u32
+    /// Major opcodes of the extensions, 0 when the server lacks one.
+    xi: u32 = 0
+    xtest: u32 = 0
+    xfixes: u32 = 0
+    /// Number of the first XFIXES event.
+    xfixes_event: u32 = 0
+    /// Window of our hotkey listener, to be told about our own keys (0: nobody listens).
+    listener: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum XError { NoDisplay, NoXInput, NoXFixes }
+
+/// Words for the user.
+pub fn XError.text(e: XError) -> str {
+    match e {
+        .NoDisplay => "The X display cannot be reached"
+        .NoXInput => "This X display cannot report global keys (XInput 2.2 is missing)"
+        .NoXFixes => "This X display cannot report clipboard changes (XFIXES is missing)"
+    }
+}
+
+pub fn Display.open() -> Display needs { Xcb } fails { XError } {
+    let c = Xcb.connect(.None, .None)
+    let setup = if Xcb.has_error(c) == 0 { Xcb.setup(c) } else { Option<Static>.None }
+    let .Some(setup) = setup else { Xcb.disconnect(c); fail .NoDisplay }
+    let head = Vec.filled<u8>(8, 0)
+    let _ = Xcb.copy_static(mut head.items.slice_mut(0, head.len()), setup, std.ffi.CSize.from_u64(8))
+    let n = 8 + 4 * u16_at(head, 6).to_u64()
+    let s = Vec.filled<u8>(n, 0)
+    let _ = Xcb.copy_static(mut s.items.slice_mut(0, s.len()), setup, std.ffi.CSize.from_u64(n))
+    if n < 40 { Xcb.disconnect(c); fail .NoDisplay }
+    // 40 bytes, the vendor name padded to 4, 8 bytes per pixmap format, then the first screen.
+    let screen = 40 + (u16_at(s, 24).to_u64() + 3) / 4 * 4 + 8 * s[29].to_u64()
+    let d = Display { c, root: u32_at(s, screen), min_key: s[34].to_u32(), max_key: s[35].to_u32(), id_mask: u32_at(s, 16) }
+    d.xi = d.extension("XInputExtension").0
+    d.xtest = d.extension("XTEST").0
+    let (fixes, first) = d.extension("XFIXES")
+    d.xfixes = fixes
+    d.xfixes_event = first
+    d
+}
+pub fn Display.close(d: Display) needs { Xcb } { Xcb.disconnect(d.c) }
+
+/// False once the server is gone. XCB never ends the program for that.
+pub fn Display.alive(d: Display) -> bool needs { Xcb } { Xcb.has_error(d.c) == 0 }
+/// Readable when something arrived; [[Display.next]] may still hold events that came before.
+pub fn Display.fd(d: Display) -> i32 needs { Xcb } { Xcb.fd(d.c) }
+pub fn Display.flush(d: Display) needs { Xcb } { let _ = Xcb.flush(d.c) }
+
+/// (major opcode, first event); zeros when the server lacks it.
+priv fn Display.extension(d: Display, name: str) -> (u32, u32) needs { Xcb } {
+    match d.reply(Xcb.extension(d.c, name.len().to_u16(), std.bytes.of_str(name))) { .Some(r) if r[8] != 0 => (r[9].to_u32(), r[10].to_u32()), _ => (0, 0) }
+}
+
+pub fn Display.reply(d: Display, cookie: u32) -> Option<Vec<u8>> needs { Xcb } { take_reply(Xcb.wait_reply(d.c, cookie, .None)) }
+
+/// False when the server refused the request.
+pub fn Display.accepted(d: Display, cookie: u32) -> bool needs { Xcb } {
+    if Xcb.check(d.c, cookie) is .Some(e) { Xcb.free(e); return false }
+    d.alive()
+}
+
+/// What comes back for a request: nothing, an error if there was one ([[Display.accepted]]), a reply.
+@derive(Copy, Eq)
+pub enum Answer { Nothing, Check, Reply }
+
+/// Sends the request `major.minor` with `body`, whose length is a multiple of 4. XCB writes the
+/// length into the head and wants two free `iovec`s before ours.
+pub fn Display.request(d: Display, major: u32, minor: u32, body: [u8], answer: Answer) -> u32 needs { Xcb } {
+    let bytes: Vec<u8> = [major.to_u8(), minor.to_u8(), 0, 0]
+    for x in body { bytes.push(x) }
+    // 0: three iovecs, 48: xcb_protocol_request_t { count, ext, opcode, isvoid }, 72: the request
+    let mem = Xcb.malloc(std.ffi.CSize.from_u64(72 + bytes.len()))
+    if mem == 0 { return 0 }
+    let head = Vec.filled<u8>(32, 0)
+    for x in [mem + 72, bytes.len(), 1u64, 0u64] { put_u32(mut head, (x & 0xFFFFFFFF).to_u32()); put_u32(mut head, (x >> 32).to_u32()) }
+    head.push(major.to_u8())
+    head.push(if answer == .Reply { 0 } else { 1 })
+    while head.len() < 72 { head.push(0) }
+    head.append_copy(bytes)
+    let _ = Xcb.copy_out(mem, head, std.ffi.CSize.from_u64(head.len()))
+    let cookie = Xcb.send(d.c, if answer == .Nothing { 0 } else { 1 }, mem + 32, mem + 48)
+    Xcb.free_at(mem)
+    cookie
+}
+
+pub fn Display.atom(d: Display, name: str) -> u32 needs { Xcb } {
+    match d.reply(Xcb.intern(d.c, 0, name.len().to_u16(), std.bytes.of_str(name))) { .Some(r) => u32_at(r, 8), .None => 0 }
+}
+
+pub fn Display.atom_name(d: Display, atom: u32) -> str needs { Xcb } {
+    let .Some(r) = d.reply(Xcb.atom_name(d.c, atom)) else { return "" }
+    std.text.from_utf8(cut(r, 32, 32 + u16_at(r, 8).to_u64())) ?? ""
+}
+
+/// A property's type and bytes.
+pub struct Prop { ty: u32, data: Vec<u8> }
+
+/// At most `limit` bytes.
+pub fn Display.prop(d: Display, win: u32, prop: u32, limit: u32, delete: bool) -> Option<Prop> needs { Xcb } {
+    let .Some(r) = d.reply(Xcb.get_property(d.c, if delete { 1 } else { 0 }, win, prop, 0, 0, limit / 4)) else { return .None }
+    if u32_at(r, 8) == 0 { return .None }
+    .Some(Prop { ty: u32_at(r, 8), data: cut(r, 32, 32 + u32_at(r, 16).to_u64() * (r[1].to_u64() / 8)) })
+}
+
+pub fn Display.prop_u32(d: Display, win: u32, name: str) -> Option<u32> needs { Xcb } {
+    match d.prop(win, d.atom(name), 4, false) { .Some(p) if p.data.len() >= 4 => .Some(u32_at(p.data, 0)), _ => .None }
+}
+
+/// A hidden 1x1 window for selections and wake-ups. `events` is an event mask.
+pub fn Display.hidden_window(d: Display, events: u32) -> u32 needs { Xcb } {
+    let id = Xcb.new_id(d.c)
+    // InputOnly (class 2), CWEventMask.
+    let _ = Xcb.create_window(d.c, 0, id, d.root, -10, -10, 1, 1, 0, 2, 0, 0x800, [events])
+    let _ = Xcb.flush(d.c)
+    id
+}
+
+/// Send a ClientMessage (32-bit format).
+pub fn Display.message(d: Display, to: u32, win: u32, ty: u32, what: u32) needs { Xcb } {
+    let e: Vec<u8> = [33, 32, 0, 0]
+    for x in [win, ty, what, 0, 0, 0, 0] { put_u32(mut e, x) }
+    let _ = Xcb.send_event(d.c, 0, to, 0, e)
+    let _ = Xcb.flush(d.c)
+}
+
+/// The next event, waiting up to `ms`.
+pub fn Display.next(d: Display, ms: i32) -> Option<[u8; 32]> needs { Xcb } {
+    if take_event(Xcb.poll_event(d.c)) is .Some(e) { return .Some(e) }
+    let _ = Xcb.flush(d.c)
+    if ms == 0 { return .None }
+    if !d.alive() {
+        // The socket of a dead connection is always readable: do not spin.
+        let _ = Xcb.usleep(std.num.min(ms.to_u32(), 20) * 1000)
+        return .None
+    }
+    let fds = [PollFd { fd: Xcb.fd(d.c), events: 1, revents: 0 }]
+    let _ = Xcb.poll(mut fds, 1, ms)
+    take_event(Xcb.poll_event(d.c))
+}

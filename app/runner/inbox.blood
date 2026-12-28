@@ -1,0 +1,208 @@
+/// The two queues between the app loop and everything else.
+namespace runner
+
+/// Everything the app loop hears. One source is one pump: a fork that waits for the source and posts.
+pub enum Note {
+    Core { msg: core.Msg }
+    Key { event: plat.KeyEvent }
+    Host { event: plat.HostEvent }
+    Mic { event: mic.Event }
+    Ui { event: tree.Event }
+    /// What `work.ready` said about a recording that is to begin. `setup`: the microphone is forbidden,
+    /// and only the user can change that.
+    Checked { seq: u64, refused: Option<core.Card>, setup: bool }
+    /// A job is over; the runner keeps `done.keep` under its number.
+    Job { seq: u64, ticket: core.Ticket, done: work.Done }
+    /// New facts for the popup, by a lane.
+    Facts { facts: Facts }
+    /// The lane has carried out one `SetSecret`; `why` when it failed.
+    SecretSaved { name: str, why: Option<str> }
+    /// The settings as they are on the disk now; `saves` as the order had it.
+    Reloaded { cfg: conf.Config, notes: Vec<str>, saves: u64 }
+    /// A line for the page the user is on: something could not be saved.
+    Say { text: str }
+    Finished { part: Part }
+    /// Rune ended or never started: no window, no tray, no way back. Leave in the usual order.
+    /// Comes from `run_ui` with the code and from `pump_ui` without; after a `Shutdown` it is expected.
+    UiEnded { code: Option<i32> }
+}
+
+pub enum Facts {
+    Devices { list: Vec<mic.Device> }
+    /// `limit` and `query` as they were asked for.
+    History { recent: hist.Recent, offsets: Vec<i64>, query: str, limit: u32 }
+    Totals { totals: hist.Totals }
+    Keys { stored: Vec<str>, from_env: Vec<str>, state: plat.KeyState }
+    /// The fields of [[page.Data]] with these names.
+    Engine { installed: Vec<str>, installed_mb: Vec<u32>, engine_mb: u32, progress: Vec<catalog.Progress> }
+    Login { state: plat.LoginState }
+    Permissions { now: plat.Permissions }
+    Clipboard { text: Option<str> }
+    AppIcon { target: plat.Target, size: u32, icon: Option<plat.Icon> }
+}
+
+/// What a lane puts in order when the app leaves, because each may take a second.
+@derive(Copy, Eq, Show)
+pub enum Part { Board, Engine }
+
+/// Work for the lanes.
+pub enum Order {
+    /// May recording `seq` begin? Reading a key can take long: a keyring that has to be asked, a keychain.
+    Check { seq: u64, cfg: conf.Config }
+    Job { job: work.Job }
+    Probe { token: u64, kind: core.TestKind, cfg: conf.Config }
+    AddEntry { entry: hist.Entry }
+    DeleteEntry { id: i64 }
+    ClearHistory
+    Prune { days: u32 }
+    SaveConfig { cfg: conf.Config }
+    /// Another process changed the settings. `saves` comes back with the answer.
+    Reload { saves: u64 }
+    SetSecret { name: str, value: Option<str> }
+    Fetch { need: page.Need }
+    AppIcon { target: plat.Target, size: u32 }
+    /// macOS: what the user allows us.
+    Permissions
+    Login { on: bool }
+    /// At the start: an entry that exists shall start this program.
+    SyncLogin
+    /// "Reset app data", and launch at login off.
+    Reset
+    // --- a click of the user that another program has to answer
+    Copy { text: str }
+    Open { target: str }
+    LoginSettings
+    AskForKeys
+    AskPermission { microphone: bool }
+    OpenPermission { microphone: bool }
+    Install { model: str }
+    CancelInstall { model: str }
+    RemoveModel { model: str }
+    /// Connect to the provider, or load the local model, before the first dictation needs it.
+    Warm { cfg: conf.Config }
+    Finish { part: Part }
+    Stop
+}
+@derive(Copy, Eq, Show)
+pub enum Lane {
+    /// Jobs, tests, and whether a recording may begin: there is always a worker left for the next one.
+    Jobs
+    /// Everything that writes, and reads of what it writes: one worker, so orders take effect in the
+    /// order they were given. A key saved twice keeps the second value, and a reset comes after it.
+    Files
+    /// Questions to the system that may be slow and change nothing: devices, icons, permissions.
+    System
+    /// What was clicked, one after the other: a download that is cancelled and started again starts.
+    Clicks
+}
+pub const LANES: [Lane; 4] = [Lane.Jobs, Lane.Files, Lane.System, Lane.Clicks]
+pub fn Lane.workers(l: Lane) -> u32 { match l { .Jobs => 3, .Files | .Clicks => 1, .System => 2 } }
+
+/// Every order has one lane; the sender cannot choose a wrong one.
+pub fn Order.lane(o: Order) -> Lane {
+    match o {
+        .Check { .. } | .Job { .. } | .Probe { .. } | .Finish { .. } | .Stop => .Jobs
+        .AddEntry { .. } | .DeleteEntry { .. } | .ClearHistory | .Prune { .. } | .SaveConfig { .. } | .Reload { .. } => .Files
+        .SetSecret { .. } | .Login { .. } | .SyncLogin | .Reset => .Files
+        .Fetch { need } => match need { .History { .. } | .Totals => .Files, .Devices | .ClipboardText | .KeyState => .System }
+        .AppIcon { .. } | .Permissions => .System
+        .Copy { .. } | .Open { .. } | .LoginSettings | .AskForKeys | .AskPermission { .. } | .OpenPermission { .. } => .Clicks
+        .Install { .. } | .CancelInstall { .. } | .RemoveModel { .. } | .Warm { .. } => .Clicks
+    }
+}
+
+pub shareable service Queues {
+    fn post(move n: Note)
+    /// The next note, waiting up to `wait_ms`.
+    fn next(wait_ms: u64) -> Option<Note>
+    fn give(move o: Order)
+    /// `Stop` for every worker of a lane once `end` was called and the orders before it are done.
+    fn take(lane: Lane) -> Order
+    /// No more orders for this lane.
+    fn end(lane: Lane)
+    /// A worker says that it leaves.
+    fn left(lane: Lane)
+    /// Waits until all workers have left; false after `ms`.
+    fn wait_left(lane: Lane, ms: u64) -> bool
+    /// The bars of the pill move from now on, or stand still.
+    fn wave(on: bool)
+    /// The newest [[wave]], waiting up to `wait_ms` for one.
+    fn next_wave(wait_ms: u64) -> Option<bool>
+    /// No pump may post any more; they end.
+    fn stop()
+    fn stopped() -> bool
+    /// The loop is over, with the exit code of the program.
+    fn finish(code: i32)
+    fn wait_finish(ms: u64) -> Option<i32>
+}
+
+priv fn drop_notes(move c: std.sync.Channel<Note>) { std.sync.Channel.release(move c) }
+priv fn drop_orders(move c: std.sync.Channel<Order>) { std.sync.Channel.release(move c) }
+priv fn drop_codes(move c: std.sync.Channel<i32>) { std.sync.Channel.release(move c) }
+priv fn drop_lanes(move c: std.sync.Channel<Lane>) { std.sync.Channel.release(move c) }
+priv fn drop_waves(move c: std.sync.Channel<bool>) { std.sync.Channel.release(move c) }
+
+pub layer Queues.Live(): Queues {
+    let notes: std.sync.Channel<Note> = std.sync.Channel.new(0)
+    defer drop_notes(move notes)
+    let jobs: std.sync.Channel<Order> = std.sync.Channel.new(0)
+    defer drop_orders(move jobs)
+    let files: std.sync.Channel<Order> = std.sync.Channel.new(0)
+    defer drop_orders(move files)
+    let system: std.sync.Channel<Order> = std.sync.Channel.new(0)
+    defer drop_orders(move system)
+    let clicks: std.sync.Channel<Order> = std.sync.Channel.new(0)
+    defer drop_orders(move clicks)
+    /// One entry for each worker that left, by lane.
+    let gone_jobs: std.sync.Channel<Lane> = std.sync.Channel.new(0)
+    defer drop_lanes(move gone_jobs)
+    let gone_files: std.sync.Channel<Lane> = std.sync.Channel.new(0)
+    defer drop_lanes(move gone_files)
+    let gone_system: std.sync.Channel<Lane> = std.sync.Channel.new(0)
+    defer drop_lanes(move gone_system)
+    let gone_clicks: std.sync.Channel<Lane> = std.sync.Channel.new(0)
+    defer drop_lanes(move gone_clicks)
+    let waves: std.sync.Channel<bool> = std.sync.Channel.new(0)
+    defer drop_waves(move waves)
+    let codes: std.sync.Channel<i32> = std.sync.Channel.new(0)
+    defer drop_codes(move codes)
+    let over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn post(move n: Note) { let _ = notes.send(move n) }
+    fn next(wait_ms: u64) -> Option<Note> { match move notes.recv_timeout(wait_ms * 1000000) { .Ok(n) => .Some(n), .Err(_) => .None } }
+    fn give(move o: Order) {
+        let _ = match o.lane() { .Jobs => jobs.send(move o), .Files => files.send(move o), .System => system.send(move o), .Clicks => clicks.send(move o) }
+    }
+    fn take(lane: Lane) -> Order {
+        match lane { .Jobs => jobs.recv() ?? .Stop, .Files => files.recv() ?? .Stop, .System => system.recv() ?? .Stop, .Clicks => clicks.recv() ?? .Stop }
+    }
+    fn end(lane: Lane) {
+        for _ in 0..lane.workers() {
+            let _ = match lane { .Jobs => jobs.send(.Stop), .Files => files.send(.Stop), .System => system.send(.Stop), .Clicks => clicks.send(.Stop) }
+        }
+    }
+    fn left(lane: Lane) {
+        let _ = match lane { .Jobs => gone_jobs.send(lane), .Files => gone_files.send(lane), .System => gone_system.send(lane), .Clicks => gone_clicks.send(lane) }
+    }
+    fn wait_left(lane: Lane, ms: u64) -> bool {
+        let until = std.perf.now_ns() + ms * 1000000
+        for _ in 0..lane.workers() {
+            let now = std.perf.now_ns()
+            let ns = if until > now { until - now } else { 0 }
+            let got = match lane {
+                .Jobs => gone_jobs.recv_timeout(ns), .Files => gone_files.recv_timeout(ns), .System => gone_system.recv_timeout(ns), .Clicks => gone_clicks.recv_timeout(ns)
+            }
+            if got is .Err(_) { return false }
+        }
+        true
+    }
+    fn wave(on: bool) { let _ = waves.send(on) }
+    fn next_wave(wait_ms: u64) -> Option<bool> {
+        let last = waves.recv_timeout(wait_ms * 1000000).ok()
+        while waves.recv_timeout(0).ok() is .Some(on) { last = .Some(on) }
+        last
+    }
+    fn stop() { over.store(true, .SeqCst) }
+    fn stopped() -> bool { over.load(.SeqCst) }
+    fn finish(code: i32) { let _ = codes.send(code) }
+    fn wait_finish(ms: u64) -> Option<i32> { codes.recv_timeout(ms * 1000000).ok() }
+}

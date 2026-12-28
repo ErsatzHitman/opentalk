@@ -1,0 +1,53 @@
+/// Four protocols (OpenAI realtime, Deepgram, AssemblyAI, Gemini Live) behind one session (07, 6.2).
+namespace live
+
+/// The pure half of a protocol: what to send, and what an answer means.
+@derive(Eq, Show)
+pub enum Act {
+    Send { text: str }
+    SendBytes { bytes: Vec<u8> }
+    /// The final text; the session is over.
+    Final { t: stt.Transcript }
+    Broken { fault: api.Fault }
+}
+
+/// True when the settings ask for streaming and the model can.
+pub fn wanted(c: conf.Config) -> bool {
+    let p = c.stt.provider
+    if !(c.stt.engine is .Cloud) || !(p is .Openai | .Deepgram | .Assemblyai | .Gemini) { return false }
+    let .Some(m) = catalog.stt(p).model(catalog.stt_model(c)) else { return false }
+    m.streams_only || (m.streams && c.stt.prefer_streaming)
+}
+
+/// How long the steps of a session may take.
+@derive(Copy) priv struct Limits {
+    /// Name lookup and TCP, and with TLS and the upgrade.
+    connect_ms: u64 = 6_000
+    open_ms: u64 = 12_000
+    /// From the open socket until the provider takes sound.
+    ready_ms: u64 = 6_000
+    /// From the end of the sound until the text, whatever is still to be done then.
+    finish_ms: u64 = 8_000
+    /// For the goodbye. The text waits for it, so it is about as long as a trip to the provider.
+    goodbye_ms: u64 = 40
+}
+
+/// Runs one session: takes packets (16 kHz) from `next` until an empty one, then waits for the final
+/// text, at most 8 s (AssemblyAI: 8 s from its token, if that came later). All of the text or a `Fault`, never a part; then the whole recording has to be
+/// sent. After a `Fault` in the middle of the sound it returns with the next packet.
+pub fn session(seq: u64, c: conf.Config, o: stt.Options, l: stt.Login, next: || -> Vec<i16>) -> stt.Transcript
+    needs { net.Http, api.Cancels, std.sys.Clock, std.tasks.Tasks } fails { api.Fault } {
+    let model = if o.model == "" { catalog.stt_model(c) } else { o.model.clone() }
+    session_in(Limits {}, seq, c.stt.provider, stt.Options { model, ..o.clone() }, l, next)?
+}
+
+priv fn session_in(lim: Limits, seq: u64, p: conf.SttProvider, o: stt.Options, l: stt.Login, next: || -> Vec<i16>) -> stt.Transcript
+    needs { net.Http, api.Cancels, std.sys.Clock, std.tasks.Tasks } fails { api.Fault } {
+    match p {
+        .Deepgram => run(lim, seq, Deepgram.new(o, l)?, next)?
+        .Assemblyai => run(lim, seq, Assembly.new(o, l)?, next)?
+        .Openai => run(lim, seq, Realtime.new(o, l)?, next)?
+        .Gemini => run(lim, seq, Gemini.new(o, l)?, next)?
+        _ => fail api.Fault { code: .Other, message: "${catalog.stt(p).name} has no live transcription." }
+    }
+}

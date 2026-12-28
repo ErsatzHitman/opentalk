@@ -1,0 +1,190 @@
+/// Packaged apps (Store and MSIX, and the ones that come with Windows): their folder, and name and logo from their
+/// `AppxManifest.xml`. The shell would know them too, but it brings 35 DLLs into the process for good.
+namespace winsys.pack
+
+/// Offset behind `\WindowsApps\` or `\SystemApps\`.
+priv fn inside(path: str) -> Option<u64> {
+    let low = path.lower() // ascii
+    for m in ["\\windowsapps\\", "\\systemapps\\"] { if (try low.find(m)) is .Ok(i) { return .Some(i + m.len()) } }
+    .None
+}
+/// Whether the picture of this program is that of a package. The frame host shows the windows of older Store apps.
+pub fn is_packaged(path: str) -> bool { inside(path) is .Some(_) || file_name(path).lower() == "applicationframehost.exe" } // ascii
+pub fn root_of_path(path: str) -> Option<str> {
+    let at = inside(path) ?? return .None
+    for i in at..path.len() { if is_slash(path.byte(i)) { return if i == at { .None } else { .Some(path[..i].clone()) } } }
+    .None
+}
+priv fn is_slash(b: u8) -> bool { b == 92 || b == 47 }
+pub fn file_name(path: str) -> str {
+    let i = path.len()
+    while i > 0 && !is_slash(path.byte(i - 1)) { i -= 1 }
+    path[i..].clone()
+}
+
+/// The package folder and the id of the app inside it (empty when unknown) of a running program.
+pub fn of_process(pid: u32) -> Option<(str, str)> needs { winsys.sys.W } {
+    if pid == 0 { return .None }
+    let h = winsys.sys.W.OpenProcess(0x1000, 0, pid) // PROCESS_QUERY_LIMITED_INFORMATION
+    if h == 0 { return .None }
+    defer { let _ = winsys.sys.W.CloseHandle(h) }
+    let full = winsys.sys.wide(sized() { mut n, mut buf => winsys.sys.W.GetPackageFullName(h, mut n, mut buf) } ?? return .None)
+    let root = sized() { mut n, mut buf => winsys.sys.W.GetPackagePathByFullName(full, mut n, mut buf) } ?? return .None
+    // "Family_hash!App"
+    let id = sized() { mut n, mut buf => winsys.sys.W.GetApplicationUserModelId(h, mut n, mut buf) } ?? ""
+    let app = match try id.find("!") { .Ok(i) => id[i + 1..].clone(), .Err(_) => "" }
+    .Some((root, app))
+}
+/// None of these texts has more than 1024 units, except a path with a long prefix.
+priv fn sized(read: |mut u32, mut Vec<u16>| -> i32) -> Option<str> {
+    let n: u32 = 4096
+    let buf = Vec.filled<u16>(4096, 0)
+    if read(mut n, mut buf) != 0 { return .None }
+    let s = winsys.sys.text_of(buf)
+    if s.len() == 0 { .None } else { .Some(s) }
+}
+
+/// One `<Application>` of a manifest. `logos`: files with the edge that one without a size in its name has, the
+/// preferred first.
+@derive(Eq, Show) pub struct App { id: str, exe: str, logos: Vec<(str, u64)>, name: str }
+
+/// Attribute `name` of one tag, entities decoded; empty when it is not there.
+priv fn attribute(tag: str, name: str) -> str {
+    let from: u64 = 0
+    while (try tag.find_from(name, from)) is .Ok(at) {
+        from = at + name.len()
+        if at == 0 || !std.text.is_ascii_space(tag.byte(at - 1)) { continue }
+        let i = skip_space(tag, from)
+        if i >= tag.len() || tag.byte(i) != 61 { continue } // =
+        i = skip_space(tag, i + 1)
+        if i >= tag.len() || (tag.byte(i) != 34 && tag.byte(i) != 39) { return "" }
+        let end = tag.find_from(tag[i..i + 1], i + 1) ?? return ""
+        let v = tag[i + 1..end].clone()
+        for (entity, c) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")] { v = v.replace(entity, c) }
+        return v
+    }
+    ""
+}
+priv fn skip_space(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && std.text.is_ascii_space(s.byte(i)) { i += 1 }
+    i
+}
+/// The tag that starts at `at`, up to its `>`.
+priv fn tag_at(xml: str, at: u64) -> str { xml[at..xml.find_from(">", at) ?? xml.len()].clone() }
+
+/// A tolerant scanner, not an XML parser: tools write these files, and only a few attributes matter.
+pub fn parse(xml: str) -> Vec<App> {
+    let starts: Vec<u64> = []
+    let from: u64 = 0
+    while (try xml.find_from("<Application", from)) is .Ok(at) {
+        from = at + 12
+        if from < xml.len() && std.text.is_ascii_space(xml.byte(from)) { starts.push(at) }
+    }
+    let out: Vec<App> = []
+    for i in 0..starts.len() {
+        let part = xml[starts[i]..if i + 1 < starts.len() { starts[i + 1] } else { xml.len() }].clone()
+        let head = tag_at(part, 0)
+        let look = visuals(part)
+        let logos: Vec<(str, u64)> = []
+        for (key, edge) in [("Square44x44Logo", 44u64), ("Square150x150Logo", 150u64), ("Logo", 50u64)] {
+            let v = attribute(look, key)
+            if v.len() > 0 { logos.push((v, edge)) }
+        }
+        out.push(App { id: attribute(head, "Id"), exe: attribute(head, "Executable"), logos, name: attribute(look, "DisplayName") })
+    }
+    out
+}
+/// `<VisualElements ..>` with any prefix.
+priv fn visuals(part: str) -> str {
+    let from: u64 = 0
+    while (try part.find_from("VisualElements", from)) is .Ok(at) {
+        from = at + 14
+        if at == 0 || (part.byte(at - 1) != 58 && part.byte(at - 1) != 60) { continue } // : <
+        let start = at - 1
+        while start > 0 && part.byte(start) != 60 { start -= 1 }
+        return tag_at(part, start)
+    }
+    ""
+}
+/// The app with this id, else the one with this program, else the first.
+pub fn pick(apps: Vec<App>, id: str, exe: str) -> Option<App> {
+    if id.len() > 0 { for a in apps { if a.id.eq_ignore_ascii_case(id) { return .Some(a.clone()) } } }
+    for a in apps { if file_name(a.exe).eq_ignore_ascii_case(exe) { return .Some(a.clone()) } }
+    if apps.is_empty() { .None } else { .Some(apps[0].clone()) }
+}
+
+/// A file beside the manifest's logo. `form`: 0 the usual tile, 1 the sign alone, 2 the sign alone for light backgrounds.
+@derive(Eq, Show) pub struct Variant { file: str, edge: u64, form: u64 }
+/// Reads `Logo.targetsize-48_altform-unplated.png`. Pictures for high contrast, a language or a theme are not the app's
+/// usual look: `None`.
+pub fn variant(file: str, stem: str, ext: str, edge: u64) -> Option<Variant> {
+    let low = file.lower() // ascii
+    let head = stem.lower() // ascii
+    let tail = ".${ext.lower()}" // ascii
+    if !low.starts_with(head) || !low.ends_with(tail) || low.len() < head.len() + tail.len() { return .None }
+    let rest = low[head.len()..low.len() - tail.len()].clone()
+    let (size, scaled, form): (Option<u64>, Option<u64>, u64) = (.None, .None, 0)
+    if rest.len() > 0 {
+        if !rest.starts_with(".") { return .None }
+        let words = rest[1..].clone()
+        for w in words.split("_") {
+            if w.starts_with("targetsize-") { size = .Some(number(w[11..]) ?? return .None) }
+            else if w.starts_with("scale-") { scaled = .Some(edge * (number(w[6..]) ?? return .None) / 100) }
+            else if w == "altform-unplated" { form = 1 }
+            else if w == "altform-lightunplated" { form = 2 }
+            else { return .None }
+        }
+    }
+    let n = size ?? scaled ?? edge
+    if n == 0 { .None } else { .Some(Variant { file: file.clone(), edge: n, form }) }
+}
+priv fn number(s: str) -> Option<u64> { if s.len() == 0 || s.len() > 5 { return .None }; let n: Option<u64> = try s.parse_u64(); n }
+priv fn Variant.rank(v: Variant, px: u64) -> (u64, u64) { (v.form, if v.edge >= px { v.edge } else { 1_000_000_000 - v.edge }) }
+/// The usual form first; then the smallest picture that is large enough, else the largest.
+pub fn best(all: Vec<Variant>, px: u64) -> Option<Variant> {
+    let found: Option<Variant> = .None
+    for v in all {
+        match found {
+            .Some(f) => if v.rank(px) < f.rank(px) { found = .Some(v.clone()) }
+            .None => { found = .Some(v.clone()) }
+        }
+    }
+    found
+}
+
+/// Real manifests and logos are a few to a few hundred KB.
+priv const MOST: u64 = 4_194_304
+priv fn small(path: str) -> bool needs { std.sys.Fs } { match try std.sys.Fs.stat(path) { .Ok(s) => s.len <= MOST, .Err(_) => false } }
+
+/// Logo and name; the name is empty when the manifest only refers to a resource, whose loader costs 6 MB.
+pub fn look(path: str, pid: u32, px: u64) -> Option<(Vec<u8>, str)> needs { winsys.sys.W, winsys.com.V, std.sys.Fs } {
+    let (its_root, id) = of_process(pid) ?? ("", "")
+    let root = root_of_path(path) ?? its_root
+    if root.len() == 0 || !small("$root\\AppxManifest.xml") { return .None }
+    let xml = std.text.from_utf8_lossy(std.sys.Fs.read("$root\\AppxManifest.xml") ?? return .None)
+    let app = pick(parse(xml), id, file_name(path)) ?? return .None
+    for (file, edge) in app.logos {
+        if logo("$root\\${file.replace("/", "\\")}", edge, px) is .Some(v) {
+            return .Some((v, if app.name.starts_with("ms-resource:") { "" } else { winsys.icon.clean(app.name) }))
+        }
+    }
+    .None
+}
+priv fn logo(file: str, edge: u64, px: u64) -> Option<Vec<u8>> needs { winsys.sys.W, winsys.com.V, std.sys.Fs } {
+    let name = file_name(file)
+    let dir = file[..file.len() - name.len()].clone()
+    let dot = name.rfind(".") ?? return .None
+    let left: Vec<Variant> = []
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if variant(e.name, name[..dot], name[dot + 1..], edge) is .Some(v) { left.push(v) }
+    }
+    // A damaged file must not hide the next best one.
+    while best(left, px) is .Some(v) {
+        if small("$dir${v.file}") {
+            if winsys.com.picture("$dir${v.file}") is .Some((w, h, rgba)) { return winsys.icon.fit(winsys.icon.Image { w, h, rgba }, px) }
+        }
+        left = [o.clone() for o in left if o.file != v.file]
+    }
+    .None
+}

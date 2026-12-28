@@ -1,0 +1,22 @@
+{"fn":"core.dictionary.is_prompt_fragment","cases":[
+{"in":{"prompt":"","text":"testing"},"out":false},
+{"in":{"prompt":"OpenWhispr, Parakeet, Alcahest, Chromium, TypeScript, Electron, testing, data, benchmark, inference, transcription, dictionary, microphone, renderer, latency, pipeline","text":""},"out":false},
+{"in":{"prompt":"OpenWhispr, Parakeet, Alcahest, Chromium, TypeScript, Electron, testing, data, benchmark, inference, transcription, dictionary, microphone, renderer, latency, pipeline","text":"..."},"out":false},
+{"in":{"prompt":"OpenWhispr, Parakeet, Alcahest, Chromium, TypeScript, Electron, testing, data, benchmark, inference, transcription, dictionary, microphone, renderer, latency, pipeline","text":"testing"},"out":false},
+{"in":{"prompt":"OpenWhispr, Parakeet, Alcahest, Chromium, TypeScript, Electron, testing, data, benchmark, inference, transcription, dictionary, microphone, renderer, latency, pipeline","text":"testing,"},"out":true},
+{"in":{"prompt":"OpenWhispr, Parakeet, Alcahest, Chromium, TypeScript, Electron, testing, data, benchmark, inference, transcription, dictionary, microphone, renderer, latency, pipeline","text":"testing, "},"out":true},
+{"in":{"prompt":"OpenWhispr, Parakeet, Alcahest, Chromium, TypeScript, Electron, testing, data, benchmark, inference, transcription, dictionary, microphone, renderer, latency, pipeline","text":"hello there"},"out":false},
+{"in":{"prompt":"OpenWhispr, Parakeet, Alcahest, Chromium, TypeScript, Electron, testing, data, benchmark, inference, transcription, dictionary, microphone, renderer, latency, pipeline","text":"testing, data"},"out":false},
+{"in":{"prompt":"OpenWhispr, Parakeet, Alcahest, Chromium, TypeScript, Electron, testing, data, benchmark, inference, transcription, dictionary, microphone, renderer, latency, pipeline","text":"Electron, renderer"},"out":false},
+{"in":{"prompt":"OpenWhispr, Parakeet, Alcahest, Chromium, TypeScript, Electron, testing, data, benchmark, inference, transcription, dictionary, microphone, renderer, latency, pipeline","text":"OpenWhispr is working"},"out":false},
+{"in":{"prompt":"OpenWhispr, Parakeet, Alcahest, Chromium, TypeScript, Electron, testing, data, benchmark, inference, transcription, dictionary, microphone, renderer, latency, pipeline","text":"OpenWhispr, OpenWhispr"},"out":false},
+{"in":{"prompt":"OpenWhispr, Parakeet, Alcahest, Chromium, TypeScript, Electron, testing, data, benchmark, inference, transcription, dictionary, microphone, renderer, latency, pipeline","text":"yes, no, maybe, dunno,"},"out":false},
+{"in":{"prompt":"OpenWhispr, Parakeet, Alcahest, Chromium, TypeScript, Electron, testing, data, benchmark, inference, transcription, dictionary, microphone, renderer, latency, pipeline","text":"data, data, data, data,"},"out":true},
+{"in":{"prompt":"OpenWhispr, Parakeet, Alcahest, Chromium, TypeScript, Electron, testing, data, benchmark, inference, transcription, dictionary, microphone, renderer, latency, pipeline","text":"Electron renderer latency"},"out":false},
+{"in":{"prompt":"OpenWhispr, Parakeet, Alcahest, Chromium, TypeScript, Electron, testing, data, benchmark, inference, transcription, dictionary, microphone, renderer, latency, pipeline","text":"OpenWhispr, OpenWhispr, OpenWhispr"},"out":true},
+{"in":{"prompt":"OpenWhispr, Parakeet, Alcahest, Chromium, TypeScript, Electron, testing, data, benchmark, inference, transcription, dictionary, microphone, renderer, latency, pipeline, on my way, let me know","text":"On my way."},"out":false},
+{"in":{"prompt":"OpenWhispr, Parakeet, Alcahest, Chromium, TypeScript, Electron, testing, data, benchmark, inference, transcription, dictionary, microphone, renderer, latency, pipeline, on my way, let me know","text":"Let me know"},"out":false},
+{"in":{"prompt":"OpenWhispr, Parakeet, Alcahest, Chromium, TypeScript, Electron, testing, data, benchmark, inference, transcription, dictionary, microphone, renderer, latency, pipeline","text":"OpenWhispr Parakeet Alcahest Chromium"},"out":false},
+{"in":{"prompt":"OpenWhispr, Parakeet, Alcahest, Chromium, TypeScript, Electron, testing, data, benchmark, inference, transcription, dictionary, microphone, renderer, latency, pipeline","text":"TypeScript, Electron, testing, data, benchmark"},"out":true},
+{"in":{"prompt":"OpenWhispr, Parakeet, Alcahest, Chromium, TypeScript, Electron, testing, data, benchmark, inference, transcription, dictionary, microphone, renderer, latency, pipeline","text":"benchmark, TypeScript, data, Electron, testing"},"out":false}
+]}

@@ -1,0 +1,157 @@
+/// `plat.Board` for macOS: one thread that pastes and owes the user's clipboard. It reads the
+/// clipboard itself, because its owner may take seconds, and leaves the rest to the main thread.
+namespace macin
+
+priv enum BoardOrder { Prepare, Discard, Paste { job: plat.PasteJob }, Copy { text: str }, Read, Finish, Quit }
+priv enum Answer { Done, Outcome { o: flow.Outcome }, Copied { ok: bool }, Text { t: Option<str> } }
+/// `to`: whoever waits for the answer.
+priv linear struct Letter { what: BoardOrder, to: std.sync.Sink<Answer> }
+
+priv linear struct BoardJob { letters: std.sync.Channel<Letter>, taken_back: Shared<Mutex<Vec<u64>>>, leaving: Shared<Atomic<bool>>, log: std.sync.Sink<Note> }
+
+/// Needs a main thread that runs its loop, from the first paste to `finish`.
+pub layer MacBoard(): plat.Board needs { std.sys.Threads, std.sys.Fs, store.Log, Os } {
+    let taken_back: Shared<Mutex<Vec<u64>>> = no_seqs()
+    defer drop_seqs(move taken_back)
+    let leaving: Shared<Atomic<bool>> = Shared.new_atomic(false)
+    defer drop_flag(move leaving)
+    let log: std.sync.Channel<Note> = std.sync.Channel.unbounded()
+    defer drop_notes(move log)
+    let crew: std.sync.Channel<std.sys.Thread<()>> = std.sync.Channel.new(1)
+    defer join_all(move crew)
+    let letters: std.sync.Sink<Letter> = start_board(taken_back, leaving, log, crew)
+    defer end_board(move letters)
+    fn prepare() { tell(letters, .Prepare) }
+    fn discard() { tell(letters, .Discard) }
+    fn paste(job: plat.PasteJob) -> flow.Outcome {
+        let answer = ask(letters, .Paste { job: job.clone() })
+        write_notes(log)
+        match answer { .Outcome { o } => o, _ => .CopiedOnly { reason: flow.BUSY } }
+    }
+    fn cancel(seq: u64) {
+        // Remembered for a paste that is not under way yet; the last ones will do.
+        taken_back.with_mutex() { mut list => list.push(seq); if list.len() > 32 { let _ = try list.remove(0) } }
+    }
+    fn copy(text: str) -> bool { match ask(letters, .Copy { text: text.clone() }) { .Copied { ok } => ok, _ => false } }
+    fn read() -> Option<str> { match ask(letters, .Read) { .Text { t } => t, _ => .None } }
+    fn finish() {
+        leaving.with() { l => l.store(true, .Release) }
+        // A step that takes longer, such as an app that does not deliver its clipboard, ends on the thread.
+        let _ = ask_within(letters, .Finish, FINISH_LIMIT)
+        write_notes(log)
+    }
+}
+
+priv fn no_seqs() -> Shared<Mutex<Vec<u64>>> { let none: Vec<u64> = []; Shared.new_mutex(move none) }
+priv fn drop_seqs(move s: Shared<Mutex<Vec<u64>>>) { Shared.release_mutex(move s) }
+priv fn drop_notes(move c: std.sync.Channel<Note>) { std.sync.Channel.release(move c) }
+priv fn write_notes(log: std.sync.Channel<Note>) needs { store.Log } { while log.try_recv() is .Ok(n) { n.write() } }
+
+priv fn start_board(taken_back: Shared<Mutex<Vec<u64>>>, leaving: Shared<Atomic<bool>>, log: std.sync.Channel<Note>, crew: std.sync.Channel<std.sys.Thread<()>>) -> std.sync.Sink<Letter> needs { std.sys.Threads, std.sys.Fs, Os } {
+    let letters: std.sync.Channel<Letter> = std.sync.Channel.unbounded()
+    let to = letters.sink()
+    let job = BoardJob { letters: move letters, taken_back: taken_back.share(), leaving: leaving.share(), log: log.sink() }
+    // Without a thread every letter comes back unanswered: "could not be placed on the clipboard".
+    if move start_thread("clipboard", crew, move job, { move j => run_board(move j) }) is .Some(j) {
+        let BoardJob { letters, taken_back, leaving, log } = move j
+        burn(move letters)
+        Shared.release_mutex(move taken_back)
+        Shared.release_atomic(move leaving)
+        std.sync.Sink.release(move log)
+    }
+    to
+}
+priv fn end_board(move letters: std.sync.Sink<Letter>) {
+    tell(letters, .Quit)
+    std.sync.Sink.release(move letters)
+}
+
+/// Letters nobody read: who waits for one learns that there is no answer.
+priv fn burn(move letters: std.sync.Channel<Letter>) { std.sync.Channel.close_drain(move letters) { move l => l.burn() } }
+priv fn Letter.burn(move l: Letter) { let Letter { to, .. } = move l; std.sync.Sink.release(move to) }
+
+/// A step of the thread has its own limit; the longest, a paste into a hanging app, takes about ten
+/// seconds, plus what another app needs to hand over a clipboard we must back up.
+priv const NO_LIMIT: u64 = 86400000000000
+/// `finish` may take this long.
+priv const FINISH_LIMIT: u64 = 1000000000
+
+priv fn ask(letters: std.sync.Sink<Letter>, move what: BoardOrder) -> Answer { ask_within(letters, move what, NO_LIMIT) }
+priv fn ask_within(letters: std.sync.Sink<Letter>, move what: BoardOrder, limit_ns: u64) -> Answer {
+    let back: std.sync.Channel<Answer> = std.sync.Channel.new(1)
+    match move letters.send(Letter { what: move what, to: back.sink() }) {
+        .Ok(_) => ()
+        .Err(e) => match move e { .Full { item } | .Closed { item } => item.burn() }
+    }
+    let answer = match back.recv_timeout(limit_ns) { .Ok(a) => a, .Err(_) => Answer.Done }
+    std.sync.Channel.release(move back)
+    answer
+}
+/// Without waiting.
+priv fn tell(letters: std.sync.Sink<Letter>, move what: BoardOrder) {
+    let back: std.sync.Channel<Answer> = std.sync.Channel.new(1)
+    match move letters.send(Letter { what: move what, to: back.sink() }) {
+        .Ok(_) => ()
+        .Err(e) => match move e { .Full { item } | .Closed { item } => item.burn() }
+    }
+    std.sync.Channel.release(move back)
+}
+
+priv fn run_board(move j: BoardJob) needs { std.sys.Fs, Os } {
+    let BoardJob { letters, taken_back, leaving, log } = move j
+    match move std.hot.try_box_new<Hands>(Hands { taken_back: move taken_back, leaving: move leaving, log: move log }) {
+        .Ok(h) => {
+            provide { Fingers(h) } { serve(letters, h) }
+            Hands.close(std.hot.box_into_inner<Hands>(h))
+        }
+        .Err(h) => h.close()
+    }
+    burn(move letters)
+}
+
+priv fn serve(letters: std.sync.Channel<Letter>, h: u64) needs { flow.Desk, Os } {
+    let p = flow.Paster {}
+    loop {
+        let due = p.due()
+        let now = std.perf.now_ns()
+        match move letters.recv_timeout(if due == 0 { NO_LIMIT } else if due <= now { 0 } else { due - now }) {
+            .Ok(l) => {
+                let Letter { what, to } = move l
+                let quit = what is .Quit
+                let _ = to.send(obey(mut p, h, move what))
+                std.sync.Sink.release(move to)
+                if quit { return }
+            }
+            .Err(e) => if !(e is .Timeout) { finish(mut p); return }
+        }
+        p.tick()
+    }
+}
+
+priv fn obey(mut p: flow.Paster, h: u64, move what: BoardOrder) -> Answer needs { flow.Desk, Os } {
+    match move what {
+        .Prepare => { p.prepare(); .Done }
+        .Discard => { p.discard(); .Done }
+        .Paste { job } => {
+            // Without a target the text goes where the user is.
+            let target = match job.target { .Some(t) => Option<plat.Target>.Some(t.clone()), .None => front_app() }
+            std.hot.with_box_mut<Hands, ()>(h, { mut a => a.seq = job.seq; a.target = target.clone() })
+            .Outcome { o: p.paste(job.text, job.spacing, job.restore) }
+        }
+        .Copy { text } => .Copied { ok: done_on_main(.Copy { text }, MAIN_LIMIT) }
+        .Read => .Text { t: match on_main(.ReadText, MAIN_LIMIT) { .Some(.Text { t }) => t, _ => .None } }
+        .Finish => { finish(mut p); .Done }
+        .Quit => {
+            std.hot.with_box_mut<Hands, ()>(h, { mut a => a.leaving.with() { l => l.store(true, .Release) } })
+            finish(mut p)
+            .Done
+        }
+    }
+}
+
+/// The app quits: what is owed goes back or stays, and nothing of ours is left as a promise, which would
+/// die with us.
+priv fn finish(mut p: flow.Paster) needs { flow.Desk } {
+    p.finish()
+    flow.Desk.keep_text()
+}

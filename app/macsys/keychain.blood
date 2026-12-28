@@ -1,0 +1,102 @@
+/// The master key in the login keychain: the very item the Rust app made. Changing the service, the account, the
+/// class or the app's signing identity loses every user's saved keys. One item for all values, because macOS asks for
+/// the user's password when a different build reads an item, and an update without an Apple certificate is one.
+namespace macsys.keychain
+
+pub shareable extern service S {
+    priv fn copy_matching(query: u64, mut out: u64) -> i32 = "SecItemCopyMatching"
+    priv fn add_item(attributes: u64, out: u64) -> i32 = "SecItemAdd"
+    priv fn dialogs(on: u8) -> i32 = "SecKeychainSetUserInteractionAllowed"
+}
+priv const SERVICE: str = "com.opentalk.OpenTalk"
+priv const ACCOUNT: str = "secrets.json master key"
+priv const LABEL: str = "OpenTalk"
+
+priv const NOT_FOUND: i32 = -25300
+priv const DUPLICATE: i32 = -25299
+/// What Rust answers when the item is not ours to understand: errSecDecode.
+priv const DAMAGED: i32 = -26275
+
+/// `NeedsUser`: only a dialog can open it, or the user said no to one.
+@derive(Eq)
+pub enum Found { Key(Vec<u8>), Missing, NeedsUser, Broken(str) }
+
+/// `create`: make a key when there is none. `ask` false: a look that would need a dialog answers `NeedsUser` instead,
+/// and nothing waits for the user; one such look at a time. `ask` true takes as long as the user does.
+pub fn read(create: bool, ask: bool) -> Found needs { S, macsys.cf.C, seal.Sys } {
+    // For the whole process, and deprecated with the whole file keychain, which an app without a provisioning
+    // profile still has to use. The option per query does not cover the items of the login keychain.
+    if !ask { let _ = S.dialogs(0) }
+    let r = find(create)
+    if !ask { let _ = S.dialogs(1) }
+    r
+}
+
+/// canceled, authorization failed, interaction not allowed, interaction required
+priv fn failed(status: i32) -> Found {
+    if status == -128 || status == -25293 || status == -25308 || status == -25315 { .NeedsUser } else { .Broken("keychain error $status") }
+}
+priv fn find(create: bool) -> Found needs { S, macsys.cf.C, seal.Sys } {
+    let found = item()
+    if !(found is .Missing) || !create { return found }
+    let key = seal.random_bytes(32)
+    match add(key) {
+        0 => .Key(key)
+        DUPLICATE => item() // another process was faster: its key counts
+        st => failed(st)
+    }
+}
+priv fn item() -> Found needs { S, macsys.cf.C } {
+    let (service, account) = (macsys.cf.string(SERVICE), macsys.cf.string(ACCOUNT))
+    let q = macsys.cf.dict(
+        [macsys.cf.constant(c"kSecClass"), macsys.cf.constant(c"kSecAttrService"), macsys.cf.constant(c"kSecAttrAccount"), macsys.cf.constant(c"kSecReturnData")]
+        [macsys.cf.constant(c"kSecClassGenericPassword"), service, account, macsys.cf.constant(c"kCFBooleanTrue")])
+    let out: u64 = 0
+    let st = S.copy_matching(q, mut out)
+    for r in [q, service, account] { macsys.cf.C.CFRelease(r) }
+    if st == NOT_FOUND || (st == 0 && out == 0) { return .Missing }
+    if st != 0 { return failed(st) }
+    let key = macsys.cf.bytes(out)
+    macsys.cf.C.CFRelease(out)
+    if key.len() == 32 { .Key(key) } else { failed(DAMAGED) }
+}
+priv fn add(key: [u8]) -> i32 needs { S, macsys.cf.C } {
+    let (service, account, label, value) = (macsys.cf.string(SERVICE), macsys.cf.string(ACCOUNT), macsys.cf.string(LABEL), macsys.cf.data(key))
+    let q = macsys.cf.dict(
+        [macsys.cf.constant(c"kSecClass"), macsys.cf.constant(c"kSecAttrService"), macsys.cf.constant(c"kSecAttrAccount"), macsys.cf.constant(c"kSecAttrLabel"), macsys.cf.constant(c"kSecValueData")]
+        [macsys.cf.constant(c"kSecClassGenericPassword"), service, account, label, value])
+    let st = S.add_item(q, 0)
+    for r in [q, service, account, label, value] { macsys.cf.C.CFRelease(r) }
+    st
+}
+
+// --- `master.key`, with `OPENTALK_HOME`: a scratch home must neither use nor create the user's keychain item
+
+pub fn file_key(dir: str, create: bool) -> Found needs { seal.Sys, std.sys.Fs } {
+    let path = "$dir/master.key"
+    let found = read_file(path)
+    if !(found is .Missing) || !create { return found }
+    let key = seal.random_bytes(32)
+    try {
+        // Permission bits at creation, not afterwards: no moment when others can read it.
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, key)?
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => return read_file(path)
+        e => return .Broken("$e")
+    }
+    .Key(key)
+}
+priv fn read_file(path: str) -> Found needs { std.sys.Fs } {
+    match try std.sys.Fs.read(path) {
+        .Ok(b) => if b.len() == 32 { .Key(b) } else { .Broken("master.key is damaged") }
+        .Err(e) => if e.kind is .NotFound { .Missing } else { .Broken("$e") }
+    }
+}
+
+test "what the keychain's answers mean" {
+    for s in [-128i32, -25293, -25308, -25315] { assert failed(s) == Found.NeedsUser }
+    assert failed(-25291) == Found.Broken("keychain error -25291") && failed(DAMAGED) == Found.Broken("keychain error -26275")
+}

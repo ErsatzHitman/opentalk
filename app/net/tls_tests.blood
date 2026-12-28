@@ -1,0 +1,166 @@
+/// Certificates and proxies, with `testdata/front.py` in front of the test's server. Needs python3 and
+/// openssl. Where a test cannot start them (Windows builds under Wine), start
+/// `front.py PORT DIR BASE` before and pass `OPENTALK_FRONT="PORT DIR BASE"`, the folder as the test
+/// sees it.
+namespace net
+
+/// The front's ports, and the child to end afterwards. `why`: it did not start, and this is the reason.
+priv linear struct Front { dir: str, base: u16, why: str, ports: str, child: Option<std.sys.IoChild> }
+
+priv fn outside() -> Vec<str> needs { std.sys.Env } { split_at(std.sys.Env.var("OPENTALK_FRONT") ?? "", " ") }
+
+/// The port for the test's server: the one a running front expects, or any.
+priv fn server_port() -> u16 needs { std.sys.Env } {
+    let o = outside()
+    if o.len() == 3 { (number(o[0]) ?? 0).to_u16() } else { 0 }
+}
+
+priv fn front(dir: str) -> Front needs { Mock, std.sys.Env, std.sys.Process } {
+    let o = outside()
+    if o.len() == 3 { return Front { dir: o[1].clone(), base: (number(o[2]) ?? 0).to_u16(), why: "", ports: "", child: .None } }
+    let port = Mock.url()[17..].clone()
+    let cmd = std.sys.Command { args: ["-I", "net/testdata/front.py", port, dir.clone()], ..std.sys.command("python3") }
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: false }
+    match try std.sys.spawn_io(cmd, options) {
+        .Ok(child) => {
+            let line = std.bytes.Bytes.new()
+            while line.len() == 0 || line.byte(line.len() - 1) != '\n' {
+                let n = child.read_stdout_within(mut line, 20_000_000_000) ?? 0
+                if n == 0 { break }
+            }
+            let why = if line.len() == 0 { "front.py ended, or was silent for 20 seconds; python's own words are on stderr" } else { "" }
+            Front { dir: dir.clone(), base: 0, why, ports: std.text.from_utf8_lossy(line), child: .Some(move child) }
+        }
+        .Err(e) => Front { dir: dir.clone(), base: 0, why: "python3 did not start: $e", ports: "", child: .None }
+    }
+}
+
+priv fn Front.port(f: Front, name: str) -> u16 {
+    let names: Vec<str> = ["good", "self", "wronghost", "expired", "proxy"]
+    for i in 0..names.len() { if f.base != 0 && names[i] == name { return f.base + i.to_u16() } }
+    for one in split_at(f.ports, " \r\n") { if one.starts_with("$name=") { return (number(one[name.len() + 1..]) ?? 0).to_u16() } }
+    0
+}
+
+priv fn Front.end(move f: Front) needs { std.sys.Process } {
+    let Front { child, .. } = move f
+    if move child is .Some(c) { std.sys.IoChild.abort(move c) }
+}
+
+priv fn over_tls(f: Front, name: str) -> str needs { Http } { said_by(Request.get("https://localhost:${f.port(name)}/conn").timeout(5_000)) }
+
+priv const UNKNOWN: str = "certificate refused: the certificate is not from an authority that this computer trusts"
+
+test "certificates" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl } {
+    let port = server_port()
+    provide { Mock.Live(port) } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = front(dir.path())
+        defer Front.end(move f)
+        assert f.why == "" && f.port("good") != 0
+        provide { Http.Live(Config { ca_file: .Some("${f.dir}/ca.pem") }) } {
+            scope {
+                let engine = fork { Http.run() }
+                let server = fork { serve(answers) }
+                assert over_tls(f, "good").starts_with("200 ")
+                assert over_tls(f, "self") == UNKNOWN
+                assert over_tls(f, "wronghost") == "certificate refused: the certificate belongs to another server"
+                let clock = if std.os.target() is .Windows { ", or this computer's clock is wrong" } else { "" }
+                assert over_tls(f, "expired") == "certificate refused: the certificate has expired$clock"
+                // A server that does not speak TLS at all.
+                assert said_by(Request.get("https://localhost:${Mock.url()[17..]}/").timeout(5_000)).starts_with("no secure connection")
+
+                let c = Http.connect(Request.get("wss://localhost:${f.port("good")}/ws").with("Authorization", "Token k").timeout(5_000))
+                assert next_word(c) == "open realtime" && next_word(c) == "hello"
+                Http.say(c, .Binary { bytes: Vec.filled<u8>(300_000, 7) })
+                assert next_word(c) == "binary 300000"
+                Http.bye(c, 1000, "done")
+                assert next_word(c) == "closed 1000 done"
+                Http.close(move c)
+                for bad in ["self", "wronghost", "expired"] {
+                    let d = Http.connect(Request.get("wss://localhost:${f.port(bad)}/ws").timeout(5_000))
+                    assert next_word(d).starts_with("certificate refused: ")
+                    Http.close(move d)
+                }
+                // Only what came through the good front reached the server.
+                for a in Mock.asked() { assert a.what != .Request || a.target == "/conn" || a.target == "/ws" || a.target == "" }
+                assert count_of(.Request, "/conn") == 1 && count_of(.Request, "/ws") == 1
+                Http.stop()
+                Mock.stop()
+                std.tasks.Task.join_ok(move engine)
+                std.tasks.Task.join_ok(move server)
+            }
+        }
+    }
+    }
+}
+
+/// Without `ca_file`: the check that the app itself relies on.
+test "certificates by the system" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl } {
+    let port = server_port()
+    provide { Mock.Live(port) } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = front(dir.path())
+        defer Front.end(move f)
+        assert f.why == "" && f.port("self") != 0
+        provide { Http.Live(Config {}) } {
+            scope {
+                let engine = fork { Http.run() }
+                let server = fork { serve(answers) }
+                if std.sys.Env.var("OPENTALK_WINE") is .Some(_) {
+                    std.sys.Stdio.write_out("not checked here: Wine's own certificate check lets every certificate pass\n") ?? ()
+                } else {
+                    for name in ["good", "self", "wronghost", "expired"] { assert over_tls(f, name).starts_with("certificate refused: ") }
+                    assert count_of(.Request, "/conn") == 0
+                }
+                Http.stop()
+                Mock.stop()
+                std.tasks.Task.join_ok(move engine)
+                std.tasks.Task.join_ok(move server)
+            }
+        }
+    }
+    }
+}
+
+test "through a proxy" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Curl } {
+    let port = server_port()
+    provide { Mock.Live(port) } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = front(dir.path())
+        defer Front.end(move f)
+        assert f.why == "" && f.port("proxy") != 0
+        provide { Http.Live(Config { ca_file: .Some("${f.dir}/ca.pem"), proxy: .Some("http://127.0.0.1:${f.port("proxy")}") }) } {
+            scope {
+                let engine = fork { Http.run() }
+                let server = fork { serve(answers) }
+                assert said_by(Request.get("https://api.example.test/conn").with("Authorization", "secret").timeout(5_000)).starts_with("200 ")
+                let c = Http.connect(Request.get("wss://api.example.test/ws").with("Authorization", "Token k").timeout(5_000))
+                assert next_word(c) == "open realtime" && next_word(c) == "hello"
+                Http.close(move c)
+                // The proxy saw the name of the host and nothing else of either.
+                assert count_of(.Request, "/tunnel") == 2
+                for a in Mock.asked() {
+                    if a.target != "/tunnel" { continue }
+                    let seen = a.header("X-Seen")
+                    assert seen.starts_with("CONNECT api.example.test:443 HTTP/1.1|") && !seen.contains("secret") && !seen.contains("Token")
+                }
+                assert said_by(Request.get("http://api.example.test/x").timeout(5_000)) == "404 ?"
+                assert count_of(.Request, "http://api.example.test/x") == 1
+                // Local servers are asked directly.
+                assert said_by(get("/conn")).starts_with("200 ") && count_of(.Request, "/conn") == 2
+                Http.stop()
+                Mock.stop()
+                std.tasks.Task.join_ok(move engine)
+                std.tasks.Task.join_ok(move server)
+            }
+        }
+    }
+    }
+}

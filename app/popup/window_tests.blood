@@ -1,0 +1,186 @@
+/// When the window opens and closes, and where it is.
+namespace popup
+
+test "the click that opened the popup does not close it, and the one that closed it does not open it" {
+    let x = Desk.new(conf.Config {}, data())
+    assert x.order(.Toggle)[0] is .Show { .. }
+    x.now += 249
+    assert x.order(.Toggle).is_empty() && x.p.is_open()
+    x.now += 1
+    assert hides(x.order(.Toggle)) && !x.p.is_open()
+    x.now += 299
+    assert x.order(.Toggle).is_empty() && !x.p.is_open()
+    x.now += 1
+    assert x.order(.Toggle)[0] is .Show { .. } && x.p.is_open()
+    // The press on the icon takes the keys first
+    x.now += 1000
+    assert hides(x.ui(.Window { win: 1, state: 4 }))
+    x.now += 80
+    assert x.ui(.TrayActivate { x: 1, y: 1, w: 1, h: 1 }).is_empty() && !x.p.is_open()
+    // A page that was asked for by name comes at once
+    assert x.order(.Open { route: .History }).any({ o => o is .Show { .. } }) && x.p.route() == .History
+}
+
+test "opened by the keys, home has its first row marked" {
+    let x = Desk.new(conf.Config {}, data())
+    let out = x.order(.ToggleByKeys)
+    assert x.p.menu.marked == Option<Target>.Some(.Dictation) && focus_of(out) == "f20"
+    let y = Desk.new(conf.Config {}, data())
+    assert focus_of(y.order(.Toggle)) == "f7" && y.p.menu.marked is .None
+}
+
+test "it closes when the keys go elsewhere, unless it is an ordinary window or waits for a permission" {
+    for state in [4u8, 5] { let x = Desk.at(.Dictionary); assert hides(x.ui(.Window { win: 1, state })) }
+    for state in [1u8, 2, 3] { let x = Desk.at(.Dictionary); assert !hides(x.ui(.Window { win: 1, state })) }
+    let d = data()
+    d.tray = false
+    let x = Desk.with(.Home, conf.Config {}, d)
+    assert !hides(x.ui(.Window { win: 1, state: 4 })) && x.p.is_open()
+    // Its own cross
+    let _ = x.ui(.Window { win: 1, state: 0 })
+    assert !x.p.is_open()
+
+    let m = data_on(.Mac)
+    m.permissions = .Some(plat.Permissions { microphone: .NotAsked, control: .Granted, pane: "Accessibility" })
+    let y = Desk.with(.Setup, conf.Config {}, m)
+    assert y.p.route() == .Setup && !hides(y.ui(.Window { win: 1, state: 4 })) && y.p.is_open()
+    m.permissions = .Some(plat.Permissions { microphone: .Granted, control: .Granted, pane: "Accessibility" })
+    y.d = m.clone()
+    let _ = y.fresh(conf.Config {})
+    assert hides(y.ui(.Window { win: 1, state: 4 }))
+}
+
+test "a window that was closed long ago does not keep the next one open" {
+    let x = Desk.new(conf.Config {}, data())
+    let u = tree.Ui.new()
+    let opened = x.order(.Toggle)
+    let _ = x.p.send(mut u, 3, opened)
+    x.now += 500
+    let shut = x.order(.Close)
+    let _ = x.p.send(mut u, 3, shut)
+    // The bridge answers while nothing is open
+    assert x.ui(.Window { win: 3, state: 4 }).is_empty() && x.ui(.Window { win: 3, state: 0 }).is_empty()
+    x.now += 5000
+    let again = x.order(.Toggle)
+    let _ = x.p.send(mut u, 3, again)
+    assert hides(x.ui(.Window { win: 3, state: 4 })) && !x.p.is_open()
+}
+
+test "what a closing window still says does not reach the next one" {
+    let x = Desk.new(conf.Config {}, data())
+    let u = tree.Ui.new()
+    let opened = x.order(.Open { route: .Dictionary })
+    let _ = x.p.send(mut u, 3, opened)
+    let shut = x.order(.Close)
+    let _ = x.p.send(mut u, 3, shut)
+    let again = x.order(.Open { route: .Dictionary })
+    let _ = x.p.send(mut u, 3, again)
+    assert x.ui(.Edit { win: 3, token: look.token(10, .Main), text: "old" }).is_empty() && x.field(10).0 == ""
+    let _ = x.ui(.Window { win: 3, state: 0 })
+    let _ = x.typed(10, "new")
+    assert x.field(10).0 == "new"
+}
+
+test "macos: the emoji picker takes the keys and the popup waits" {
+    let x = Desk.with(.Dictionary, conf.Config {}, data_on(.Mac))
+    let _ = x.typed(10, "Smile ")
+    let picker: tree.Event = .Key { win: 1, token: look.token(look.PAGE, .Frame), mods: CTRL | CMD, name: " " }
+    assert x.ui(picker).any({ o => o is .Symbols })
+    assert !hides(x.ui(.Window { win: 1, state: 4 })) && x.p.editing()
+    let _ = x.ui(.Window { win: 1, state: 3 })
+    assert hides(x.ui(.Window { win: 1, state: 4 }))
+    // Without a field there is nowhere to put what is picked
+    let y = Desk.with(.SettingsIndex, conf.Config {}, data_on(.Mac))
+    assert !y.ui(picker).any({ o => o is .Symbols }) && hides(y.ui(.Window { win: 1, state: 4 }))
+    let z = Desk.with(.Dictionary, conf.Config {}, data())
+    let _ = z.typed(10, "Smile ")
+    assert !z.ui(picker).any({ o => o is .Symbols })
+}
+
+test "displays that change close it, and an answer about them does not" {
+    let x = Desk.at(.Dictionary)
+    let json = "[{\"name\":\"a\",\"x\":0,\"y\":0,\"w\":1600,\"h\":800,\"scale\":2,\"primary\":true,\"work\":[0,0,1600,720]}]"
+    let _ = x.ui(.Displays { req: DISPLAYS, json: json.clone() })
+    assert x.p.is_open() && x.p.win.room == 336.0
+    assert hides(x.ui(.Displays { req: 0, json: json.clone() }))
+    let y = Desk.at(.Home)
+    let _ = y.ui(.Geometry { win: 1, w: 320.0, h: 311.0, scale: 1.0 })
+    assert y.p.is_open() && hides(y.ui(.Geometry { win: 1, w: 320.0, h: 311.0, scale: 1.5 }))
+}
+
+test "the height of a card depends on the display of the tray icon" {
+    let two = "[{\"x\":0,\"y\":0,\"w\":2000,\"h\":1000,\"scale\":1,\"primary\":true,\"work\":[0,0,2000,960]},{\"x\":2000,\"y\":0,\"w\":800,\"h\":500,\"scale\":1.25,\"primary\":false,\"work\":[2000,0,800,450]}]"
+    let s = Shown {}
+    s.displays(two)
+    assert s.room == 600.0
+    s.icon = .Some((2700, 460, 24, 24))
+    s.displays(two)
+    assert s.room == 336.0
+    s.icon = .Some((0, 0, 0, 0))
+    s.displays(two)
+    assert s.room == 600.0
+    // Nonsense changes nothing
+    for bad in ["", "[]", "{}", "[{\"scale\":0,\"work\":[0,0,1,1]}]", "[{\"scale\":1,\"work\":[]}]", "[{\"scale\":1,\"primary\":true,\"work\":[0,0,9,-5]}]"] { s.displays(bad); assert s.room == 600.0 }
+    s.displays("[{\"scale\":1,\"work\":[0,0,99,50]}]")
+    assert s.room == 160.0
+}
+
+priv fn gap_of(o: tree.Open) -> f32 { if o.place is .Tray { gap } { gap } else { 0.0 } }
+priv fn shows(o: Out, size: (f32, f32)) -> bool { if o is .Show { w, h } { (w, h) == size } else { false } }
+
+test "beside the icon it is an overlay, without a tray an ordinary window" {
+    let x = Desk.at(.Home)
+    let o = x.p.window(3, 320.0, 311.0)
+    assert o.overlay && o.flags & (tree.KEYS | tree.OUTSIDE | tree.FIT_HEIGHT | tree.HIDDEN) == o.flags && gap_of(o) == -4.0
+    assert gap_of(Desk.with(.Home, conf.Config {}, data_on(.Mac)).p.window(3, 1.0, 1.0)) == 8.0
+    let d = data()
+    d.tray = false
+    let y = Desk.with(.Home, conf.Config {}, d)
+    let w = y.p.window(3, 380.0, 279.0)
+    assert !w.overlay && w.title == "OpenTalk" && w.place is .Center && y.p.size() == (380.0, 279.0)
+    // No overlay after all
+    let out = x.ui(.OverlayFailed { win: 1, why: "no GPU" })
+    assert out[0] is .Hide && shows(out[1], (380.0, 279.0)) && x.p.is_open() && !x.p.window(3, 1.0, 1.0).overlay
+}
+
+test "where nothing shows through it, it has no room for a shadow" {
+    let x = Desk.at(.Home)
+    let shadowed = x.p.size()
+    let opaque = tree.Event.Able { win: 1, tray: .Yes, overlay: .Opaque, position: .Yes, blur: .No }
+    let out = x.ui(opaque)
+    let size = (shadowed.0 - 32.0, shadowed.1 - 32.0)
+    assert out[0] is .Hide && shows(out[1], size) && x.p.is_open() && gap_of(x.p.window(3, 1.0, 1.0)) == 12.0
+    assert x.ui(opaque).is_empty()
+}
+
+test "another height puts it beside the icon again" {
+    let x = Desk.at(.Dictionary)
+    assert x.ui(.Geometry { win: 1, w: 412.0, h: 300.0, scale: 1.0 }).is_empty()
+    assert x.ui(.Geometry { win: 1, w: 412.0, h: 420.0, scale: 1.0 })[0] is .Place
+    assert x.ui(.Geometry { win: 1, w: 412.0, h: 420.0, scale: 1.0 }).is_empty()
+}
+
+test "send writes the orders of the window and returns the rest" {
+    let x = Desk.new(conf.Config {}, data())
+    let outs = x.order(.Toggle)
+    outs.push(.Quit)
+    let u = tree.Ui.new()
+    let rest = x.p.send(mut u, 3, outs)
+    assert rest.len() == 1 && rest[0] is .Quit && x.p.win.made && !u.is_empty()
+    // Events of the window before count for nothing
+    let shut = x.order(.Close)
+    let _ = x.p.send(mut u, 3, shut)
+    x.now += 500
+    let again = x.order(.Toggle)
+    let _ = x.p.send(mut u, 3, again)
+    assert x.ui(.Window { win: 3, state: 4 }).is_empty() && x.ui(.Window { win: 3, state: 0 }).is_empty() && x.p.is_open()
+    assert hides(x.ui(.Window { win: 3, state: 4 }))
+}
+
+test "a page leaves the keys nowhere for long" {
+    let x = Desk.at(.Dictionary)
+    let _ = x.focus(1)
+    let out = x.ui(.Focus { win: 1, token: look.token(1, .Main), on: false })
+    assert out.any({ o => o is .Wake { .. } }) && x.p.spot() is .None
+    assert focus_of(x.wait(40)) == "f7"
+}

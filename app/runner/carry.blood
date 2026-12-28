@@ -1,0 +1,109 @@
+/// Carries out the commands of the core, in order. Every arm is short: it hands work to a lane, a
+/// layer or the bridge.
+namespace runner
+
+pub fn App.carry_out(mut a: App, cmds: Vec<core.Cmd>) needs { System, Inside } { for c in cmds { a.carry(c) } }
+
+priv fn App.carry(mut a: App, c: core.Cmd) needs { System, Inside } {
+    match c {
+        .SetTimer { timer, turn, ms } => {
+            a.timers.retain() { d => d.timer != timer }
+            a.timers.push(Due { timer, turn, at_ns: std.sys.Clock.now() + ms.to_u64() * 1000000 })
+        }
+        .Phase { phase } => { plat.Host.set_phase(phase.code()); a.news = true; a.show_tray() }
+        .EscCapture { on } => plat.Keys.tell(.EscCapture { on })
+        // --- the pill
+        .PillHere => a.tell_pill(.Here)
+        .Pill { mode } => {
+            Queues.wave(mode is .Recording)
+            if !(mode is .Recording | .Thinking) { a.bubble = .None }
+            a.tell_pill(.Mode { mode })
+        }
+        .PillApp { target, .. } => a.show_app(target)
+        .Toast { card, retry } => {
+            store.Log.say("notice", if card.body == "" { card.title.clone() } else { "${card.title}: ${card.body}" })
+            a.tell_pill(.Toast { card: card.clone(), retry })
+        }
+        .ToastCopied => a.tell_pill(.Copied)
+        // --- one dictation
+        .OpenMic { seq } => a.open_mic(seq)
+        .CloseMic { seq } => { if a.live == seq { a.live = 0 }; mic.Mic.stop(seq) }
+        .DropMic { seq } => a.drop_mic(seq)
+        .RunJob { seq, source, ticket, target } => a.want_job(seq, source, ticket, target)
+        .CancelJob { seq } => a.cancel_job(seq)
+        .DropKept { seq } => a.sounds.retain() { s => s.seq != seq }
+        .SaveClipboard => plat.Board.prepare()
+        .ForgetClipboard => plat.Board.discard()
+        .RoomBegin { seq, cue, pause, mute } => room.Room.tell(.Begin { seq, cue, pause, mute })
+        .RoomEnd { seq, cue } => room.Room.tell(.End { seq, cue })
+        .RoomUnmute { seq } => room.Room.tell(.Unmute { seq })
+        // --- settings and history
+        .SetHotkey { spec } => { store.Log.say("hotkey", "changed to ${a.core.cfg.hotkey}"); plat.Keys.tell(.SetHotkey { spec }) }
+        .Apply { diff } => a.apply(diff)
+        .SaveConfig => { a.saves += 1; a.behind.settings = true; Queues.give(.SaveConfig { cfg: a.core.cfg.clone() }) }
+        .AddEntry { entry } => { a.behind.entry = true; a.change_history(.AddEntry { entry: entry.clone() }) }
+        .ClearHistory => a.change_history(.ClearHistory)
+        .DeleteEntry { id } => a.change_history(.DeleteEntry { id })
+        .Prune { days } => a.change_history(.Prune { days })
+        .Say { text } => a.tell_popup(.Say { text: text.clone() })
+        .StartTest { token, kind } => {
+            a.data.testing = .Some(kind)
+            a.data.result = .None
+            a.news = true
+            a.start_test(.Probe { token, kind, cfg: a.core.cfg.clone() })
+        }
+        .ShowTest { result } => {
+            a.data.testing = .None
+            a.data.result = .Some(result.clone())
+            a.data.answers += 1
+            a.news = true
+        }
+        .Shutdown => a.leave = true
+    }
+}
+
+/// New settings. What costs nothing is done every time, the rest when `diff` names it.
+priv fn App.apply(mut a: App, diff: conf.Diff) needs { System, Inside } {
+    let c = a.core.cfg.clone()
+    a.news = true
+    a.data.cleanup_prompt = llm.system_prompt("", c.language, [])
+    plat.Keys.tell(.MaskStartMenu { on: c.suppress_start_menu })
+    if diff.microphone { a.prepare_mic() }
+    if diff.warm_cues || diff.warm_media { room.Room.tell(.Open { cues: c.audio_cues, media: c.pause_media }) }
+    if diff.providers {
+        a.forget_test()
+        // It loads another model, or lets the last one go.
+        a.give_later(.Warm { cfg: c.clone() })
+    }
+    a.look_changed()
+    store.Log.say("config", "applied")
+}
+
+/// The answer of a test with other settings or another key says nothing any more.
+pub fn App.forget_test(mut a: App) needs { api.Cancels } {
+    a.data.testing = .None
+    a.data.result = .None
+    a.news = true
+    a.probing.next = .None
+    a.end_test()
+}
+
+/// Tests one after the other: a provider that does not answer takes one worker of the lane, never all of them.
+priv struct Probing {
+    /// `Probe` was given and has not answered.
+    runs: bool = false
+    next: Option<Order> = .None
+}
+/// A new test ends the one that runs, and begins when that has answered.
+priv fn App.start_test(mut a: App, move o: Order) needs { Queues, api.Cancels } {
+    if a.probing.runs { a.probing.next = .Some(move o); a.end_test(); return }
+    a.probing.runs = true
+    a.give_later(move o)
+}
+priv fn App.end_test(a: App) needs { api.Cancels } { if a.probing.runs { api.Cancels.cancel(work.TEST_SEQ) } }
+/// The test has answered, or was cancelled.
+pub fn App.test_done(mut a: App) needs { Queues, api.Cancels } {
+    api.Cancels.forget(work.TEST_SEQ)
+    a.probing.runs = false
+    if move a.probing.next.take() is .Some(o) { a.start_test(move o) }
+}

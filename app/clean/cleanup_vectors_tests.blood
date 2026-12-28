@@ -1,0 +1,173 @@
+/// Every case recorded from the Rust app's cleanup.
+namespace clean
+
+test "words are judged as in Rust" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("core/core.cleanup.tokens.lower.json", { x => std.json.encode(fold_word(golden.text(x, "s")?)) })? == ""
+        assert golden.mismatches("core/core.cleanup.lists.collapse.json", { x => std.json.encode(squeeze(golden.text(x, "lc")?)) })? == ""
+        assert golden.mismatches("core/core.cleanup.lists.is_hesitation.json", { x => std.json.encode(is_hesitation(golden.text(x, "lc")?, flag(x, "en")?)) })? == ""
+        assert golden.mismatches("core/core.cleanup.lists.backchannel_pair.json", { x => std.json.encode(is_backchannel(golden.text(x, "first_collapsed")?, golden.text(x, "next_lc")?)) })? == ""
+        assert golden.mismatches("core/core.cleanup.lists.membership.json", { x => std.json.encode(lists_of(x.as_str() ?? "")) })? == ""
+        assert golden.mismatches("core/core.cleanup.repair.url_like.json", { x => std.json.encode(is_address(golden.text(x, "w")?)) })? == ""
+        assert golden.mismatches("core/core.cleanup.stutter.collapse_hyphenated.json", { x => std.json.encode(unstutter(golden.text(x, "text")?)) })? == ""
+        assert golden.mismatches("core/core.cleanup.primary_language.json", { x => std.json.encode(primary_language(golden.text(x, "language")?)) })? == ""
+    }
+}
+
+/// The recorded words above say nothing about the lists of invented texts, notes about sounds, stutters, digits, French
+/// words and what stands before "new line". Here each of their words is in a sentence that comes out differently
+/// without it, and so are common words that are in none of them. The last cases stand at the limits of the steps: how
+/// many line breaks, how long a note, a false start, an address, a loop.
+test "every word of the other lists does its work in a sentence" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("core/core.cleanup.lists.in_sentences.json", { x =>
+            let cx = Context {
+                filler_mode: .Standard, fuzzy_dictionary: false, spoken_line_breaks: flag(x, "spoken_line_breaks")?, dictionary: []
+                language: golden.text(x, "language")?, speech_ms: golden.uint(x, "speech_ms")?
+            }
+            std.json.encode(before_ai(golden.text(x, "raw")?, cx))
+        })? == ""
+    }
+}
+
+test "texts are taken apart as in Rust" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("core/core.cleanup.tokens.tokenize.json", { x => doc_json(tokenize(golden.text(x, "s")?)) })? == ""
+        assert golden.mismatches("core/core.cleanup.prep.strip_nonspeech.json", { x => std.json.encode(strip_sounds(golden.text(x, "s")?)) })? == ""
+        assert golden.mismatches("core/core.cleanup.prep.words_only.json", { x => std.json.encode(letters_only(golden.text(x, "s")?)) })? == ""
+        assert golden.mismatches("core/core.cleanup.prep.is_hallucination.json", { x => std.json.encode(is_invented(golden.text(x, "text")?)) })? == ""
+    }
+}
+
+test "every step leaves the text it leaves in Rust" {
+    provide { std.sys.Host } {
+        let report = ""
+        let compared: u64 = 0
+        for c in recorded()? {
+            let given = c.get("in")?
+            let raw = golden.text(given, "raw")?
+            for step in steps(raw, context_of(given.get("ctx")?)?) {
+                let .Some(want) = c.get("stages")?.get_view(step.name) else { continue }
+                let text = want.as_str() ?? "no text"
+                compared += 1
+                if text != step.text { report.push("\n${step.name} of $raw\n    gives ${step.text}\n    not   $text") }
+            }
+        }
+        assert report == ""
+        assert compared == 6405
+    }
+}
+
+test "a cleaned text is the one from Rust, without a dictionary" { provide { std.sys.Host } { assert differences(false)? == "" } }
+// after dict
+test "a cleaned text is the one from Rust, with a dictionary" { provide { std.sys.Host } { assert differences(true)? == "" } }
+
+/// Needs no dictionary: the text goes on from what the dictionary made of it in Rust.
+test "what follows the dictionary is as in Rust" {
+    provide { std.sys.Host } {
+        let report = ""
+        for c in recorded()? {
+            let given = c.get("in")?
+            let .Some(fixed) = c.get("stages")?.get_view("10_dictionary") else { continue }
+            let got = with_breaks(fixed.as_str() ?? "", context_of(given.get("ctx")?)?)
+            if got != golden.text(c, "out")? { report.push("\n$got\n    not   ${golden.text(c, "out")?}") }
+        }
+        assert report == ""
+    }
+}
+
+priv struct Step { priv name: str, priv text: str }
+
+/// `before_ai` step by step, under the names that the recorder gave them.
+priv fn steps(raw: str, cx: Context) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let said = strip_sounds(raw)
+    out.push(Step { name: "1_nonspeech", text: said.clone() })
+    let language = primary_language(cx.language)
+    let doc = tokenize(said)
+    collapse_loops(mut doc)
+    out.push(Step { name: "3_loops", text: render(doc) })
+    if cx.filler_mode != .Off {
+        let rules = filler_rules(doc, cx, language)
+        remove_fillers(mut doc, rules)
+        out.push(Step { name: "4_fillers", text: render(doc) })
+        collapse_stutters(mut doc)
+        out.push(Step { name: "7_stutters", text: render(doc) })
+        repair(mut doc, repair_rules(language))
+    }
+    out.push(Step { name: "8_repair", text: render(doc) })
+    out
+}
+
+priv fn differences(with_dictionary: bool) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let report = ""
+    let compared: u64 = 0
+    for c in recorded()? {
+        let given = c.get("in")?
+        let cx = context_of(given.get("ctx")?)?
+        if cx.dictionary.is_empty() == with_dictionary { continue }
+        compared += 1
+        let got = before_ai(golden.text(given, "raw")?, cx)
+        if got != golden.text(c, "out")? { report.push("\n${given.encode()}\n    gives $got\n    not   ${golden.text(c, "out")?}") }
+    }
+    if compared == 0 { "nothing was compared" } else { report }
+}
+
+priv fn recorded() -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound } {
+    let dir = std.sys.Env.var("OPENTALK_VECTORS") ?? "../tests/vectors"
+    let file = std.json.decode<std.json.Value>(std.sys.Fs.read_text("$dir/core/core.cleanup.process_pre_llm.json")?)?
+    let all = file.get("cases")?
+    [all.at(i)? for i in 0..all.len()]
+}
+
+priv fn context_of(x: std.json.Value) -> Context fails { std.json.Bad, std.NotFound } {
+    Context {
+        filler_mode: std.json.decode<conf.FillerMode>(x.get("filler_mode")?.encode())?
+        fuzzy_dictionary: flag(x, "fuzzy_dictionary")?, spoken_line_breaks: flag(x, "spoken_line_breaks")?
+        dictionary: std.json.decode<Vec<str>>(x.get("dictionary")?.encode())?
+        language: golden.text(x, "language")?
+        // A recording whose speech was not measured passes like a long one
+        speech_ms: x.get("speech_ms")?.as_u64() ?? std.u64.MAX
+    }
+}
+
+priv fn flag(x: std.json.Value, key: str) -> bool fails { std.NotFound } { x.get(key)?.as_bool() ?? { fail std.NotFound {} } }
+
+/// The names of the lists that hold a word, as the recorder wrote them. It has no list of the stutter words: those
+/// that are in nothing else show up as "function_start".
+priv fn lists_of(w: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if is_abbreviation(w) { out.push("abbreviation") }
+    if is_bare_verb(w) { out.push("bare_verb") }
+    if is_clause_start(w) { out.push("clause_start") }
+    if is_comma_keeper(w) { out.push("comma_keeper") }
+    if is_comma_stutter_word(w) { out.push("comma_stutter") }
+    if is_conjunction(w) { out.push("conjunction") }
+    if is_copula(w) { out.push("copula") }
+    if is_discourse_opener(w) { out.push("discourse_opener") }
+    if is_english_marker(w) { out.push("english_marker") }
+    if is_function_start(w) { out.push("function_start") }
+    if is_hesitation(w, true) { out.push("hesitation_en") }
+    if is_hesitation(w, false) { out.push("hesitation_other") }
+    if is_intensifier(w) { out.push("intensifier") }
+    if is_modal_or_to(w) { out.push("modal_or_to") }
+    if is_other_marker(w) { out.push("non_english_marker") }
+    out
+}
+
+priv fn doc_json(d: Doc) -> str {
+    let out = "{\"toks\":["
+    for i in 0..d.parts.len() {
+        if i > 0 { out.push(",") }
+        let p = d.parts[i]
+        let gap = match p.gap { .Glued => "", .Blank => " ", .Hard(c) => "hard:${hex4(c)}", .Lines(n) => "lines:$n" }
+        let kind = if is_word(p) { "Word" } else { "Punct" }
+        out.push("{\"kind\":\"$kind\",\"lc\":${std.json.encode(p.key)},\"text\":${std.json.encode(p.text)},\"ws\":\"$gap\"}")
+    }
+    out.push("],\"trailing_nl\":${d.end_lines}}")
+    out
+}
+
+priv fn hex4(c: std.text.Char) -> str {
+    if c == 0xA0 { "00A0" } else if c == 0x202F { "202F" } else { "2009" }
+}

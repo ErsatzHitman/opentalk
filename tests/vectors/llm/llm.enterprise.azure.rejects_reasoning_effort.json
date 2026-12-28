@@ -1,0 +1,9 @@
+{"fn":"llm.enterprise.azure.rejects_reasoning_effort","cases":[
+{"in":{"body":"{\"error\":{\"code\":\"BadRequest\",\"message\":\"reasoning_effort must be low\"}}","status":400},"out":false},
+{"in":{"body":"{\"error\":{\"message\":\"Unrecognized request argument supplied: reasoning_effort\"}}","status":400},"out":true},
+{"in":{"body":"{\"error\":{\"code\":\"unsupported_value\",\"param\":\"temperature\",\"message\":\"x\"}}","status":400},"out":false},
+{"in":{"body":"{\"error\":{\"code\":\"unsupported_parameter\",\"param\":\"reasoning_effort\",\"message\":\"nope\"}}","status":400},"out":true},
+{"in":{"body":"{\"error\":{\"code\":\"BadRequest\",\"message\":\"Unrecognized request argument supplied: reasoning_effort\"}}","status":400},"out":true},
+{"in":{"body":"{\"error\":{\"code\":\"unknown_parameter\",\"param\":\"reasoning_effort\",\"message\":\"Unknown parameter: 'reasoning_effort'.\"}}","status":400},"out":true},
+{"in":{"body":"{\"error\":{\"code\":\"unknown_parameter\",\"param\":\"reasoning_effort\",\"message\":\"Unknown parameter: 'reasoning_effort'.\"}}","status":500},"out":false}
+]}

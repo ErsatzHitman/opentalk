@@ -1,0 +1,384 @@
+/// Index, Preferences, Hotkeys, Privacy, About and the macOS permissions.
+namespace setpages.sections_test
+
+priv fn at(s: nav.Section, c: conf.Config, d: page.Data) -> setpages.desk.Desk { setpages.desk.Desk.open(.Settings { section: s }, c, d) }
+priv fn first(s: nav.Section) -> setpages.desk.Desk { setpages.desk.Desk.at(.Settings { section: s }) }
+
+test "every section has exactly one row on the index that opens it" {
+    let x = setpages.desk.Desk.at(.SettingsIndex)
+    let seen: Vec<str> = []
+    for i in 0..nav.SECTIONS.len() {
+        let id = setpages.index.FIRST + i.to_u32()
+        seen.push(if x.row(id) is .Some(r) { r.primary.clone() } else { "" })
+        assert x.press(id) == [.Go { route: .Settings { section: nav.SECTIONS[i] } }]
+    }
+    assert seen == [s.label() for s in nav.SECTIONS]
+    assert x.ids().len() == nav.SECTIONS.len()
+    assert x.press(99) == []
+}
+
+test "the rows of the index show the present settings" {
+    let x = setpages.desk.Desk.open(.SettingsIndex, conf.Config { hotkey: "Control+Shift+Space", ..conf.Config {} }, setpages.desk.data(.Windows))
+    assert x.has("Hotkeys Ctrl + Shift + Space >") && x.has("Speech-to-Text OpenAI >") && x.has("About >")
+    x.c.stt.engine = .Local
+    assert x.has("Speech-to-Text Local model >")
+}
+
+test "where the desktop keeps the hotkey, the index shows the desktop's" {
+    let d = setpages.desk.data(.Linux)
+    d.key_route = .Desktop { label: "Meta+Space" }
+    assert setpages.desk.Desk.open(.SettingsIndex, conf.Config {}, d).has("Hotkeys Meta+Space >")
+    d.key_route = .Command { lines: ["opentalk --toggle"] }
+    assert setpages.desk.Desk.open(.SettingsIndex, conf.Config {}, d).has("Hotkeys >")
+}
+
+// --- Preferences
+
+priv fn switches(c: conf.Config) -> Vec<bool> {
+    [c.audio_cues, c.pause_media, c.mute_system_audio, c.auto_paste, c.keep_in_clipboard, c.smart_spacing, c.floating_icon_auto_hide, c.show_app_bubble]
+}
+
+test "each switch of the preferences changes its own setting and saves" {
+    let ids = [setpages.prefs.SOUNDS, setpages.prefs.PAUSE, setpages.prefs.MUTE, setpages.prefs.PASTE, setpages.prefs.KEEP, setpages.prefs.SPACING, setpages.prefs.AUTO_HIDE, setpages.prefs.BUBBLE]
+    let x = first(.Preferences)
+    let was = switches(x.c)
+    for i in 0..ids.len() {
+        assert x.turn(ids[i], !was[i]) == [.Saved]
+        let want = [if n == i { !was[n] } else { was[n] } for n in 0..was.len()]
+        assert switches(x.c) == want
+        assert x.has("[${if was[i] { " " } else { "x" }}] #${ids[i]} ")
+        assert x.turn(ids[i], was[i]) == [.Saved]
+        assert switches(x.c) == was
+    }
+}
+
+test "theme and start position have every choice, and an unknown one is harmless" {
+    let x = first(.Preferences)
+    for (i, t, shown) in [(0u32, conf.Theme.Light, "(Light)"), (1u32, conf.Theme.Dark, "(Dark)"), (2u32, conf.Theme.Auto, "(Auto)")] {
+        assert x.pick(setpages.prefs.THEME, i) == [.Saved] && x.c.theme == t
+        assert x.has(shown)
+    }
+    for (i, p, shown) in [(0u32, conf.PanelPosition.BottomRight, "(Bottom right)"), (1u32, conf.PanelPosition.BottomCenter, "(Bottom center)"), (2u32, conf.PanelPosition.BottomLeft, "(Bottom left)")] {
+        assert x.pick(setpages.prefs.POSITION, i) == [.Saved] && x.c.panel_position == p
+        assert x.has(shown)
+    }
+    let _ = x.pick(setpages.prefs.POSITION, 99)
+    assert x.pick(setpages.prefs.THEME, 99) == [.Saved]
+}
+
+test "launch at login is asked of the system, not saved, and shows at once" {
+    let x = first(.Preferences)
+    assert x.turn(setpages.prefs.LOGIN, true) == [.Login { on: true }]
+    assert x.c == conf.Config {} && x.has("[x] #12 Launch at login")
+    x.d.version = "other"
+    let _ = x.fresh()
+    assert x.has("[x] #12 Launch at login")
+    // The system answers: its word counts
+    x.d.login = .On
+    let _ = x.fresh()
+    assert x.has("[x] #12 Launch at login")
+    x.d.login = .Off
+    let _ = x.fresh()
+    assert x.has("[ ] #12 Launch at login")
+}
+
+test "a login item that macOS switched off says where to turn it on" {
+    let d = setpages.desk.data(.Mac)
+    d.login = .SwitchedOff
+    let x = at(.Preferences, conf.Config {}, d)
+    assert x.has("[ ] #12 Launch at login") && x.has("switched off under Login Items")
+    assert x.press(setpages.prefs.LOGIN_SETTINGS) == [.OpenLoginSettings]
+}
+
+test "without a way to start at login there is no switch for it" {
+    let d = setpages.desk.data(.Linux)
+    d.login = .Unsupported
+    let x = at(.Preferences, conf.Config {}, d)
+    assert !x.has("Startup") && !x.has("Launch at login") && x.turn(setpages.prefs.LOGIN, true) == []
+}
+
+test "on Linux without a tray the login text does not promise one" {
+    let d = setpages.desk.data(.Linux)
+    assert at(.Preferences, conf.Config {}, d).has("Start OpenTalk in the tray when you log in.")
+    d.tray = false
+    assert at(.Preferences, conf.Config {}, d).has("Start OpenTalk when you log in.")
+}
+
+test "the choices of the preferences show the present values and open their lists" {
+    let x = at(.Preferences, conf.Config { language: "de", mic_device_id: .Some("dev1"), mic_device_label: .Some("USB Mic"), mic_warm_hold_secs: 100, ..conf.Config {} }, setpages.desk.data(.Windows))
+    assert x.has("Transcription language > German") && x.has("Input device > USB Mic") && x.has("Keep microphone warm > 1 minute")
+    assert x.press(setpages.prefs.LANGUAGE) == [.Go { route: .Pick { picker: .Language } }]
+    assert x.press(setpages.prefs.MICROPHONE) == [.Go { route: .Pick { picker: .InputDevice } }]
+    assert x.press(setpages.prefs.WARM) == [.Go { route: .Pick { picker: .MicWarm } }]
+}
+
+test "a chosen microphone without a name is reported" {
+    let c = conf.Config { mic_device_id: .Some("gone"), ..conf.Config {} }
+    assert setpages.prefs.device_label(c) == "Unavailable device"
+    c.mic_device_label = .Some("Old headset")
+    assert setpages.prefs.device_label(c) == "Old headset"
+    c.mic_device_id = .None
+    assert setpages.prefs.device_label(c) == "System default"
+}
+
+test "events that do not fit an item of the preferences do nothing" {
+    let x = first(.Preferences)
+    assert x.press(999) == [] && x.press(setpages.prefs.SOUNDS) == [] && x.pick(setpages.prefs.SOUNDS, 0) == []
+    assert x.c == conf.Config {}
+}
+
+// --- Hotkeys
+
+priv fn captured(accel: str) -> page.Event { .Captured { accel: accel.clone(), done: true } }
+
+test "a click starts to record the hotkey and clears the old message" {
+    let x = first(.Hotkeys)
+    let _ = x.on(setpages.hotkeys.HOTKEY, captured("A"))
+    assert x.has("error:")
+    assert x.press(setpages.hotkeys.HOTKEY) == [.BeginCapture { id: setpages.hotkeys.HOTKEY }]
+    assert !x.has("error:")
+}
+
+test "a recorded hotkey is saved once" {
+    let x = first(.Hotkeys)
+    assert x.on(setpages.hotkeys.HOTKEY, .Captured { accel: "Control", done: false }) == [] && !x.has("error:")
+    assert x.on(setpages.hotkeys.HOTKEY, captured("Control+Shift+Space")) == [.EndCapture, .Saved]
+    assert x.c.hotkey == "Control+Shift+Space"
+    assert x.on(setpages.hotkeys.HOTKEY, captured("Control+Shift+Space")) == [.EndCapture]
+    assert x.on(setpages.hotkeys.HOTKEY, captured("F8")) == [.EndCapture, .Saved]
+    assert x.c.hotkey == "F8"
+}
+
+test "a refused hotkey says why, is not saved, and the page listens again" {
+    let x = first(.Hotkeys)
+    for (bad, why) in [("A", "Add a modifier"), ("Control", "A single modifier"), ("Space", "Add a modifier")] {
+        assert x.on(setpages.hotkeys.HOTKEY, captured(bad)) == [.BeginCapture { id: setpages.hotkeys.HOTKEY }]
+        assert x.c.hotkey == setpages.hotkeys.DEFAULT
+        assert x.has("error: $why")
+    }
+    let _ = x.on(setpages.hotkeys.HOTKEY, captured("Alt+R"))
+    assert !x.has("error:")
+}
+
+test "the reset brings the default hotkey back and is off while it is set" {
+    let x = at(.Hotkeys, conf.Config { hotkey: "F8", ..conf.Config {} }, setpages.desk.data(.Windows))
+    assert !x.has("Reset to Ctrl + Win <Link> (disabled)")
+    assert x.press(setpages.hotkeys.RESET) == [.EndCapture, .Saved] && x.c.hotkey == conf.Config {}.hotkey
+    assert x.has("Reset to Ctrl + Win <Link> (disabled)") && x.press(setpages.hotkeys.RESET) == []
+    assert hotkey.validate(setpages.hotkeys.DEFAULT, .Windows) is .None
+}
+
+test "tap and push to talk exclude each other" {
+    let x = first(.Hotkeys)
+    assert x.turn(setpages.hotkeys.TAP, true) == []
+    assert x.turn(setpages.hotkeys.HOLD, true) == [.Saved] && x.c.activation_mode is .Hold
+    assert x.radios() == [setpages.hotkeys.HOLD]
+    assert x.press(setpages.hotkeys.TAP) == [.Saved] && x.c.activation_mode is .Tap
+}
+
+test "the Globe note is for macOS and a hotkey with Fn" {
+    for (key, want) in [("Fn", true), ("Fn+Space", true), ("Control+Super", false), ("F8", false)] {
+        let c = conf.Config { hotkey: key.clone(), ..conf.Config {} }
+        assert at(.Hotkeys, c, setpages.desk.data(.Mac)).has("set \"Press Globe key to\" to \"Do Nothing\"") == want
+        assert !at(.Hotkeys, c, setpages.desk.data(.Windows)).has("Globe")
+    }
+}
+
+test "the Start menu switch is for Windows" {
+    let x = first(.Hotkeys)
+    assert x.turn(setpages.hotkeys.START_MENU, false) == [.Saved] && !x.c.suppress_start_menu
+    let y = at(.Hotkeys, conf.Config {}, setpages.desk.data(.Linux))
+    assert !y.has("Start menu") && y.turn(setpages.hotkeys.START_MENU, false) == [] && y.c.suppress_start_menu
+}
+
+test "a hotkey that does not work says so" {
+    let d = setpages.desk.data(.Windows)
+    d.key_trouble = .Some("Another app uses this hotkey.")
+    assert at(.Hotkeys, conf.Config {}, d).has("banner[warn]: Another app uses this hotkey.")
+}
+
+test "a hotkey the desktop assigns is shown and cannot be recorded here" {
+    let d = setpages.desk.data(.Linux)
+    d.key_route = .Desktop { label: "" }
+    let x = at(.Hotkeys, conf.Config {}, d)
+    assert x.has("row #1 Hotkey [Not set yet:info]") && x.has("system settings, under keyboard shortcuts")
+    x.d.key_route = .Desktop { label: "Ctrl+Alt+Space" }
+    assert x.has("row #1 Hotkey [Ctrl+Alt+Space:info]") && x.has("#3 Tap to talk") && x.has("#4 Push to talk")
+    assert !x.has("Esc") && !x.has("Reset")
+    assert x.press(setpages.hotkeys.HOTKEY) == [] && x.on(setpages.hotkeys.HOTKEY, captured("F8")) == [] && x.press(setpages.hotkeys.RESET) == []
+    assert x.turn(setpages.hotkeys.HOLD, true) == [.Saved]
+    assert x.c.hotkey == setpages.hotkeys.DEFAULT
+}
+
+test "lines for a compositor are shown and copied as they are" {
+    let d = setpages.desk.data(.Linux)
+    let lines: Vec<str> = ["bindsym --no-repeat F9 exec /x/opentalk --press", "bindsym --release F9 exec /x/opentalk --release"]
+    d.key_route = .Command { lines: lines.clone() }
+    let x = at(.Hotkeys, conf.Config {}, d)
+    assert x.has("Add this to its configuration") && x.has(std.text.join(lines, "\n")) && x.has("#4 Push to talk")
+    assert x.press(setpages.hotkeys.COPY) == [.CopyText { text: std.text.join(lines, "\n") }, .Toast { text: "Copied to clipboard" }]
+    assert x.turn(setpages.hotkeys.HOLD, true) == [.Saved]
+}
+
+test "a desktop with one command per shortcut can only toggle" {
+    let d = setpages.desk.data(.Linux)
+    for (line, how) in [("/x/opentalk --toggle", "add a keyboard shortcut that runs this command"), ("Ctrl+Alt+d repeat=false { spawn \"/x/opentalk\" \"--toggle\"; }", "Add this to its configuration")] {
+        d.key_route = .Command { lines: [line.clone()] }
+        let x = at(.Hotkeys, conf.Config {}, d)
+        assert x.has(how) && x.has("text: $line") && !x.has("Push to talk") && x.has("Press once to start, again to stop")
+        assert x.turn(setpages.hotkeys.HOLD, true) == [] && x.c.activation_mode is .Tap
+    }
+}
+
+// --- Privacy
+
+test "the switches of the privacy page save their settings" {
+    let x = first(.Privacy)
+    assert x.turn(setpages.privacy.HISTORY, false) == [.Saved] && x.turn(setpages.privacy.KEEP_FAILED, false) == [.Saved] && x.turn(setpages.privacy.KEEP_DISCARDED, true) == [.Saved]
+    assert !x.c.history_enabled && !x.c.keep_failed_audio && x.c.save_discarded
+}
+
+test "how long transcripts are kept shows rounded up, with a note when something is deleted" {
+    for (days, shown, note) in [(0u32, "Keep forever", false), (30u32, "30 days", true), (45u32, "90 days", true), (4000u32, "Keep forever", false)] {
+        let x = at(.Privacy, conf.Config { history_retention_days: days, ..conf.Config {} }, setpages.desk.data(.Windows))
+        assert x.has("choice #2 Keep transcripts for > $shown") && x.has("deleted automatically") == note
+        assert x.press(setpages.privacy.RETENTION) == [.Go { route: .Pick { picker: .Retention } }]
+    }
+}
+
+test "the history is cleared only after the question" {
+    let x = first(.Privacy)
+    assert x.press(setpages.privacy.CLEAR) == [.Ask {
+        title: "Clear all history?", body: "Every saved dictation will be deleted. This cannot be undone.", action: "Clear all", destructive: true, then: .ClearHistory
+    }]
+    assert x.agree(.ClearHistory) == [.ClearHistory, .Toast { text: "History cleared" }]
+    assert x.agree(.Reset) == []
+    assert x.press(setpages.privacy.FOLDER) == [.Open { target: x.d.paths.data.clone() }]
+}
+
+// --- About
+
+test "the folders open from the About page" {
+    let x = first(.About)
+    assert x.press(setpages.about.FOLDER) == [.Open { target: "/home/me/opentalk" }]
+    assert x.press(setpages.about.LOGS) == [.Open { target: "/home/me/opentalk/logs" }]
+    assert x.has("Version [v9.8.7:info]")
+}
+
+test "a reset asks first, then takes the defaults without saving over them" {
+    let x = at(.About, conf.Config { hotkey: "F8", ..conf.Config {} }, setpages.desk.data(.Windows))
+    assert x.press(setpages.about.RESET) == [.Ask {
+        title: "Reset all app data?", body: "Your settings, history, dictionary, snippets and saved API keys will be deleted. This cannot be undone."
+        action: "Reset everything", destructive: true, then: .Reset
+    }]
+    assert x.c.hotkey == "F8" && x.agree(.ClearHistory) == []
+    assert x.agree(.Reset) == [.Reset, .Toast { text: "App data reset" }]
+    assert x.c == conf.Config {}
+}
+
+test "the licences open on the About page and close again" {
+    let x = first(.About)
+    let short = x.items().len()
+    assert x.press(setpages.about.LICENCES) == [] && x.items().len() > short + 5
+    assert x.has("Hide licences") && x.has("## OpenWhispr") && x.has("OpenWhispr (https://github.com/OpenWhispr/openwhispr): the recording") && x.has("## Rune") && !x.has("```")
+    let _ = x.press(setpages.about.LICENCES)
+    assert x.items().len() == short
+}
+
+test "a notice becomes headings and paragraphs with whole lines" {
+    let v = setpages.about.licence_items("# One\n\nfirst half\nsecond [half](x)\n\n## Two\n```text\nMIT```\n\n- a\n- b\n")
+    assert v == [.Group { text: "One" }, .Text { text: "first half second half (x)" }, .Group { text: "Two" }, .Text { text: "MIT" }, .Text { text: "- a\n- b" }]
+}
+
+test "without a tray the About page says how to open this window" {
+    let d = setpages.desk.data(.Linux)
+    assert !at(.About, conf.Config {}, d).has("AppIndicator")
+    d.tray = false
+    assert at(.About, conf.Config {}, d).has("AppIndicator")
+}
+
+// --- macOS permissions
+
+const NEW_PANE: str = "System & App Protection Override"
+
+priv fn mac(microphone: plat.Access, control: plat.Access, pane: str) -> setpages.desk.Desk {
+    let d = setpages.desk.data(.Mac)
+    d.permissions = .Some(plat.Permissions { microphone, control, pane: pane.clone() })
+    d.secrets = ["openai"]
+    setpages.desk.Desk.open(.Setup, conf.Config {}, d)
+}
+
+test "a new Mac gets both buttons and the steps of its version" {
+    let x = mac(.NotAsked, .Denied, "Accessibility")
+    assert x.has("row #1 Microphone [Not asked yet:warn]") && x.has("#2 Allow microphone")
+    assert x.has("## Accessibility") && x.has("[Not allowed:error]") && x.has("#4 Allow <Primary>")
+    assert x.has("Turn on OpenTalk under Privacy & Security > Accessibility.") && !x.has("Override")
+    let y = mac(.Granted, .Denied, NEW_PANE)
+    assert y.has("Click + and add OpenTalk") && y.has("Choose Override System Protections, not Choose Apps")
+    assert y.has("#4 Open System Settings") && y.has("Allowed it before?") && !y.has("Allow microphone")
+}
+
+test "control of some apps only is explained" {
+    let x = mac(.Granted, .SomeApps, NEW_PANE)
+    assert x.has("[Some apps only:warn]") && x.has("fail in all others") && x.has("for all apps")
+}
+
+test "with everything allowed no button is left" {
+    let x = mac(.Granted, .Granted, "Accessibility")
+    assert x.has("banner[ok]: OpenTalk is ready. Press Ctrl + Cmd in any app and speak.") && !x.has("button")
+}
+
+test "without speech-to-text the permissions page leads there" {
+    let x = mac(.Granted, .Granted, "Accessibility")
+    x.d.secrets = []
+    assert !x.has("is ready") && x.has("#5 Set up speech-to-text")
+    assert x.press(setpages.setup.SPEECH) == [.Go { route: .Settings { section: .SpeechToText } }]
+    // Each other way to have speech-to-text
+    x.d.secrets_from_env = ["openai"]
+    assert x.has("is ready")
+    x.d.secrets_from_env = []
+    x.d.key_state = .Asking { say: "confirm" }
+    assert x.has("is ready")
+    x.d.key_state = .Ready
+    x.c.stt.provider = .Custom
+    assert !x.has("is ready")
+    x.c.stt.custom_base_url = "http://127.0.0.1:1"
+    assert x.has("is ready")
+    x.c.stt.provider = .Corti
+    x.d.secrets = ["corti_client_id"]
+    assert !x.has("is ready")
+    x.d.secrets.push("corti_client_secret")
+    assert x.has("is ready")
+    x.c.stt.engine = .Local
+    x.c.stt.local_model = "moonshine-tiny"
+    assert !x.has("is ready")
+    x.d.installed = ["moonshine-tiny"]
+    assert x.has("is ready")
+    // Written by hand, with a blank
+    x.c.stt.local_model = " moonshine-tiny "
+    assert x.has("is ready")
+}
+
+test "each permission button asks macOS or opens the pane" {
+    for (microphone, control, id, want) in [
+        (plat.Access.NotAsked, plat.Access.Granted, setpages.setup.MICROPHONE_BUTTON, page.Effect.AskPermission { microphone: true })
+        (plat.Access.Denied, plat.Access.Granted, setpages.setup.MICROPHONE_BUTTON, page.Effect.OpenPermission { microphone: true })
+        (plat.Access.Granted, plat.Access.Denied, setpages.setup.CONTROL_BUTTON, page.Effect.AskPermission { microphone: false })
+        (plat.Access.Granted, plat.Access.SomeApps, setpages.setup.CONTROL_BUTTON, page.Effect.OpenPermission { microphone: false })
+    ] {
+        let x = mac(microphone, control, "")
+        assert x.press(id) == [want.clone()]
+    }
+    let x = mac(.Granted, .Granted, "")
+    assert x.press(setpages.setup.MICROPHONE) == [] && x.press(setpages.setup.CONTROL) == []
+}
+
+test "a permission granted meanwhile shows, and nothing is claimed before macOS answered" {
+    let x = mac(.Denied, .Granted, "Accessibility")
+    assert x.has("Not allowed")
+    x.d.permissions = .Some(plat.Permissions { microphone: .Granted, control: .Granted, pane: "Accessibility" })
+    let _ = x.fresh()
+    assert x.has("OpenTalk is ready.")
+    x.d.permissions = .None
+    assert x.items().len() == 1 && x.press(setpages.setup.CONTROL) == []
+}

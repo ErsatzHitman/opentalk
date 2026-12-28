@@ -1,0 +1,15 @@
+/// The words between a popup page and what draws it. Pure.
+Package {
+    name: "page"
+    caps: []
+    deps: [
+        Dep { name: "catalog" }
+        Dep { name: "assets" }
+        Dep { name: "conf" }
+        Dep { name: "core" }
+        Dep { name: "hist" }
+        Dep { name: "hotkey" }
+        Dep { name: "nav" }
+        Dep { name: "plat" }
+    ]
+}

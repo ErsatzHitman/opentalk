@@ -1,0 +1,8 @@
+{"fn":"stt.local.server.result_text","cases":[
+{"in":{"msg":""},"out":""},
+{"in":{"msg":"plain"},"out":"plain"},
+{"in":{"msg":"{\"other\":1}"},"out":""},
+{"in":{"msg":"{\"text\":\" hi \"}"},"out":"hi"},
+{"in":{"msg":"{\"lang\": \"\", \"text\": \" hi there \", \"tokens\": []}"},"out":"hi there"},
+{"in":{"msg":"{\"lang\": \"\", \"text\": \"hello world\", \"timestamps\": []}"},"out":"hello world"}
+]}

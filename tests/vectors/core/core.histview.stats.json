@@ -1,0 +1,4 @@
+{"fn":"core.histview.stats","cases":[
+{"in":{"entries":[]},"out":{"avg_latency_ms":null,"dictations":0,"failed":0,"words":0}},
+{"in":{"entries":[{"ai_cleaned":false,"app_exe":null,"app_name":null,"duration_ms":0,"error":null,"id":1,"latency_ms":800,"model":"","provider":"","raw":"raw one two three","rewritten":false,"status":"ok","text":"one two three","ts":1},{"ai_cleaned":false,"app_exe":null,"app_name":null,"duration_ms":0,"error":null,"id":2,"latency_ms":1200,"model":"","provider":"","raw":"raw four five","rewritten":false,"status":"ok","text":"four five","ts":2},{"ai_cleaned":false,"app_exe":null,"app_name":null,"duration_ms":0,"error":null,"id":3,"latency_ms":0,"model":"","provider":"","raw":"raw ignored words here","rewritten":false,"status":"failed","text":"ignored words here","ts":3}]},"out":{"avg_latency_ms":1000,"dictations":2,"failed":1,"words":5}}
+]}

@@ -1,0 +1,13 @@
+{"fn":"llm.providers.openai.reasoning_effort","cases":[
+{"in":{"model":"gpt-4o"},"out":null},
+{"in":{"model":"o3-mini"},"out":null},
+{"in":{"model":"gpt-5-mini"},"out":"minimal"},
+{"in":{"model":"gpt-5-nano"},"out":"minimal"},
+{"in":{"model":"gpt-6-astra"},"out":"low"},
+{"in":{"model":"gpt-4.1-nano"},"out":null},
+{"in":{"model":"gpt-5.6-luna"},"out":"low"},
+{"in":{"model":"gpt-5"},"out":"minimal"},
+{"in":{"model":"gpt-4.1"},"out":null},
+{"in":{"model":"gpt-5.2"},"out":"low"},
+{"in":{"model":"gpt-5.5"},"out":"low"}
+]}

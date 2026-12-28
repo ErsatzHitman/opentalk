@@ -1,0 +1,68 @@
+/// One file per Rust function, `{"fn":..,"cases":[{"in":..,"out":..}]}` (07, section 3).
+namespace golden
+
+@derive(Eq, Show)
+pub struct Case { pub given: str, pub want: str }
+
+/// The cases of `tests/vectors/<file>`, `in` and `out` as JSON text; read them with `std.json`.
+/// `OPENTALK_VECTORS` names another folder. A test runs in the workspace root.
+pub fn cases(file: str) -> Vec<Case> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let dir = std.sys.Env.var("OPENTALK_VECTORS") ?? "../tests/vectors"
+    let raw = std.bytes.of_str(std.sys.Fs.read_text("$dir/$file")?)
+    let c = std.json.Cursor.new(raw.view_of()).field("cases")?
+    let all: Vec<Case> = []
+    while c.next_elem()? is .Some(x) { all.push(Case { given: std.text.from_utf8_lossy(x.field("in")?.raw()?), want: std.text.from_utf8_lossy(x.field("out")?.raw()?) }) }
+    all
+}
+
+/// Asks `answer` about every case of a file: it gets `in` and returns JSON text. The result is empty if every
+/// answer is that of the Rust app (the order of members does not count), else it names the first wrong ones.
+///
+///     assert golden.mismatches("core/core.histview.thousands.json", { given => std.json.encode(thousands(golden.uint(given, "n")?)) })? == ""
+pub fn mismatches(file: str, answer: |std.json.Value| -> str fails E) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad, E } {
+    let all = cases(file)?
+    if all.is_empty() { return "$file has no cases" }
+    let wrong: u64 = 0
+    let report = ""
+    for c in all {
+        let got = answer(std.json.decode<std.json.Value>(c.given)?)?
+        if same(got, c.want)? { continue }
+        wrong += 1
+        if wrong <= 5 { report.push("\n${c.given}\n    gives $got\n    not   ${c.want}") }
+    }
+    if wrong == 0 { "" } else { "$file: $wrong of ${all.len()} cases differ$report" }
+}
+
+/// Whether two JSON texts mean the same, whatever the order of members. Numbers count as written.
+pub fn same(a: str, b: str) -> bool fails { std.json.Bad } {
+    a == b || equal(std.json.decode<std.json.Value>(a)?, std.json.decode<std.json.Value>(b)?)
+}
+
+priv fn equal(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.len() != b.len() || a.kind() != b.kind() { return false }
+    match a {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let there = b.get_view(keys[i])
+                if !(there is .Some(other) && equal(values[i], other)) { return false }
+            }
+            true
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                let there = b.at_view(i)
+                if !(there is .Some(other) && equal(items[i], other)) { return false }
+            }
+            true
+        }
+        _ => a == b
+    }
+}
+
+/// Member `key` of a case as text. A case without it is a wrong test.
+pub fn text(given: std.json.Value, key: str) -> str fails { std.NotFound } { given.get(key)?.as_str() ?? { fail std.NotFound {} } }
+/// Member `key` of a case as a whole number.
+pub fn int(given: std.json.Value, key: str) -> i64 fails { std.NotFound } { given.get(key)?.as_i64() ?? { fail std.NotFound {} } }
+/// Member `key` of a case as a number that is not negative.
+pub fn uint(given: std.json.Value, key: str) -> u64 fails { std.NotFound } { given.get(key)?.as_u64() ?? { fail std.NotFound {} } }

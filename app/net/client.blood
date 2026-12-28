@@ -1,0 +1,174 @@
+/// The engine: one task runs every request and socket of the app over one libcurl "multi" handle.
+///
+/// Why one task: a task that sits in a C call keeps a `PoolTasks` slot (there are only as many as
+/// CPUs), so blocking transfers in many tasks would starve the app. Here one slot covers all of the
+/// network, callers wait on channels (which lend their slot back), all requests share one pool of
+/// warm connections, and an idle engine sleeps in `poll` without waking up.
+namespace net
+
+/// Unread body bytes a request may pile up before the engine stops reading its socket.
+priv const HIGH_WATER: u64 = 4_194_304
+priv const IDLE_POLL_MS: u64 = 60_000
+
+/// All HTTP and WebSocket traffic. `Http.Live` is the real one; a test provides its own layer.
+pub shareable service Http {
+    /// Starts a request at once, in the background.
+    fn start(move req: Request) -> Call
+    /// Starts a WebSocket (`ws://` or `wss://`). Sub-protocols go in `Sec-WebSocket-Protocol`.
+    /// `timeout_ms` covers connect, TLS and upgrade.
+    fn connect(move req: Request) -> Call
+    /// Opens a connection to `url`'s origin in the background, so that a request soon after finds
+    /// it warm (DNS, TCP and TLS done). Failures are ignored.
+    fn prewarm(url: str)
+    /// The next event, or `None` after `timeout_ms` (0 = no limit).
+    fn next(c: Call, timeout_ms: u64) -> Option<Event> from {}
+    /// Queues a message. Never blocks.
+    fn say(c: Call, move m: Message)
+    /// Starts the WebSocket closing handshake; `Closed` follows.
+    fn bye(c: Call, code: u16, reason: str)
+    /// Done with it. Cancels at once if it still runs: the socket is closed, not drained.
+    fn close(move c: Call)
+    /// The engine. Fork it once, next to the app; it returns after `stop`.
+    fn run()
+    /// Cancels everything and ends `run`. Calls that are open or come later get `Failed{Cancelled}`.
+    fn stop()
+}
+
+priv enum Cmd {
+    Start { id: u64, req: Request, ws: bool, out: std.sync.Sink<Event>, queued: std.sync.Shared<std.sync.Atomic<u64>> },
+    Say { id: u64, m: Message },
+    Bye { id: u64, code: u16, reason: str },
+    Cancel { id: u64 },
+    Stop,
+}
+
+pub layer Http.Live(cfg: Config): Http needs { Curl, std.sys.Random } {
+    let multi: u64 = multi_open()
+    defer multi_close(multi)
+    let cmds: std.sync.Channel<Cmd> = std.sync.Channel.unbounded<Cmd>()
+    defer cmds_close(move cmds)
+    let ids: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+    fn start(move req: Request) -> Call { enqueue(multi, cmds, ids, move req, false) }
+    fn connect(move req: Request) -> Call { enqueue(multi, cmds, ids, move req, true) }
+    fn prewarm(url: str) {
+        let o = origin(url)
+        if o != "" { forget(enqueue(multi, cmds, ids, Request { method: "HEAD", url: "$o/", timeout_ms: 5_000 }, false)) }
+    }
+    fn next(c: Call, timeout_ms: u64) -> Option<Event> { take_event(multi, c, timeout_ms) }
+    fn say(c: Call, move m: Message) { post(multi, cmds, .Say { id: c.id, m }) }
+    fn bye(c: Call, code: u16, reason: str) { post(multi, cmds, .Bye { id: c.id, code, reason: reason.clone() }) }
+    fn close(move c: Call) {
+        let id = c.id
+        forget(move c)
+        post(multi, cmds, .Cancel { id })
+    }
+    fn run() { engine(multi, cmds, cfg) }
+    fn stop() { post(multi, cmds, .Stop) }
+}
+
+/// [[Http.Live]] for the app: `run` first asks the desktop for its proxies, which may take 2 s. What was started waits
+/// in the queue until then, and nobody else does.
+pub layer Http.Desktop(cfg: Config, from: Desktop): Http needs { Curl, std.sys.Random, std.sys.Fs, std.sys.Process } {
+    let multi: u64 = multi_open()
+    defer multi_close(multi)
+    let cmds: std.sync.Channel<Cmd> = std.sync.Channel.unbounded<Cmd>()
+    defer cmds_close(move cmds)
+    let ids: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+    fn start(move req: Request) -> Call { enqueue(multi, cmds, ids, move req, false) }
+    fn connect(move req: Request) -> Call { enqueue(multi, cmds, ids, move req, true) }
+    fn prewarm(url: str) {
+        let o = origin(url)
+        if o != "" { forget(enqueue(multi, cmds, ids, Request { method: "HEAD", url: "$o/", timeout_ms: 5_000 }, false)) }
+    }
+    fn next(c: Call, timeout_ms: u64) -> Option<Event> { take_event(multi, c, timeout_ms) }
+    fn say(c: Call, move m: Message) { post(multi, cmds, .Say { id: c.id, m }) }
+    fn bye(c: Call, code: u16, reason: str) { post(multi, cmds, .Bye { id: c.id, code, reason: reason.clone() }) }
+    fn close(move c: Call) {
+        let id = c.id
+        forget(move c)
+        post(multi, cmds, .Cancel { id })
+    }
+    fn run() { engine(multi, cmds, Config { system: desktop_proxies(from), ..cfg.clone() }) }
+    fn stop() { post(multi, cmds, .Stop) }
+}
+
+/// `None` = nothing within the time.
+priv fn receive(c: Call, timeout_ms: u64) -> Option<Event> {
+    // The engine always sends a last event, so a closed channel means this task is cancelled.
+    if timeout_ms == 0 { return .Some(c.rx.recv() ?? Event.Failed { why: .Cancelled }) }
+    let got = c.rx.recv_timeout(std.num.min(timeout_ms, LONGEST_MS) * 1_000_000)
+    match move got {
+        .Ok(e) => .Some(move e)
+        .Err(why) => if why == .Timeout { .None } else { .Some(.Failed { why: .Cancelled }) }
+    }
+}
+
+/// What an event adds to the bytes that wait for the caller.
+priv fn weight(e: Event) -> u64 {
+    match e {
+        .Data { bytes } => bytes.len()
+        .Text { text } => text.len()
+        .Binary { bytes } => bytes.len()
+        _ => 0
+    }
+}
+
+priv fn take_event(multi: u64, c: Call, timeout_ms: u64) -> Option<Event> needs { Curl } {
+    let got = receive(c, timeout_ms)
+    if got is .Some(e) && weight(e) > 0 {
+        let n = weight(e)
+        let before = c.queued.with { q => q.fetch_sub(n, .AcqRel) }
+        if before >= HIGH_WATER && before - n < HIGH_WATER { let _ = Curl.multi_wakeup(multi) }
+    }
+    got
+}
+
+priv fn multi_open() -> u64 needs { Curl } {
+    let _ = Curl.global_init(std.ffi.CLong.from_i64(3))
+    let m = Curl.multi_init()
+    // Without a limit curl keeps 4 idle connections per running transfer.
+    let _ = Curl.multi_setopt(m, MOPT_MAXCONNECTS, 16)
+    // As for each request, see `configure`: the end must not wait for a name server either.
+    let _ = Curl.multi_setopt(m, MOPT_QUICK_EXIT, 1)
+    m
+}
+priv fn multi_close(m: u64) needs { Curl } { let _ = Curl.multi_cleanup(m) }
+
+/// Stops listening without cancelling.
+priv fn forget(move c: Call) {
+    let Call { id: _, rx, queued } = move c
+    rx.close()
+    std.sync.Channel.release(move rx)
+    std.sync.Shared.release_atomic(move queued)
+}
+
+priv fn cmds_close(move ch: std.sync.Channel<Cmd>) { std.sync.Channel.close_drain(move ch) { move c => drop_cmd(move c) } }
+priv fn drop_cmd(move c: Cmd) {
+    match move c {
+        .Start { id: _, req: _, ws: _, out, queued } => {
+            let _ = out.try_send(.Failed { why: .Cancelled })
+            std.sync.Sink.release(move out)
+            std.sync.Shared.release_atomic(move queued)
+        }
+        .Say { .. } | .Bye { .. } | .Cancel { .. } | .Stop => {}
+    }
+}
+
+priv fn post(multi: u64, cmds: std.sync.Channel<Cmd>, move c: Cmd) needs { Curl } {
+    match cmds.try_send(move c) {
+        .Ok(_) => { let _ = Curl.multi_wakeup(multi) }
+        .Err(.Full { item }) => drop_cmd(move item)
+        .Err(.Closed { item }) => drop_cmd(move item)
+    }
+}
+
+priv fn enqueue(multi: u64, cmds: std.sync.Channel<Cmd>, ids: std.sync.Atomic<u64>, move req: Request, ws: bool) -> Call needs { Curl } {
+    let id = ids.fetch_add(1, .Relaxed)
+    req.timeout_ms = std.num.min(req.timeout_ms, LONGEST_MS)
+    req.connect_ms = std.num.min(req.connect_ms, LONGEST_MS)
+    req.stall_ms = std.num.min(req.stall_ms, LONGEST_MS)
+    let rx = std.sync.Channel.unbounded<Event>()
+    let queued = std.sync.Shared.new_atomic<u64>(0)
+    post(multi, cmds, .Start { id, req, ws, out: rx.sink(), queued: queued.share() })
+    Call { id, rx, queued }
+}

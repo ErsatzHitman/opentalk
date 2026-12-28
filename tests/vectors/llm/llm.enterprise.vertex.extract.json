@@ -1,0 +1,7 @@
+{"fn":"llm.enterprise.vertex.extract","cases":[
+{"in":{"v":{}},"out":{"err":{"InvalidOutput":"empty completion (no text)"}}},
+{"in":{"v":{"error":{"code":404,"message":"No endpoints"}}},"out":{"err":{"InvalidOutput":"empty completion (no text)"}}},
+{"in":{"v":{"candidates":[{"content":{"parts":[{"text":"hmm","thought":true},{"text":"Can you send me the report by Friday?"}]},"finishReason":"STOP"}]}},"out":{"ok":"Can you send me the report by Friday?"}},
+{"in":{"v":{"candidates":[{"finishReason":"SAFETY"}]}},"out":{"err":{"InvalidOutput":"empty completion (SAFETY)"}}},
+{"in":{"v":{"candidates":[{"content":{"parts":[{"text":"pondering","thought":true},{"text":"Hello, "},{"text":"world."}],"role":"model"},"finishReason":"STOP"}]}},"out":{"ok":"Hello, world."}}
+]}

@@ -1,0 +1,107 @@
+/// The two permissions on macOS: the microphone, and control of the Mac (Accessibility), which the hotkey and pasting
+/// both need. macOS files them under the program responsible for a process: the app when it was opened normally,
+/// the terminal for a program started from a shell.
+namespace macsys.perms
+
+pub shareable extern service P {
+    priv fn trusted() -> u8 = "AXIsProcessTrusted"
+    priv fn trusted_with(options: u64) -> u8 = "AXIsProcessTrustedWithOptions"
+    priv fn tap(place: u32, at: u32, options: u32, mask: u64, f: std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>, user: u64) -> u64 = "CGEventTapCreate"
+    priv fn untap(port: u64) = "CFMachPortInvalidate"
+    priv fn sysctl(name: std.ffi.CStr, @ptr mut out: [u8], mut n: u64, new: u64, new_len: u64) -> i32 = "sysctlbyname"
+}
+pub shareable extern service Entry {
+    @c_symbol("ot_mac_tap") priv fn on_tap() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
+    @c_symbol("ot_mac_mic") priv fn on_mic() -> std.ffi.CFn<fn(u64, u8)>
+}
+@target(os: "macos") @c_fn("ot_mac_tap") pub fn on_tap(_proxy: u64, _kind: u32, event: u64, _user: u64) -> u64 needs { P } { event }
+/// The user answered the question about the microphone: look again.
+@target(os: "macos") @c_fn("ot_mac_mic") pub fn on_mic(_block: u64, _granted: u8) needs { macsys.os.Libc } { macsys.news.post(macsys.news.PERMISSIONS, 0) }
+
+/// (27, 3); (0, 0) when the system does not tell.
+pub fn version() -> (u32, u32) needs { P } {
+    let b = Vec.filled<u8>(32, 0)
+    let n: u64 = 32
+    if P.sysctl(c"kern.osproductversion", mut b, mut n, 0, 0) != 0 { return (0, 0) }
+    parse_version(std.text.from_utf8(b) ?? "")
+}
+priv fn parse_version(s: str) -> (u32, u32) {
+    let nums: Vec<u32> = [0]
+    for c in s.chars() {
+        if c >= '0' && c <= '9' { let i = nums.len() - 1; nums[i] = nums[i].wrapping_mul(10).wrapping_add(c - 48) } else if c == '.' { nums.push(0) } else { break }
+    }
+    (nums[0], if nums.len() > 1 { nums[1] } else { 0 })
+}
+/// macOS 27.3 split the permission by app ("Choose Apps").
+pub fn per_app(v: (u32, u32)) -> bool { at_least(v, 27, 3) }
+priv fn at_least(v: (u32, u32), major: u32, minor: u32) -> bool { v.0 > major || (v.0 == major && v.1 >= minor) }
+/// What System Settings calls the pane.
+pub fn pane(v: (u32, u32)) -> str {
+    if per_app(v) { "System & App Protection Override" } else if at_least(v, 27, 0) { "Device Control and Data Access" } else { "Accessibility" }
+}
+
+/// `ask_window_server`: also catch a permission that was just taken away. `AXIsProcessTrusted` alone can keep
+/// saying yes for a while.
+pub fn control(ask_window_server: bool) -> plat.Access needs { P, Entry, macsys.cf.C } {
+    if P.trusted() == 0 || (ask_window_server && !may_tap()) { return .Denied }
+    // From 27.3 on `AXIsProcessTrusted` is true as soon as one app is allowed; "*" stands for all.
+    if !per_app(version()) || trusted_for("*") { .Granted } else { .SomeApps }
+}
+/// Does the window server give us an active event tap right now? The mask holds only the null event, which is never
+/// delivered, so this tap cannot hold up any input.
+priv fn may_tap() -> bool needs { P, Entry, macsys.cf.C } {
+    let port = P.tap(1, 1, 0, 1, Entry.on_tap(), 0) // session, tail, active
+    if port == 0 { return false }
+    P.untap(port)
+    macsys.cf.C.CFRelease(port)
+    true
+}
+priv fn trusted_for(bundle: str) -> bool needs { P, macsys.cf.C } {
+    let v = macsys.cf.string(bundle)
+    let r = with_option("AXTrustedCheckOptionTargetBundleIdentifier", v)
+    macsys.cf.C.CFRelease(v)
+    r
+}
+priv fn with_option(key: str, value: u64) -> bool needs { P, macsys.cf.C } {
+    let k = macsys.cf.string(key)
+    let d = macsys.cf.dict([k], [value])
+    let r = P.trusted_with(d) != 0
+    macsys.cf.C.CFRelease(d)
+    macsys.cf.C.CFRelease(k)
+    r
+}
+/// Puts the app into the list of the pane and, where macOS still has one, shows its question. True: trusted already.
+pub fn ask_control() -> bool needs { P, macsys.cf.C } { with_option("AXTrustedCheckOptionPrompt", macsys.cf.constant(c"kCFBooleanTrue")) }
+
+pub fn microphone() -> plat.Access needs { macsys.oc.O, macsys.cf.C } {
+    let media = macsys.cf.string("soun") // AVMediaTypeAudio
+    let s = macsys.oc.pooled() { => macsys.oc.O.may_capture(macsys.oc.O.av_capture(), media) }
+    macsys.cf.C.CFRelease(media)
+    match s { 3 => .Granted, 0 => .NotAsked, _ => .Denied } // 1: forbidden by a policy
+}
+/// Shows the system's question; only the first time is there one. The answer comes as news.
+pub fn ask_microphone() needs { macsys.oc.O, macsys.cf.C, Entry } {
+    if !(microphone() is .NotAsked) || !has_reason() { return }
+    let media = macsys.cf.string("soun")
+    macsys.oc.pooled() { => macsys.oc.O.ask_capture(macsys.oc.O.av_capture(), media, macsys.oc.block(Entry.on_mic().raw())) }
+    macsys.cf.C.CFRelease(media)
+}
+/// macOS ends a process that asks without this text: a program started outside its bundle.
+priv fn has_reason() -> bool needs { macsys.oc.O, macsys.cf.C } {
+    let key = macsys.cf.string("NSMicrophoneUsageDescription")
+    let there = macsys.oc.pooled() { => macsys.oc.O.info(macsys.oc.O.bundle(macsys.oc.O.ns_bundle()), key) != 0 }
+    macsys.cf.C.CFRelease(key)
+    there
+}
+
+/// One address for every macOS, whatever the pane is called there.
+pub fn pane_url(microphone: bool) -> str {
+    "x-apple.systempreferences:com.apple.preference.security?${if microphone { "Privacy_Microphone" } else { "Privacy_Accessibility" }}"
+}
+
+test "versions and what the pane is called" {
+    assert parse_version("15.4.1\0\0") == (15u32, 4u32) && parse_version("27") == (27u32, 0u32) && parse_version("") == (0u32, 0u32)
+    assert pane((15, 5)) == "Accessibility" && pane((26, 9)) == "Accessibility" && pane((27, 2)) == "Device Control and Data Access"
+    assert pane((27, 3)) == "System & App Protection Override" && pane((28, 0)) == "System & App Protection Override"
+    assert pane_url(true).ends_with("?Privacy_Microphone") && pane_url(false).ends_with("?Privacy_Accessibility")
+}

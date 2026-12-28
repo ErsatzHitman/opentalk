@@ -1,10 +1,9 @@
+# Left by builds of the Rust app, which this was before version 2
 /target
 *.key
 *.secret
 .env
 .env.*
-/bench/out
-/bench/flac_probe/target
 
 # Android (android/)
 /android/rust/target
@@ -13,3 +12,13 @@
 /android/app/build
 /android/local.properties
 *.iml
+
+# Blood app (app/); libraries come from tools/dev/vendor.sh
+/app/*/vendor/
+/app/seal/native/
+/build/
+/dist/
+/bridge/target/
+
+# Failing cases of properties (tools/tear/run.sh)
+.tear-failures/

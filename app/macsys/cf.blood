@@ -1,0 +1,79 @@
+/// CoreFoundation from Blood. A reference is its address; whoever got it from a `Create` or `Copy` call releases it.
+namespace macsys.cf
+
+pub shareable extern service C {
+    fn CFRelease(r: u64) = "CFRelease"
+    fn CFRetain(r: u64) -> u64 = "CFRetain"
+    priv fn CFStringCreateWithBytes(alloc: u64, @ptr b: [u8], n: i64, enc: u32, bom: u8) -> u64 = "CFStringCreateWithBytes"
+    priv fn CFStringGetLength(s: u64) -> i64 = "CFStringGetLength"
+    priv fn CFStringGetCString(s: u64, @ptr mut b: [u8], n: i64, enc: u32) -> u8 = "CFStringGetCString"
+    priv fn CFDataCreate(alloc: u64, @ptr b: [u8], n: i64) -> u64 = "CFDataCreate"
+    priv fn CFDataGetLength(d: u64) -> i64 = "CFDataGetLength"
+    priv fn CFDataGetBytes(d: u64, at: i64, n: i64, @ptr mut b: [u8]) = "CFDataGetBytes" // CFRange travels as its two words
+    priv fn CFDictionaryCreate(alloc: u64, @ptr keys: [u64], @ptr values: [u64], n: i64, kcb: u64, vcb: u64) -> u64 = "CFDictionaryCreate"
+    priv fn CFURLCreateWithFileSystemPath(alloc: u64, path: u64, style: i64, dir: u8) -> u64 = "CFURLCreateWithFileSystemPath"
+    priv fn CFURLCreateWithString(alloc: u64, s: u64, base: u64) -> u64 = "CFURLCreateWithString"
+    fn CFRunLoopGetCurrent() -> u64 = "CFRunLoopGetCurrent"
+    fn CFRunLoopAddSource(rl: u64, src: u64, mode: u64) = "CFRunLoopAddSource"
+    fn CFRunLoopRun() = "CFRunLoopRun"
+    fn CFRunLoopStop(rl: u64) = "CFRunLoopStop"
+    priv fn dlsym(h: i64, name: std.ffi.CStr) -> u64 = "dlsym"
+    priv fn fetch(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memmove"
+    fn calloc(n: u64, size: u64) -> u64 = "calloc"
+    priv fn put(to: u64, @ptr from: [u8], n: u64) -> u64 = "memmove"
+}
+priv const UTF8: u32 = 0x08000100
+
+/// The address of an exported variable, such as `kCFTypeDictionaryKeyCallBacks`. -2: RTLD_DEFAULT.
+pub fn address(name: std.ffi.CStr) -> u64 needs { C } { C.dlsym(-2, name) }
+/// The reference an exported constant holds, such as `kSecClass`. 0 if this macOS lacks it.
+pub fn constant(name: std.ffi.CStr) -> u64 needs { C } { word_at(address(name)) }
+pub fn word_at(p: u64) -> u64 needs { C } {
+    if p == 0 { return 0 }
+    let b = Vec.filled<u8>(8, 0)
+    let _ = C.fetch(mut b, p, 8)
+    std.bytes.load_u64_le(b, 0)
+}
+/// Copies `words` to `to`, which must have the room.
+pub fn store(to: u64, words: Vec<u64>) needs { C } {
+    let b: Vec<u8> = []
+    for w in words { b.push_u64_le(w) }
+    let _ = C.put(to, b, b.len())
+}
+pub fn string(s: str) -> u64 needs { C } { C.CFStringCreateWithBytes(0, std.bytes.of_str(s), s.len().to_i64(), UTF8, 0) }
+pub fn text(s: u64) -> str needs { C } {
+    if s == 0 { return "" }
+    let n = C.CFStringGetLength(s).to_u64() * 3 + 1
+    let b = Vec.filled<u8>(n, 0)
+    if C.CFStringGetCString(s, mut b, n.to_i64(), UTF8) == 0 { return "" }
+    let end: u64 = 0
+    while end < n && b[end] != 0 { end += 1 }
+    b.truncate(end)
+    std.text.from_utf8(b) ?? ""
+}
+pub fn data(b: [u8]) -> u64 needs { C } { C.CFDataCreate(0, b, b.len().to_i64()) }
+pub fn bytes(d: u64) -> Vec<u8> needs { C } {
+    if d == 0 { return [] }
+    let n = C.CFDataGetLength(d)
+    let b = Vec.filled<u8>(n.to_u64(), 0)
+    if n > 0 { C.CFDataGetBytes(d, 0, n, mut b) }
+    b
+}
+/// Retains its keys and values.
+pub fn dict(keys: [u64], values: [u64]) -> u64 needs { C } {
+    C.CFDictionaryCreate(0, keys, values, keys.len().to_i64(), address(c"kCFTypeDictionaryKeyCallBacks"), address(c"kCFTypeDictionaryValueCallBacks"))
+}
+/// Of the file or folder at `path`; 0 is not possible for a text.
+pub fn file_url(path: str) -> u64 needs { C } {
+    let p = string(path)
+    let u = C.CFURLCreateWithFileSystemPath(0, p, 0, 0)
+    C.CFRelease(p)
+    u
+}
+/// 0 when `s` is no address.
+pub fn url(s: str) -> u64 needs { C } {
+    let p = string(s)
+    let u = C.CFURLCreateWithString(0, p, 0)
+    C.CFRelease(p)
+    u
+}

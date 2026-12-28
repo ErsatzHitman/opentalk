@@ -1,0 +1,15 @@
+{"fn":"llm.providers.redact","cases":[
+{"in":{"key":"sk-test-key-12345","text":"slow down"},"out":"slow down"},
+{"in":{"key":"sk-test-key-12345","text":"No endpoints"},"out":"No endpoints"},
+{"in":{"key":"sk-test-key-12345","text":"<html>x</html>"},"out":"<html>x</html>"},
+{"in":{"key":"sk-test-key-12345","text":"bad key sk-test-key-12345"},"out":"bad key [redacted]"},
+{"in":{"key":"k","text":"x"},"out":"x"},
+{"in":{"key":"k","text":"bad"},"out":"bad"},
+{"in":{"key":"k","text":"rate limited"},"out":"rate limited"},
+{"in":{"key":"gsk_testkey_123","text":"boom"},"out":"boom"},
+{"in":{"key":"gsk_testkey_123","text":"bad key"},"out":"bad key"},
+{"in":{"key":"gsk_testkey_123","text":"slow down"},"out":"slow down"},
+{"in":{"key":"gsk_testkey_123","text":"Rate limit exceeded: free-models-per-day"},"out":"Rate limit exceeded: free-models-per-day"},
+{"in":{"key":"sk-test-key-12345","text":"Incorrect API key provided: sk-test-key-12345."},"out":"Incorrect API key provided: [redacted]."},
+{"in":{"key":"gsk_testkey_123","text":"http://127.0.0.1:1/chat/completions: Connection Failed: Connect error: Connection refused (os error 111)"},"out":"http://127.0.0.1:1/chat/completions: Connection Failed: Connect error: Connection refused (os error 111)"}
+]}

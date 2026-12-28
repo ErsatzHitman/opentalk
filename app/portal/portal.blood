@@ -1,0 +1,405 @@
+/// The desktop portal: a hotkey (GlobalShortcuts), and keys and the clipboard (RemoteDesktop and
+/// Clipboard). Some questions open a dialog that may stay for hours, so nothing here waits for one:
+/// requests are sent, and [[Portal.next]] tells what came of them.
+namespace portal
+
+priv const DEST: str = "org.freedesktop.portal.Desktop"
+priv const AT: str = "/org/freedesktop/portal/desktop"
+priv const P: str = "org.freedesktop.portal."
+
+@repr(C) @derive(Copy) pub struct PollFd { fd: i32, events: i16, revents: i16 }
+pub shareable extern service Fd {
+    @target(os: "linux") priv fn read(fd: i32, @ptr mut buf: [u8], n: u64) -> i64 = "read"
+    @target(os: "linux") priv fn write(fd: i32, @ptr buf: [u8], n: u64) -> i64 = "write"
+    @target(os: "linux") priv fn close(fd: i32) -> i32 = "close"
+    @target(os: "linux") priv fn poll(@ptr mut fds: [PollFd], n: u64, ms: i32) -> i32 = "poll"
+}
+
+@derive(Eq, Show)
+pub enum Problem {
+    /// The desktop has no such portal.
+    Missing
+    /// The user said no, or closed the question.
+    Denied
+    /// No answer, or an error; for the log.
+    Bus { text: str }
+}
+
+@derive(Eq, Show)
+pub struct Shortcut { pub id: str, pub description: str, pub trigger: str }
+
+@derive(Eq, Show)
+pub enum Event {
+    Down { id: str }
+    Up { id: str }
+    /// The keys of our shortcuts as (id, how the desktop writes them; empty: none). At first, and
+    /// whenever the user changes them in the system settings.
+    Assigned { list: Vec<(str, str)> }
+    NoShortcuts { why: Problem }
+    /// We may press keys now, and use the clipboard if [[Portal.clipboard]]. `token` makes the next
+    /// start silent; it works once, so store it at once.
+    Ready { token: str }
+    NoRemote { why: Problem }
+    /// The session for the shortcuts, or the other one, ended: the user stopped it, or the desktop
+    /// restarted.
+    ShortcutsClosed
+    RemoteClosed
+    /// The portal runs again after it had ended.
+    Back
+}
+
+/// What the answer to a request is for.
+@derive(Copy, Eq)
+priv enum Step { KeysSession, KeysBind, RemoteSession, RemoteDevices, RemoteStart }
+priv struct Asked { path: str, step: Step, until_ns: u64 }
+
+pub linear struct Portal {
+    priv bus: dbus.Bus
+    /// Makes request and session names unique.
+    priv n: u32
+    priv asked: Vec<Asked>
+    priv wanted: Vec<Shortcut>
+    priv shortcuts: str
+    priv remote: str
+    priv token: str
+    /// We may press keys.
+    pub ready: bool
+    /// We may use the clipboard.
+    pub clipboard: bool
+    /// Changes whenever the clipboard does.
+    pub seq: u64
+    /// When an app last took our data.
+    pub read_ns: u64
+    priv owned: bool
+    priv serve: Vec<(str, Vec<u8>)>
+    priv mimes: Vec<str>
+    /// The desktop has told us what is on the clipboard.
+    pub known: bool
+    priv queue: Vec<Event>
+}
+
+priv fn opt(key: str, move v: dbus.Val) -> dbus.Val { dbus.Val.Entry { key: Box.new(dbus.Val.Str(key.clone())), value: Box.new(dbus.variant(move v)) } }
+priv fn dict(move items: Vec<dbus.Val>) -> dbus.Val { dbus.Val.Arr { of: "{sv}", items } }
+priv fn field(d: dbus.Val, key: str) -> Option<dbus.Val> {
+    for e in d.items() { if e is .Entry { key: k, value } { if k.view().text() == Option.Some(key.clone()) { return .Some(value.get()) } } }
+    .None
+}
+priv fn number(v: dbus.Val) -> u32 { match v { .U32(x) => x, .Var(x) => number(x.view()), _ => 0 } }
+priv fn text_of(v: Option<dbus.Val>) -> str { match v { .Some(v) => v.text() ?? "", .None => "" } }
+priv fn truth_of(v: Option<dbus.Val>) -> bool { match v { .Some(v) => v.truth() ?? false, .None => false } }
+/// An argument, or an empty text where the message is shorter than the interface says.
+priv fn arg(m: dbus.Msg, i: u64) -> dbus.Val { if i < m.args.len() { m.args[i].clone() } else { dbus.Val.Str("") } }
+
+/// `app_id`: says who we are; the desktop looks for `<app_id>.desktop`. It must be the first call on
+/// the connection. Older portals do not have it, which is fine.
+pub fn Portal.open(app_id: str) -> Portal needs { dbus.Sys } fails { Problem } {
+    let bus = dbus.Bus.session() catch { e => fail .Bus { text: e.message } }
+    let _ = bus.call(DEST, AT, "org.freedesktop.host.portal.Registry", "Register", [.Str(app_id.clone()), dict([])], 3000) ?? []
+    let p = Portal {
+        bus: move bus, n: 0, asked: [], wanted: [], shortcuts: "", remote: "", token: "", ready: false, clipboard: false,
+        seq: 1, read_ns: 0, owned: false, serve: [], mimes: [], known: false, queue: [],
+    }
+    let rules = [
+        "type='signal',sender='$DEST',interface='${P}Request',member='Response'", "type='signal',sender='$DEST',interface='${P}Session',member='Closed'",
+        "type='signal',sender='$DEST',interface='${P}GlobalShortcuts'", "type='signal',sender='$DEST',interface='${P}Clipboard'",
+        "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='$DEST'",
+    ]
+    for rule in rules { p.bus.add_match(rule) catch { e => { p.close(); fail .Bus { text: e.message } } } }
+    p
+}
+pub fn Portal.close(move p: Portal) needs { dbus.Sys } {
+    let Portal { bus, .. } = move p
+    bus.close()
+}
+pub fn Portal.alive(p: Portal) -> bool needs { dbus.Sys } { p.bus.connected() }
+/// Readable when something arrived; [[Portal.next]] may still hold what came before.
+pub fn Portal.fd(p: Portal) -> i32 needs { dbus.Sys } { p.bus.fd() }
+
+/// Version of a portal interface, 0 = absent.
+priv fn Portal.version(p: Portal, iface: str) -> u32 needs { dbus.Sys } {
+    number(p.bus.property(DEST, AT, "$P$iface", "version", 3000) ?? dbus.Val.U32(0))
+}
+
+priv fn Portal.token_name(mut p: Portal) -> str { p.n += 1; "opentalk${p.n}" }
+
+/// A plain call; 5 s at most.
+priv fn Portal.plain(p: Portal, iface: str, member: str, args: Vec<dbus.Val>) -> Vec<dbus.Val> needs { dbus.Sys } fails { Problem } {
+    p.bus.call(DEST, AT, "$P$iface", member, args, 5000) catch { e => fail .Bus { text: "${e.name}: ${e.message}" } }
+}
+
+/// A question that opens no dialog is answered within this.
+priv const QUICK_NS: u64 = 15000000000
+
+/// A call that answers later through a Request object, see [[Portal.answered]].
+priv fn Portal.ask(mut p: Portal, step: Step, iface: str, member: str, move args: Vec<dbus.Val>, move options: Vec<dbus.Val>) needs { dbus.Sys } fails { Problem } {
+    let token = p.token_name()
+    let me = p.bus.unique().replace(":", "").replace(".", "_")
+    options.push(opt("handle_token", .Str(token)))
+    args.push(dict(move options))
+    let r = p.plain(iface, member, args)?
+    // Portals before 0.9 chose the path themselves.
+    let path = if r.len() > 0 { r[0].text() ?? "" } else { "" }
+    let dialog = step == .RemoteStart || step == .KeysBind
+    p.asked.push(Asked {
+        path: if path.is_empty() { "$AT/request/$me/opentalk${p.n}" } else { path }, step,
+        until_ns: if dialog { std.u64.MAX } else { std.perf.now_ns() + QUICK_NS },
+    })
+}
+
+priv fn Portal.session(mut p: Portal, step: Step, iface: str) needs { dbus.Sys } fails { Problem } {
+    let name = p.token_name()
+    p.ask(step, iface, "CreateSession", [], [opt("session_handle_token", .Str(name))])?
+}
+
+/// Asks for our shortcuts: one set for the whole app. The desktop may give other keys than wished
+/// for, or none. `Assigned` or `NoShortcuts` follows. Shortcuts we had before are given back.
+pub fn Portal.bind(mut p: Portal, list: Vec<Shortcut>) needs { dbus.Sys } {
+    p.wanted = list.clone()
+    if !p.shortcuts.is_empty() { let _ = p.bus.call(DEST, p.shortcuts, "${P}Session", "Close", [], 3000) ?? [] }
+    p.shortcuts = ""
+    if p.version("GlobalShortcuts") == 0 { p.queue.push(.NoShortcuts { why: .Missing }); return }
+    p.session(.KeysSession, "GlobalShortcuts") catch { why => p.queue.push(.NoShortcuts { why }) }
+}
+
+/// Asks for the keyboard and the clipboard. Without a `token` the user is asked, so do this when the
+/// app starts and never in the middle of a dictation. `Ready` or `NoRemote` follows.
+pub fn Portal.start_remote(mut p: Portal, token: str) needs { dbus.Sys } {
+    p.token = token.clone()
+    p.remote = ""
+    p.ready = false
+    p.clipboard = false
+    if p.version("RemoteDesktop") == 0 { p.queue.push(.NoRemote { why: .Missing }); return }
+    p.session(.RemoteSession, "RemoteDesktop") catch { why => p.queue.push(.NoRemote { why }) }
+}
+
+/// The next request, or the event that ends the row.
+priv fn Portal.answered(mut p: Portal, step: Step, code: u32, result: dbus.Val) needs { dbus.Sys } {
+    let went = try {
+        if code != 0 { fail Problem.Denied }
+        p.go_on(step, result)?
+        true
+    } catch { why => { p.queue.push(if step == .KeysSession || step == .KeysBind { Event.NoShortcuts { why } } else { .NoRemote { why } }); false } }
+    if !went && step == .RemoteStart { p.remote = "" }
+}
+
+priv fn Portal.go_on(mut p: Portal, step: Step, result: dbus.Val) needs { dbus.Sys } fails { Problem } {
+    match step {
+        .KeysSession => {
+            p.shortcuts = text_of(field(result, "session_handle"))
+            let want: Vec<dbus.Val> = []
+            for x in p.wanted {
+                want.push(.Struct([.Str(x.id.clone()), dict([opt("description", .Str(x.description.clone())), opt("preferred_trigger", .Str(x.trigger.clone()))])]))
+            }
+            let session = p.shortcuts.clone()
+            p.ask(.KeysBind, "GlobalShortcuts", "BindShortcuts", [.Path(session), .Arr { of: "(sa{sv})", items: move want }, .Str("")], [])?
+        }
+        .KeysBind => p.queue.push(.Assigned { list: triggers(field(result, "shortcuts") ?? dbus.Val.Str("")) })
+        .RemoteSession => {
+            let session = text_of(field(result, "session_handle"))
+            p.remote = session.clone()
+            // Keyboard only; 2 = until the user revokes it.
+            let options: Vec<dbus.Val> = [opt("types", .U32(1))]
+            if p.version("RemoteDesktop") >= 2 {
+                options.push(opt("persist_mode", .U32(2)))
+                if !p.token.is_empty() { options.push(opt("restore_token", .Str(p.token.clone()))) }
+            }
+            p.ask(.RemoteDevices, "RemoteDesktop", "SelectDevices", [.Path(session)], move options)?
+        }
+        .RemoteDevices => {
+            let session = p.remote.clone()
+            // Before Start, or never.
+            if p.version("Clipboard") > 0 { let _ = p.plain("Clipboard", "RequestClipboard", [.Path(session.clone()), dict([])]) ?? [] }
+            p.ask(.RemoteStart, "RemoteDesktop", "Start", [.Path(session), .Str("")], [])?
+        }
+        .RemoteStart => {
+            let devices = match field(result, "devices") { .Some(v) => number(v), .None => 0 }
+            if devices & 1 == 0 { fail .Denied }
+            p.clipboard = truth_of(field(result, "clipboard_enabled"))
+            p.ready = true
+            p.queue.push(.Ready { token: text_of(field(result, "restore_token")) })
+        }
+    }
+}
+
+priv fn triggers(v: dbus.Val) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for x in v.items() {
+        let f = x.items()
+        if f.len() >= 2 { out.push((f[0].text() ?? "", text_of(field(f[1], "trigger_description")))) }
+    }
+    out
+}
+
+priv fn Portal.handle(mut p: Portal, move m: dbus.Msg) needs { dbus.Sys, Fd } {
+    let session = arg(m, 0).text() ?? ""
+    let keys = !session.is_empty() && session == p.shortcuts
+    let remote = !session.is_empty() && session == p.remote
+    match m.member {
+        "Response" => {
+            let i = p.asked.find_index() { a => a.path == m.path }
+            if i is .Some(i) {
+                let step = p.asked[i].step
+                let _ = try p.asked.remove(i)
+                p.answered(step, number(arg(m, 0)), arg(m, 1))
+            }
+        }
+        "Activated" => if keys { p.queue.push(.Down { id: arg(m, 1).text() ?? "" }) }
+        "Deactivated" => if keys { p.queue.push(.Up { id: arg(m, 1).text() ?? "" }) }
+        "ShortcutsChanged" => if keys { p.queue.push(.Assigned { list: triggers(arg(m, 1)) }) }
+        "SelectionOwnerChanged" => if remote { p.new_owner(arg(m, 1)) }
+        "SelectionTransfer" => if remote { p.hand_out(session, arg(m, 1).text() ?? "", arg(m, 2)) }
+        "Closed" => p.ended(m.path == p.shortcuts, m.path == p.remote)
+        // The portal itself ended; with it, its sessions and every open question.
+        "NameOwnerChanged" => if (arg(m, 2).text() ?? "").is_empty() {
+            for i in 0..p.asked.len() { p.asked[i].until_ns = 0 }
+            p.ended(true, true)
+        } else { p.queue.push(.Back) }
+        _ => ()
+    }
+    m.drop()
+}
+
+priv fn Portal.ended(mut p: Portal, shortcuts: bool, remote: bool) {
+    if shortcuts && !p.shortcuts.is_empty() { p.shortcuts = ""; p.queue.push(.ShortcutsClosed) }
+    if !remote || p.remote.is_empty() { return }
+    p.remote = ""
+    p.ready = false
+    p.clipboard = false
+    p.owned = false
+    p.known = false
+    p.mimes = []
+    p.seq += 1
+    p.queue.push(.RemoteClosed)
+}
+
+priv fn Portal.new_owner(mut p: Portal, options: dbus.Val) {
+    let mimes: Vec<str> = []
+    if field(options, "mime_types") is .Some(v) {
+        // Some desktops wrap the array in a structure.
+        let items = v.items()
+        if items.len() == 1 && items[0] is .Arr { .. } { items = items[0].items() }
+        for x in items { mimes.push(x.text() ?? "") }
+    }
+    p.owned = truth_of(field(options, "session_is_owner"))
+    p.mimes = move mimes
+    p.known = true
+    if !p.owned { p.seq += 1 }
+}
+
+priv const TEXT: str = "text/plain;charset=utf-8"
+
+/// An app takes our data: give it through the pipe the portal makes.
+priv fn Portal.hand_out(mut p: Portal, session: str, mime: str, serial: dbus.Val) needs { dbus.Sys, Fd } {
+    let found: Option<u64> = .None
+    for i in 0..p.serve.len() { if p.serve[i].0 == mime || p.serve[i].0 == TEXT && mime.starts_with("text/plain") { found = .Some(i); break } }
+    let ok = false
+    let r = p.plain("Clipboard", "SelectionWrite", [.Path(session.clone()), serial.clone()]) ?? []
+    if r.len() > 0 {
+        if r[0] is .Fd(fd) {
+            if found is .Some(i) { ok = send_all(fd, p.serve[i].1) }
+            let _ = Fd.close(fd)
+        }
+    }
+    let _ = p.plain("Clipboard", "SelectionWriteDone", [.Path(session.clone()), serial.clone(), .Bool(ok)]) ?? []
+    if ok { p.read_ns = std.perf.now_ns() }
+}
+
+/// What happened, waiting up to `ms`. `.None` can also mean that something without news arrived.
+pub fn Portal.next(mut p: Portal, ms: i32) -> Option<Event> needs { dbus.Sys, Fd } {
+    if p.queue.is_empty() { if p.bus.next(ms) is .Some(m) { p.handle(move m) } }
+    // Everything that is here already, so that an empty queue means an idle bus.
+    while p.queue.is_empty() { if p.bus.next(0) is .Some(m) { p.handle(move m) } else { break } }
+    let now = std.perf.now_ns()
+    let late = p.asked.find_index() { a => a.until_ns <= now }
+    if late is .Some(i) {
+        let step = p.asked[i].step
+        let _ = try p.asked.remove(i)
+        let why = Problem.Bus { text: "no answer from the portal" }
+        p.queue.push(if step == .KeysSession || step == .KeysBind { .NoShortcuts { why } } else { .NoRemote { why } })
+    }
+    if p.queue.is_empty() { return .None }
+    let e: Event = p.queue.remove(0) catch { _ => return .None }
+    .Some(e)
+}
+/// Is an answer due that must come soon? Then [[Portal.next]] has to be called again without news.
+pub fn Portal.waiting(p: Portal) -> bool { for a in p.asked { if a.until_ns != std.u64.MAX { return true } }; false }
+
+priv fn send_all(fd: i32, data: Vec<u8>) -> bool needs { Fd } {
+    let at: u64 = 0
+    while at < data.len() {
+        let w = [PollFd { fd, events: 4, revents: 0 }]
+        if Fd.poll(mut w, 1, 1000) <= 0 { return false }
+        let part = data.slice(at, std.num.min(at + 4096, data.len()))
+        let n = Fd.write(fd, part, part.len())
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+pub enum Read { Bytes(Vec<u8>), TooBig, Failed }
+
+/// The formats now on the clipboard. Not every desktop tells at the start what was copied before: then
+/// a text is worth a try, see [[Portal.known]].
+pub fn Portal.offered(p: Portal) -> Vec<str> { if p.known { p.mimes.clone() } else { [TEXT] } }
+
+/// The clipboard in one format, at most `cap` bytes; gives up after a second without progress, and at
+/// `until` in any case.
+pub fn Portal.read(p: Portal, mime: str, cap: u64, until: u64) -> Read needs { dbus.Sys, Fd } {
+    if p.owned {
+        // Asking the desktop would have us wait for ourselves.
+        for (k, data) in p.serve { if k == mime { return if data.len() > cap { .TooBig } else { .Bytes(data.clone()) } } }
+        return .Failed
+    }
+    let r = p.plain("Clipboard", "SelectionRead", [.Path(p.remote.clone()), .Str(mime.clone())]) catch { _ => return .Failed }
+    if r.is_empty() { return .Failed }
+    let .Fd(fd) = r[0] else { return .Failed }
+    defer { let _ = Fd.close(fd) }
+    let out: Vec<u8> = []
+    let chunk = Vec.filled<u8>(65536, 0)
+    loop {
+        let w = [PollFd { fd, events: 1, revents: 0 }]
+        if std.perf.now_ns() > until || Fd.poll(mut w, 1, 1000) <= 0 { return .Failed }
+        let n = Fd.read(fd, mut chunk.items.slice_mut(0, 65536), 65536)
+        if n < 0 { return .Failed }
+        if n == 0 { return .Bytes(move out) }
+        out.append_copy(chunk.slice(0, n.to_u64()))
+        if out.len() > cap { return .TooBig }
+    }
+}
+
+/// Offers data; [[Portal.next]] hands it out as apps ask. No data empties the clipboard.
+pub fn Portal.offer(mut p: Portal, move reps: Vec<(str, Vec<u8>)>) -> bool needs { dbus.Sys } {
+    if !p.clipboard { return false }
+    let names: Vec<str> = []
+    for (k, _) in reps { names.push(k.clone()); if k == TEXT { names.push("text/plain") } }
+    p.serve = move reps
+    p.mimes = names.clone()
+    p.known = true
+    p.owned = true
+    p.seq += 1
+    (try p.plain("Clipboard", "SetSelection", [.Path(p.remote.clone()), dict([opt("mime_types", dbus.text_array(names))])])) is .Ok(_)
+}
+
+/// evdev codes, pressed in order and released in reverse: Shift+Insert is [42, 110].
+pub fn Portal.chord(p: Portal, codes: Vec<i32>) -> bool needs { dbus.Sys } {
+    if !p.ready { return false }
+    for i in 0..codes.len() { if !p.key("NotifyKeyboardKeycode", codes[i], 1) { return false } }
+    let ok = true
+    for i in 0..codes.len() { ok = p.key("NotifyKeyboardKeycode", codes[codes.len() - 1 - i], 0) && ok }
+    ok
+}
+
+/// Characters the current layout does not have are dropped by some desktops: only a fallback.
+pub fn Portal.type_text(p: Portal, text: str) -> bool needs { dbus.Sys } {
+    if !p.ready { return false }
+    for c: u32 in text.chars() {
+        let sym = if c == 9 { 0xFF09u32 } else if c == 10 { 0xFF0D } else if c < 256 { c } else { 0x1000000 + c }
+        if !p.key("NotifyKeyboardKeysym", sym.to_i32(), 1) || !p.key("NotifyKeyboardKeysym", sym.to_i32(), 0) { return false }
+    }
+    true
+}
+
+priv fn Portal.key(p: Portal, member: str, code: i32, state: u32) -> bool needs { dbus.Sys } {
+    (try p.plain("RemoteDesktop", member, [.Path(p.remote.clone()), dict([]), .I32(code), .U32(state)])) is .Ok(_)
+}

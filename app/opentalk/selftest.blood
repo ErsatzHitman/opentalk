@@ -1,0 +1,133 @@
+/// `--selftest`: the real app with its real layers and windows, in a data folder of its own, and what a fresh copy of
+/// it has to be able to do on this computer. For the build machines, and for a user who asks why nothing works.
+namespace opentalk
+
+/// Longest wait for the windows: a build machine draws them without a graphics card, all else is quicker.
+priv const WINDOWS_WAIT_MS: u64 = 40000
+/// Wine never opens the pill, and there is no point in waiting so long for it.
+priv const WINE_WAIT_MS: u64 = 10000
+priv const STAY_MS: u64 = 1000
+/// A plain page that has been there for many years. Whatever it answers, the connection was good.
+priv const GOOD_PAGE: str = "https://github.com/robots.txt"
+priv const REQUEST_MS: u64 = 20000
+/// The windows of the pill and of the popup, as [[runner]] numbers them.
+priv const PILL: u32 = 1
+
+/// What the checks found, for whoever ends the process.
+pub shareable service Checks {
+    /// One line on standard output and in the file `OPENTALK_SELFTEST_OUT`.
+    fn say(line: str)
+    /// Says what was checked, and remembers a failure.
+    fn note(good: bool, line: str)
+    fn passed() -> bool
+    /// A window was asked to show itself, or is gone.
+    fn shown(win: u32, on: bool)
+    /// The system has made it.
+    fn made(win: u32, on: bool)
+    fn sees(win: u32) -> bool
+}
+
+priv struct Found { text: str = "", failed: bool = false, shown: Vec<u32> = [], made: Vec<u32> = [] }
+priv fn mark(mut all: Vec<u32>, win: u32, on: bool) { all.retain() { w => w != win }; if on { all.push(win) } }
+
+/// `file` may be empty. It is written anew with every line: what is there after a crash is what counts.
+pub layer Checks.Live(file: str): Checks needs { std.sys.Stdio, std.sys.Fs } {
+    let found: std.sync.Mutex<Found> = std.sync.Mutex.new(Found {})
+    fn say(line: str) { found.with { mut f => put(mut f, file, line) } }
+    fn note(good: bool, line: str) {
+        found.with { mut f =>
+            if !good { f.failed = true }
+            put(mut f, file, if good { "ok: $line" } else { "FAILED: $line" })
+        }
+    }
+    fn passed() -> bool { found.with { mut f => !f.failed } }
+    fn shown(win: u32, on: bool) { found.with { mut f => mark(mut f.shown, win, on) } }
+    fn made(win: u32, on: bool) { found.with { mut f => mark(mut f.made, win, on) } }
+    fn sees(win: u32) -> bool { found.with { mut f => f.shown.contains(win) && f.made.contains(win) } }
+}
+priv fn put(mut f: Found, file: str, line: str) needs { std.sys.Stdio, std.sys.Fs } {
+    f.text.push("$line\n")
+    std.sys.Stdio.write_out("$line\n") ?? ()
+    if file != "" { std.sys.Fs.write(file, std.slice.to_vec(std.bytes.of_str(f.text))) ?? () }
+}
+
+/// Looks at what the bridge says about the windows, on its way to the loop.
+pub layer Watched: runner.Queues needs { runner.Queues, Checks } {
+    fn post(move n: runner.Note) {
+        if n is .Ui { event } {
+            match event {
+                .Window { win, state: 1, .. } => Checks.shown(win, true)
+                .Window { win, state: 2, .. } => Checks.shown(win, false)
+                .Window { win, state: 0, .. } => { Checks.shown(win, false); Checks.made(win, false) }
+                .Geometry { win, .. } => Checks.made(win, true)
+                // The app opens an ordinary window in its place, which has to come too.
+                .OverlayFailed { win, why } => { Checks.shown(win, false); Checks.made(win, false); Checks.say("note: window $win does not float: $why") }
+                _ => ()
+            }
+        }
+        runner.Queues.post(move n)
+    }
+    ..
+}
+
+/// One fork beside the app. Afterwards the app quits, and [[finish_checks]] has the last word.
+priv fn check_all(wine: bool, place: plat.Claim) needs { Checks, runner.Queues, net.Http, crypt.Crypt, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let wide = std.tasks.Tasks.width()
+    Checks.note(wide >= 32, "$wide threads for what waits, 32 are needed")
+    match place {
+        .First => Checks.note(true, "it is the only $NAME that runs, and others can reach it")
+        .Taken => Checks.say("note: another $NAME runs, so nobody can reach this one")
+        .Failed => Checks.note(false, "it can neither find nor become the running $NAME")
+    }
+    check_requests(wine)
+    await_windows(if wine { WINE_WAIT_MS } else { WINDOWS_WAIT_MS })
+    if wine && !Checks.sees(PILL) { Checks.say("not checked: Wine cannot make the transparent window of the pill") } else { Checks.note(Checks.sees(PILL), "the pill opens") }
+    Checks.note(Checks.sees(runner.POPUP), "the popup opens")
+    runner.Queues.post(.Host { event: .Order { order: .Quit } })
+}
+/// Until the pill and the popup are open and stay so: that a graphics driver cannot draw one shows only afterwards.
+priv fn await_windows(most_ms: u64) needs { Checks, std.sys.Clock } {
+    let begun = std.sys.Clock.now()
+    let (now, since) = (begun, begun)
+    while now - since < STAY_MS * 1000000 && now - begun < most_ms * 1000000 {
+        nap(50)
+        now = std.sys.Clock.now()
+        if !(Checks.sees(PILL) && Checks.sees(runner.POPUP)) { since = now }
+    }
+}
+
+priv fn check_requests(wine: bool) needs { Checks, net.Http, crypt.Crypt, std.tasks.Tasks, std.sys.Net, std.sys.Random } {
+    match move try net.send(net.Request.get(GOOD_PAGE).timeout(REQUEST_MS)) {
+        .Ok(r) => Checks.note(true, "$GOOD_PAGE answers with ${r.status}")
+        .Err(e) => Checks.note(false, "$GOOD_PAGE: $e")
+    }
+    match move try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) {
+        .Ok(listener) => check_refusal(move listener, wine)
+        .Err(e) => Checks.note(false, "no server on 127.0.0.1: ${e.kind.message()}")
+    }
+}
+priv fn check_refusal(move listener: std.os.Fd, wine: bool) needs { Checks, net.Http, crypt.Crypt, std.tasks.Tasks, std.sys.Net, std.sys.Random } {
+    let port = std.sys.Net.local_port(listener) ?? 0
+    scope {
+        let server = fork { impostor(listener) }
+        let answer = try net.send(net.Request.get("https://localhost:$port/").timeout(REQUEST_MS))
+        let how = std.tasks.Task.join_ok(move server)
+        match move answer {
+            .Err(.Certificate { msg }) => Checks.note(true, "a server with a certificate of its own is refused: $msg")
+            // Its check lets every certificate pass, so nothing can be learned there.
+            _ if wine => Checks.say("not checked: Wine accepts every certificate")
+            .Err(e) => Checks.note(false, "a server with a certificate of its own is not refused for it, but: $e. Seen from the server: $how")
+            .Ok(_) => Checks.note(false, "a server with a certificate of its own is accepted. Seen from the server: $how")
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// The exit code. `code` is that of the app loop.
+priv fn finish_checks(code: i32, dir: str) -> i32 needs { Checks, std.sys.Fs } {
+    Checks.note(code == 0, "the app ends in order, with $code")
+    if Checks.passed() { Checks.say("selftest ok"); return 0 }
+    Checks.say("--- the log of the app")
+    Checks.say(std.sys.Fs.read_text(std.path.join(std.path.join(dir, "logs"), "selftest.log")) ?? "there is none")
+    1
+}

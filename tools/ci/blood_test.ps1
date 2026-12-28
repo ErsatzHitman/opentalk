@@ -1,0 +1,34 @@
+# Runs the Blood tests on Windows with the Visual Studio environment and the vendored DLLs.
+#   tools\ci\blood_test.ps1 [PACKAGES ...]     default: all whose tests Windows can run
+$ErrorActionPreference = "Stop"
+$PSNativeCommandUseErrorActionPreference = $true
+Set-Location "$PSScriptRoot\..\.."
+. "$PSScriptRoot\..\windows\dev_shell.ps1"
+$folders = "$PWD\app\ui\vendor\win", "$PWD\app\net\vendor\win-x64"
+$env:PATH = ($folders -join ";") + ";$env:PATH"
+# Blood starts most tests with only the system folders in PATH, and without the DLLs they end with 0xC0000135. The test
+# programs lie in new temporary folders, so System32 is the one place left. Only a machine of GitHub's, which is thrown
+# away after the job, gets them there; elsewhere those tests fail unless the DLLs are put there by hand.
+if ($env:RUNNER_ENVIRONMENT -eq "github-hosted") {
+    foreach ($dll in Get-ChildItem $folders -Filter *.dll) {
+        $to = "$env:SystemRoot\System32\$($dll.Name)"
+        if (Test-Path $to) { throw "$to is there already: the tests would not run with our own library" }
+        Copy-Item $dll.FullName $to
+    }
+} else { Write-Warning "Tests that need runebridge.dll or libcurl.dll fail here unless both are in System32" }
+# The runners have no graphics driver, so Direct3D's software renderer WARP draws the pictures. Before a test has its first
+# one, WARP translates Rune's largest shader, which took more than 30 seconds, the usual limit, with four tests at a time.
+# Rune gives tests of its own that do this up to 300 seconds. The times are printed, so that this limit can come down.
+$draws = "--timeout", "300", "--slowest", "50"
+foreach ($dll in "d3d10warp.dll", "d3dcompiler_47.dll") { "$dll $((Get-Item "$env:SystemRoot\System32\$dll").VersionInfo.ProductVersion)" }
+if ($args) { Set-Location app; blood test @args @draws; exit }
+$rest = (python tools\ci\test_packages.py windows rest) -split " "
+$drawing = (python tools\ci\test_packages.py windows drawing) -split " "
+Set-Location app
+$PSNativeCommandUseErrorActionPreference = $false # what draws is also run after a failure of the others
+$bad = $false
+blood test @rest
+if ($LASTEXITCODE) { $bad = $true }
+blood test @drawing @draws
+if ($LASTEXITCODE) { $bad = $true }
+if ($bad) { exit 1 }

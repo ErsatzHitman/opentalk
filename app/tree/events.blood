@@ -1,0 +1,141 @@
+/// What comes back from the bridge.
+namespace tree
+
+@derive(Copy, Eq, Show)
+pub enum Can {
+    No, Yes, Unknown
+    /// An overlay through which nothing shows: X11 without a compositor paints black there.
+    Opaque
+}
+@derive(Eq, Show)
+pub enum Event {
+    Closed
+    Woken
+    Press { win: u32, token: u64, clicks: u32 }
+    Secondary { win: u32, token: u64, x: f32, y: f32 }
+    Hover { win: u32, token: u64, on: bool }
+    /// `phase` 0 down, 1 move, 2 up; `x, y` inside the node, `dx, dy` since the press, `w, h` its size.
+    Drag { win: u32, token: u64, phase: u8, x: f32, y: f32, dx: f32, dy: f32, w: f32, h: f32 }
+    Submit { win: u32, token: u64, text: str }
+    Edit { win: u32, token: u64, text: str }
+    Focus { win: u32, token: u64, on: bool }
+    Escape { win: u32, token: u64 }
+    /// `mods`: 1 Shift, 2 Ctrl, 4 Alt or Option, 8 Command on a Mac, 16 the Windows key elsewhere. With the key of
+    /// shortcuts, Command or Ctrl, a character is named `cmd:c`.
+    Key { win: u32, token: u64, mods: u8, name: str }
+    Step { win: u32, token: u64, by: i32 }
+    Visible { win: u32, token: u64, from: u32, to: u32 }
+    /// The `modal` should go: Escape, or a press beside it.
+    Dismiss { win: u32, token: u64 }
+    /// 0 closed, 1 shown, 2 hidden, 3 got keys, 4 lost keys, 5 pressed outside (Wayland).
+    Window { win: u32, state: u8, note: str = "" }
+    /// `x, y`: its corner on the desktop, in pixels.
+    Geometry { win: u32, w: f32, h: f32, scale: f32, x: i32 = 0, y: i32 = 0 }
+    /// What works here (window 0), or for this overlay once it was shown. `overlay`: stays over
+    /// everything and lets clicks through.
+    Able { win: u32, tray: Can, overlay: Can, position: Can, blur: Can }
+    OverlayFailed { win: u32, why: str }
+    /// Points from the top left of display `display`, a number in `Displays`. `dragged`: by the user.
+    Placed { win: u32, display: u32, x: f32, y: f32, dragged: bool }
+    /// Where the icon is, in pixels; zeros on Linux, where nobody says.
+    TrayActivate { x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0 }
+    /// Something shows the icon, or no longer.
+    TrayHost { shown: bool }
+    TrayFailed { why: str }
+    MenuItem { win: u32, id: u32 }
+    Shortcut { id: u32, down: bool }
+    ShortcutFailed { id: u32, why: str }
+    /// Without `some` there was no text.
+    Clipboard { req: u32, text: str, some: bool = true }
+    /// Request 0: they changed.
+    Displays { req: u32, json: str }
+    Theme { dark: bool, reduced: bool }
+    /// An address of the app was opened.
+    OpenUrl { url: str }
+    /// It was clicked.
+    Notification { id: str }
+    /// macOS: the app was opened again while it runs.
+    Reopened { windows: bool }
+    Test { req: u32, ok: bool, text: str }
+    /// A command was not possible; `at` is its window, or 0.
+    Refused { why: str, at: u32 = 0 }
+    /// macOS asks whether the app may end now ("quit" by another app, or `session`: log out,
+    /// restart, shut down), and waits for the command `quit`, at most 4 s.
+    QuitRequested { session: bool }
+    Other { kind: u8 }
+}
+priv fn text_of(mut r: std.bytes.Reader) -> str {
+    let n = r.u32_le() ?? 0
+    std.text.from_utf8_lossy(r.take(n.to_u64()) ?? b"")
+}
+priv fn f32_of(mut r: std.bytes.Reader) -> f32 { std.f32.from_bits(r.u32_le() ?? 0) }
+priv fn flag_of(mut r: std.bytes.Reader) -> bool { r.u8() == Option<u8>.Some(1) }
+priv fn i32_of(mut r: std.bytes.Reader) -> i32 { r.i32_le() ?? 0 }
+priv fn can_of(mut r: std.bytes.Reader) -> Can { match r.u8() ?? 2 { 0 => .No, 1 => .Yes, 3 => .Opaque, _ => .Unknown } }
+priv fn drag_of(mut r: std.bytes.Reader, win: u32, token: u64) -> Event {
+    let phase = r.u8() ?? 0
+    let (x, y, dx, dy) = (f32_of(mut r), f32_of(mut r), f32_of(mut r), f32_of(mut r))
+    let w = f32_of(mut r)
+    Event.Drag { win, token, phase, x, y, dx, dy, w, h: f32_of(mut r) }
+}
+priv fn geometry_of(mut r: std.bytes.Reader, win: u32) -> Event {
+    let (w, h, scale) = (f32_of(mut r), f32_of(mut r), f32_of(mut r))
+    let x = i32_of(mut r)
+    Event.Geometry { win, w, h, scale, x, y: i32_of(mut r) }
+}
+priv fn able_of(mut r: std.bytes.Reader, win: u32) -> Event {
+    let (tray, overlay, position) = (can_of(mut r), can_of(mut r), can_of(mut r))
+    Event.Able { win, tray, overlay, position, blur: can_of(mut r) }
+}
+priv fn placed_of(mut r: std.bytes.Reader, win: u32) -> Event {
+    let display = r.u32_le() ?? 0
+    let (x, y) = (f32_of(mut r), f32_of(mut r))
+    Event.Placed { win, display, x, y, dragged: flag_of(mut r) }
+}
+priv fn tray_of(mut r: std.bytes.Reader) -> Event {
+    let (x, y, w) = (i32_of(mut r), i32_of(mut r), i32_of(mut r))
+    Event.TrayActivate { x, y, w, h: i32_of(mut r) }
+}
+
+/// One event record, as `rb_next_event` writes it.
+pub fn read_event(bytes: [u8]) -> Event {
+    let r = std.bytes.Reader.new(bytes)
+    let kind = r.u8() ?? 255
+    let win = r.u32_le() ?? 0
+    let token = r.u64_le() ?? 0
+    match kind {
+        1 => Event.Press { win, token, clicks: r.u32_le() ?? 0 },
+        2 => { let x = f32_of(mut r); Event.Secondary { win, token, x, y: f32_of(mut r) } },
+        3 => Event.Hover { win, token, on: flag_of(mut r) },
+        4 => drag_of(mut r, win, token),
+        5 => Event.Submit { win, token, text: text_of(mut r) },
+        6 => Event.Edit { win, token, text: text_of(mut r) },
+        7 => Event.Focus { win, token, on: flag_of(mut r) },
+        8 => Event.Escape { win, token },
+        9 => { let mods = r.u8() ?? 0; Event.Key { win, token, mods, name: text_of(mut r) } },
+        10 => Event.Step { win, token, by: i32_of(mut r) },
+        11 => { let from = r.u32_le() ?? 0; Event.Visible { win, token, from, to: r.u32_le() ?? 0 } },
+        12 => Event.Dismiss { win, token },
+        20 => { let state = r.u8() ?? 0; Event.Window { win, state, note: text_of(mut r) } },
+        21 => geometry_of(mut r, win),
+        22 => able_of(mut r, win),
+        23 => Event.OverlayFailed { win, why: text_of(mut r) },
+        24 => placed_of(mut r, win),
+        30 => tray_of(mut r),
+        31 => Event.MenuItem { win, id: token.to_u32() },
+        32 => Event.TrayHost { shown: flag_of(mut r) },
+        33 => Event.TrayFailed { why: text_of(mut r) },
+        34 => Event.Shortcut { id: win, down: flag_of(mut r) },
+        35 => Event.ShortcutFailed { id: win, why: text_of(mut r) },
+        40 => { let some = flag_of(mut r); Event.Clipboard { req: token.to_u32(), some, text: text_of(mut r) } },
+        41 => Event.Displays { req: token.to_u32(), json: text_of(mut r) },
+        42 => { let dark = flag_of(mut r); Event.Theme { dark, reduced: flag_of(mut r) } },
+        43 => Event.OpenUrl { url: text_of(mut r) },
+        44 => Event.Notification { id: text_of(mut r) },
+        45 => Event.QuitRequested { session: flag_of(mut r) },
+        46 => Event.Reopened { windows: flag_of(mut r) },
+        90 => { let ok = flag_of(mut r); Event.Test { req: token.to_u32(), ok, text: text_of(mut r) } },
+        91 => Event.Refused { at: win, why: text_of(mut r) },
+        k => Event.Other { kind: k },
+    }
+}

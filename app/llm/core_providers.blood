@@ -1,0 +1,191 @@
+/// What each plain provider is sent and what its answer holds. The JSON has the names of its fields in the order of the
+/// alphabet, as the Rust app sent it.
+namespace llm
+
+/// Where a provider is, and what opens it; the key is empty for a server of the user's own that wants none.
+@derive(Eq)
+priv struct Login { provider: conf.LlmProvider, base: str, key: str }
+
+@derive(std.Json) priv struct Said { content: str, role: str }
+
+priv fn json_post(url: str, body: str) -> net.Request { net.Request.post(url, "application/json", std.bytes.of_str(body)) }
+
+priv fn request(l: Login, a: Ask) -> net.Request {
+    match l.provider {
+        .Openai => openai_request(l, a)
+        .Anthropic => anthropic_request(l, a)
+        .Gemini => gemini_request(l, a)
+        _ => chat_request(l, a)
+    }
+}
+
+/// The text in the answer `v`, which came as `body`. It may still hold more than was asked for: see [[bare_text]].
+priv fn answer_text(p: conf.LlmProvider, v: std.json.Value, body: str, keys: Vec<str>) -> str fails { api.Fault } {
+    let (text, why) = match p {
+        .Openai => openai_answer(v, body, keys)?
+        .Anthropic => anthropic_answer(v, body, keys)?
+        .Gemini => gemini_answer(v, body, keys)?
+        _ => chat_answer(v, body, keys)?
+    }
+    if kit.trim(text).is_empty() { fail api.ai_invalid("empty completion (${api.scrub(why ?? "no text in response", keys)})") }
+    text
+}
+
+// --- parts of an answer; whatever is not there or of another kind counts as empty
+
+priv fn text_at(v: std.json.Value, key: str) -> Option<str> { if v.get_view(key) is .Some(x) { x.as_str() } else { .None } }
+priv fn part(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? std.json.Value.Null }
+priv fn list(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let all = part(v, key)
+    let out: Vec<std.json.Value> = []
+    if all.is_array() { for i in 0..all.len() { if all.at_view(i) is .Some(x) { out.push(x.to_owned()) } } }
+    out
+}
+priv fn first(v: std.json.Value, key: str) -> std.json.Value { part(v, key).at(0) ?? std.json.Value.Null }
+/// The texts in a list of parts.
+priv fn texts(parts: Vec<std.json.Value>) -> str { std.text.join([text_at(p, "text") ?? "" for p in parts], "") }
+
+priv fn no_error(body: str, keys: Vec<str>) fails { api.Fault } { if api.ai_embedded(body, keys) is .Some(f) { fail f } }
+
+// --- OpenAI, Responses API
+
+@derive(std.Json) priv struct Effort { effort: str }
+@derive(std.Json) priv struct OpenaiBody {
+    input: Vec<Said>, max_output_tokens: u32, model: str
+    @std.Json(omit_empty) reasoning: Option<Effort> = .None
+    store: bool = false
+    @std.Json(omit_empty) temperature: Option<u32> = .None
+}
+
+priv fn openai_request(l: Login, a: Ask) -> net.Request {
+    let body = OpenaiBody {
+        input: [Said { role: "system", content: a.system.clone() }, Said { role: "user", content: a.user.clone() }]
+        max_output_tokens: a.max_tokens
+        model: a.model.clone()
+        reasoning: if openai_effort(a.model) is .Some(effort) { .Some(Effort { effort }) } else { .None }
+        temperature: if openai_thinks(a.model) { .None } else { .Some(0) }
+    }
+    json_post("${l.base}/responses", std.json.encode(body)).with("Authorization", "Bearer ${l.key}")
+}
+
+priv fn openai_answer(v: std.json.Value, body: str, keys: Vec<str>) -> (str, Option<str>) fails { api.Fault } {
+    no_error(body, keys)?
+    let short = text_at(v, "output_text") ?? ""
+    if !kit.trim(short).is_empty() { return (short, .None) }
+    let said: Vec<str> = []
+    for item in list(v, "output") {
+        // Its thoughts are items too
+        if (text_at(item, "type") ?? "message") == "message" { said.push(texts(list(item, "content"))) }
+    }
+    (std.text.join(said, ""), text_at(part(v, "incomplete_details"), "reason"))
+}
+
+// --- Anthropic, Messages API
+
+@derive(std.Json) priv struct AnthropicBody {
+    max_tokens: u32, messages: Vec<Said>, model: str, system: str
+    @std.Json(omit_empty) temperature: Option<u32> = .None
+}
+
+priv fn anthropic_request(l: Login, a: Ask) -> net.Request {
+    let body = AnthropicBody {
+        max_tokens: a.max_tokens
+        messages: [Said { role: "user", content: a.user.clone() }]
+        model: a.model.clone()
+        system: a.system.clone()
+        temperature: if claude_refuses_temperature(a.model) { .None } else { .Some(0) }
+    }
+    json_post("${l.base}/messages", std.json.encode(body)).with("x-api-key", l.key).with("anthropic-version", "2023-06-01")
+}
+
+priv fn anthropic_answer(v: std.json.Value, body: str, keys: Vec<str>) -> (str, Option<str>) fails { api.Fault } {
+    if text_at(v, "type") == .Some("error") { no_error(body, keys)?; fail api.ai_invalid("provider error") }
+    let said = list(v, "content")
+    said.retain { p => text_at(p, "type") == .Some("text") }
+    (texts(said), text_at(v, "stop_reason"))
+}
+
+// --- Gemini, generateContent
+
+@derive(std.Json) priv struct Words { text: str }
+@derive(std.Json) priv struct Turn { parts: Vec<Words>, @std.Json(omit_empty) role: Option<str> = .None }
+@derive(std.Json) priv struct Thinking { @std.Json(omit_empty) thinkingBudget: Option<u32> = .None, @std.Json(omit_empty) thinkingLevel: Option<str> = .None }
+@derive(std.Json) priv struct Generation { maxOutputTokens: u32, temperature: u32, @std.Json(omit_empty) thinkingConfig: Option<Thinking> = .None }
+@derive(std.Json) priv struct GeminiBody { contents: Vec<Turn>, generationConfig: Generation, @std.Json(omit_empty) systemInstruction: Option<Turn> = .None }
+
+/// Gemini counts its thoughts as output; without this room a short text would leave none for the answer.
+priv const THINKING_ROOM: u32 = 1024
+
+priv fn gemini_request(l: Login, a: Ask) -> net.Request {
+    let model = a.model.strip_prefix("models/") ?? a.model
+    json_post("${l.base}/models/$model:generateContent", gemini_body(model, a.system, a.user, a.max_tokens)).with("x-goog-api-key", l.key)
+}
+
+priv fn gemini_body(model: str, system: str, user: str, max_tokens: u32) -> str {
+    // Gemma models refuse a system instruction: there it stands before the text
+    let gemini = std.text.ascii_lower_str(model).starts_with("gemini-")
+    std.json.encode(GeminiBody {
+        contents: [Turn { role: .Some("user"), parts: [Words { text: if gemini { user.clone() } else { "$system\n\n$user" } }] }]
+        generationConfig: Generation {
+            maxOutputTokens: std.u32.saturating_add(max_tokens, THINKING_ROOM)
+            temperature: if is_gemini3(std.text.ascii_lower_str(model)) { 1 } else { 0 }
+            thinkingConfig: gemini_thinking(model)
+        }
+        systemInstruction: if gemini { .Some(Turn { parts: [Words { text: system.clone() }] }) } else { .None }
+    })
+}
+
+priv fn gemini_answer(v: std.json.Value, body: str, keys: Vec<str>) -> (str, Option<str>) fails { api.Fault } {
+    no_error(body, keys)?
+    if text_at(part(v, "promptFeedback"), "blockReason") is .Some(why) { fail api.ai_invalid("prompt blocked (${api.scrub(why, keys)})") }
+    let answer = first(v, "candidates")
+    let said = list(part(answer, "content"), "parts")
+    said.retain { p => part(p, "thought").as_bool() != .Some(true) }
+    (texts(said), text_at(answer, "finishReason"))
+}
+
+// --- Groq, OpenRouter and servers of the user's own: chat completions as OpenAI had them first
+
+@derive(std.Json) priv struct Switch { enabled: bool }
+@derive(std.Json) priv struct ChatBody {
+    max_tokens: u32, messages: Vec<Said>, model: str
+    @std.Json(omit_empty) reasoning: Option<Switch> = .None
+    @std.Json(omit_empty) reasoning_effort: Option<str> = .None
+    @std.Json(omit_empty) temperature: Option<u32> = .None
+}
+
+/// Many of these models think, and that counts.
+priv const CHAT_TOKENS: u32 = 1024
+
+/// Some users give the whole address.
+priv fn chat_url(base: str) -> str {
+    let end = base.len()
+    while end > 0 && base.byte(end - 1) == '/' { end -= 1 }
+    if base[..end].ends_with("/chat/completions") { base[..end].clone() } else { "${base[..end]}/chat/completions" }
+}
+
+priv fn chat_request(l: Login, a: Ask) -> net.Request {
+    let router = l.provider is .Openrouter
+    // These always think, but can be told to keep it short
+    let gpt_oss = std.text.ascii_lower_str(a.model).contains("gpt-oss")
+    let body = ChatBody {
+        max_tokens: std.num.max(a.max_tokens, CHAT_TOKENS)
+        messages: [Said { role: "system", content: a.system.clone() }, Said { role: "user", content: a.user.clone() }]
+        model: a.model.clone()
+        // OpenRouter's own switch: without it some models use up all tokens on thoughts, or show them in the answer
+        reasoning: if router && !gpt_oss { .Some(Switch { enabled: false }) } else { .None }
+        reasoning_effort: if gpt_oss { .Some("low") } else { .None }
+        temperature: if openai_thinks(a.model) { .None } else { .Some(0) }
+    }
+    let r = json_post(chat_url(l.base), std.json.encode(body))
+    if l.key != "" { r = r.with("Authorization", "Bearer ${l.key}") }
+    if router { r = r.with("HTTP-Referer", "https://github.com/ErsatzHitman/opentalk").with("X-Title", "OpenTalk") }
+    r
+}
+
+priv fn chat_answer(v: std.json.Value, body: str, keys: Vec<str>) -> (str, Option<str>) fails { api.Fault } {
+    if v.get_view("choices") is .None { no_error(body, keys)? }
+    let choice = first(v, "choices")
+    let message = part(choice, "message")
+    (text_at(message, "content") ?? texts(list(message, "content")), text_at(choice, "finish_reason"))
+}

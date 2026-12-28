@@ -1,0 +1,12 @@
+{"fn":"llm.providers.openai.parse","cases":[
+{"in":{"key":"sk-test-key-12345","v":{}},"out":{"err":{"InvalidOutput":"empty completion (no text in response)"}}},
+{"in":{"key":"sk-test-key-12345","v":{"error":{"code":404,"message":"No endpoints"}}},"out":{"err":{"Http":{"detail":"No endpoints","status":404}}}},
+{"in":{"key":"sk-test-key-12345","v":{"output":[{"type":"reasoning"},{"content":[{"text":"Can you send me the report by Friday?","type":"output_text"}],"type":"message"}]}},"out":{"ok":"Can you send me the report by Friday?"}},
+{"in":{"key":"k","v":{"output_text":"Hello."}},"out":{"ok":"Hello."}},
+{"in":{"key":"k","v":{"error":{"code":429,"message":"bad"}}},"out":{"err":{"Http":{"detail":"bad","status":429}}}},
+{"in":{"key":"sk-test-key-12345","v":{"output_text":"Can you send me the report by Friday?"}},"out":{"ok":"Can you send me the report by Friday?"}},
+{"in":{"key":"sk-test-key-12345","v":{"output":[{"content":[{"text":"Clean.","type":"output_text"}],"type":"message"}]}},"out":{"ok":"Clean."}},
+{"in":{"key":"k","v":{"incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"reasoning"}],"status":"incomplete"}},"out":{"err":{"InvalidOutput":"empty completion (max_output_tokens)"}}},
+{"in":{"key":"sk-test-key-12345","v":{"output_text":"Can we move the meeting from Thursday to Friday afternoon? The client is out on Thursday."}},"out":{"ok":"Can we move the meeting from Thursday to Friday afternoon? The client is out on Thursday."}},
+{"in":{"key":"k","v":{"output":[{"summary":[],"type":"reasoning"},{"content":[{"text":"Hi","type":"output_text"},{"text":" there.","type":"output_text"}],"type":"message"}]}},"out":{"ok":"Hi there."}}
+]}

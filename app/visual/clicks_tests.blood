@@ -1,0 +1,267 @@
+/// Hands on the whole popup: a real Rune without a screen, with the data folder that the pictures are made with.
+namespace visual
+
+priv fn must(ok: bool, what: str) fails { Failed } { if !ok { fail Failed { why: what.clone() } } }
+priv const HOME: str = "../tools/shots/home"
+
+/// A popup that was not opened yet.
+priv fn closed() -> Screen needs { std.sys.Fs } {
+    let x = Screen.new(read_home(HOME), .Windows, false, 1798437300000, "2.0.0")
+    x.answer(.History { limit: 200, query: "" })
+    x
+}
+priv const FONT: str = "Liberation Sans, Arial"
+
+// --- what is there
+
+/// The first thing that can be pressed or typed into and whose name begins like this.
+priv fn Node.named(n: Node, name: str) -> Node fails { Failed } {
+    for x in n.all() { if x.name.starts_with(name) && x.actions.contains("click") && x.actions.contains("focus") { return x.clone() } }
+    fail Failed { why: "nothing called '$name' on this page" }
+}
+priv fn Node.is(n: Node, state: str) -> bool { n.states.contains(state) }
+priv fn Node.says(n: Node, text: str) -> bool { n.all().any({ x => x.name == text }) }
+priv fn Node.focused(n: Node) -> Node { for x in n.all() { if x.is("focused") { return x.clone() } }; Node {} }
+
+/// Where a page is longer than the window it is scrolled there first.
+priv fn Screen.click(mut x: Screen, name: str) needs { ui.Raw } fails { Failed } {
+    x.fit()?
+    let n = x.dump()?.named(name)?
+    x.s.u.scroll_to(WIN, n.key)
+    x.step(0.6)?
+    x.press(n.key)?
+}
+/// Goes to it with the keys alone, and presses it with one.
+priv fn Screen.reach(mut x: Screen, name: str, tab: bool) needs { ui.Raw } fails { Failed } {
+    let want = x.dump()?.named(name)?.key
+    for _ in 0..80 {
+        let at = x.dump()?.focused()
+        if at.key == want { return }
+        // A field keeps the arrows for its text.
+        x.key(if tab || at.role.ends_with("text-input") { "Tab" } else { "Down" })?
+    }
+    fail Failed { why: "the keys do not get to '$name'" }
+}
+priv fn Screen.saved(mut x: Screen, what: str) -> conf.Config fails { Failed } {
+    let last: Option<conf.Config> = .None
+    for o in x.outs { if o is .Effect { effect: .Saved, cfg: .Some(c) } { last = .Some(c.clone()) } }
+    x.outs = []
+    let .Some(c) = last else { fail Failed { why: "$what: nothing was saved" } }
+    c
+}
+
+// --- every page
+
+/// A walk through all pages: what is pressed and where that leads, "<" for the way back. The names are those that a
+/// screen reader says.
+priv fn walk() -> Vec<(str, nav.Route)> {
+    [
+        ("History", .History), ("05:54", .HistoryEntry { id: 1798437296406 }), ("<", .History)
+        ("02:59, Failed", .HistoryEntry { id: 1798426796406 }), ("<", .History), ("<", .Home)
+        ("Dictionary", .Dictionary), ("Snippets", .Snippets), ("New snippet", .SnippetEdit { index: .None }), ("<", .Snippets)
+        ("my email", .SnippetEdit { index: .Some(0) }), ("<", .Snippets), ("<", .Dictionary), ("<", .Home)
+        ("Settings", .SettingsIndex)
+        ("Preferences", .Settings { section: .Preferences }), ("Transcription language", .Pick { picker: .Language }), ("<", .Settings { section: .Preferences })
+        ("Input device", .Pick { picker: .InputDevice }), ("<", .Settings { section: .Preferences })
+        ("Keep microphone warm", .Pick { picker: .MicWarm }), ("<", .Settings { section: .Preferences }), ("<", .SettingsIndex)
+        ("Hotkeys", .Settings { section: .Hotkeys }), ("<", .SettingsIndex)
+        ("Speech-to-Text", .Settings { section: .SpeechToText })
+        ("Bring your own key", .SttCloud), ("Provider", .Pick { picker: .SttProvider }), ("<", .SttCloud), ("<", .Settings { section: .SpeechToText })
+        ("Use a local model", .SttLocal), ("<", .Settings { section: .SpeechToText }), ("<", .SettingsIndex)
+        ("Cleanup & AI", .Settings { section: .Cleanup }), ("Suggested models", .Pick { picker: .LlmRewriteModel }), ("<", .Settings { section: .Cleanup })
+        ("Provider", .Pick { picker: .LlmProvider }), ("<", .Settings { section: .Cleanup }), ("<", .SettingsIndex)
+        ("Privacy & Data", .Settings { section: .Privacy }), ("Keep transcripts for", .Pick { picker: .Retention }), ("<", .Settings { section: .Privacy }), ("<", .SettingsIndex)
+        ("About", .Settings { section: .About }), ("<", .SettingsIndex), ("<", .Home)
+    ]
+}
+/// Presses `name` with whatever `go` presses with, and looks whether that was the way.
+priv fn Screen.follow(mut x: Screen, name: str, to: nav.Route, by: By) needs { ui.Raw } fails { Failed } {
+    match by {
+        .Pointer => if name == "<" { x.press(look.key(look.BACK, .Frame))? } else { x.click(name)? }
+        .Tab | .Arrows => if name == "<" { x.key("Escape")? } else { x.reach(name, by is .Tab)?; x.key(if by is .Tab { "Enter" } else { " " })? }
+    }
+    must(x.p.route() == to, "'$name' led to ${x.p.route()}")?
+}
+@derive(Copy)
+priv enum By { Pointer, Tab, Arrows }
+priv fn everywhere(by: By) -> str needs { ui.Raw, std.tasks.Tasks, std.sys.Fs } {
+    with_rune(FONT) { try { let x = closed(); x.walk_all(by)?; "" } catch { Failed { why, .. } => why.clone() } }
+}
+priv fn Screen.walk_all(mut x: Screen, by: By) needs { ui.Raw } fails { Failed } {
+    x.order(if by is .Pointer { .Toggle } else { .ToggleByKeys })?
+    for (name, to) in walk() { x.follow(name, to, by)? }
+    must(x.p.is_open(), "the popup has closed")?
+}
+test "the pointer gets from Home to every page and back" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert everywhere(.Pointer) == "" }
+}
+test "Tab and Enter get from Home to every page, and Escape back" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert everywhere(.Tab) == "" }
+}
+test "the arrows and Space get from Home to every page" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert everywhere(.Arrows) == "" }
+}
+
+/// What has no name of its own yet, for who hears the page: the field of the prompt, and the row around the buttons below
+/// a dictation and a snippet. One that gets its name has to go from this list.
+priv const NAMELESS: [str; 4] = ["Cleanup & AI: i40", "Dictation: i5.line", "Dictation: i5.line", "Edit snippet: i3.line"]
+priv fn speaks(mut x: Screen) needs { ui.Raw } fails { Failed } {
+    let none: Vec<str> = []
+    x.order(.Toggle)?
+    for (name, to) in walk() {
+        x.follow(name, to, .Pointer)?
+        let page = x.dump()?
+        let all = page.all()
+        must(all.len() > 3 && all[0].role == "window" && all[1].role == "group" && all[1].name != "", "'$name' has no title")?
+        let headings = [n.name.clone() for n in all if n.role == "heading"]
+        must(headings.contains(all[1].name), "'${all[1].name}' is not a heading")?
+        must([n.key.clone() for n in all if n.is("focused")].len() == 1, "not one thing has the keys on '${all[1].name}'")?
+        for n in all {
+            if (n.actions.contains("click") || n.actions.contains("set-value")) && n.name == "" && name != "<" { none.push("${all[1].name}: ${n.key}") }
+            if n.role == "switch" || n.role == "radio-button" { must(n.is("checked") != n.is("unchecked"), "'${n.name}' does not say whether it is on")? }
+        }
+    }
+    none.sort()
+    must(none == NAMELESS.to_vec(), "without a name: $none")?
+}
+test "a screen reader gets the title, a name for whatever can be pressed, and what is switched on" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert with_rune(FONT) { try { let x = closed(); speaks(mut x)?; "" } catch { Failed { why, .. } => why.clone() } } == "" }
+}
+
+// --- one setting of each kind
+
+priv fn settings(mut x: Screen) needs { ui.Raw } fails { Failed } {
+    x.order(.Open { route: .Settings { section: .Preferences } })?
+    x.click("Dictation sounds")?
+    must(!x.saved("switch")?.audio_cues && x.dump()?.named("Dictation sounds")?.is("unchecked"), "the switch did not go off")?
+    x.press("i1.1")?
+    must(x.saved("theme")?.theme is .Dark && x.dump()?.named("Theme")?.name == "Theme: Dark", "the theme did not become dark")?
+    x.reach("Theme", true)?
+    x.key("Right")?
+    must(!(x.saved("theme by key")?.theme is .Dark), "Right did not take the next theme")?
+    x.click("Transcription language")?
+    x.click("Filter")?
+    x.typed("germ")?
+    must(x.dump()?.named("German")?.role == "radio-button" && !x.dump()?.says("French"), "the filter did not leave German alone")?
+    x.click("German")?
+    must(x.saved("language")?.language == "de" && x.p.route() == (nav.Route.Settings { section: .Preferences }), "German was not taken")?
+    must(x.dump()?.named("Transcription language")?.name.contains("German"), "the page does not show the language")?
+    x.order(.Open { route: .Settings { section: .Hotkeys } })?
+    x.click("Push to talk")?
+    must(x.saved("way to talk")?.activation_mode is .Hold && x.dump()?.named("Push to talk")?.is("checked"), "the way to talk did not change")?
+    x.order(.Open { route: .Settings { section: .Cleanup } })?
+    x.press("i2")?
+    x.key("a", popup.main_key(x.d.os))?
+    x.typed("make it short")?
+    x.key("Enter")?
+    must(x.saved("phrase")?.rewrite_trigger == "make it short", "the phrase was not saved")?
+}
+test "switches, choices, lists and fields save what is done to them" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert with_rune(FONT) { try { let x = closed(); settings(mut x)?; "" } catch { Failed { why, .. } => why.clone() } } == "" }
+}
+priv fn things(mut x: Screen) needs { ui.Raw } fails { Failed } {
+    x.order(.Open { route: .SttCloud })?
+    must(x.dump()?.all().any({ n => n.name == "Save key" && n.is("disabled") }), "nothing can be saved yet")?
+    x.click("Paste your API key")?
+    x.typed("sk-made-up")?
+    must(!x.dump()?.all().any({ n => n.value.contains("made-up") || n.name.contains("made-up") }), "the key can be read")?
+    x.click("Save key")?
+    must(x.outs.any({ o => o is .Effect { effect: .SetSecret { value: .Some(v), .. }, .. } && v == "sk-made-up" }), "the key was not saved")?
+    x.order(.Open { route: .Snippets })?
+    x.click("New snippet")?
+    x.click("Trigger")?
+    x.typed("best wishes")?
+    x.click("Replacement")?
+    x.typed("Best wishes,")?
+    x.key("Enter")?
+    x.typed("Ada")?
+    x.outs = []
+    x.click("Save")?
+    let s = x.saved("snippet")?.snippets
+    must(s.len() == 3 && s[2].trigger == "best wishes" && s[2].replacement == "Best wishes,\nAda", "the snippet was not saved: $s")?
+    x.order(.Open { route: .Dictionary })?
+    x.click("Add words")?
+    x.typed("Tear")?
+    x.key("Enter")?
+    must(x.saved("word")?.dictionary.contains("Tear"), "the word was not added")?
+    // The button in a row is for the pointer; the keys have Delete.
+    x.press("i101.delete")?
+    must(!x.saved("word that goes")?.dictionary.contains("Kubernetes") && !x.dump()?.says("Kubernetes"), "the word is still there")?
+}
+test "a key, a snippet and words are saved, and a word is removed" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert with_rune(FONT) { try { let x = closed(); things(mut x)?; "" } catch { Failed { why, .. } => why.clone() } } == "" }
+}
+priv fn shortcut(mut x: Screen) needs { ui.Raw } fails { Failed } {
+    x.order(.Open { route: .Settings { section: .Hotkeys } })?
+    x.click("Hotkey")?
+    must(x.outs.any({ o => o is .Effect { effect: .BeginCapture { .. }, .. } }), "no recording has begun")?
+    must(x.dump()?.named("Hotkey")?.name == "Hotkey: Press the keys\u{2026}", "the field does not ask for keys")?
+    x.outs = []
+    x.tell(.Captured { accel: "Control+Shift", done: false }); x.step(0.3)?
+    must(x.dump()?.named("Hotkey")?.name == "Hotkey: Ctrl + Shift", "the field does not show what is held")?
+    x.tell(.Captured { accel: "Control+Shift+D", done: true }); x.step(0.3)?
+    must(x.saved("shortcut")?.hotkey == "Control+Shift+D", "another shortcut was saved")?
+    let shown = x.dump()?.named("Hotkey")?.name
+    must(shown == "Hotkey: Ctrl + Shift + D", "the field shows $shown")?
+    x.click("Hotkey")?
+    x.outs = []
+    // The hook of the system hears Escape too, and that one counts.
+    x.key("Escape")?
+    must(x.p.capture is .Some(_), "the window has taken Escape from the recording")?
+    x.tell(.Captured { accel: "", done: true }); x.step(0.3)?
+    must(x.p.capture is .None && !x.outs.any({ o => o is .Effect { effect: .Saved, .. } }), "Escape has changed something")?
+    x.click("Reset to Ctrl + Win")?
+    must(x.saved("reset")?.hotkey == conf.Config {}.hotkey, "the shortcut was not reset")?
+}
+test "a shortcut is recorded, and Escape keeps the old one" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert with_rune(FONT) { try { let x = closed(); shortcut(mut x)?; "" } catch { Failed { why, .. } => why.clone() } } == "" }
+}
+
+// --- questions and searching
+
+priv fn Screen.cleared(x: Screen) -> bool { x.outs.any({ o => o is .Effect { effect: .ClearHistory, .. } }) }
+priv fn question(mut x: Screen) needs { ui.Raw } fails { Failed } {
+    x.order(.Open { route: .History })?
+    x.click("Clear all")?
+    must(x.p.ask is .Some(_) && x.dump()?.focused().key == look.key(look.CANCEL, .Frame), "the question does not begin with no")?
+    x.press(look.key(look.CANCEL, .Frame))?
+    must(x.p.ask is .None && !x.cleared() && x.dump()?.says("Copy 05:54"), "no has done something")?
+    x.click("Clear all")?
+    x.key("Escape")?
+    must(x.p.ask is .None && x.p.is_open() && !x.cleared(), "Escape is not no")?
+    x.click("Clear all")?
+    x.press(look.key(look.CONFIRM, .Frame))?
+    must(x.p.ask is .None && x.cleared(), "yes has done nothing")?
+    must(!x.dump()?.says("Copy 05:54"), "the dictations are still there")?
+}
+test "a question is answered with no and with yes" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert with_rune(FONT) { try { let x = closed(); question(mut x)?; "" } catch { Failed { why, .. } => why.clone() } } == "" }
+}
+priv fn search(mut x: Screen) needs { ui.Raw } fails { Failed } {
+    x.order(.Open { route: .History })?
+    x.click("Search")?
+    x.typed("release")?
+    x.step(1.0)?
+    let found = x.dump()?
+    must(found.says("Copy Yesterday 03:59") && !found.says("Copy 05:54"), "the search shows something else")?
+    x.click("Yesterday 03:59")?
+    x.click("Delete")?
+    x.press(look.key(look.CONFIRM, .Frame))?
+    must(x.outs.any({ o => o is .Effect { effect: .DeleteEntry { id: 1798343996406 }, .. } }), "the entry was not deleted")?
+    must(x.p.route() == .History && !x.dump()?.says("Copy Yesterday 03:59"), "the entry is still in the list")?
+}
+test "a search leaves what it finds, and an entry is deleted from its page" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert with_rune(FONT) { try { let x = closed(); search(mut x)?; "" } catch { Failed { why, .. } => why.clone() } } == "" }
+}
+priv fn clocks(mut x: Screen) needs { ui.Raw } fails { Failed } {
+    // An hour east of here, and two on the day before.
+    x.d.utc_offset = 3600
+    x.zones = [(e.ts, if e.ts == 1798343996406 { 7200i64 } else { 3600 }) for e in x.file]
+    x.answer(.History { limit: 200, query: "" })
+    x.order(.Open { route: .History })?
+    let page = x.dump()?
+    must(page.says("Copy 06:54") && page.says("Copy Yesterday 05:59"), "the times are not those of the clocks here")?
+}
+test "the entries have the time of the clocks here, with the summer time of their day" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert with_rune(FONT) { try { let x = closed(); clocks(mut x)?; "" } catch { Failed { why, .. } => why.clone() } } == "" }
+}

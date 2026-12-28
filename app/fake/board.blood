@@ -1,0 +1,82 @@
+namespace fake
+
+@derive(Copy, Eq, Show)
+pub enum Owner { User, App }
+
+@derive(Eq, Show)
+pub struct Pasted { pub seq: u64, pub text: str, pub into: Option<plat.Target> }
+
+pub shareable service BoardCtl {
+    /// The user copies something.
+    fn user_copies(text: str)
+    /// The clipboard and who wrote it.
+    fn holds() -> (Option<str>, Owner)
+    /// What arrived in other apps, with the space that `spacing` adds.
+    fn pasted() -> Vec<Pasted>
+    /// The next pastes end like this; `.None`: they arrive.
+    fn answers(o: Option<flow.Outcome>)
+    /// A paste takes this long; `cancel` ends it at once.
+    fn takes_ms(ms: u64)
+    /// The clipboard belongs to another program and cannot be written.
+    fn locked(on: bool)
+    /// "prepare", "discard", "cancel 7", "finish", in order.
+    fn calls() -> Vec<str>
+}
+
+priv struct BoardState {
+    text: Option<str> = .None
+    owner: Owner = .User
+    pasted: Vec<Pasted> = []
+    answer: Option<flow.Outcome> = .None
+    ms: u64 = 0
+    locked: bool = false
+    cancelled: Vec<u64> = []
+    calls: Vec<str> = []
+}
+
+priv fn BoardState.put(mut s: BoardState, text: str) -> bool {
+    if s.locked { return false }
+    s.text = .Some(text.clone())
+    s.owner = .App
+    true
+}
+
+priv fn BoardState.deliver(mut s: BoardState, job: plat.PasteJob) -> flow.Outcome {
+    let text = if job.spacing { flow.spaced(job.text) } else { job.text.clone() }
+    if s.cancelled.contains(job.seq) { return .Cancelled }
+    if s.answer is .Some(o) {
+        if (o is .CopiedOnly { .. } || o is .NoTextField) && !s.put(text) { return .CopiedOnly { reason: flow.BUSY } }
+        return o.clone()
+    }
+    if s.locked { return .CopiedOnly { reason: flow.BUSY } }
+    s.pasted.push(Pasted { seq: job.seq, text: text.clone(), into: job.target.clone() })
+    // The user's clipboard comes back at once here, not after half a second.
+    if !job.restore { let _ = s.put(text) }
+    .Pasted
+}
+
+pub layer Board(): plat.Board, BoardCtl {
+    let state: std.sync.Mutex<BoardState> = std.sync.Mutex.new(BoardState {})
+    fn prepare() { state.with { mut s => s.calls.push("prepare") } }
+    fn discard() { state.with { mut s => s.calls.push("discard") } }
+    fn paste(job: plat.PasteJob) -> flow.Outcome {
+        let ms = state.with { mut s => s.ms }
+        for _ in 0..ms {
+            if state.with({ mut s => s.cancelled.contains(job.seq) }) { break }
+            nap(1)
+        }
+        state.with { mut s => s.deliver(job) }
+    }
+    fn cancel(seq: u64) { state.with { mut s => { s.cancelled.push(seq); s.calls.push("cancel $seq") } } }
+    fn copy(text: str) -> bool { state.with { mut s => s.put(text) } }
+    fn read() -> Option<str> { state.with { mut s => s.text.clone() } }
+    fn finish() { state.with { mut s => s.calls.push("finish") } }
+
+    fn user_copies(text: str) { state.with { mut s => { s.text = .Some(text.clone()); s.owner = .User } } }
+    fn holds() -> (Option<str>, Owner) { state.with { mut s => (s.text.clone(), s.owner) } }
+    fn pasted() -> Vec<Pasted> { state.with { mut s => s.pasted.clone() } }
+    fn answers(o: Option<flow.Outcome>) { state.with { mut s => s.answer = o.clone() } }
+    fn takes_ms(ms: u64) { state.with { mut s => s.ms = ms } }
+    fn locked(on: bool) { state.with { mut s => s.locked = on } }
+    fn calls() -> Vec<str> { state.with { mut s => s.calls.clone() } }
+}

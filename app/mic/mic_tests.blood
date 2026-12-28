@@ -1,0 +1,75 @@
+/// The small rules, the levels and the injected microphone.
+namespace mic
+
+test "live needs audio, and from a slow microphone audible audio or time" {
+    assert !is_live(false, false, true, 5000, 5000)
+    assert is_live(true, false, false, 0, 0)
+    assert !is_live(true, true, false, 2499, 2600)
+    assert is_live(true, true, true, 10, 10)
+    assert is_live(true, true, false, 2500, 2600)
+    assert is_live(true, true, false, 100, 4500)
+    assert patience_ms(false, true) == 4000 && patience_ms(true, false) == 1000 && patience_ms(false, false) == 2000
+}
+
+test "levels: the peak is kept until read, the wake comes once" {
+    provide { Mic.Live() } {
+        Mic.arm_wake(0.2, 0.6)
+        Mic.publish(0.5)
+        assert Mic.event(0) == .None
+        Mic.publish(0.9)
+        Mic.publish(0.1)
+        assert Mic.event(0) == .Some(Event.LevelMoved)
+        assert Mic.event(0) == .None
+        assert Mic.level() == 0.1 && Mic.take_peak() == 0.9 && Mic.take_peak() == 0.0
+        Mic.publish(std.f32.NAN)
+        assert Mic.level() == 0.0
+        Mic.publish(7.0)
+        assert Mic.level() == 1.0
+    }
+}
+
+test "an injected WAV comes back bit by bit, streamed and whole" {
+    let samples: Vec<i16> = []
+    for i in 0..3200 { samples.push((i % 700).to_i16() - 300) }
+    let wav = (Audio { samples: samples.clone(), sample_rate: 16_000 }).to_wav()
+    let injected = inject_samples(wav) ?? []
+    assert injected == samples
+    provide { Capture.Inject(move injected, 0), Mic.Live(), std.tasks.PoolTasks } {
+        scope {
+            let t = fork { run_recorder() }
+            Mic.start(Start { seq: 1, device: .None, stream: true })
+            let streamed: Vec<i16> = []
+            while streamed.len() < 4000 { if Mic.packet(1000) is .Some((seq, p)) { assert seq == 1; streamed.append_copy(p) } }
+            Mic.stop(1)
+            while true {
+                let (_, p) = Mic.packet(1000) ?? (1, [])
+                if p.is_empty() { break }
+                streamed.append_copy(p)
+            }
+            let _ = Mic.event(1000)
+            if Mic.event(1000) is .Some(.Done { audio, .. }) {
+                assert audio.samples == streamed
+                for i in 0..streamed.len() { assert streamed[i] == (if i < 3200 { samples[i] } else { 0 }) }
+            } else { assert false }
+            Mic.quit()
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+test "a silent WAV is a silent recording, not a fault to explain; a WAV without a rate is refused" {
+    provide { Capture.Inject(Vec.filled(100, 0), 0), Mic.Live(), std.tasks.PoolTasks } {
+        assert Capture.silence_reason("inject") == ""
+    }
+    assert inject_samples((Audio { samples: [1, 2], sample_rate: 0 }).to_wav()) is .None
+    assert inject_samples((Audio { samples: Vec.filled(4410, 0), sample_rate: 44_100 }).to_wav()) is .Some(v) && v.len() >= 1600
+}
+
+test "every error has the words of its card" {
+    assert MicError.NotAllowed.card() == ("Microphone not allowed", "OpenTalk is not allowed to use the microphone. Turn it on in System Settings > Privacy & Security > Microphone.")
+    assert MicError.NotAsked.card() == ("Allow the microphone", "Allow the microphone in the message macOS shows, then try again.")
+    assert MicError.LidClosed.card() == ("The lid is closed", "The Mac's own microphone is off while the lid is closed. Open the lid or choose another microphone.")
+    let general = ("Microphone unavailable", "Check that a microphone is connected and not in use, then try again.")
+    assert MicError.NoDevice.card() == general
+    assert (MicError.System { what: "AudioDeviceStart: 'nope'" }).card() == general
+}

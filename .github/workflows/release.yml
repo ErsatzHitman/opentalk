@@ -1,9 +1,14 @@
-# Builds opentalk.exe (cross-compiled on Linux with mingw-w64, the same path as README
-# "Cross-compile and test on Linux") and publishes it as a GitHub Release asset.
-#   - every push to main updates the rolling "latest" pre-release
-#   - a pushed tag v* (e.g. v1.0.0) creates a normal release for that tag, with the notes in
-#     docs/releases/<tag>.md when that file exists
-#   - "Run workflow" on the Actions tab does the same as a push to main
+# Builds OpenTalk for Windows, macOS and Linux and publishes the files as GitHub Release assets. What is published
+# depends on the one word in tools/release/channel (all rules, and their tests, are in tools/release):
+#   next      a push to main builds and tests, and publishes nothing; "Run workflow" on the Actions tab replaces the
+#             pre-release "next"; tags are refused. The release "latest", which holds the last
+#             version in Rust, is never touched.
+#   latest    a push to main and "Run workflow" replace the rolling pre-release "latest"; a pushed tag v* creates a
+#             normal release for that tag, with the notes in docs/releases/<tag>.md when that file exists
+# Files added to a rolling release by hand (OpenTalk.apk) are never touched.
+#
+# The Mac app is signed with what the repository secrets offer: a Developer ID certificate (and
+# notarized), else a self-signed one, else ad hoc. See "Signing" in docs/DEVELOPMENT.md.
 name: release
 
 on:
@@ -13,58 +18,79 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: true
-
+# Per job and not for the whole workflow: a newer push may end an older build, but never a publish job that
+# has replaced half of the files.
 jobs:
-  build:
+  # First, because a run that may not publish should say so before an hour of building
+  plan:
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      target: ${{ steps.plan.outputs.target }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install mingw-w64 and the Windows target
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq mingw-w64
-          rustup target add x86_64-pc-windows-gnu
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: x86_64-pc-windows-gnu
-
-      - name: Build release exe
-        run: cargo build --release --locked --target x86_64-pc-windows-gnu
-
-      - name: Check size budget and hash
-        run: |
-          exe=target/x86_64-pc-windows-gnu/release/opentalk.exe
-          size=$(stat -c %s "$exe")
-          echo "opentalk.exe: $size bytes (budget 8,000,000)"
-          test "$size" -le 8000000
-          mkdir dist
-          cp "$exe" dist/opentalk.exe
-          (cd dist && sha256sum opentalk.exe > opentalk.exe.sha256)
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: opentalk-exe
-          path: dist/*
-
-      - name: Publish release
+      - id: plan
+        run: tools/release/publish.sh plan
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            notes="docs/releases/${GITHUB_REF_NAME}.md"
-            if [[ -f "$notes" ]]; then set -- --notes-file "$notes"; else set -- --generate-notes; fi
-            gh release create "$GITHUB_REF_NAME" dist/opentalk.exe dist/opentalk.exe.sha256 \
-              --title "OpenTalk $GITHUB_REF_NAME" --latest "$@"
-          else
-            gh release delete latest --yes --cleanup-tag || true
-            gh release create latest dist/opentalk.exe dist/opentalk.exe.sha256 \
-              --prerelease --latest=false --target "$GITHUB_SHA" --title "Latest build (main)" \
-              --notes "Built from ${GITHUB_SHA::7} on main. Unsigned: Windows SmartScreen may warn on first run (More info > Run anyway)."
-          fi
+
+  # The packages for Windows and Linux, started on the systems they run on
+  build:
+    needs: plan
+    concurrency:
+      group: release-build-${{ github.ref }}
+      cancel-in-progress: true
+    uses: ./.github/workflows/build.yml
+
+  # The Mac app, built, signed and started on every system. A run that publishes nothing also does the tests here, on
+  # the same machines. One that publishes gives the signing secrets to this job and does the tests in the next, because
+  # they run programs of other people (a sound driver, Python packages) that must not get near the secrets.
+  macos:
+    needs: plan
+    concurrency:
+      group: release-macos-${{ github.ref }}
+      cancel-in-progress: true
+    uses: ./.github/workflows/macos.yml
+    with:
+      sign: ${{ needs.plan.outputs.target != 'none' }}
+      tests: ${{ needs.plan.outputs.target == 'none' }}
+    secrets:
+      MACOS_DEVELOPER_ID_P12: ${{ needs.plan.outputs.target != 'none' && secrets.MACOS_DEVELOPER_ID_P12 || '' }}
+      MACOS_DEVELOPER_ID_PASSWORD: ${{ needs.plan.outputs.target != 'none' && secrets.MACOS_DEVELOPER_ID_PASSWORD || '' }}
+      MACOS_SELF_SIGNED_P12: ${{ needs.plan.outputs.target != 'none' && secrets.MACOS_SELF_SIGNED_P12 || '' }}
+      MACOS_SELF_SIGNED_PASSWORD: ${{ needs.plan.outputs.target != 'none' && secrets.MACOS_SELF_SIGNED_PASSWORD || '' }}
+      NOTARY_KEY_P8: ${{ needs.plan.outputs.target != 'none' && secrets.NOTARY_KEY_P8 || '' }}
+      NOTARY_KEY_ID: ${{ needs.plan.outputs.target != 'none' && secrets.NOTARY_KEY_ID || '' }}
+      NOTARY_ISSUER_ID: ${{ needs.plan.outputs.target != 'none' && secrets.NOTARY_ISSUER_ID || '' }}
+
+  # After the package and not beside it: there are too few Macs. Nothing waits for it, as nothing waits for ci.yml.
+  macos-tests:
+    needs: [plan, macos]
+    if: ${{ !cancelled() && needs.plan.outputs.target != 'none' }} # also when `plan` refused to publish
+    concurrency:
+      group: release-macos-${{ github.ref }}
+      cancel-in-progress: true
+    uses: ./.github/workflows/macos.yml
+    with: { package: false, tests: true }
+
+  # One job for all, and never two at a time, because it changes the rolling release in several steps
+  publish:
+    needs: [plan, build, macos]
+    if: needs.plan.outputs.target != 'none'
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { pattern: "opentalk-*", path: dist, merge-multiple: true }
+      - name: Publish
+        run: tools/release/publish.sh dist
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,82 @@
+# The app in every order of events, and its pure parts on any input: tools/tear/run.sh.
+#   quick   500 runs of each model and property and the search for the planted bugs, for each pull request
+#   long    100,000 new runs of each at night, one job for each model and one for the properties
+# A failure prints its smallest case and the command that plays it again. The whole output and the failing cases of
+# properties are kept as an artifact: put its .tear-failures into the repo, and the next run tries those cases first.
+name: tear
+
+on:
+  pull_request:
+  schedule:
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Runs of each model and property
+        default: "100000"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tear-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  quick:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      names: ${{ steps.names.outputs.names }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo tools/linux/build_packages.sh --tests
+      - uses: ./.github/actions/native
+        with: { tests: "true" }
+      - name: 500 runs of each
+        run: tools/tear/run.sh quick
+      - name: Every planted bug is found
+        if: ${{ !cancelled() }}
+        run: MODELS="$PWD/build/tear/models" tools/tear/run.sh bugs
+      # The long jobs also run when the short one found something: they may find more
+      - name: Names for the long runs
+        id: names
+        if: ${{ !cancelled() }}
+        run: echo "names=$(build/tear/models list | awk 'BEGIN { printf "[" } { printf "\"%s\",", $1 } END { print "\"props\"]" }')" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: tear-quick
+          path: |
+            build/tear/out
+            .tear-failures
+          include-hidden-files: true
+
+  long:
+    needs: quick
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.quick.outputs.names != '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        name: ${{ fromJSON(needs.quick.outputs.names) }}
+    name: long ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo tools/linux/build_packages.sh --tests
+      - uses: ./.github/actions/native
+        with: { tests: "true" }
+      - run: tools/tear/run.sh long "$NAME"
+        env:
+          NAME: ${{ matrix.name }}
+          RUNS: ${{ inputs.runs || '100000' }}
+          TIME: 5h # an answer with fewer runs is better than a job that is cut off
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: tear-long-${{ matrix.name }}
+          path: |
+            build/tear/out
+            .tear-failures
+          include-hidden-files: true

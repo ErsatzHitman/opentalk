@@ -1,0 +1,85 @@
+/// 16-bit mono PCM: the one shape every other part of the app sees, and its WAV form.
+namespace mic
+
+/// Capture format handed to callers: 16 kHz mono i16.
+pub const SAMPLE_RATE: u32 = 16_000
+
+/// 16-bit PCM mono audio.
+@derive(Eq, Show)
+pub struct Audio {
+    samples: Vec<i16>
+    sample_rate: u32
+}
+
+pub fn Audio.empty() -> Audio { Audio { samples: [], sample_rate: 0 } }
+
+pub fn Audio.duration_ms(a: Audio) -> u64 {
+    if a.sample_rate == 0 { 0 } else { a.samples.len() * 1000 / a.sample_rate.to_u64() }
+}
+
+/// 44-byte RIFF/WAVE header and 16-bit mono PCM. Used for uploads, cues and saved recordings.
+pub fn wav_bytes(samples: [i16], rate: u32) -> Vec<u8> {
+    let data_len = (samples.len() * 2).to_u32()
+    let b = std.bytes.Bytes.with_capacity(44 + samples.len() * 2)
+    b.push_str("RIFF")
+    b.push_u32_le(36 + data_len)
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)         // fmt chunk size
+    b.push_u16_le(1)          // PCM
+    b.push_u16_le(1)          // mono
+    b.push_u32_le(rate)
+    b.push_u32_le(rate * 2)   // byte rate
+    b.push_u16_le(2)          // block align
+    b.push_u16_le(16)         // bits per sample
+    b.push_str("data")
+    b.push_u32_le(data_len)
+    for s in samples { b.push_u16_le(s.to_u16()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn Audio.to_wav(a: Audio) -> Vec<u8> { wav_bytes(a.samples, a.sample_rate) }
+
+priv fn u16_at(b: [u8], o: u64) -> u16 { b[o].to_u16() | (b[o + 1].to_u16() << 8) }
+priv fn u32_at(b: [u8], o: u64) -> u32 { u16_at(b, o).to_u32() | (u16_at(b, o + 2).to_u32() << 16) }
+
+/// `b[o..o + 4] == tag`.
+priv fn tag_at(b: [u8], o: u64, tag: str) -> bool {
+    for i in 0..4 { if b[o + i] != tag.byte(i) { return false } }
+    true
+}
+
+/// Parse a PCM16 WAV (multi-channel is averaged to mono, odd chunks are skipped). `.None` for
+/// anything else.
+pub fn Audio.from_wav(b: [u8]) -> Option<Audio> {
+    if b.len() < 12 || !tag_at(b, 0, "RIFF") || !tag_at(b, 8, "WAVE") { return .None }
+    let pos: u64 = 12
+    let rate: u32 = 0
+    let channels: u64 = 1
+    let bits: u16 = 16
+    while pos + 8 <= b.len() {
+        let len = u32_at(b, pos + 4).to_u64()
+        let body = pos + 8
+        if tag_at(b, pos, "fmt ") && body + 16 <= b.len() {
+            channels = u16_at(b, body + 2).to_u64()
+            rate = u32_at(b, body + 4)
+            bits = u16_at(b, body + 14)
+        } else if tag_at(b, pos, "data") {
+            if bits != 16 || channels == 0 { return .None }
+            let end = std.num.min(body + len, b.len())
+            let frames = (end - body) / (2 * channels)
+            let samples: Vec<i16> = Vec.with_capacity(frames)
+            for f in 0..frames {
+                let sum: i32 = 0
+                for c in 0..channels { sum += u16_at(b, body + (f * channels + c) * 2).to_i16().to_i32() }
+                samples.push((sum / channels.to_i32()).to_i16())
+            }
+            return .Some(Audio { samples, sample_rate: rate })
+        }
+        pos = body + len + (len & 1)
+    }
+    .None
+}
+
+priv fn u64_at(info: [u8], at: u64) -> u64 { u32_at(info, at).to_u64() | (u32_at(info, at + 4).to_u64() << 32) }
+
+priv fn put_u32le(mut b: Vec<u8>, v: u32) { for i in 0u32..4 { b.push(((v >> (i * 8)) & 0xff).to_u8()) } }

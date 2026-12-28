@@ -1,0 +1,13 @@
+/// Providers, models, languages, local models and secret names: generated tables and lookups. Pure.
+Package {
+    name: "catalog"
+    caps: []
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "conf" }
+        Dep { name: "kit" }
+    ]
+    test_deps: [
+        Dep { name: "golden", caps: [.Fs, .Env] }
+    ]
+}

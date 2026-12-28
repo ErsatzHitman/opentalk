@@ -1,0 +1,87 @@
+/// macOS keycodes and event flags, without macOS: decoding is pure and tested on every platform.
+namespace hotkey
+
+pub const KC_CAPS_LOCK: u32 = 0x39
+pub const KC_FN: u32 = 0x3F
+/// The key press macOS 26+ adds after a bare Globe tap; it opens the emoji picker.
+pub const KC_GLOBE_ACTION: u32 = 0xB3
+pub const F_FN: u64 = 0x800000
+
+/// keycode, virtual key, its own left/right bit, the other side's, the generic one.
+priv const MAC_MODS: [(u32, u32, u64, u64, u64); 8] = [
+    (0x3B, 0xA2, 0x0001, 0x2000, 0x40000), (0x3E, 0xA3, 0x2000, 0x0001, 0x40000),
+    (0x3A, 0xA4, 0x0020, 0x0040, 0x80000), (0x3D, 0xA5, 0x0040, 0x0020, 0x80000),
+    (0x38, 0xA0, 0x0002, 0x0004, 0x20000), (0x3C, 0xA1, 0x0004, 0x0002, 0x20000),
+    (0x37, 0x5B, 0x0008, 0x0010, 0x100000), (0x36, 0x5C, 0x0010, 0x0008, 0x100000),
+]
+
+/// `M_*` bits of an event's flags. Synthetic events may lack the left/right bits; the generic one
+/// then counts as the left key.
+pub fn mac_mods(flags: u64) -> u32 {
+    let mods: u32 = 0
+    for i in 0..8 {
+        let (_, vk, own, other, generic) = MAC_MODS[i]
+        let left = i % 2 == 0
+        if flags & own != 0 || (left && flags & (own | other) == 0 && flags & generic != 0) { mods = mods | mod_bit(vk) }
+    }
+    mods
+}
+
+/// A `flagsChanged` event as (virtual key, down). The event has no up/down bit: the keycode says
+/// which key moved and `flags` is the state after it.
+pub fn mac_flags_edge(keycode: u32, flags: u64) -> Option<(u32, bool)> {
+    if keycode == KC_FN { return .Some((VK_FN, flags & F_FN != 0)) }
+    for i in 0..8 {
+        let (kc, vk, own, other, generic) = MAC_MODS[i]
+        if kc == keycode { return .Some((vk, flags & own != 0 || (flags & generic != 0 && flags & other == 0))) }
+    }
+    .None
+}
+
+/// The virtual key at each keycode of a US keyboard (`kVK_*` of HIToolbox/Events.h).
+priv const ANSI: [u8; 128] = [
+    0x41, 0x53, 0x44, 0x46, 0x48, 0x47, 0x5A, 0x58, 0x43, 0x56, 0xFF, 0x42, 0x51, 0x57, 0x45, 0x52,
+    0x59, 0x54, 0x31, 0x32, 0x33, 0x34, 0x36, 0x35, 0xBB, 0x39, 0x37, 0xBD, 0x38, 0x30, 0xDD, 0x4F,
+    0x55, 0xDB, 0x49, 0x50, 0x0D, 0x4C, 0x4A, 0xDE, 0x4B, 0xBA, 0xDC, 0xBC, 0xBF, 0x4E, 0x4D, 0xBE,
+    0x09, 0x20, 0xC0, 0x08, 0xFF, 0x1B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x80, 0x6E, 0xFF, 0x6A, 0xFF, 0x6B, 0xFF, 0x90, 0xAF, 0xAE, 0xAD, 0x6F, 0x0D, 0xFF, 0x6D, 0x81,
+    0x82, 0xFF, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x83, 0x68, 0x69, 0xFF, 0xFF, 0xFF,
+    0x74, 0x75, 0x76, 0x72, 0x77, 0x78, 0xFF, 0x7A, 0xFF, 0x7C, 0x7F, 0x7D, 0xFF, 0x79, 0x5D, 0x7B,
+    0xFF, 0x7E, 0x2D, 0x24, 0x21, 0x2E, 0x73, 0x23, 0x71, 0x22, 0x70, 0x25, 0x27, 0x28, 0x26, 0xFF,
+]
+
+pub fn mac_ansi_vk(keycode: u32) -> u32 { if keycode < 128 { ANSI[keycode.to_u64()].to_u32() } else { VK_UNMAPPED } }
+
+/// Keycode -> virtual key for a layout; `chars[keycode]` is the character it gives without Shift
+/// (0 = none). A key whose character has no virtual key (the digit row of AZERTY, a dead key) keeps
+/// the one of its US position unless another key already has it.
+pub fn mac_layout(chars: [u32; 128]) -> [u8; 128] {
+    let table: [u8; 128] = [0u8; 128]
+    let taken: [bool; 256] = [false; 256]
+    for kc in 0..128 {
+        let us = ANSI[kc].to_u32()
+        let vk = us
+        if kc < 0x33 && us != VK_RETURN && us != VK_TAB && us != VK_SPACE {
+            vk = vk_of_char(chars[kc])
+            if vk != 0 && taken[vk.to_u64()] { vk = 0 }
+        }
+        if vk != 0 { table[kc] = vk.to_u8(); taken[vk.to_u64()] = true }
+    }
+    for kc in 0..128 {
+        if table[kc] == 0 {
+            let vk = ANSI[kc].to_u64()
+            table[kc] = if taken[vk] { VK_UNMAPPED.to_u8() } else { vk.to_u8() }
+            taken[vk] = true
+        }
+    }
+    table
+}
+
+priv fn vk_of_char(c: u32) -> u32 {
+    if c >= 0x61 && c <= 0x7A { return c - 32 }
+    if c >= 0x41 && c <= 0x5A || c >= 0x30 && c <= 0x39 { return c }
+    match c {
+        0x3B => 0xBA, 0x3D => 0xBB, 0x2C => 0xBC, 0x2D => 0xBD, 0x2E => 0xBE, 0x2F => 0xBF, 0x60 => 0xC0,
+        0x5B => 0xDB, 0x5C => 0xDC, 0x5D => 0xDD, 0x27 => 0xDE, _ => 0,
+    }
+}

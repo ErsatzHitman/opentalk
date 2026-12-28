@@ -1,0 +1,137 @@
+/// What stops a recording before it begins, and both "Test" buttons.
+namespace work
+
+priv fn card(c: Option<core.Card>) -> str { match c { .Some(x) => "${x.title} | ${x.body}", .None => "" } }
+priv fn microphone(a: plat.Access) needs { fake.ConsentCtl } { fake.ConsentCtl.is(plat.Permissions { microphone: a, control: .Granted, pane: "" }) }
+
+test "a recording may start with a key and a microphone" {
+    provide { std.tasks.PoolTasks, fake.Secrets(), fake.Consent(), api.Cancels.Live(), PlotEngine(), Servers.At("", "", "") } {
+        let c = plain()
+        microphone(.Granted)
+        c.stt.provider = .Groq
+        assert card(ready(c)) == "Add your Groq key | Open Settings > Speech-to-Text to add it."
+        fake.SecretsCtl.has(catalog.stt(.Groq).secret, "  ")
+        assert card(ready(c)) == "Add your Groq key | Open Settings > Speech-to-Text to add it."
+        fake.SecretsCtl.has(catalog.stt(.Groq).secret, KEY)
+        assert ready(c) is .None && fake.SecretsCtl.asked() == 0
+        // The microphone comes after the engine
+        microphone(.Denied)
+        assert card(ready(c)) == "Microphone access is off | Turn OpenTalk on in System Settings > Privacy & Security > Microphone."
+        assert fake.ConsentCtl.calls().is_empty()
+        microphone(.NotAsked)
+        assert card(ready(c)) == "Allow the microphone | macOS asks whether OpenTalk may use the microphone. Allow it, then dictate again."
+        assert fake.ConsentCtl.calls() == ["ask microphone"]
+        c.stt.provider = .Openai
+        microphone(.Denied)
+        assert card(ready(c)).starts_with("Add your OpenAI key")
+    }
+}
+
+test "keys that the system keeps back" {
+    provide { std.tasks.PoolTasks, fake.Secrets(), fake.Consent(), api.Cancels.Live(), PlotEngine(), Servers.At("", "", "") } {
+        microphone(.Granted)
+        fake.SecretsCtl.state_is(.Asking { say: "Waiting for your keyring" })
+        let c = plain()
+        assert ready(c) is .Some(_) && fake.SecretsCtl.asked() == 1
+        fake.SecretsCtl.state_is(.Refused { say: "Your keyring is locked" })
+        assert ready(c) is .Some(_) && fake.SecretsCtl.asked() == 2
+        fake.SecretsCtl.state_is(.Broken { say: "The file is damaged." })
+        assert card(ready(c)) == "Your saved keys cannot be read | The file is damaged." && fake.SecretsCtl.asked() == 2
+        assert card(.Some(locked_card(true, "x"))) == "Allow keychain access | macOS asks whether OpenTalk may read your saved keys. Choose Always Allow, then dictate again."
+        assert card(.Some(locked_card(false, "Your keyring is locked"))) == "Unlock your keyring | Your keyring is locked."
+    }
+}
+
+test "a server of one's own needs an address and no key" {
+    provide { std.tasks.PoolTasks, fake.Secrets(), fake.Consent(), api.Cancels.Live(), PlotEngine(), Servers.At("", "", "") } {
+        microphone(.Granted)
+        let c = plain()
+        c.stt.provider = .Custom
+        assert card(ready(c)) == "Set up speech-to-text | Enter your server address in Settings > Speech-to-Text."
+        c.stt.custom_base_url = "http://example.com/v1"
+        assert card(ready(c)) == "Set up speech-to-text | The custom transcription endpoint is invalid or unsupported."
+        c.stt.custom_base_url = "http://127.0.0.1:9"
+        assert ready(c) is .None
+        // For a test the address comes from outside
+        c.stt.custom_base_url = ""
+        provide { Servers.At("http://127.0.0.1:9", "", "") } { assert ready(c) is .None }
+        provide { Servers.At("http://example.com", "", "") } { assert card(ready(c)) == "Set up speech-to-text | The custom transcription endpoint is invalid or unsupported." }
+    }
+}
+
+test "a model on this computer counts as set up" {
+    provide { std.tasks.PoolTasks, fake.Secrets(), fake.Consent(), api.Cancels.Live(), PlotEngine(), Servers.At("", "", "") } {
+        microphone(.SomeApps)
+        assert card(ready(offline(WHOLE))).starts_with("Set up speech-to-text | ")
+        assert card(ready(offline(""))).starts_with("Set up speech-to-text | ")
+        LocalCtl.has(WHOLE)
+        assert ready(offline(WHOLE)) is .None
+        // Another one does not help
+        assert ready(offline(STREAMS)) is .Some(_)
+    }
+}
+
+/// The button's answer and the questions to the model.
+priv fn tried(kind: core.TestKind, c: conf.Config, sample: mic.Audio, p: Plot, reply: str) -> (core.TestResult, Vec<str>) needs { std.sys.Host, crypt.Crypt } {
+    provide { std.sys.Clock.Test, net.Http.Scripted([answer_of(reply)]), api.Cancels.Live(), api.Tokens.Live(), fake.Board(), Lines(), Servers.At("", "", "") } {
+        provide { OnStage() } {
+            provide { PlotSpeech, PlotSecrets } {
+                Scene.play(p)
+                let r = probe(kind, c, sample)
+                for l in Written.lines() { assert !l.contains(SECRET) }
+                (r, ["${s.request.url} ${question(s.request)}" for s in net.Script.sent() if s.what == .Request])
+            }
+        }
+    }
+}
+
+test "the button for the speech engine" {
+    provide { std.sys.Host, crypt.Crypt.Live } {
+        let good = tried(.Speech, plain(), tone(500), says("um hello"), "").0
+        // As the engine wrote it: the test is about the engine
+        assert good == core.TestResult { kind: .Speech, ok: true, badge: "Transcribed in 600 ms", text: "um hello" }
+        let bad = tried(.Speech, plain(), tone(500), Plot { fault: .Some(api.no_speech()) }, "").0
+        assert bad == core.TestResult { kind: .Speech, ok: false, badge: "Failed", text: api.no_speech().message }
+        assert tried(.Speech, plain(), mic.Audio.empty(), says("x"), "").0.text == "embedded sample is unreadable"
+    }
+}
+
+test "the button for the model" {
+    provide { std.sys.Host, crypt.Crypt.Live } {
+        let c = with_ai()
+        let _ = c.ai_cleanup.rewrite_models.insert("custom", "llama-rewrites")
+        let clean = "I think we should ship the new release on Friday because the client is waiting."
+        let (good, asked) = tried(.Ai, c, mic.Audio.empty(), says(""), clean)
+        assert good == core.TestResult { kind: .Ai, ok: true, badge: "Cleaned in 0 ms", text: clean.clone() }
+        assert asked.len() == 1 && asked[0].contains(SAMPLE_TEXT) && asked[0].starts_with("https://ai.example.com/v1/chat/completions ")
+        assert tried(.Ai, c, mic.Audio.empty(), says(""), "!429").0 == core.TestResult { kind: .Ai, ok: false, badge: "Failed", text: "HTTP 429: no [redacted]" }
+        assert tried(.Ai, c, mic.Audio.empty(), says(""), " ").0.text.starts_with("The reply was rejected: empty")
+        let none = plain()
+        none.ai_cleanup.provider = .Custom
+        assert tried(.Ai, none, mic.Audio.empty(), says(""), clean).0.text == "Not configured: add an API key and a model."
+        c.ai_cleanup.custom_base_url = "http://ai.example.com/v1"
+        assert tried(.Ai, c, mic.Audio.empty(), says(""), clean).0.text.starts_with("The address of your AI server cannot be used.")
+    }
+}
+
+test "the button asks the model of the feature that is on" {
+    provide { std.sys.Host } {
+        for (cleanup, rewrite, want) in [(true, true, "model-c"), (true, false, "model-c"), (false, true, "model-r"), (false, false, "model-c")] {
+            let c = with_ai()
+            c.ai_cleanup.enabled = cleanup
+            c.ai_cleanup.rewrite_enabled = rewrite
+            let _ = c.ai_cleanup.models.insert("custom", "model-c")
+            let _ = c.ai_cleanup.rewrite_models.insert("custom", "model-r")
+            provide { std.sys.Clock.Test, net.Http.Scripted([net.no_answer(.Timeout)]), api.Cancels.Live(), api.Tokens.Live(), crypt.Crypt.Live, fake.Board(), Lines(), Servers.At("", "", "") } {
+                provide { OnStage() } {
+                    provide { PlotSpeech, PlotSecrets } {
+                        assert probe(.Ai, c, mic.Audio.empty()).text == "The model did not answer in time."
+                        assert net.Script.sent().any({ s => s.what == .Request && std.text.from_utf8_lossy(s.request.body).contains(want) })
+                    }
+                }
+            }
+        }
+        let broken = api.ai_broken(.Network { msg: "no route" }, [])
+        assert ai_test_words(plain(), broken) == "Network error: no route" && ai_reason(broken) == "Network(\"no route\")"
+    }
+}

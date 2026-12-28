@@ -1,0 +1,191 @@
+/// Settings, keys, tests and "Reset app data": the core, the gate that holds what needs a key, and one lane for all that
+/// writes. The user may do the next thing at any moment, and every worker takes as long as it likes.
+namespace models
+
+/// A test or job with the key it read and the settings it was given.
+@derive(Copy)
+priv struct Trying { token: u64, key: u64, provider: conf.SttProvider }
+
+priv struct Shop {
+    /// Only its core and its gate; everything around them is the model's.
+    app: runner.App
+    bug: str
+    files: Vec<runner.Order> = []
+    jobs: Vec<runner.Order> = []
+    inbox: Vec<runner.Note> = []
+    /// On disk: the settings, `.None` when there is no file, and the number of the key, 0 for none.
+    disk: Option<conf.Config> = .None
+    key: u64 = 0
+    /// Keys the user has typed so far, and the one that counts.
+    typed: u64 = 0
+    wanted: u64 = 0
+    trying: Vec<Trying> = []
+    /// Changes of the key that were ordered, and carried out.
+    ordered: u64 = 0
+    carried: u64 = 0
+    /// For each test: `ordered` when it was asked for.
+    asked: Vec<(u64, u64)> = []
+    /// The microphone that is open, or waits.
+    opened: Option<u64> = .None
+    recording: Option<u64> = .None
+    resetting: u32 = 0
+    /// Settings were written after the order for the last reset.
+    behind: bool = false
+    /// For each recording: `ordered` when it was asked for.
+    begun: Vec<(u64, u64)> = []
+}
+
+priv fn settings_info() -> tearkit.host.Info {
+    tearkit.host.Info {
+        id: "settings", description: "Order of settings, keys, tests and reset", max_steps: 50, bug: "no-gate"
+        cover: [cover("test waits for a key", 10), cover("microphone waits for a key", 5), cover("all at rest", 20), cover("reset", 10), cover("old answer", 5), cover("answer shown", 4)]
+    }
+}
+
+priv fn settings(o: tearkit.host.Open) needs { tearkit.host.Stage } {
+    let w = Shop { app: runner.App.new(conf.Config {}, .Linux, empty_data(.Linux)), bug: o.bug.clone() }
+    let t = tearkit.host.Turn {}
+    let _ = w.app.core.begin()
+    loop {
+        w.rules(mut t.check)
+        w.offer(mut t.choices)
+        t.seen = "{\"files\":${w.files.len()},\"jobs\":${w.jobs.len()},\"inbox\":${w.inbox.len()},\"key\":${w.key},\"wanted\":${w.wanted},\"trying\":${w.trying.len()}}"
+        let a = tearkit.host.Stage.turn(move t) ?? return
+        t = tearkit.host.Turn {}
+        match a.op() {
+            "Type a key" => { w.typed += 1; w.saves_key(w.typed, mut t.check) }
+            "Remove the key" => w.saves_key(0, mut t.check)
+            "Provider" => {
+                let c = w.app.core.cfg.clone()
+                c.stt.provider = conf.STT_PROVIDERS[a.num("n")]
+                w.tell(.Settings { cfg: c, save: true }, mut t.check)
+            }
+            "Test" => w.tell(.RunTest { kind: .Speech }, mut t.check)
+            "Reset" => { w.resetting += 1; w.behind = false; if w.bug == "reset-overtakes" { w.files.insert(0, .Reset) ?? () } else { w.give(.Reset, mut t.check) } }
+            "Start" => w.tell(.Start, mut t.check)
+            "Cancel" => w.tell(.Cancel, mut t.check)
+            "Loop" => { let n = w.inbox.remove(0) ?? return; w.hears(move n, mut t.check) }
+            "File worker" => { let x = w.files.remove(0) ?? return; w.files_does(move x) }
+            "Job worker" => { let x = w.jobs.remove(a.num("n")) ?? return; w.job_reads(move x, mut t.check) }
+            _ => {
+                let x = w.trying.remove(a.num("n")) ?? return
+                // The number is the provider and the key that were tried
+                let result = core.TestResult { kind: .Speech, ok: true, badge: "${x.key}", text: x.provider.id() }
+                w.inbox.push(.Core { msg: .TestDone { token: if w.bug == "old-test" { w.newest_test() } else { x.token }, result } })
+            }
+        }
+    }
+}
+
+priv fn Shop.offer(w: Shop, mut out: tearkit.host.Choices) {
+    out.op(3, "Type a key")
+    out.op(1, "Remove the key")
+    out.upto(3, "Provider", "n", 2)
+    out.op(3, "Test")
+    out.op(1, "Reset")
+    out.op(2, "Start")
+    out.op(2, "Cancel")
+    if !w.inbox.is_empty() { out.op(12, "Loop") }
+    if !w.files.is_empty() { out.op(12, "File worker") }
+    if !w.jobs.is_empty() { out.upto(6, "Job worker", "n", w.jobs.len() - 1) }
+    if !w.trying.is_empty() { out.upto(5, "Test answers", "n", w.trying.len() - 1) }
+}
+priv fn Shop.newest_test(w: Shop) -> u64 { if w.asked.is_empty() { 0 } else { w.asked[w.asked.len() - 1].0 } }
+
+/// `App.effect` for a key: the core first, then the gate, then the lane.
+priv fn Shop.saves_key(mut w: Shop, key: u64, mut c: tearkit.host.Check) {
+    w.wanted = key
+    w.ordered += 1
+    w.tell(.SecretsChanged, mut c)
+    w.app.gate.saving()
+    w.give(.SetSecret { name: "k", value: if key == 0 { .None } else { .Some("$key") } }, mut c)
+}
+priv fn Shop.give(mut w: Shop, move o: runner.Order, mut c: tearkit.host.Check) {
+    match o.lane() { .Files => w.files.push(move o), .Jobs => w.jobs.push(move o), .System | .Clicks => c.that(false, "lane-of-the-order", "") }
+}
+priv fn Shop.passes(mut w: Shop, move o: runner.Order, mut c: tearkit.host.Check) {
+    if w.bug == "no-gate" { w.give(move o, mut c); return }
+    if w.app.gate.pass(move o) is .Some(now) { w.give(now, mut c) } else { c.label("test waits for a key") }
+}
+
+priv fn Shop.tell(mut w: Shop, move m: core.Msg, mut c: tearkit.host.Check) {
+    let out = core.step(mut w.app.core, move m)
+    for x in out {
+        match x {
+            .SaveConfig => { w.behind = true; w.give(.SaveConfig { cfg: w.app.core.cfg.clone() }, mut c) }
+            .StartTest { token, kind } => { w.asked.push((token, w.ordered)); w.passes(.Probe { token, kind, cfg: w.app.core.cfg.clone() }, mut c) }
+            .ShowTest { result } => {
+                c.label("answer shown")
+                c.that(w.resetting > 0 || result.badge == "${w.wanted}" && result.text == w.app.core.cfg.stt.provider.id(), "answer-is-for-what-is-set", "tried key ${result.badge} at ${result.text}; set: ${w.wanted} at ${w.app.core.cfg.stt.provider.id()}")
+            }
+            .OpenMic { seq } => {
+                w.recording = .Some(seq)
+                w.begun.push((seq, w.ordered))
+                if w.app.gate.may_open(seq) || w.bug == "no-gate" { w.give(.Check { seq, cfg: w.app.core.cfg.clone() }, mut c) } else { c.label("microphone waits for a key") }
+            }
+            .DropMic { seq } => { w.app.gate.forget(seq); w.recording = .None; w.opened = .None }
+            _ => ()
+        }
+    }
+}
+priv fn Shop.opens(mut w: Shop, seq: u64, mut c: tearkit.host.Check) {
+    c.that(w.recording == .Some(seq), "cancelled-never-opens", "the microphone opens for $seq")
+    c.that(w.opened is .None, "microphone-opened-once", "")
+    w.opened = .Some(seq)
+}
+
+priv fn Shop.hears(mut w: Shop, move n: runner.Note, mut c: tearkit.host.Check) {
+    match move n {
+        .Core { msg } => {
+            let reset = msg is .WasReset
+            if reset { w.resetting -= 1; c.label("reset") }
+            if msg is .TestDone { token, .. } && token != w.newest_test() { c.label("old answer") }
+            w.tell(move msg, mut c)
+            // `App.was_reset`: what was written behind the reset must not outlive it
+            if reset && w.behind && w.bug != "reset-outlived" { w.give(.SaveConfig { cfg: w.app.core.cfg.clone() }, mut c) }
+        }
+        // `App.checked`: the recording may be over by now
+        .Checked { seq, .. } => if w.recording == .Some(seq) { w.opens(seq, mut c) }
+        .SecretSaved { .. } => {
+            let (mic, orders) = w.app.gate.saved()
+            if mic is .Some(seq) { w.give(.Check { seq, cfg: w.app.core.cfg.clone() }, mut c) }
+            for o in orders { if o is .Probe { token, kind, cfg } { w.give(.Probe { token, kind, cfg: cfg.clone() }, mut c) } }
+        }
+        _ => ()
+    }
+}
+
+/// `lane_files`.
+priv fn Shop.files_does(mut w: Shop, move o: runner.Order) {
+    match move o {
+        .SaveConfig { cfg } => w.disk = .Some(cfg.clone())
+        .SetSecret { name, value } => { w.carried += 1; w.key = if value is .Some(v) { v.parse_u64() ?? 0 } else { 0 }; w.inbox.push(.SecretSaved { name, why: .None }) }
+        .Reset => {
+            w.disk = .None
+            w.key = 0
+            // Keys that were typed before are gone; those typed since come after it
+            if !w.files.any({ x => x is .SetSecret { .. } }) { w.wanted = 0 }
+            w.inbox.push(.Core { msg: .WasReset })
+        }
+        _ => ()
+    }
+}
+/// A worker begins with a test, or with the question whether a recording may begin: it reads the key now.
+priv fn Shop.job_reads(mut w: Shop, move o: runner.Order, mut c: tearkit.host.Check) {
+    if o is .Probe { token, cfg, .. } {
+        for (t, before) in w.asked { if t == token { c.that(w.carried >= before, "test-with-the-new-key", "test $token read the key after ${w.carried} changes, of $before before it") } }
+        w.trying.push(Trying { token, key: w.key, provider: cfg.stt.provider })
+    }
+    if o is .Check { seq, .. } {
+        for (s, before) in w.begun { if s == seq { c.that(w.carried >= before, "microphone-with-the-new-key", "recording $seq read the key after ${w.carried} changes, of $before before it") } }
+        w.inbox.push(.Checked { seq, refused: .None, setup: false })
+    }
+}
+
+priv fn Shop.rules(w: Shop, mut c: tearkit.host.Check) {
+    if !w.files.is_empty() || !w.inbox.is_empty() || w.resetting > 0 { return }
+    c.label("all at rest")
+    c.that(w.key == w.wanted, "last-key-stays", "on disk ${w.key}, typed ${w.wanted}")
+    let after = w.disk.clone() ?? conf.Config {}
+    c.that(after == w.app.core.cfg, "after-a-restart-the-same", "on disk ${after.stt.provider}, in use ${w.app.core.cfg.stt.provider}")
+}

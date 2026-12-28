@@ -1,0 +1,12 @@
+/// Test support: a Tear model host and Tear property tests.
+Package {
+    name: "tearkit"
+    ffi: Ffi {
+        symbols: [
+            "tear_pbt_*", "memcpy",
+        ]
+        linux: Link { lib_dirs: ["vendor/lib/linux"], libs: ["tear_pbt_ffi", "gcc_s", "m", "pthread", "dl"] }
+        macos: Link { lib_dirs: ["vendor/lib/macos"], libs: ["tear_pbt_ffi"] }
+        windows: Link { lib_dirs: ["vendor/lib/windows"], libs: ["tear_pbt_ffi", "ntdll", "userenv", "ws2_32"] }
+    }
+}

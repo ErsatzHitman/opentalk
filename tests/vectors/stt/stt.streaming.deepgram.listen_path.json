@@ -1,0 +1,8 @@
+{"fn":"stt.streaming.deepgram.listen_path","cases":[
+{"in":{"opts":{"hints":[],"language":null,"model":"nova-3","timeout_ms":0}},"out":["/v1/listen?encoding=linear16&sample_rate=16000&channels=1&model=nova-3&punctuate=true&interim_results=true","nova-3"]},
+{"in":{"opts":{"hints":["Thai"],"language":"th","model":"nova-3","timeout_ms":0}},"out":["/v1/listen?encoding=linear16&sample_rate=16000&channels=1&model=nova-2&punctuate=true&interim_results=true&language=th&keywords=Thai","nova-2"]},
+{"in":{"opts":{"hints":["Open Whispr","Rust","rust"],"language":"pt-BR","model":"nova-3","timeout_ms":0}},"out":["/v1/listen?encoding=linear16&sample_rate=16000&channels=1&model=nova-3&punctuate=true&interim_results=true&language=pt-BR&keyterm=Open%20Whispr&keyterm=Rust","nova-3"]},
+{"in":{"opts":{"hints":[],"language":"auto","model":"nova-3","timeout_ms":0}},"out":["/v1/listen?encoding=linear16&sample_rate=16000&channels=1&model=nova-3&punctuate=true&interim_results=true","nova-3"]},
+{"in":{"opts":{"hints":[],"language":null,"model":"nova-3","timeout_ms":5000}},"out":["/v1/listen?encoding=linear16&sample_rate=16000&channels=1&model=nova-3&punctuate=true&interim_results=true","nova-3"]},
+{"in":{"opts":{"hints":["OpenTalk","Whispr"],"language":"en-US","model":"nova-3","timeout_ms":5000}},"out":["/v1/listen?encoding=linear16&sample_rate=16000&channels=1&model=nova-3&punctuate=true&interim_results=true&language=en-US&keyterm=OpenTalk&keyterm=Whispr","nova-3"]}
+]}

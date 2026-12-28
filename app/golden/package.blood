@@ -1,0 +1,5 @@
+/// Reads the test vectors made from the Rust app. For tests of other packages (`test_deps`).
+Package {
+    name: "golden"
+    caps: [.Fs, .Env]
+}

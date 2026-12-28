@@ -1,0 +1,102 @@
+namespace crypt
+
+/// The throwaway key of the Rust app's own tests; it protects nothing.
+priv const TEST_KEY: str = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDZjjlf7tLguF6x\nr8F85JSlLYQ2K7OFP/3uXCpT1Zoir+5CyiOTjGaY2HXifITW4rbwb0hbECrD3Dvh\nYnn+UggAkxkH15pke3verEA8+5ZTBINWcEuWhBV5HUAy16FMu1NU2hKsgpBcojY4\nEY7792L+gtEDzdeX4W0INvJc3VNc9lECPqf/jtlUGmBWbZdtBrss4Eol7NS1JfsT\n/vkJdrDm+zREdNQhLdXQQx2mxBEs/QaN+kNFPt3EsHOKSUnV6JjliFSbyXHHr55m\npFGJM3gggak0xfBw7OGE1URFdBwHk0iAEorXqme9EaG2x4/KXZ16lhSw66dY33/3\nPH+jfBilAgMBAAECggEAZmVYf9yqiHZ+q2crzJrRk8UOm2iKQEdUP2JF0duRho4D\nuI/nmsTUbVBEe+tbosBmllfqWGINns4DqRtui9MUTSDvAQ/rbSvpq26rdYh8wmo3\nXvHPwfI9IRoxYzy2gKUSnbdeXq+9PrxihJVPFSzk/SGZOw8hUC0b4mfqPuc1G2U9\nkvX0zP1jtb2hqN+mMcYbAnfZyddTjtOsShSMFn9StFvwe+T98JUmmKKCyH2UUuC7\nqbeXv+YTYBx214e2+nvlnWFgG+Fl1KsRE867TcuQ5xukEHT1yognlRvV6CMSzC9W\n1QQ9xyDypywDFWg+Y8EJ7EEYT0NcbKVG/TIOhllbqQKBgQDyi/ozlp5+aBQSyJ9f\npnSTLYqQPIOdoAjZwEhnSI0jCqmMg/fMf3FJ6GPVIjuFM4IETD18sY9tuFcH2Poh\nUgD0YJevQNYKG53ywM2TGMxEvdB68niBeFzIcCYgCaVpmQWH2qAZd2JewzKtaoXI\n7yDnWT6FlNhjR2hvtVxQpyZzZwKBgQDln2LQxfBurndHJIbEyRMnaWSHr978tDe2\nPCcfevAEgoxoQ4FhSMaP8OSEQ6nA+FOQ6vuW07Ue1G4T+Bj5698CtKcaEOzZ1jBU\nh/rFLHl4UFieFTZTgScxpx8oLy8xhEv2wTUjQHS0I8KeTjAeGTzUj7KUu85iZM8f\nPe7kZ6U4EwKBgQC9dfwuehQ6V6B+f7qGo+bh5KwdOTfyU8U2Gw4zp6ef3L9OZPOX\nCWH8QoxhO4lU5kREiS1qjuSj52AMYEAa8QyP2DgEjNflM2dw7Yxnv/IoLEGDGI5r\nTBLl+zy8v+w3DXIVigCPhAMSVNXsQo5Yw/pm3P6KqBdTjb8Vq4x97+OINwKBgE2F\nAooy2Nm04qXM6gaTT3kVto+sSx6LBOfr5NVW3qLXI+mrKImcVRSRIcSZRzzTWPrq\nqacgr9vJoaPyNRRikfZK4MMHBb8A9W4EPh/ExPlePpyX0rBcQMwdfIJHc6pG3JJg\nZb0R7JRIIlLpWItAv+2O2Z4mzSUgnWARu422g+urAoGAD+ckfXUnIGIaokHxvdyu\nb0elwqZF+TigZMPVqS+c3iSfJDkWqAjFPFNXSDavSBz95WCU1IOLXBGANbiI7rKp\ntuA6DaEJZbaG4kEMuPq34zrRqytUpi1rIHR3e7OT/b4stTdD7MyP70j+4pP9JB/X\nErzm2wnHzmRdLqeWvIM8AlM=\n-----END PRIVATE KEY-----"
+priv const DATE: str = "20150830T123600Z"
+priv const AK: str = "AKIDEXAMPLE"
+priv const SK: str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
+
+test "sha256 and hmac vectors" {
+    provide { Crypt.Os, Crypt.Live } {
+        assert hex(Crypt.sha256("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert hex(Crypt.sha256("")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        assert hex(Crypt.hmac_sha256("", "")) == "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad"
+        // RFC 4231, cases 2 and 6 (a key longer than a block)
+        assert hex(Crypt.hmac_sha256("Jefe", "what do ya want for nothing?")) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        assert hex(Crypt.hmac_sha256(Vec.filled<u8>(131, 0xaa), "Test Using Larger Than Block-Size Key - Hash Key First")) == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        let s = Crypt.sha_begin()
+        Crypt.sha_add(mut s, "a")
+        Crypt.sha_add(mut s, "bc")
+        assert Crypt.sha_finish(move s) == Crypt.sha256("abc")
+    }
+}
+
+/// The other tests see only that a result is missing or wrong; this one says which call Windows refused, and with what
+/// NTSTATUS (0xc000000d: a parameter it does not take).
+test "what windows answers" {
+    if std.os.target_os() != 2 { return }
+    provide { Crypt.Os } {
+        let d: [u8; 32] = [0; 32]
+        for text in ["abc", ""] { assert nt("BCryptHash of '$text'", cng_sha256(text, mut d)) == "BCryptHash of '$text': 0x00000000" }
+        for key in ["Jefe", ""] { assert nt("BCryptHash with the key '$key'", cng_hmac(key, "abc", mut d)) == "BCryptHash with the key '$key': 0x00000000" }
+        let h = 0u64
+        assert nt("BCryptCreateHash", Cng.create(ALG_SHA256, mut h, 0, 0, 0, 0, 0)) == "BCryptCreateHash: 0x00000000"
+        for text in ["abc", ""] { assert nt("BCryptHashData of '$text'", Cng.update(h, text, text.len().to_u32(), 0)) == "BCryptHashData of '$text': 0x00000000" }
+        assert nt("BCryptFinishHash", Cng.finish(h, mut d, 32, 0)) == "BCryptFinishHash: 0x00000000"
+        assert nt("BCryptDestroyHash", Cng.destroy(h)) == "BCryptDestroyHash: 0x00000000"
+        assert cng_rs256(TEST_KEY, "header.claims").err() == Option.None
+    }
+}
+
+test "aws sigv4 suite" {
+    provide { Crypt.Os, Crypt.Live } {
+        let a = sigv4("GET", "/", "", [("Host", "example.amazonaws.com"), ("X-Amz-Date", DATE)], "", "us-east-1", "service", DATE, AK, SK)
+        assert a.canonical == "GET\n/\n\nhost:example.amazonaws.com\nx-amz-date:20150830T123600Z\n\nhost;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        assert a.authorization == "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+        let q = sigv4("GET", "/", "Param1=value1&Param2=value2", [("Host", "example.amazonaws.com"), ("X-Amz-Date", DATE)], "", "us-east-1", "service", DATE, AK, SK)
+        assert q.signature == "b97d918cfa904a5beff61c982a1b6f458b799221646efd99d3219ec94cdf2500"
+        let p = sigv4("POST", "/", "", [("X-Amz-Date", DATE), ("Host", "example.amazonaws.com"), ("Content-Type", "application/x-www-form-urlencoded")], "Param1=value1", "us-east-1", "service", DATE, AK, SK)
+        assert p.signature == "ff11897932ad3f4e8b18135d722051e5ac45fc38421b1da7b9d196a0fe09473a"
+        let d = sigv4("POST", "/model/anthropic.claude-v2%3A1/converse", "", [("Host", "h"), ("My-Header2", "  \"a   b   c\" ")], "", "r", "s", DATE, AK, SK)
+        assert d.canonical.starts_with("POST\n/model/anthropic.claude-v2%253A1/converse\n\nhost:h\nmy-header2:\"a b c\"\n\n")
+    }
+}
+
+test "amz dates" {
+    assert amz_date(1440938160) == DATE
+    assert amz_date(0) == "19700101T000000Z"
+    assert amz_date(1709164799) == "20240228T235959Z"
+    assert amz_date(1709251200) == "20240301T000000Z"
+}
+
+test "rs256" {
+    provide { Crypt.Os, Crypt.Live } {
+        assert Crypt.rs256("not a pem", "x") is .None
+        let sig = Crypt.rs256(TEST_KEY, "header.claims") ?? []
+        // RSA PKCS#1 v1.5 is deterministic: the same bytes `openssl dgst -sha256 -sign` gives.
+        assert hex(sig) == "4dca664f1bdfdf6d416e1ea916b4ef41540d78c45f9d01c64a645bbae0cd40190c91ee073ba029ebde4949ac445c355eed83c4930acddd864133a004133cae2f1649d941c8f2e81f3d606e8df7f7d2ba02a548e2a54a8644c2bd864a7be356f1fbae8fa496e9b8c9d970230b7d6316aaa892678951a4d8d533c9ec61b354c7770a78111c9747a68b88f248253d99739724bda2134bd721a49810301f4627a5e3f2cfd19de6324f5a47f1c7a1721f2a52f01689a0e15343cc1b357b4bfe72bb7a46e239dfd9fe9ebb1260534621c227e6e7d8fc06de1940efc74aa07e27e81b8324f17638fa92beda97bb43fe5cc0ec9386b4578d255b8931cf5fef8a376acc6a"
+        assert (jwt_rs256(TEST_KEY, "{}") ?? "").starts_with("eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.e30.")
+    }
+}
+
+test "key parsing for macOS and Windows" {
+    let der = pkcs1(TEST_KEY) ?? []
+    assert hex(der) == "308204a30201000282010100d98e395feed2e0b85eb1afc17ce494a52d84362bb3853ffdee5c2a53d59a22afee42ca23938c6698d875e27c84d6e2b6f06f485b102ac3dc3be16279fe520800931907d79a647b7bdeac403cfb9653048356704b968415791d4032d7a14cbb5354da12ac82905ca23638118efbf762fe82d103cdd797e16d0836f25cdd535cf651023ea7ff8ed9541a60566d976d06bb2ce04a25ecd4b525fb13fef90976b0e6fb344474d4212dd5d0431da6c4112cfd068dfa43453eddc4b0738a4949d5e898e588549bc971c7af9e66a4518933782081a934c5f070ece184d54445741c07934880128ad7aa67bd11a1b6c78fca5d9d7a9614b0eba758df7ff73c7fa37c18a50203010001028201006665587fdcaa88767eab672bcc9ad193c50e9b688a4047543f6245d1db91868e03b88fe79ac4d46d50447beb5ba2c0669657ea58620d9ece03a91b6e8bd3144d20ef010feb6d2be9ab6eab75887cc26a375ef1cfc1f23d211a31633cb680a5129db75e5eafbd3ebc6284954f152ce4fd21993b0f21502d1be267ea3ee7351b653d92f5f4ccfd63b5bda1a8dfa631c61b0277d9c9d7538ed3ac4a148c167f52b45bf07be4fdf0952698a282c87d9452e0bba9b797bfe613601c76d787b6fa7be59d61601be165d4ab1113cebb4dcb90e71ba41074f5ca8827951bd5e82312cc2f56d5043dc720f2a72c0315683e63c109ec41184f435c6ca546fd320e86595ba902818100f28bfa33969e7e681412c89f5fa674932d8a903c839da008d9c04867488d230aa98c83f7cc7f7149e863d5223b853382044c3d7cb18f6db85707d8fa215200f46097af40d60a1b9df2c0cd9318cc44bdd07af27881785cc870262009a569990587daa01977625ec332ad6a85c8ef20e7593e8594d86347686fb55c50a726736702818100e59f62d0c5f06eae77472486c4c91327696487afdefcb437b63c271f7af004828c6843816148c68ff0e48443a9c0f85390eafb96d3b51ed46e13f818f9ebdf02b4a71a10ecd9d6305487fac52c797850589e153653812731a71f282f2f31844bf6c135234074b423c29e4e301e193cd48fb294bbce6264cf1f3deee467a5381302818100bd75fc2e7a143a57a07e7fba86a3e6e1e4ac1d3937f253c5361b0e33a7a79fdcbf4e64f3970961fc428c613b8954e64444892d6a8ee4a3e7600c60401af10c8fd838048cd7e5336770ed8c67bff2282c4183188e6b4c12e5fb3cbcbfec370d72158a008f84031254d5ec428e58c3fa66dcfe8aa817538dbf15ab8c7defe388370281804d85028a32d8d9b4e2a5ccea06934f7915b68fac4b1e8b04e7ebe4d556dea2d723e9ab28899c55149121c499473cd358faeaa9a720afdbc9a1a3f235146291f64ae0c30705bf00f56e043e1fc4c4f95e3e9c97d2b05c40cc1d7c824773aa46dc926065bd11ec94482252e9588b40bfed8ed99e26cd25209d6011bb8db683ebab0281800fe7247d752720621aa241f1bddcae6f47a5c2a645f938a064c3d5a92f9cde249f243916a808c53c53574836af481cfde56094d4838b5c118035b888eeb2a9b6e03a0da10965b686e2410cb8fab7e33ad1ab2b54a62d6b2074777bb393fdbe2cb53743eccc8fef48fee293fd241fd712bce6db09c7ce645d2ea796bc833c0253"
+    let blob = rsa_blob(der) ?? []
+    assert blob.len() == 24 + 3 + 256 + 128 + 128
+    assert blob.slice(0, 4) == b"RSA2"
+    assert pkcs1("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----") is .None
+}
+
+test "bedrock request with a session token" {
+    provide { Crypt.Os, Crypt.Live } {
+        let b = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"text\":\"hi\"}]}]}"
+        let r = sigv4("POST", "/model/anthropic.claude-3-haiku-20240307-v1%3A0/converse", "", [("content-type", "application/json"), ("host", "bedrock-runtime.us-east-1.amazonaws.com"), ("x-amz-date", "20240115T103000Z"), ("x-amz-security-token", "SESSIONTOKEN/abc+def==")], b, "us-east-1", "bedrock", "20240115T103000Z", AK, SK)
+        assert r.signature == "57d7cbfbdde32ba30d4436096b202b8798dc50470fc573ecc03564d5b04047ed"
+    }
+}
+
+/// 512 bits, made for this test, under the password "x".
+priv const LOCKED_KEY: str = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIBvTBXBgkqhkiG9w0BBQ0wSjApBgkqhkiG9w0BBQwwHAQIwUBDXf8H15UCAggA\nMAwGCCqGSIb3DQIJBQAwHQYJYIZIAWUDBAEqBBAFE7yMISdbHehWZUrAZP/NBIIB\nYHNz2eEUqz9azF7QkcNHdC5isWNVvcLGTaJRm763hgWf7Z5WRRrosQaMbN8/fPAC\n1KZnRFOxgaICY2sIkYogyhRzq2nw/sV5CvoIUQnTwY20UELHG836Uq74w3IsC2b1\n/bRRFa2ckCGHTiUyFhjXmamunpO+zzKY6ADpnRAhUrOkYYM/Qwz4vwNZFG3DSPmC\nmesOdEdbRPxNViujguXugSl6TT2LsL4wsURwqGl02+VCWn/8fILm4cVmxkk3EB7l\nv8tl1NK6oAsLlYoiZO2x1uOyQWh14HEgB7r2/XCNZiuxHVlxdw6Xb70x37/0Bq4s\nhUpGqMPV4oj78K5ZJ3EbOatCmM8lcwAR3VsLR1CwJENohfBPUSjjqgSOGgtL1Sme\n15CzKUuGQUdW6o4EniDFMrTFjcaOO6zKycHWF+gM8LUNqyn8+FZYBvWtgVN5Yv7O\nLjv2QhQVkI2xhf5Au52MX6I=\n-----END ENCRYPTED PRIVATE KEY-----"
+
+/// Only the form Google hands out, on every system and as in the Rust app. OpenSSL would take more,
+/// and would ask for a password on the terminal.
+test "other forms of a key" {
+    provide { Crypt.Os, Crypt.Live } {
+        let old = std.enc.base64_str(pkcs1(TEST_KEY) ?? [], .Standard)
+        let lines = ""
+        for i in 0..old.len() { if i > 0 && i % 64 == 0 { lines.push("\n") }; lines.push(old[i..i + 1]) }
+        assert Crypt.rs256("-----BEGIN RSA PRIVATE KEY-----\n$lines\n-----END RSA PRIVATE KEY-----\n", "x") is .None
+        assert Crypt.rs256(LOCKED_KEY, "x") is .None
+    }
+}

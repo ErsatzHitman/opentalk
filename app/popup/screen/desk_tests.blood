@@ -1,0 +1,120 @@
+/// The popup with everything around it that matters: Rune without a screen, a clock, and a runner
+/// that keeps the settings.
+namespace popupscreen
+
+pub const WIN: u32 = 1
+
+pub struct Desk {
+    u: tree.Ui
+    p: popup.Popup
+    d: page.Data
+    now: u64 = 10000
+    buf: std.bytes.Bytes
+    asked: u32 = 0
+    /// What the popup gave the runner, since the last `take`.
+    outs: Vec<popup.Out> = []
+    wake: Option<u64> = .None
+    events: Vec<tree.Event> = []
+    /// How often the picker for symbols was asked for.
+    pickers: u32 = 0
+}
+
+pub fn data() -> page.Data { data_on(.Windows) }
+pub fn data_on(os: hotkey.Os) -> page.Data {
+    page.Data { os, version: "2.0.0", now_ms: 1791547200000, utc_offset: 0, history_limit: 200, paths: page.Paths { data: "", config: "", history: "", logs: "", models: "" } }
+}
+/// `n` dictations, the newest first, an hour apart.
+pub fn entries(n: u64) -> Vec<hist.Entry> { [hist.Entry { id: (1000 - i).to_i64(), ts: 1791547200000 - 3600000 * (i.to_i64() + 1), text: "Dictation ${i + 1}", duration_ms: 1000 } for i in 0..n] }
+
+/// The Rune of a test: `fork` this, then `Desk.new`, and `quit` in the end.
+pub fn rune() -> i32 needs { ui.Raw } { ui.run_with(ui.Options { headless: true, app_id: "test", name: "Test", sans: "Liberation Sans, Arial" }) }
+pub fn Desk.new(c: conf.Config, d: page.Data) -> Desk {
+    let x = Desk { u: tree.Ui.new(), p: popup.Popup.new(c, d.clone()), d: d.clone(), buf: std.bytes.Bytes.new() }
+    for i in assets.icons() { x.u.icon_def(i.number(), i.svg()) }
+    // The shortcuts are those of the system in `d`, whichever this runs on
+    let n = x.n()
+    x.u.t_keyboard(n, match d.os { .Windows => .Windows, .Mac => .Mac, .Linux => .Linux })
+    x
+}
+pub fn Desk.quit(mut x: Desk) needs { ui.Raw } { x.u.quit(); ui.send(mut x.u) }
+
+/// Tells the popup something and does what it answers with.
+pub fn Desk.tell(mut x: Desk, move i: popup.In) {
+    let outs = x.p.on(move i, x.now)
+    for o in x.p.send(mut x.u, WIN, outs) {
+        if o is .Wake { ms } { x.wake = .Some(x.now + ms.to_u64()) }
+        x.outs.push(o.clone())
+        // The runner applies what it saved and tells everybody
+        if o is .Effect { effect: .Saved, cfg: .Some(c) } { x.fresh(c) }
+    }
+}
+pub fn Desk.fresh(mut x: Desk, c: conf.Config) { let d = x.d.clone(); x.tell(.Data { cfg: c.clone(), data: move d, phase: .Idle, dark: false }) }
+pub fn Desk.order(mut x: Desk, o: popup.Order) needs { ui.Raw, std.sys.Stdio } { x.tell(.Order { order: o.clone() }); x.step(0.4) }
+
+/// The number of the next command, whose answer `wait` waits for.
+pub fn Desk.n(mut x: Desk) -> u32 { x.asked += 1; x.asked }
+pub fn Desk.wait(mut x: Desk) -> str needs { ui.Raw, std.sys.Stdio } {
+    ui.send(mut x.u)
+    let got: Vec<tree.Event> = []
+    let answer = loop {
+        let e = ui.next(mut x.buf, 30000)
+        if e is .Test { req, ok, text } && req == x.asked { if !ok { std.sys.Stdio.eprintln("not possible: $text") }; assert ok; break text.clone() }
+        // Without a screen nothing of the system opens
+        if e is .Refused { why: "no picker for symbols here", .. } { x.pickers += 1; continue }
+        if e is .Refused { why, .. } { std.sys.Stdio.eprintln("refused: $why"); assert false }
+        got.push(e)
+    }
+    for e in got { x.events.push(e.clone()); x.tell(.Ui { event: e.clone() }) }
+    answer
+}
+/// Lets time pass; what comes of the events is shown too.
+pub fn Desk.step(mut x: Desk, seconds: f32) needs { ui.Raw, std.sys.Stdio } {
+    for _ in 0..3 {
+        x.now += (seconds * 1000.0 / 3.0).to_u64()
+        if x.wake is .Some(at) && x.now >= at { x.wake = .None; x.tell(.Tick) }
+        let n = x.n()
+        x.u.t_step(n, seconds / 3.0)
+        let _ = x.wait()
+    }
+}
+pub fn Desk.key(mut x: Desk, k: str, mods: u8 = 0) needs { ui.Raw, std.sys.Stdio } { let n = x.n(); x.u.t_key(n, WIN, k, mods); let _ = x.wait(); x.step(0.3) }
+/// With the key of shortcuts: Command on a Mac, else Ctrl.
+pub fn Desk.chord(mut x: Desk, k: str, more: u8 = 0) needs { ui.Raw, std.sys.Stdio } { let main = popup.main_key(x.d.os); x.key(k, main | more) }
+pub fn Desk.keys(mut x: Desk, all: [str]) needs { ui.Raw, std.sys.Stdio } { for k in all { x.key(k) } }
+pub fn Desk.typed(mut x: Desk, t: str) needs { ui.Raw, std.sys.Stdio } { let n = x.n(); x.u.t_text(n, WIN, t); let _ = x.wait(); x.step(0.3) }
+pub fn Desk.press(mut x: Desk, key: str) needs { ui.Raw, std.sys.Stdio } { let n = x.n(); x.u.t_press(n, WIN, key); let _ = x.wait(); x.step(0.3) }
+pub fn Desk.wheel(mut x: Desk, key: str, dy: f32) needs { ui.Raw, std.sys.Stdio } { let n = x.n(); x.u.t_wheel(n, WIN, key, dy); let _ = x.wait(); x.step(0.6) }
+pub fn Desk.dump(mut x: Desk) -> str needs { ui.Raw, std.sys.Stdio } { let n = x.n(); x.u.t_dump(n, WIN); x.wait() }
+
+// --- what a dump says
+
+/// The keys of all nodes that have the focus.
+pub fn focused(dump: str) -> str {
+    let v: Vec<str> = []
+    let parts = dump.split("\"focused\"")
+    for i in 0..parts.len() - 1 {
+        let keys = parts[i].split("\"key\":\"")
+        v.push(if keys.len() < 2 { "no key" } else { until_quote(keys[keys.len() - 1]) })
+    }
+    std.text.join(v, " ")
+}
+/// The piece of the dump about the node with `key`, from its key on.
+pub fn after(dump: str, key: str) -> str { let parts = dump.split("\"key\":\"$key\""); if parts.len() < 2 { "" } else { parts[1].clone() } }
+pub fn there(dump: str, key: str) -> bool { !after(dump, key).is_empty() }
+priv fn until_quote(s: str) -> str { s.split("\"")[0].clone() }
+/// What is in the text field `key`.
+pub fn value(dump: str, key: str) -> str { let parts = after(dump, key).split("\"value\":\""); if parts.len() < 2 { "no value" } else { until_quote(parts[1]) } }
+/// Where the node with `key` is; its bounds come before its key.
+pub fn bounds(dump: str, key: str) -> str {
+    let before = dump.split("\"key\":\"$key\"")
+    if before.len() < 2 { return "not there" }
+    let all = before[0].split("\"bounds\":[")
+    all[all.len() - 1].split("]")[0].clone()
+}
+/// The texts in their order.
+pub fn names(dump: str) -> str {
+    let v: Vec<str> = []
+    let parts = dump.split("\"name\":\"")
+    for i in 1..parts.len() { v.push(until_quote(parts[i])) }
+    std.text.join(v, "|")
+}

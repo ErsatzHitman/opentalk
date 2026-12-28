@@ -1,0 +1,99 @@
+/// The calls and messages of tear's property core (`crates/tear-pbt-ffi`, ABI version 2).
+///
+/// Every call reads its input from tear's scratch area and leaves its answer in tear's output
+/// area; both belong to the calling thread, so any thread may call. Numbers are little-endian.
+namespace tearkit.abi
+
+pub shareable extern service Tear {
+    fn abi_version() -> u32 = "tear_pbt_abi_version"
+    fn scratch(bytes: u32) -> Option<std.ffi.MutPtr<u8>> = "tear_pbt_scratch"
+    fn out_ptr() -> std.ffi.Ptr<u8> = "tear_pbt_out_ptr"
+    fn replay_clamp(value: u64, width: u64, toward: u64, new_width: u64, new_toward: u64) -> u64 = "tear_pbt_replay_clamp"
+    fn sanitize_test_id(len: u32) -> u32 = "tear_pbt_sanitize_test_id"
+    /// The two directions of `memcpy`, so this package needs no raw pointer access.
+    fn copy_in(to: std.ffi.MutPtr<u8>, @ptr from_bytes: [u8], n: std.ffi.CSize) = "memcpy"
+    fn copy_out(@ptr mut to: [u8], from_ptr: std.ffi.Ptr<u8>, n: std.ffi.CSize) = "memcpy"
+    fn run_new(len: u32) -> u32 = "tear_pbt_run_new"
+    fn run_next(handle: u32) -> u32 = "tear_pbt_run_next"
+    fn run_report(handle: u32, words: u32, len: u32) -> u32 = "tear_pbt_run_report"
+    fn run_free(handle: u32) = "tear_pbt_run_free"
+}
+
+/// The ABI this file was written for.
+pub const VERSION: u32 = 2
+/// The status of a call that failed; the output holds the reason.
+pub const ERROR: u32 = 0xffff_ffff
+
+/// Hands tear the input of the next call: `words` (raw little-endian `u64`s), then `msg`.
+pub fn put(words: [u8], msg: [u8]) needs { Tear } {
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(words)
+    input.push_bytes(msg)
+    // Without room the scratch area stays as it was, and the call that reads it fails.
+    if Tear.scratch(input.len().to_u32()) is .Some(p) { Tear.copy_in(p, input, std.ffi.CSize.from_u64(input.len())) }
+}
+
+/// The last call's answer: `u64` words, then a message.
+pub struct Answer { pub words: Vec<u8>, pub msg: Vec<u8> }
+
+pub fn take() -> Answer needs { Tear } {
+    let p = Tear.out_ptr()
+    let head: [u8; 8] = [0; 8]
+    Tear.copy_out(mut head, p, std.ffi.CSize.from_u64(8))
+    let r = Reader.new(head.to_vec())
+    let words = 8 + r.u32().to_u64() * 8
+    let size = words + r.u32().to_u64()
+    let all: Vec<u8> = Vec.filled(size, 0)
+    Tear.copy_out(mut all, p, std.ffi.CSize.from_u64(size))
+    Answer { words: all[8..words].to_vec(), msg: all[words..size].to_vec() }
+}
+
+/// The string message the last call answered with.
+pub fn take_str() -> str needs { Tear } {
+    let answer = take()
+    let r = Reader.new(answer.msg.clone())
+    r.str()
+}
+
+/// Reads a message. A message shorter than its format says is a bug here or in tear, so it traps.
+pub struct Reader { pub bytes: Vec<u8>, pub at: u64 }
+
+pub fn Reader.new(move bytes: Vec<u8>) -> Reader { Reader { bytes: move bytes, at: 0 } }
+
+pub fn Reader.u8(mut r: Reader) -> u8 {
+    r.at += 1
+    r.bytes[r.at - 1]
+}
+
+pub fn Reader.bool(mut r: Reader) -> bool { r.u8() != 0 }
+
+pub fn Reader.u32(mut r: Reader) -> u32 {
+    let v: u32 = 0
+    for i in 0..4 { v |= r.u8().to_u32() << (8 * i).to_u32() }
+    v
+}
+
+pub fn Reader.u64(mut r: Reader) -> u64 {
+    let low = r.u32().to_u64()
+    low | (r.u32().to_u64() << 32)
+}
+
+pub fn Reader.f64(mut r: Reader) -> f64 { std.f64.from_bits(r.u64()) }
+
+pub fn Reader.str(mut r: Reader) -> str {
+    let n = r.u32().to_u64()
+    r.at += n
+    std.text.from_utf8_lossy(r.bytes[r.at - n..r.at])
+}
+
+pub fn Reader.opt_str(mut r: Reader) -> Option<str> {
+    if r.bool() { .Some(r.str()) } else { .None }
+}
+
+/// Appends one length-prefixed string.
+pub fn push_text(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+
+pub fn push_flag(mut b: std.bytes.Bytes, on: bool) { b.push_byte(if on { 1 } else { 0 }) }

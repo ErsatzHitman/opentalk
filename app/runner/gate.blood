@@ -1,0 +1,34 @@
+/// A key the user has just typed is on its way to the disk. What needs a key waits for it: a
+/// dictation or a test started by the next click must not use the old one.
+namespace runner
+
+pub struct Gate {
+    /// `SetSecret` orders without their answer.
+    priv owed: u32 = 0
+    priv held: Vec<Order> = []
+    /// The recording whose microphone waits.
+    priv mic: Option<u64> = .None
+}
+pub fn Gate.saving(mut g: Gate) { g.owed += 1 }
+/// The order, to be given now; `.None`: it is kept until the keys are saved.
+pub fn Gate.pass(mut g: Gate, move o: Order) -> Option<Order> {
+    if g.owed == 0 { return .Some(move o) }
+    g.held.push(move o)
+    .None
+}
+/// True: open the microphone now.
+pub fn Gate.may_open(mut g: Gate, seq: u64) -> bool {
+    if g.owed == 0 { return true }
+    g.mic = .Some(seq)
+    false
+}
+/// Recording `seq` was cancelled.
+pub fn Gate.forget(mut g: Gate, seq: u64) { if g.mic == .Some(seq) { g.mic = .None } }
+/// One answer came: what may go on now, the microphone first.
+pub fn Gate.saved(mut g: Gate) -> (Option<u64>, Vec<Order>) {
+    if g.owed > 0 { g.owed -= 1 }
+    if g.owed > 0 { return (.None, []) }
+    let seq = g.mic
+    g.mic = .None
+    (seq, std.mem.take(mut g.held))
+}

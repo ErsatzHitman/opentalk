@@ -1,0 +1,14 @@
+{"fn":"daemon.app.pipeline.rewrite_card","cases":[
+{"in":{"e":"Timeout"},"out":["Rewrite timed out","Pasted your text as dictated."]},
+{"in":{"e":"NotConfigured"},"out":["Add an AI key to rewrite","Pasted your text as dictated. Add a key in Settings."]},
+{"in":{"e":{"Network":""}},"out":["AI provider unreachable","Pasted your text as dictated."]},
+{"in":{"e":{"Network":"down"}},"out":["AI provider unreachable","Pasted your text as dictated."]},
+{"in":{"e":{"InvalidOutput":""}},"out":["Rewrite didn't look right","Pasted your text as dictated."]},
+{"in":{"e":{"InvalidOutput":"refusal"}},"out":["Rewrite didn't look right","Pasted your text as dictated."]},
+{"in":{"e":{"Http":{"detail":"","status":401}}},"out":["Check your AI key","Pasted your text as dictated."]},
+{"in":{"e":{"Http":{"detail":"","status":403}}},"out":["Check your AI key","Pasted your text as dictated."]},
+{"in":{"e":{"Http":{"detail":"","status":429}}},"out":["AI provider rate limited","Pasted your text as dictated."]},
+{"in":{"e":{"Http":{"detail":"","status":500}}},"out":["AI provider unreachable","Pasted your text as dictated."]},
+{"in":{"e":{"Http":{"detail":"x","status":401}}},"out":["Check your AI key","Pasted your text as dictated."]},
+{"in":{"e":{"Http":{"detail":"x","status":500}}},"out":["AI provider unreachable","Pasted your text as dictated."]}
+]}

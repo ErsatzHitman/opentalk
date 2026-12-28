@@ -1,0 +1,83 @@
+/// Which master key counts, and what is known about the one in the keyring. Pure: [[linsys.LinuxSecrets]] does
+/// the looking and the asking and feeds the answers in here.
+namespace linsys.vault
+
+/// The keyring's side.
+@derive(Eq)
+pub enum State {
+    /// Not looked yet, or the last look failed: `why`.
+    Unread { why: str }
+    /// It works and holds no key of ours.
+    Missing
+    /// Only a dialog can open it, and none is on screen. Also after the user closed one.
+    Locked
+    /// The dialog is on screen, or about to be.
+    Asking
+    /// There is no keyring on this system, at least not now.
+    NoService
+    Ready { key: Vec<u8> }
+}
+pub const CONFIRM: str = "Unlock your keyring first, then try again"
+pub const NO_KEY: str = "the keyring has no key for the saved values"
+pub const NO_RING: str = "there is no keyring to open the saved values with"
+
+pub fn settle(f: linsys.keyring.Found) -> State {
+    match f {
+        .Key(k) => .Ready { key: k.clone() }
+        .Missing => .Missing
+        .NeedsUser | .Refused => .Locked
+        .NoService => .NoService
+        .Broken(why) => .Unread { why: why.clone() }
+    }
+}
+/// Is it time for another quiet look? A key is kept, and while the user is being asked there is nothing to see.
+/// Everything else can change behind our back (the user unlocks the keyring, a service starts), but a page that
+/// asks for ten values in a row gets by with one look. `create`: a value is being saved, which wants the newest
+/// answer, except that a service which just now did not answer is not waited for a second time. `age_ms`: since the
+/// last look.
+pub fn look_again(s: State, create: bool, age_ms: u64) -> bool {
+    match s { .Ready { .. } | .Asking => false, .Unread { .. } => age_ms >= if create { 500 } else { 2000 }, _ => create || age_ms >= 2000 }
+}
+
+/// There may be two keys: `master.key` from a time without a keyring, and one in the keyring. The file wins as
+/// long as it opens what is saved, and the keyring is then not even asked. No key is ever moved, replaced or
+/// deleted: a mistake would cost all saved keys.
+pub enum Pick {
+    File(Vec<u8>)
+    /// The keyring's key: ask for it, or use it when it was asked.
+    Ring
+}
+/// `file`: the bytes of `master.key`, if there is one. `ring`: the keyring's answer, once it was `asked`.
+/// `opens(key)`: it opens at least one saved value, or nothing is saved. When neither key fits, the file serves
+/// for new values, and the old ones stay as they are, unreadable.
+pub fn pick(file: Option<Vec<u8>>, asked: bool, ring: Option<Vec<u8>>, opens: |Vec<u8>| -> bool) -> Pick {
+    let .Some(f) = file else { return .Ring }
+    if opens(f) { return .File(f.clone()) }
+    if !asked || (ring is .Some(r) && opens(r)) { .Ring } else { .File(f.clone()) }
+}
+
+test "file and keyring" {
+    let (a, b): (Vec<u8>, Vec<u8>) = ([1], [2])
+    // Only one of them, or both the same.
+    assert pick(.Some(a.clone()), false, .None, { _ => true }) is .File(_)
+    assert pick(.None, false, .None, { _ => true }) is .Ring
+    assert pick(.Some(a.clone()), true, .Some(a.clone()), { k => k == a }) is .File(_)
+    // A keyring that turns up later changes nothing.
+    assert pick(.Some(a.clone()), true, .Some(b.clone()), { k => k == a }) is .File(_)
+    // Two different ones: the one that fits.
+    assert pick(.Some(a.clone()), false, .None, { k => k == b }) is .Ring
+    assert pick(.Some(a.clone()), true, .Some(b.clone()), { k => k == b }) is .Ring
+    assert pick(.Some(a.clone()), true, .Some(b.clone()), { _ => false }) is .File(_)
+    assert pick(.Some(a.clone()), true, .None, { _ => false }) is .File(_)
+}
+
+test "when the keyring is looked at again" {
+    let ready = settle(.Key([1, 2]))
+    assert ready == State.Ready { key: [1, 2] }
+    assert !look_again(ready, true, 99_999) && !look_again(.Asking, true, 99_999)
+    for s in [settle(.Missing), settle(.NeedsUser), settle(.Refused), settle(.NoService)] {
+        assert look_again(s, true, 0) && look_again(s, false, 2000) && !look_again(s, false, 100)
+    }
+    let broken = settle(.Broken("bus"))
+    assert !look_again(broken, true, 100) && look_again(broken, true, 500) && !look_again(broken, false, 500) && look_again(broken, false, 2000)
+}

@@ -1,0 +1,289 @@
+/// RFC 6455 client over a byte stream that libcurl opened (`CURLOPT_CONNECT_ONLY`): libcurl does DNS,
+/// proxy, TLS and certificate checks, this file the upgrade request and the frames.
+///
+/// Not libcurl's own WebSocket API: it is compiled in only from 8.11 on, so neither Ubuntu 24.04
+/// (8.5) nor the libcurl of macOS 15 (8.7) has it.
+namespace net
+
+priv const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+/// Largest message accepted from a server.
+priv const WS_MAX: u64 = 67_108_864
+/// A socket that takes no byte for this long is dead.
+priv const WS_STALL_NS: u64 = 5_000_000_000
+/// How long to wait for the server's half of the closing handshake.
+priv const WS_BYE_NS: u64 = 2_000_000_000
+
+@derive(Copy, Eq)
+priv enum WsPhase { Connecting, Upgrading, Open }
+
+priv struct Ws {
+    phase: WsPhase = .Connecting,
+    /// Upgrade request, then frames; `sent` bytes of it are on their way.
+    tx: std.bytes.Bytes,
+    sent: u64 = 0,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    accept: str,
+    /// Fragments of the message being received, and whether it is text.
+    parts: Vec<u8> = [],
+    text: bool = false,
+    inside: bool = false,
+    /// Frames asked for before the socket was open.
+    early: std.bytes.Bytes = std.bytes.Bytes.new(),
+    deadline: u64 = 0,
+    progress: u64 = 0,
+    bye_sent: bool = false,
+    over: bool = false,
+}
+
+priv fn ws_new(req: Request, agent: str) -> Ws needs { std.sys.Random } {
+    let nonce = std.sys.Random.bytes(16) ?? Vec.filled<u8>(16, 7)
+    let key = std.enc.base64_str(nonce, .Standard)
+    let url = http_url(req.url)
+    let host = authority(url)
+    let default = if has_prefix(url, "https://") { ":443" } else { ":80" }
+    if host.ends_with(default) { host = host[..host.len() - default.len()].clone() }
+    let at = (url.find("://") ?? 0) + 3 + authority(url).len()
+    let path = url[at..].clone()
+    path = path[..path.find("#") ?? path.len()].clone()
+    if !path.starts_with("/") { path = "/$path" }
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("GET $path HTTP/1.1\r\nHost: $host\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\n")
+    if find_header(req.headers, "User-Agent") is .None { tx.push_str("User-Agent: $agent\r\n") }
+    for h in req.headers { tx.push_str("${h.name}: ${h.value}\r\n") }
+    tx.push_str("\r\n")
+    Ws { tx, accept: ws_accept(key), deadline: if req.timeout_ms == 0 { 0 } else { std.perf.now_ns() + req.timeout_ms * 1_000_000 } }
+}
+
+/// What a server answers to `Sec-WebSocket-Key`.
+pub fn ws_accept(key: str) -> str {
+    let digest = std.crypto.sha1("$key$WS_GUID")
+    std.enc.base64_str(digest, .Standard)
+}
+
+/// Appends one masked frame (a client masks everything it sends).
+priv fn put_frame(mut out: std.bytes.Bytes, opcode: u8, payload: [u8]) needs { std.sys.Random } {
+    let n = payload.len
+    out.push_byte(0x80 | opcode)
+    if n < 126 { out.push_byte(0x80 | n.to_u8()) }
+    else if n < 65_536 { out.push_byte(0x80 | 126); out.push_u16_be(n.to_u16()) }
+    else { out.push_byte(0x80 | 127); out.push_u64_be(n) }
+    // The mask only has to be unpredictable to someone else's proxy; it protects no secret.
+    let mask = std.sys.Random.bytes(4) ?? Vec.filled<u8>(4, 0x5a)
+    out.push_bytes(mask)
+    let at = out.len()
+    out.push_bytes(payload)
+    let body = out.slice_mut(at, at + n)
+    for i in 0..n { body[i] = body[i] ^ mask[i & 3] }
+}
+
+priv fn ws_queue(mut w: Ws, opcode: u8, payload: [u8]) needs { std.sys.Random } {
+    if w.over || w.bye_sent { return }
+    if w.phase == .Open {
+        if w.sent == w.tx.len() { w.progress = std.perf.now_ns() }
+        put_frame(mut w.tx, opcode, payload)
+    } else { put_frame(mut w.early, opcode, payload) }
+}
+
+priv fn ws_say(mut w: Ws, m: Message) needs { std.sys.Random } {
+    match m {
+        .Text { text } => ws_queue(mut w, 1, text)
+        .Binary { bytes } => ws_queue(mut w, 2, bytes)
+    }
+}
+
+priv fn ws_bye(mut w: Ws, code: u16, reason: str) needs { std.sys.Random } {
+    let p = std.bytes.Bytes.new()
+    p.push_u16_be(code)
+    p.push_str(reason[..reason.floor_char_boundary(std.num.min(reason.len(), 120))])
+    ws_queue(mut w, 8, p)
+    w.bye_sent = true
+    w.deadline = std.perf.now_ns() + WS_BYE_NS
+}
+
+priv enum Step { More, End { e: Event } }
+
+/// One round of non-blocking work for a socket. False = over.
+priv fn pump_ws(mut t: Transfer, mut fds: Vec<u64>, mut wait: u64) -> bool needs { Curl, std.sys.Random } {
+    let w = std.mem.replace(mut t.ws, .None) ?? return false
+    let step = ws_round(t, mut w, mut fds, mut wait)
+    t.ws = .Some(move w)
+    match move step {
+        .More => true
+        .End { e } => { emit(t, move e); false }
+    }
+}
+
+priv fn ws_round(t: Transfer, mut w: Ws, mut fds: Vec<u64>, mut wait: u64) -> Step needs { Curl, std.sys.Random } {
+    let now = std.perf.now_ns()
+    if t.result is .Some(code) && code != E_OK { return .End { e: .Failed { why: explain(t.h, code, c_text(t.note)) } } }
+    if w.phase == .Connecting && t.result is .Some { w.phase = .Upgrading; w.progress = now }
+    if w.deadline != 0 && now >= w.deadline {
+        return .End { e: if w.bye_sent { .Closed { code: 1006, reason: "" } } else { .Failed { why: .Timeout } } }
+    }
+    if w.deadline != 0 { wait = std.num.min(wait, (w.deadline - now) / 1_000_000 + 1) }
+    if w.phase == .Connecting { return .More }
+
+    // Read first: a peer that closed answers our next write with a reset, and the system then throws
+    // away what it had sent before.
+    let buf: [u8; 16384] = [0; 16384]
+    let eof = false
+    let lost: Option<NetError> = .None
+    let total = 0u64
+    let room = has_room(t)
+    while room {
+        let n: u64 = 0
+        let rc = Curl.easy_recv(t.h, mut buf, mut n)
+        if rc == E_AGAIN { break }
+        if rc != E_OK { lost = .Some(explain(t.h, rc, c_text(t.note))); break }
+        if n == 0 { eof = true; break }
+        w.rx.push_bytes(buf[..n])
+        total += n
+        if total > 1_048_576 { wait = 0; break }
+    }
+    if w.phase == .Upgrading {
+        if ws_upgrade(t, mut w, eof || lost is .Some) is .End { e } { return .End { e } }
+    }
+    if w.phase == .Open {
+        if ws_frames(t, mut w) is .End { e } {
+            // Send our half of the closing handshake; whether it arrives does not matter.
+            let n: u64 = 0
+            if w.sent < w.tx.len() { let _ = Curl.easy_send(t.h, w.tx.view_of()[w.sent..], mut n) }
+            return .End { e }
+        }
+    }
+    // TLS libraries differ on whether a connection dropped without a goodbye is an end or an error.
+    if w.phase == .Open && lost is .Some { eof = true; lost = .None }
+    if lost is .Some(why) { return .End { e: .Failed { why } } }
+    if eof { return .End { e: .Closed { code: 1006, reason: "" } } }
+
+    while w.sent < w.tx.len() {
+        let n: u64 = 0
+        let rc = Curl.easy_send(t.h, w.tx.view_of()[w.sent..], mut n)
+        if rc == E_AGAIN { break }
+        if rc != E_OK { return .End { e: .Failed { why: explain(t.h, rc, c_text(t.note)) } } }
+        w.sent += n
+        w.progress = now
+    }
+    let blocked = w.sent < w.tx.len()
+    if !blocked { w.tx.clear(); w.sent = 0 }
+    else {
+        if now - w.progress > WS_STALL_NS { return .End { e: .Failed { why: .Timeout } } }
+        wait = std.num.min(wait, 250)
+    }
+
+    let fd: i64 = 0
+    let _ = Curl.info_i64(t.h, INFO_ACTIVESOCKET, mut fd)
+    let events = (if room { POLL_IN } else { 0 }) | (if blocked { POLL_OUT } else { 0 })
+    // struct curl_waitfd { curl_socket_t fd; short events; short revents; }: `curl_socket_t` is an
+    // int, but an 8-byte SOCKET on Windows.
+    // With nothing to wait for it stays out: a peer that hung up would wake the engine again and again.
+    if events == 0 { return .More }
+    if std.os.target_os() == 2 { fds.push(fd.to_u64()); fds.push(events) }
+    else { fds.push((fd.to_u64() & 0xffff_ffff) | (events << 32)) }
+    .More
+}
+
+priv fn ws_upgrade(t: Transfer, mut w: Ws, ended: bool) -> Step {
+    let n = w.rx.len()
+    let end = std.bytes.find(w.rx, 0, n, "\r\n\r\n")
+    if end == n {
+        if n > 65_536 { return .End { e: .Failed { why: .Network { msg: "no HTTP answer to the WebSocket request" } } } }
+        return .More
+    }
+    let (status, headers) = parse_head(w.rx.view_of()[..end])
+    if status != 101 {
+        // The reason is in the body ("invalid api key"): wait for the announced length.
+        let want = std.num.parse_u64(find_header(headers, "Content-Length") ?? "0") ?? 0
+        let have = n - end - 4
+        if have < std.num.min(want, 65_536) && !ended { return .More }
+        return .End { e: .Refused { status, body: std.text.from_utf8_lossy(w.rx.view_of()[end + 4..]) } }
+    }
+    let good = eq_ignore_case(find_header(headers, "Upgrade") ?? "", "websocket") && (find_header(headers, "Sec-WebSocket-Accept") ?? "") == w.accept
+    if !good { return .End { e: .Failed { why: .Network { msg: "bad WebSocket handshake" } } } }
+    w.rx.consume(end + 4)
+    w.phase = .Open
+    if !w.bye_sent { w.deadline = 0 }
+    let early = std.mem.take(mut w.early)
+    w.tx.push_bytes(early)
+    emit(t, .Open { headers })
+    .More
+}
+
+/// Handles every whole frame in `rx`.
+priv fn ws_frames(t: Transfer, mut w: Ws) -> Step needs { std.sys.Random } {
+    let at = 0u64
+    let out: Step = .More
+    loop {
+        let (head, len, op, fin) = match frame_at(w.rx.view_of()[at..]) {
+            .Short => break
+            .Bad => { out = ws_break(mut w, 1002, "protocol error"); break }
+            .Whole { head, len, op, fin } => (head, len, op, fin)
+        }
+        let from = at + head
+        at = from + len
+        if op >= 8 {
+            let p = w.rx.view_of()[from..at].to_vec()
+            if op == 9 { ws_queue(mut w, 10, p) }
+            if op == 8 {
+                let code = if p.len() >= 2 { p[0].to_u16() << 8 | p[1].to_u16() } else { 1005u16 }
+                if p.len() == 1 || (p.len() >= 2 && !sendable(code)) { out = ws_break(mut w, 1002, "protocol error"); break }
+                let reason = if p.len() > 2 { std.text.from_utf8_lossy(p[2..]) } else { "" }
+                if !w.bye_sent { ws_queue(mut w, 8, p[..std.num.min(p.len(), 2)]) }
+                w.over = true
+                out = .End { e: .Closed { code, reason } }
+                break
+            }
+            continue
+        }
+        if (op == 0) != w.inside { out = ws_break(mut w, 1002, "protocol error"); break }
+        if op != 0 { w.text = op == 1 }
+        if w.parts.len() + len > WS_MAX { out = ws_break(mut w, 1009, "message too big"); break }
+        w.parts.push_bytes(w.rx.view_of()[from..at])
+        w.inside = !fin
+        if fin {
+            let whole = std.mem.take(mut w.parts)
+            if w.text {
+                let text = std.text.from_utf8(whole) ?? { out = ws_break(mut w, 1007, "text that is not UTF-8"); break }
+                emit(t, .Text { text })
+            } else { emit(t, .Binary { bytes: move whole }) }
+        }
+    }
+    w.rx.consume(at)
+    move out
+}
+
+/// Codes a server may put into a close frame (RFC 6455, 7.4): 1004 to 1006 and 1015 never travel.
+priv fn sendable(code: u16) -> bool { (code >= 1000 && code <= 1014 && !(code >= 1004 && code <= 1006)) || (code >= 3000 && code < 5000) }
+
+priv fn ws_break(mut w: Ws, code: u16, why: str) -> Step needs { std.sys.Random } {
+    ws_bye(mut w, code, why)
+    w.over = true
+    .End { e: .Failed { why: .Network { msg: "WebSocket: $why" } } }
+}
+
+@derive(Eq, Show)
+priv enum FrameAt { Short, Bad, Whole { head: u64, len: u64, op: u8, fin: bool } }
+
+priv fn frame_at(d: [u8]) -> FrameAt {
+    if d.len < 2 { return .Short }
+    let op = d[0] & 0x0f
+    let fin = d[0] & 0x80 != 0
+    // No extension was offered, so no reserved bit may be set; a server never masks.
+    if d[0] & 0x70 != 0 || d[1] & 0x80 != 0 || op > 10 || (op > 2 && op < 8) { return .Bad }
+    let len = (d[1] & 0x7f).to_u64()
+    if op >= 8 && (len > 125 || !fin) { return .Bad }
+    let head = 2u64
+    if len == 126 {
+        if d.len < 4 { return .Short }
+        len = d[2].to_u64() << 8 | d[3].to_u64()
+        head = 4
+    } else if len == 127 {
+        if d.len < 10 { return .Short }
+        len = 0
+        for i in 2..10u64 { len = len << 8 | d[i].to_u64() }
+        head = 10
+        if len > WS_MAX { return .Bad }
+    }
+    if d.len - head < len { return .Short }
+    .Whole { head, len, op, fin }
+}

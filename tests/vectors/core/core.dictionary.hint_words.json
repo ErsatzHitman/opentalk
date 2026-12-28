@@ -1,0 +1,8 @@
+{"fn":"core.dictionary.hint_words","cases":[
+{"in":{"dictionary":[],"snippets":[]},"out":[]},
+{"in":{"dictionary":["OpenWhispr","Supabase"],"snippets":[]},"out":["OpenWhispr","Supabase"]},
+{"in":{"dictionary":["Priya","priya"," OpenTalk "],"snippets":[{"replacement":"Regards","trigger":"my sig"}]},"out":["Priya","OpenTalk","my sig"]},
+{"in":{"dictionary":[],"snippets":[{"replacement":"cal.com/me","trigger":"my cal"},{"replacement":"zoom.us/j/123","trigger":"zoom link"}]},"out":["my cal","zoom link"]},
+{"in":{"dictionary":["OpenWhispr","Supabase"],"snippets":[{"replacement":"cal.com/me","trigger":"my cal"},{"replacement":"zoom.us/j/123","trigger":"zoom link"}]},"out":["OpenWhispr","Supabase","my cal","zoom link"]},
+{"in":{"dictionary":["OpenWhispr"," ","zoom"],"snippets":[{"replacement":"x","trigger":"OPENWHISPR"},{"replacement":"y","trigger":""},{"replacement":"z","trigger":"zoom"}]},"out":["OpenWhispr","zoom"]}
+]}

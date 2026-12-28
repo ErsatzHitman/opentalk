@@ -1,0 +1,118 @@
+/// What only a Mac can show: its pasteboard with several formats, a promise that another program reads, and its
+/// keyboard layout. None of it needs a permission. The clipboard is put back before anything is judged, because a
+/// failed check ends the process at once.
+namespace macin
+
+priv fn check(ok: bool, what: str) needs { std.test.Asserts } { std.r#test.assert_msg(ok, what) }
+
+/// What a user may have copied: a text in four formats, one of them with every byte there is, and a file.
+priv fn rich() -> Snapshot {
+    let all: Vec<u8> = []
+    for i in 0..256u32 { all.push(i.to_u8()) }
+    let text: Vec<(str, Vec<u8>)> = [
+        (PLAIN, std.bytes.of_str("Grüße\nvon 👋")), ("public.html", std.bytes.of_str("<b>Grüße</b>"))
+        ("public.rtf", std.bytes.of_str("{\\rtf1\\ansi Gr\\'fc\\'dfe}")), ("com.opentalk.test.bytes", all)
+    ]
+    Snapshot { items: [text, [(FILE_URL, std.bytes.of_str("file:///System/Library/"))]] }
+}
+/// What `there` lacks of `want`; empty when it has every item and format with the same bytes.
+priv fn missing(want: Snapshot, there: Snapshot) -> str {
+    if there.items.len() != want.items.len() { return "${there.items.len()} items instead of ${want.items.len()}" }
+    let out = ""
+    for i in 0..want.items.len() {
+        for (name, bytes) in want.items[i] {
+            let found = "not there"
+            for (n, b) in there.items[i] { if n == name { found = if b == bytes { "" } else { "${b.len()} bytes that are not the ${bytes.len()} expected" } } }
+            if found != "" { out.push("item $i, $name: $found; ") }
+        }
+    }
+    out
+}
+priv fn why(r: ClipRead) -> str {
+    match r { .Data { .. } => "readable", .TooBig => "too big", .Huge => "huge", .Lost => "lost", .Denied => "denied" }
+}
+/// The clipboard now. `what`: for the message when it cannot be read.
+priv fn board_now(what: str) -> Snapshot needs { Os, std.test.Asserts } {
+    match move snapshot(flow.CAP) {
+        .Data { snap } => return move snap
+        other => std.r#test.fail_msg("$what: the clipboard is ${why(other)}")
+    }
+    Snapshot { items: [] }
+}
+
+/// One test for all of it: tests run at the same time, and there is one clipboard.
+@target(os: "macos") @timeout(ms: 60000)
+test "a clipboard with several formats comes back whole, and a promise is asked for only when it is read" {
+    provide { std.sys.Host, Os } { formats(); promised() }
+}
+priv fn formats() needs { Os, std.test.Asserts } {
+    let before = board_now("before the test")
+    let start = sequence()
+    let put = restore(rich(), start)
+    let first = snapshot(flow.CAP)
+    let ours = write_plain("OpenTalk ä👋")
+    let seq = sequence()
+    let read = read_plain() ?? "nothing"
+    // Somebody copied meanwhile: an old number changes nothing.
+    let _ = restore(rich(), seq - 1)
+    let kept = read_plain() ?? "nothing"
+    let back = restore(rich(), seq)
+    let second = snapshot(flow.CAP)
+    let home = restore(before, sequence())
+    let last = snapshot(flow.CAP)
+
+    check(put && ours && back && home, "written: $put, $ours, $back, $home")
+    check(seq > start, "the change count went from $start to $seq")
+    check(read == "OpenTalk ä👋" && kept == read, "read \"$read\", then \"$kept\"")
+    for (r, what) in [(first, "first"), (second, "after our text")] {
+        if r is .Data { snap } { let gone = missing(rich(), snap); check(gone == "", "$what: $gone") } else { check(false, "$what: the clipboard is ${why(r)}") }
+    }
+    if last is .Data { snap } { let gone = missing(before, snap); check(gone == "", "the clipboard from before: $gone") } else { check(false, "at the end the clipboard is ${why(last)}") }
+}
+
+/// The clipboard as another program sees it, while the main thread serves its loop as in the app: that is where a
+/// promise is asked for. 10 s at most.
+priv fn pbpaste(dir: str, name: str) -> str needs { Os, std.sys.Fs, std.sys.Process } {
+    let c = std.sys.command("/bin/sh")
+    c.args = ["-c", "(LC_ALL=en_US.UTF-8 /usr/bin/pbpaste > \"$1.part\"; mv \"$1.part\" \"$1\") > /dev/null 2>&1 &", "sh", "$dir/$name"]
+    let _ = std.sys.Process.run(c) ?? return "(the shell did not start pbpaste)"
+    let until = std.perf.now_ns() + 10_000_000_000
+    while std.perf.now_ns() < until {
+        if std.sys.Fs.exists("$dir/$name") ?? false { return std.sys.Fs.read_text("$dir/$name") ?? "(what pbpaste wrote cannot be read)" }
+        run_main_loop()
+    }
+    "(no answer within 10 s)"
+}
+
+priv fn promised() needs { Os, std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } {
+    check(Os.is_main() == 1, "a test does not run on the main thread")
+    let dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let before = board_now("before the test")
+    let promise = promise_text("versprochen é👋")
+    if promise is .Some(p) {
+        p.note_sent()
+        for _ in 0..3 { run_main_loop() }
+        let early = p.reads()
+        let text = pbpaste(dir, "promised")
+        let read = p.reads()
+        let home = restore(before, sequence())
+        p.release()
+        let after = pbpaste(dir, "after")
+        check(early.after_ns == 0 && !early.before, "read at ${early.after_ns} before anybody asked")
+        check(text == "versprochen é👋", "the other program read \"$text\"")
+        check(read.after_ns > read.sent_ns && !read.before, "sent at ${read.sent_ns}, read at ${read.after_ns}, before: ${read.before}")
+        check(home && after != text, "the promise is still there: \"$after\"")
+    }
+    check(promise is .Some(_), "macOS took no promise")
+}
+
+@target(os: "macos")
+test "the keyboard layout has every letter once, and a key for v" {
+    provide { Os } {
+        let l = pooled(|| { Layout.read() })
+        let keys = Vec.filled<u32>(26, 0)
+        for k in 0..128 { let v = l.vk[k].to_u32(); if v >= 0x41 && v <= 0x5A { keys[(v - 0x41).to_u64()] += 1 } }
+        check(!keys.any({ n => n != 1 }), "keys for A to Z: $keys")
+        check(l.v_key == ANSI_V || l.vk[l.v_key.to_u64()].to_u32() == 0x56, "Cmd+V is on key ${l.v_key}")
+    }
+}

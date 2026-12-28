@@ -1,0 +1,38 @@
+/// The way to Rune.
+namespace runner
+
+pub shareable service Screen {
+    /// Sends what was written, and starts again.
+    fn send(mut u: tree.Ui)
+    /// Live values, without a tree: the bars of the pill.
+    fn live(values: [(u32, f32, f32)])
+}
+
+pub layer Screen.Rune: Screen needs { ui.Raw } {
+    fn send(mut u: tree.Ui) { ui.send(mut u) }
+    fn live(values: [(u32, f32, f32)]) {
+        let scratch = std.bytes.Bytes.new()
+        ui.set_live(mut scratch, values)
+    }
+}
+
+/// The windows' events, until the bridge closes.
+pub fn pump_ui() needs { Queues, ui.Raw } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        match move ui.next(mut buf, -1) {
+            .Closed => { Queues.post(.UiEnded { code: .None }); return }
+            event => Queues.post(.Ui { event })
+        }
+    }
+}
+
+/// Runs Rune on the main thread, and tells the loop when it is over. The loop may still have to
+/// restore speakers and clipboard, so `main` waits for `Queues.wait_finish` afterwards.
+pub fn run_ui(headless: bool, app_id: str, name: str) -> i32 needs { Queues, ui.Raw } {
+    // No icon in the Dock. The pill has to float also under GNOME, which has no overlays on Wayland.
+    let accessory = std.os.target() is .MacOs
+    let code = ui.run_with(ui.Options { headless, accessory, x11_overlays: true, app_id: app_id.clone(), name: name.clone() })
+    Queues.post(.UiEnded { code: .Some(code) })
+    code
+}

@@ -1,0 +1,107 @@
+/// Single instance and orders from a second start: one CFMessagePort, named and spoken as in the Rust app. Owning
+/// the name is the lock; the system takes it back when the process ends. (LaunchServices already sends a second
+/// click to the running app; this covers a start by path and the command line.)
+namespace macsys.ipc
+
+/// Not changed by `OPENTALK_HOME`: a scratch home does not make a second app.
+pub const PORT: str = "com.opentalk.OpenTalk.daemon"
+priv const QUERY: i32 = 0x800A
+
+pub shareable extern service M {
+    priv fn local(alloc: u64, name: u64, cb: std.ffi.CFn<fn(u64, i32, u64, u64) -> u64>, ctx: Context, freed: u64) -> u64 = "CFMessagePortCreateLocal"
+    priv fn remote(alloc: u64, name: u64) -> u64 = "CFMessagePortCreateRemote"
+    priv fn source(alloc: u64, port: u64, order: i64) -> u64 = "CFMessagePortCreateRunLoopSource"
+    priv fn request(port: u64, id: i32, data: u64, send: f64, recv: f64, mode: u64, mut reply: u64) -> i32 = "CFMessagePortSendRequest"
+    priv fn invalidate(port: u64) = "CFMessagePortInvalidate"
+}
+pub shareable extern service Entry { @c_symbol("ot_mac_port") priv fn on_message() -> std.ffi.CFn<fn(u64, i32, u64, u64) -> u64> }
+/// `CFMessagePortContext`
+@derive(Copy) @repr(C) pub struct Context { version: i64 = 0, info: u64 = 0, retain: u64 = 0, release: u64 = 0, describe: u64 = 0 }
+
+/// `info`: one word of memory, the phase the app shows now. The reply must be a CFData of our own; the port
+/// releases it. Everything but the question for the phase goes to the reader of the news, which knows what is an
+/// order.
+@target(os: "macos") @c_fn("ot_mac_port") pub fn on_message(_port: u64, id: i32, data: u64, info: u64) -> u64 needs { macsys.os.Libc, macsys.cf.C } {
+    if id == QUERY { return macsys.cf.data(word_bytes(macsys.cf.word_at(info))) }
+    if id > 0x8000 && id < 0x9000 { macsys.news.post(id.to_u32(), word_of(macsys.cf.bytes(data)) ?? 0) }
+    0
+}
+pub fn word_bytes(w: u64) -> Vec<u8> { let b: Vec<u8> = []; b.push_u64_le(w); b }
+pub fn word_of(b: [u8]) -> Option<u64> { if b.len() == 8 { .Some(std.bytes.load_u64_le(b, 0)) } else { .None } }
+
+/// `port` 0: the system refused one although nobody owns the name. Then the app runs without orders, because a
+/// broken system must not lock the user out.
+@derive(Copy) pub struct Held { port: u64 = 0, phase: u64 = 0 }
+
+/// `None`: another process owns the name.
+pub fn acquire() -> Option<Held> needs { M, Entry, macsys.cf.C } {
+    let name = macsys.cf.string(PORT)
+    defer macsys.cf.C.CFRelease(name)
+    // Ask first: some systems hand out a second local port of the same name instead of refusing.
+    if owned(name) { return .None }
+    let phase = macsys.cf.C.calloc(1, 8)
+    let port = M.local(0, name, Entry.on_message(), Context { info: phase }, 0)
+    if port == 0 && owned(name) { return .None } // another launch was faster
+    .Some(Held { port, phase })
+}
+priv fn owned(name: u64) -> bool needs { M, macsys.cf.C } {
+    let there = M.remote(0, name)
+    if there != 0 { macsys.cf.C.CFRelease(there) }
+    there != 0
+}
+
+/// Serves the port on this thread until [[hang_up]]. `state`: 0 before, then the run loop, 1 when it is over.
+pub fn serve(port: u64, state: std.sync.Shared<std.sync.Atomic<u64>>) needs { M, macsys.cf.C } {
+    let src = M.source(0, port, 0)
+    if src != 0 {
+        let rl = macsys.cf.C.CFRetain(macsys.cf.C.CFRunLoopGetCurrent()) // for `hang_up`, which releases it
+        macsys.cf.C.CFRunLoopAddSource(rl, src, macsys.cf.constant(c"kCFRunLoopCommonModes"))
+        state.with { a => a.store(rl, .Release) }
+        macsys.cf.C.CFRunLoopRun()
+        macsys.cf.C.CFRelease(src)
+    }
+    state.with { a => a.store(1, .Release) }
+}
+/// Gives the name back and ends [[serve]], whose thread must have been started. At most 2 s, normally at once.
+pub fn hang_up(h: Held, state: std.sync.Shared<std.sync.Atomic<u64>>) needs { M, macsys.cf.C, macsys.os.Libc } {
+    M.invalidate(h.port)
+    let until = macsys.os.now_ms() + 2000
+    let rl: u64 = 0
+    while macsys.os.now_ms() < until {
+        let s = state.with { a => a.load(.Acquire) }
+        if s == 1 { break }
+        // A stop that comes before the loop runs is lost: hence again and again.
+        if s != 0 { rl = s; macsys.cf.C.CFRunLoopStop(rl) }
+        macsys.os.nap(5)
+    }
+    if rl != 0 { macsys.cf.C.CFRelease(rl) }
+}
+/// The same for a port that nobody serves.
+pub fn hang_up_unserved(h: Held) needs { M } { if h.port != 0 { M.invalidate(h.port) } }
+pub fn set_phase(h: Held, code: u64) needs { macsys.cf.C } { if h.phase != 0 { macsys.cf.store(h.phase, [code]) } }
+
+/// To the running app. `None`: nothing runs, or no answer within `wait_ms`. For orders the answer is 0, and means
+/// only that the app has them.
+pub fn send(id: u32, word: u64, wait_ms: u64) -> Option<u64> needs { M, macsys.cf.C } {
+    let name = macsys.cf.string(PORT)
+    let port = M.remote(0, name)
+    macsys.cf.C.CFRelease(name)
+    if port == 0 { return .None }
+    defer macsys.cf.C.CFRelease(port)
+    let d = macsys.cf.data(word_bytes(word))
+    defer macsys.cf.C.CFRelease(d)
+    let s = std.num.clamp(wait_ms, 1, 60_000).to_f64() / 1000.0
+    let ask = id == QUERY.to_u32()
+    let reply: u64 = 0
+    // Without a mode the call is over as soon as the message is on its way.
+    let rc = M.request(port, id.to_i32(), d, s, if ask { s } else { 0.0 }, if ask { macsys.cf.constant(c"kCFRunLoopDefaultMode") } else { 0 }, mut reply)
+    let b = macsys.cf.bytes(reply)
+    if reply != 0 { macsys.cf.C.CFRelease(reply) }
+    if rc != 0 { .None } else if ask { word_of(b) } else { .Some(0) }
+}
+
+test "words survive the wire" {
+    for w in [0u64, 1, 0x100, 0xFFFFFFFFFFFFFFFF] { assert word_of(word_bytes(w)) == Option.Some(w) }
+    assert word_bytes(0x0102) == [2, 1, 0, 0, 0, 0, 0, 0]
+    assert word_of([]) == Option.None && word_of(std.bytes.of_str("short")) == Option.None
+}

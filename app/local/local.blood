@@ -1,0 +1,161 @@
+/// `local/` in the data folder, and the child process that listens on 127.0.0.1 (07, section 6.4).
+namespace local
+
+pub shareable service Engine {
+    /// Models that are complete, in the order of the catalog.
+    fn installed() -> Vec<str>
+    /// MB on the disk of each of [[installed]].
+    fn installed_mb() -> Vec<u32> { [] }
+    /// MB that the first download fetches besides its model; 0 once the engine is here.
+    fn engine_mb() -> u32 { 0 }
+    /// Downloads and unpacking now, in the order they were asked for. What is done or failed stays until it is asked
+    /// for again, cancelled or removed; so does a model that could not be deleted, as `Failed`.
+    fn progress() -> Vec<catalog.Progress>
+    fn install(model: str)
+    fn cancel_install(model: str)
+    fn remove(model: str)
+    /// True once after `installed` or `progress` changed; waits up to `wait_ms`.
+    fn changed(wait_ms: u64) -> bool
+    /// Start the server for this model, and close the one of another. "" closes any.
+    fn warm(model: str)
+    /// [[warm]] for one language. Whisper is started for it, and started again for another.
+    fn warm_for(model: str, language: str) { Engine.warm(model) }
+    fn transcribe(seq: u64, audio: mic.Audio, o: stt.Options) -> stt.Transcript fails { api.Fault }
+    /// A streaming model: like `live.session`.
+    fn stream(seq: u64, o: stt.Options, next: || -> Vec<i16>) -> stt.Transcript fails { api.Fault }
+    /// The install lane; a fork of the app.
+    fn run()
+    /// Quit: stop downloads and the server, at most 1 s.
+    fn shutdown()
+}
+
+/// `dir` is `local/` in the data folder; `OPENTALK_LOCAL_DIR` replaces it. `OPENTALK_LOCAL_MIRROR` is an `http(s)://`
+/// folder with the same file names, for computers that may not reach the usual hosts. `OPENTALK_LOOPBACK` names the
+/// library that confines the server, where it does not lie beside the program.
+pub layer EngineLive(dir: str): Engine needs { Os, net.Http, crypt.Crypt, api.Cancels, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let shop: Shop = real_shop(dir)
+    let news: std.sync.Channel<u8> = open_bell()
+    defer close_bell(move news)
+    let orders: std.sync.Channel<u8> = open_bell()
+    defer close_bell(move orders)
+    let d: Shared<Mutex<State>> = open_desk(news, orders)
+    defer close_desk(move d)
+    fn installed() -> Vec<str> { installed_in(shop.root, shop.models) }
+    fn installed_mb() -> Vec<u32> { [mb(size_of(model_dir(shop.root, id))) for id in installed_in(shop.root, shop.models)] }
+    fn engine_mb() -> u32 { if runtime_ready(shop.runtime, shop.programs()) { 0 } else { shop.runtime.download_mb() } }
+    fn progress() -> Vec<catalog.Progress> { d.with_mutex() { mut s => s.notes.clone() } }
+    fn install(model: str) { if shop.model(model) is .Some(_) { ask_install(d, model) } }
+    fn cancel_install(model: str) { cancel_model(d, shop, model) }
+    fn remove(model: str) { remove_model(d, shop, model) }
+    fn changed(wait_ms: u64) -> bool { await_news(d, news, wait_ms) }
+    fn warm(model: str) { wish(d, model, "") }
+    fn warm_for(model: str, language: str) { wish(d, model, language) }
+    fn transcribe(seq: u64, audio: mic.Audio, o: stt.Options) -> stt.Transcript fails { api.Fault } { hear_all(d, shop, seq, audio, o)? }
+    fn stream(seq: u64, o: stt.Options, next: || -> Vec<i16>) -> stt.Transcript fails { api.Fault } { hear_live(d, shop, seq, o, next)? }
+    fn run() { run_lane(d, orders, shop) }
+    fn shutdown() { close_shop(d) }
+}
+
+/// [[EngineLive]] with a shop of its own: for tests, and for a program that installs more than the catalog has.
+pub layer EngineOf(shop: Shop): Engine needs { Os, net.Http, crypt.Crypt, api.Cancels, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let news: std.sync.Channel<u8> = open_bell()
+    defer close_bell(move news)
+    let orders: std.sync.Channel<u8> = open_bell()
+    defer close_bell(move orders)
+    let d: Shared<Mutex<State>> = open_desk(news, orders)
+    defer close_desk(move d)
+    fn installed() -> Vec<str> { installed_in(shop.root, shop.models) }
+    fn installed_mb() -> Vec<u32> { [mb(size_of(model_dir(shop.root, id))) for id in installed_in(shop.root, shop.models)] }
+    fn engine_mb() -> u32 { if runtime_ready(shop.runtime, shop.programs()) { 0 } else { shop.runtime.download_mb() } }
+    fn progress() -> Vec<catalog.Progress> { d.with_mutex() { mut s => s.notes.clone() } }
+    fn install(model: str) { if shop.model(model) is .Some(_) { ask_install(d, model) } }
+    fn cancel_install(model: str) { cancel_model(d, shop, model) }
+    fn remove(model: str) { remove_model(d, shop, model) }
+    fn changed(wait_ms: u64) -> bool { await_news(d, news, wait_ms) }
+    fn warm(model: str) { wish(d, model, "") }
+    fn warm_for(model: str, language: str) { wish(d, model, language) }
+    fn transcribe(seq: u64, audio: mic.Audio, o: stt.Options) -> stt.Transcript fails { api.Fault } { hear_all(d, shop, seq, audio, o)? }
+    fn stream(seq: u64, o: stt.Options, next: || -> Vec<i16>) -> stt.Transcript fails { api.Fault } { hear_live(d, shop, seq, o, next)? }
+    fn run() { run_lane(d, orders, shop) }
+    fn shutdown() { close_shop(d) }
+}
+
+priv fn real_shop(dir: str) -> Shop needs { Os, std.sys.Process } {
+    let arm = if std.os.target() is .MacOs { apple_silicon() } else { std.os.host_cpu() is .Aarch64 }
+    let runtime = runtime_for(std.os.target(), arm)
+    let own = env("OPENTALK_LOCAL_DIR")
+    let lib = env("OPENTALK_LOOPBACK")
+    if lib == "" { lib = std.path.join(std.path.parent(std.sys.Process.self_path() ?? "") ?? ".", runtime.lib) }
+    let mirror = kit.trim(env("OPENTALK_LOCAL_MIRROR")).clone()
+    while mirror.ends_with("/") { mirror = mirror[..mirror.len() - 1].clone() }
+    Shop { root: if own == "" { dir.clone() } else { own }, models: catalog.local_models(), runtime, lib, mirror }
+}
+
+priv fn close_shop(d: Shared<Mutex<State>>) needs { std.sys.Process, std.sys.Clock } {
+    tell(d) { mut s => s.leaving = true; s.stop = true; s.want = .None }
+    wake(d)
+    halt(d)
+    // The lane puts an unfinished download aside
+    for _ in 0..45u64 {
+        if busy_with(d) == "" { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// A finished recording. Models that take only so much at once get it in pieces, cut in the pauses.
+priv fn hear_all(d: Shared<Mutex<State>>, shop: Shop, seq: u64, audio: mic.Audio, o: stt.Options) -> stt.Transcript needs { Tools, api.Cancels } fails { api.Fault } {
+    let (m, files) = selected(d, shop, o.model)?
+    if audio.samples.is_empty() { fail api.no_speech() }
+    let port = ensure(d, shop, m, files, o.language ?? "", seq)?
+    defer done_with(d)
+    if m.kind.streams() {
+        let at: u64 = 0
+        return transcript(online(seq, port, { => let from = at; at = std.num.min(at + 3200, audio.samples.len()); std.slice.to_vec(audio.samples[from..at]) })?)?
+    }
+    let parts: Vec<str> = []
+    for p in segment.split(audio.samples, audio.sample_rate, m.kind.max_segment_s()) {
+        let text = decode(seq, port, audio.samples[p.0..p.1], audio.sample_rate)?
+        if text != "" { parts.push(text) }
+    }
+    transcript(std.text.join(parts, " "))?
+}
+
+priv fn transcript(text: str) -> stt.Transcript fails { api.Fault } {
+    let t = kit.trim(text).clone()
+    if t == "" { fail api.no_speech() }
+    stt.Transcript { text: t }
+}
+
+/// The sound as it comes, always at 16 kHz. A model that cannot stream hears it when it is complete.
+priv fn hear_live(d: Shared<Mutex<State>>, shop: Shop, seq: u64, o: stt.Options, next: || -> Vec<i16> from { next }) -> stt.Transcript needs { Tools, api.Cancels } fails { api.Fault } {
+    let (m, files) = selected(d, shop, o.model)?
+    if !m.kind.streams() {
+        let all: Vec<i16> = []
+        loop {
+            let packet = next()
+            if packet.is_empty() { break }
+            for s in packet { all.push(s) }
+        }
+        return hear_all(d, shop, seq, mic.Audio { samples: all, sample_rate: 16_000 }, o)?
+    }
+    let port = ensure(d, shop, m, files, o.language ?? "", seq)?
+    defer done_with(d)
+    transcript(online(seq, port, next)?)?
+}
+
+/// What `transcribe` and `stream` need of the settings: the local model, not the one of a provider,
+/// and the language, which Whisper is told.
+pub fn options(c: conf.Config) -> stt.Options {
+    let o = stt.options(c)
+    o.model = c.stt.local_model.clone()
+    o.language = .Some(c.language.clone())
+    o
+}
+
+/// Why the model of the settings cannot be used right now, in the words for the user.
+pub fn problem(c: conf.Config) -> Option<api.Fault> needs { Engine } {
+    let id = kit.trim(c.stt.local_model)
+    let m = catalog.local_model(id) ?? { return .Some(unchosen(id)) }
+    if Engine.installed().contains(m.id) { return .None }
+    .Some(absent(m, Engine.progress()))
+}

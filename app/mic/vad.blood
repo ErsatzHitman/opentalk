@@ -1,0 +1,93 @@
+/// Energy-based voice activity detection and silence trimming.
+///
+/// Thresholds follow OpenWhispr's `localSpeechGate.js`: a frame is speech when
+/// `rms >= 0.003 && peak >= 0.02` (full scale = 1.0). Analysis runs over 20 ms frames; pauses of
+/// up to `HANGOVER_MS` between two speech frames count as speech, so natural gaps inside a
+/// sentence are not cut out.
+namespace mic
+
+pub const FRAME_MS: u64 = 20
+pub const SPEECH_RMS: f32 = 0.003
+pub const SPEECH_PEAK: f32 = 0.02
+/// Longest pause between speech frames still treated as part of the speech.
+pub const HANGOVER_MS: u64 = 300
+/// Recordings shorter than this much detected speech are treated as "nothing said".
+pub const MIN_SPEECH_MS: u64 = 120
+
+@derive(Copy, Eq, Show, Default)
+pub struct VadInfo {
+    /// Total milliseconds classified as speech.
+    speech_ms: u64 = 0
+    first_speech_ms: Option<u64> = .None
+    last_speech_ms: Option<u64> = .None
+    peak_rms: f32 = 0.0
+}
+
+/// True when the recording holds no usable speech.
+pub fn VadInfo.is_silent(i: VadInfo) -> bool { i.first_speech_ms is .None || i.speech_ms < MIN_SPEECH_MS }
+
+/// (rms, peak) of one frame, full scale 1.0.
+priv fn frame_stats(frame: [i16]) -> (f32, f32) {
+    let sum: f64 = 0.0
+    let peak: i32 = 0
+    for s in frame {
+        let v = s.to_f64()
+        sum += v * v
+        peak = std.num.max(peak, s.to_i32().abs())
+    }
+    let rms = std.f64.sqrt(sum / std.num.max(frame.len(), 1).to_f64()) / 32768.0
+    (rms.to_f32(), peak.to_f32() / 32768.0)
+}
+
+/// Energy-based analysis over 20 ms frames.
+pub fn analyze(a: Audio) -> VadInfo {
+    if a.sample_rate == 0 || a.samples.is_empty() { return VadInfo {} }
+    let frame_len = std.num.max(a.sample_rate.to_u64() * FRAME_MS / 1000, 1)
+    let peak_rms: f32 = 0.0
+    let hang = HANGOVER_MS / FRAME_MS
+    // Frame numbers of the first and last speech frame, speech frames so far, and the gap since.
+    let first: Option<u64> = .None
+    let last: u64 = 0
+    let frames: u64 = 0
+    let gap: u64 = 0
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < a.samples.len() {
+        let end = std.num.min(at + frame_len, a.samples.len())
+        // A sliver of a final frame has statistics that are not comparable.
+        if end - at < frame_len / 2 && n > 0 { break }
+        let (rms, peak) = frame_stats(a.samples.view_of()[at..end])
+        peak_rms = std.f32.max(peak_rms, rms)
+        if rms >= SPEECH_RMS && peak >= SPEECH_PEAK {
+            if first is .None { first = .Some(n) } else if gap <= hang { frames += gap }
+            frames += 1
+            last = n
+            gap = 0
+        } else {
+            gap += 1
+        }
+        n += 1
+        at = end
+    }
+    let .Some(f) = first else { return VadInfo { peak_rms } }
+    VadInfo {
+        speech_ms: frames * FRAME_MS
+        first_speech_ms: .Some(f * FRAME_MS)
+        last_speech_ms: .Some(std.num.min((last + 1) * FRAME_MS, a.duration_ms()))
+        peak_rms
+    }
+}
+
+/// Trim leading and trailing non-speech, keeping `pad_ms` around the speech. No speech: unchanged.
+pub fn trim(move a: Audio, pad_ms: u64) -> Audio {
+    let info = analyze(a)
+    let (first, last) = match (info.first_speech_ms, info.last_speech_ms) {
+        (.Some(f), .Some(l)) => (f, l)
+        _ => { return move a }
+    }
+    let per_ms = a.sample_rate.to_u64()
+    let end = std.num.min((last + pad_ms) * per_ms / 1000, a.samples.len())
+    let start = std.num.min((if first > pad_ms { first - pad_ms } else { 0 }) * per_ms / 1000, end)
+    if start == 0 && end == a.samples.len() { return move a }
+    Audio { samples: a.samples.view_of()[start..end].to_vec(), sample_rate: a.sample_rate }
+}

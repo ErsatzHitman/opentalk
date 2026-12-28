@@ -1,0 +1,13 @@
+/// The dictation history: format of a line, and how entries are shown. Pure.
+Package {
+    name: "hist"
+    caps: []
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "kit" }
+    ]
+    test_deps: [
+        Dep { name: "catalog" }
+        Dep { name: "golden", caps: [.Fs, .Env] }
+    ]
+}

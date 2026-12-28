@@ -1,8 +1,8 @@
 package com.opentalk.android.access
 
 /**
- * Port of `apply_smart_spacing` in desktop `src/daemon/paste.rs`: append one space unless the text already ends in
- * whitespace or in an unspaced script (Han, kana, CJK punctuation, fullwidth forms). Hangul is NOT exempt, as on
+ * Port of `apply_smart_spacing` in the desktop app in Rust (`daemon/paste.rs`): append one space unless the text already
+ * ends in whitespace or in an unspaced script (Han, kana, CJK punctuation, fullwidth forms). Hangul is NOT exempt, as on
  * desktop (Korean separates words with spaces). Pure.
  */
 object SmartSpacing {

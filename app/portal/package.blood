@@ -1,0 +1,13 @@
+/// Hotkey, clipboard and keys through the desktop portal (GNOME, KDE).
+Package {
+    name: "portal"
+    deps: [
+        Dep { name: "dbus", allow_ffi: true }
+        Dep { name: "flow" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "read", "write", "close", "poll", "memmove",
+        ]
+    }
+}

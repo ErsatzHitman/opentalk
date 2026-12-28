@@ -1,0 +1,4 @@
+{"fn":"core.dictview.add_words","cases":[
+{"in":{"new":["x","X"],"words":[]},"out":{"added":1,"words":["x"]}},
+{"in":{"new":["a","C","c"," "],"words":["A","b"]},"out":{"added":2,"words":["A","b","C"," "]}}
+]}

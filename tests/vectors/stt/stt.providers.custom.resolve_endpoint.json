@@ -1,0 +1,10 @@
+{"fn":"stt.providers.custom.resolve_endpoint","cases":[
+{"in":{"configured":"http://127.0.0.1:1","model":"my-model"},"out":{"ok":["http://127.0.0.1:1/audio/transcriptions",false]}},
+{"in":{"configured":"http://127.0.0.1:1","model":"whisper-1"},"out":{"ok":["http://127.0.0.1:1/audio/transcriptions",false]}},
+{"in":{"configured":"","model":"whisper-1"},"out":{"err":{"code":"NotConfigured","detail":"","message":"No server URL is set for the custom endpoint. Add it in Settings.","status":null}}},
+{"in":{"configured":"  ","model":"whisper-1"},"out":{"err":{"code":"NotConfigured","detail":"","message":"No server URL is set for the custom endpoint. Add it in Settings.","status":null}}},
+{"in":{"configured":"https://api.example.com/v1/","model":"m"},"out":{"ok":["https://api.example.com/v1/audio/transcriptions",false]}},
+{"in":{"configured":"http://example.com/v1","model":"whisper-1"},"out":{"err":{"code":"NotConfigured","detail":"","message":"The custom transcription endpoint is invalid or unsupported.","status":null}}},
+{"in":{"configured":"my-res.openai.azure.com","model":"whisper"},"out":{"ok":["https://my-res.openai.azure.com/openai/deployments/whisper/audio/transcriptions?api-version=2024-10-21",true]}},
+{"in":{"configured":"http://127.0.0.1:1/v1/audio/transcriptions","model":"my-whisper"},"out":{"ok":["http://127.0.0.1:1/v1/audio/transcriptions",false]}}
+]}

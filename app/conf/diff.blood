@@ -1,0 +1,37 @@
+/// What a settings change means for the running app.
+namespace conf
+
+@derive(Copy, Eq, Show)
+pub struct Diff {
+    pub hotkey: bool = false
+    /// Device or keep-warm time: prepare the microphone again.
+    pub microphone: bool = false
+    /// "Pause media" was turned on.
+    pub warm_media: bool = false
+    /// "Dictation sounds" was turned on.
+    pub warm_cues: bool = false
+    /// "Mute system audio" was turned off: a running recording gives the speakers back.
+    pub release_mute: bool = false
+    /// "Keep the last failed recording" is off.
+    pub drop_kept: bool = false
+    pub prune: bool = false
+    /// Speech or AI provider settings changed: a running provider test is stale.
+    pub providers: bool = false
+    /// Position, auto-hide, app bubble, theme.
+    pub look: bool = false
+}
+
+pub fn Diff.between(old: Config, new: Config) -> Diff {
+    Diff {
+        hotkey: old.hotkey != new.hotkey
+        microphone: old.mic_device_id != new.mic_device_id || old.mic_warm_hold_secs != new.mic_warm_hold_secs
+        warm_media: new.pause_media && !old.pause_media
+        warm_cues: new.audio_cues && !old.audio_cues
+        release_mute: old.mute_system_audio && !new.mute_system_audio
+        drop_kept: !new.keep_failed_audio
+        prune: old.history_retention_days != new.history_retention_days
+        providers: old.stt != new.stt || old.ai_cleanup != new.ai_cleanup
+        look: old.panel_position != new.panel_position || old.floating_icon_auto_hide != new.floating_icon_auto_hide
+            || old.show_app_bubble != new.show_app_bubble || old.theme != new.theme || old.hotkey != new.hotkey
+    }
+}

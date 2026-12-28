@@ -1,0 +1,118 @@
+/// Rune without a screen, and what a window of it is asked for.
+namespace visual
+
+@derive(Eq, Show)
+pub struct Failed {
+    pub why: str
+    /// The arguments ask for something that is not there.
+    pub wrong: bool = false
+}
+
+/// The one window that a picture is taken of.
+pub const WIN: u32 = 1
+
+pub struct Stage {
+    pub u: tree.Ui
+    buf: std.bytes.Bytes
+    asked: u32 = 0
+    /// What came with the answers, until `take`.
+    events: Vec<tree.Event> = []
+}
+/// The shortcuts are those of `os`, whichever system this runs on.
+pub fn Stage.new(os: hotkey.Os = hotkey.Os.current()) -> Stage {
+    let s = Stage { u: tree.Ui.new(), buf: std.bytes.Bytes.new() }
+    for i in assets.icons() { s.u.icon_def(i.number(), i.svg()) }
+    let n = s.next()
+    s.u.t_keyboard(n, match os { .Windows => .Windows, .Mac => .Mac, .Linux => .Linux })
+    s
+}
+/// Runs `f` beside a Rune without a screen. What it says went wrong, or that Rune
+/// did not end in order; "" when all is well. Call it on the main thread, and once in a process: what is sent between two
+/// runs gets lost, the word to quit too. `font`: a CSS list, empty for Rune's own.
+pub fn with_rune(font: str, f: || -> str) -> str needs { ui.Raw, std.tasks.Tasks } {
+    let (trouble, code) = beside(font, f)
+    if trouble == "" && code != 0 { "Rune ended with $code" } else { trouble }
+}
+/// `with_rune` for who has to know what kind of trouble it was.
+pub fn outcome(font: str, f: || -> Option<Failed>) -> Option<Failed> needs { ui.Raw, std.tasks.Tasks } {
+    let (trouble, code) = beside(font, f)
+    if trouble is .None && code != 0 { .Some(Failed { why: "Rune ended with $code" }) } else { trouble }
+}
+priv fn beside<T>(font: str, f: || -> T) -> (T, i32) needs { ui.Raw, std.tasks.Tasks } {
+    scope {
+        let script = fork { let t = f(); let u = tree.Ui.new(); u.quit(); ui.send(mut u); t }
+        let code = ui.run_with(ui.Options { headless: true, app_id: "com.opentalk.OpenTalk", name: "OpenTalk", sans: font.clone() })
+        (std.tasks.Task.join_ok(move script), code)
+    }
+}
+
+/// The number of the next request, whose answer `wait` waits for.
+pub fn Stage.next(mut s: Stage) -> u32 { s.asked += 1; s.asked }
+/// Sends what was written, and waits until the bridge has done the last request. Its answer.
+pub fn Stage.wait(mut s: Stage) -> str needs { ui.Raw } fails { Failed } {
+    ui.send(mut s.u)
+    loop {
+        // A picture of a long page takes about a second on a slow machine, but the first one half a minute and more on Windows
+        // without a graphics driver. shots.py gives up after 280 seconds.
+        let e = ui.next(mut s.buf, 240000)
+        if e is .Test { req, ok, text } && req == s.asked { if ok { return text.clone() }; fail Failed { why: text.clone() } }
+        if e is .Refused { why, .. } { fail Failed { why: why.clone() } }
+        if e is .Closed { fail Failed { why: "Rune has ended" } }
+        if e is .Woken { fail Failed { why: "Rune does not answer" } }
+        s.events.push(move e)
+    }
+}
+pub fn Stage.take(mut s: Stage) -> Vec<tree.Event> { std.mem.take(mut s.events) }
+
+pub fn Stage.step(mut s: Stage, seconds: f32) needs { ui.Raw } fails { Failed } { let n = s.next(); s.u.t_step(n, seconds); let _ = s.wait()? }
+pub fn Stage.dump(mut s: Stage) -> Node needs { ui.Raw } fails { Failed } { s.describe(WIN)? }
+priv fn Stage.describe(mut s: Stage, win: u32) -> Node needs { ui.Raw } fails { Failed } {
+    let n = s.next()
+    s.u.t_dump(n, win)
+    std.json.decode<Node>(s.wait()?) catch { _ => fail Failed { why: "the bridge has described the window in an unknown way" } }
+}
+/// The window as it is now, by way of the file `path`. Rune paints a window without a ground black.
+pub fn Stage.picture(mut s: Stage, win: u32, path: str) -> Picture needs { ui.Raw, std.sys.Fs } fails { Failed } {
+    let n = s.next()
+    s.u.t_png(n, win, path)
+    let _ = s.wait()?
+    read_picture(path)?
+}
+pub fn read_picture(path: str) -> Picture needs { std.sys.Fs } fails { Failed } {
+    let file = std.sys.Fs.read(path) catch { _ => fail Failed { why: "could not read $path" } }
+    read_png(file)?
+}
+
+/// Writes a window for `height`. The root of a window is always as high as the window, so the popup is inside of another node.
+pub fn lay_out(mut u: tree.Ui, w: f32, most: f32, draw: |mut tree.Ui| -> ()) {
+    u.open_window(RULER, "", w, most, tree.BORDERLESS, .Center)
+    u.tree_at_once(RULER, 1) { mut u => u.col { mut u => u.fill_w(); u.fill_h(); draw(mut u) } }
+}
+/// How high the content of a popup is, with the margin for its shadow. `u`: from `lay_out`.
+pub fn Stage.height(mut s: Stage, mut u: tree.Ui) -> f32 needs { ui.Raw } fails { Failed } {
+    ui.send(mut s.u)
+    ui.send(mut u)
+    let heard = s.take()
+    s.step(0.1)?
+    let all = s.describe(RULER)?
+    s.u.close(RULER)
+    s.step(0.0)?
+    s.events = heard
+    let .Some(card) = all.at(look.key(look.PAGE, .Frame)) else { fail Failed { why: "the popup is not there" } }
+    if card.bounds.len() == 4 { card.bounds[3] } else { 0.0 }
+}
+priv const RULER: u32 = 77
+
+/// A node as a screen reader gets it. `bounds`: left, top, width and height in points.
+@derive(std.Json, Show)
+pub struct Node {
+    pub role: str = "", pub name: str = "", pub key: str = "", pub value: str = "", pub placeholder: str = ""
+    pub states: Vec<str> = [], pub actions: Vec<str> = [], pub bounds: Vec<f32> = [], pub children: Vec<Node> = []
+}
+/// All nodes, in the order in which they are read.
+pub fn Node.all(n: Node) -> Vec<Node> { let out: Vec<Node> = []; n.put(mut out); out }
+priv fn Node.put(n: Node, mut out: Vec<Node>) { out.push(Node { children: [], ..n.clone() }); for c in n.children { c.put(mut out) } }
+pub fn Node.at(n: Node, key: str) -> Option<Node> {
+    for x in n.all() { if x.key == key { return .Some(x.clone()) } }
+    .None
+}

@@ -1,0 +1,131 @@
+/// Calling COM and WinRT objects through their vtables. An object is its address; 0 is null. `V` can be provided
+/// only inside an outer `provide { std.Unsafe }`; nothing that uses it needs `std.Unsafe` itself.
+namespace winsys.com
+
+pub shareable extern service V {
+    @indirect priv fn m0(f: u64, me: u64) -> i32
+    @indirect priv fn m1(f: u64, me: u64, a: u64) -> i32
+    @indirect priv fn m1o(f: u64, me: u64, mut out: u64) -> i32
+    @indirect priv fn m1o32(f: u64, me: u64, mut out: i32) -> i32
+    @indirect priv fn m1o8(f: u64, me: u64, mut out: u8) -> i32
+    @indirect priv fn m2o(f: u64, me: u64, a: u64, mut out: u64) -> i32
+    @indirect priv fn m2(f: u64, me: u64, a: i32, b: u64) -> i32
+    @indirect priv fn m3o(f: u64, me: u64, a: u32, b: u32, mut out: u64) -> i32
+    @indirect priv fn wo(f: u64, me: u64, @ptr a: [u16], mut out: u64) -> i32
+    @indirect priv fn qi(f: u64, me: u64, iid: winsys.sys.Guid, mut out: u64) -> i32
+    @indirect priv fn sized(f: u64, me: u64, mut w: u32, mut h: u32) -> i32
+    @indirect priv fn decoder(f: u64, me: u64, @ptr path: [u16], vendor: u64, access: u32, options: u32, mut out: u64) -> i32
+    @indirect priv fn frame(f: u64, me: u64, i: u32, mut out: u64) -> i32
+    @indirect priv fn convert(f: u64, me: u64, source: u64, format: winsys.sys.Guid, dither: i32, palette: u64, alpha: f64, kind: i32) -> i32
+    @indirect priv fn pixels(f: u64, me: u64, part: u64, stride: u32, n: u32, @ptr mut out: [u8]) -> i32
+    /// `SIZE` by value is one register: width below, height above.
+    @indirect priv fn image(f: u64, me: u64, size: u64, flags: i32, mut out: u64) -> i32
+    @indirect priv fn activate(f: u64, me: u64, iid: winsys.sys.Guid, ctx: u32, params: u64, mut out: u64) -> i32
+}
+
+/// The address in slot `n` of `me`'s vtable. `IUnknown` is 0 to 2; a WinRT interface's own methods start at 6.
+priv fn slot(me: u64, n: u64) -> u64 needs { winsys.sys.W } { winsys.sys.word_at(winsys.sys.word_at(me) + 8 * n) }
+priv fn check(hr: i32, what: str) fails { winsys.sys.Failed } { if hr < 0 { fail winsys.sys.Failed { what: what.clone(), code: hr.to_u32() } } }
+
+pub fn release(me: u64) needs { winsys.sys.W, V } { if me != 0 { let _ = V.m0(slot(me, 2), me) } }
+/// A getter that returns an object or a handle.
+pub fn get(me: u64, n: u64, what: str) -> u64 needs { winsys.sys.W, V } fails { winsys.sys.Failed } {
+    let out: u64 = 0
+    check(V.m1o(slot(me, n), me, mut out), what)?
+    out
+}
+pub fn get_i32(me: u64, n: u64, what: str) -> i32 needs { winsys.sys.W, V } fails { winsys.sys.Failed } {
+    let out: i32 = 0
+    check(V.m1o32(slot(me, n), me, mut out), what)?
+    out
+}
+/// A WinRT `boolean` getter (one byte).
+pub fn get_bool(me: u64, n: u64, what: str) -> bool needs { winsys.sys.W, V } fails { winsys.sys.Failed } {
+    let out: u8 = 0
+    check(V.m1o8(slot(me, n), me, mut out), what)?
+    out != 0
+}
+pub fn get_at(me: u64, n: u64, i: u64, what: str) -> u64 needs { winsys.sys.W, V } fails { winsys.sys.Failed } {
+    let out: u64 = 0
+    check(V.m2o(slot(me, n), me, i, mut out), what)?
+    out
+}
+pub fn get_pair(me: u64, n: u64, a: u32, b: u32, what: str) -> u64 needs { winsys.sys.W, V } fails { winsys.sys.Failed } {
+    let out: u64 = 0
+    check(V.m3o(slot(me, n), me, a, b, mut out), what)?
+    out
+}
+pub fn get_named(me: u64, n: u64, s: str, what: str) -> u64 needs { winsys.sys.W, V } fails { winsys.sys.Failed } {
+    let out: u64 = 0
+    check(V.wo(slot(me, n), me, winsys.sys.wide(s), mut out), what)?
+    out
+}
+pub fn set(me: u64, n: u64, a: i32, b: u64, what: str) needs { winsys.sys.W, V } fails { winsys.sys.Failed } { check(V.m2(slot(me, n), me, a, b), what)? }
+/// A method with one pointer or number and no result; whether it succeeded.
+pub fn tell(me: u64, n: u64, a: u64) -> bool needs { winsys.sys.W, V } { V.m1(slot(me, n), me, a) >= 0 }
+pub fn query(me: u64, iid: winsys.sys.Guid, what: str) -> u64 needs { winsys.sys.W, V } fails { winsys.sys.Failed } {
+    let out: u64 = 0
+    check(V.qi(slot(me, 0), me, iid, mut out), what)?
+    out
+}
+/// `IMMDevice::Activate`.
+pub fn activate(me: u64, iid: winsys.sys.Guid, what: str) -> u64 needs { winsys.sys.W, V } fails { winsys.sys.Failed } {
+    let out: u64 = 0
+    check(V.activate(slot(me, 3), me, iid, 23, 0, mut out), what)?
+    out
+}
+
+/// Runs `body` on a thread in an apartment, one of its own when `sta`; for threads of our own. What `body` creates it
+/// must release.
+pub fn inside<T>(sta: bool, body: () -> T) -> T needs { winsys.sys.W } {
+    // COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE, or multithreaded
+    let hr = winsys.sys.W.CoInitializeEx(0, if sta { 6 } else { 0 })
+    let out = body()
+    if hr >= 0 { winsys.sys.W.CoUninitialize() }
+    move out
+}
+/// Keeps COM loaded, so that every thread without an apartment of its own (all workers of the pool) can use
+/// objects that allow any thread. The result goes to [[let_go]]; 0 when Windows refused.
+pub fn keep() -> u64 needs { winsys.sys.W } {
+    let cookie: u64 = 0
+    if winsys.sys.W.CoIncrementMTAUsage(mut cookie) < 0 { 0 } else { cookie }
+}
+pub fn let_go(cookie: u64) needs { winsys.sys.W } { if cookie != 0 { let _ = winsys.sys.W.CoDecrementMTAUsage(cookie) } }
+
+/// A picture file as straight RGBA, through the decoders of Windows (WIC). `None` for anything damaged or with a side
+/// over 4096. Needs [[keep]], or a thread inside [[inside]].
+pub fn picture(path: str) -> Option<(u64, u64, Vec<u8>)> needs { winsys.sys.W, V } { decode(path) ?? .None }
+priv const WIC: winsys.sys.Guid = winsys.sys.Guid { a: 0xcacaf262, b: 0x9370, c: 0x4615, d: 0x0a4cda39559f3ba1 }
+priv const I_WIC: winsys.sys.Guid = winsys.sys.Guid { a: 0xec5ec8a9, b: 0xc395, c: 0x4314, d: 0x70ff35a9d754779c }
+priv const RGBA32: winsys.sys.Guid = winsys.sys.Guid { a: 0xf5c7ad2d, b: 0x6a8d, c: 0x43dd, d: 0xe91a263599a2a8a7 }
+priv fn decode(path: str) -> Option<(u64, u64, Vec<u8>)> needs { winsys.sys.W, V } fails { winsys.sys.Failed } {
+    let f: u64 = 0
+    check(winsys.sys.W.CoCreateInstance(WIC, 0, 1, I_WIC, mut f), "WICImagingFactory")?
+    defer release(f)
+    let d: u64 = 0
+    check(V.decoder(slot(f, 3), f, winsys.sys.wide(path), 0, 0x80000000, 0, mut d), "CreateDecoderFromFilename")? // GENERIC_READ
+    defer release(d)
+    let p: u64 = 0
+    check(V.frame(slot(d, 13), d, 0, mut p), "GetFrame")?
+    defer release(p)
+    let (w, h): (u32, u32) = (0, 0)
+    check(V.sized(slot(p, 3), p, mut w, mut h), "GetSize")?
+    if w == 0 || h == 0 || w > 4096 || h > 4096 { return .None }
+    let c = get(f, 10, "CreateFormatConverter")?
+    defer release(c)
+    check(V.convert(slot(c, 8), c, p, RGBA32, 0, 0, 0.0, 0), "IWICFormatConverter")?
+    let out = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
+    check(V.pixels(slot(c, 7), c, 0, w * 4, out.len().to_u32(), mut out), "CopyPixels")?
+    .Some((w.to_u64(), h.to_u64(), out))
+}
+
+/// `IShellItemImageFactory::GetImage(SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)`: a bitmap the caller deletes. Loads about 35 DLLs of the shell
+/// for the rest of the process's life. Call inside [[inside]] with an apartment of its own.
+pub fn shell_image(path: str, px: u64) -> Option<u64> needs { winsys.sys.W, V } {
+    let iid = winsys.sys.Guid { a: 0xbcc18b79, b: 0xba16, c: 0x442f, d: 0x3b460cc3598ac480 }
+    let f: u64 = 0
+    if winsys.sys.W.SHCreateItemFromParsingName(winsys.sys.wide(path), 0, iid, mut f) < 0 { return .None }
+    defer release(f)
+    let bmp: u64 = 0
+    if V.image(slot(f, 3), f, px | px << 32, 5, mut bmp) < 0 || bmp == 0 { .None } else { .Some(bmp) }
+}

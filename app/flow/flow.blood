@@ -1,0 +1,229 @@
+/// The paste, step by step. One thread owns the clipboard: it takes the backup, pastes, and puts the
+/// backup back; everything else asks it by message. So there are no locks and no generations, and on
+/// X11 and Wayland the same thread serves our text to the apps.
+namespace flow
+
+pub enum Saved {
+    Kept
+    /// More than the caller's cap; nothing was kept.
+    TooBig
+    /// More than [[CAP]]: no later try can keep it either.
+    Huge
+    Failed
+    /// The system does not let us read the clipboard.
+    Denied
+}
+
+pub enum Delivery {
+    /// The user's clipboard may come back at this time (`std.perf.now_ns` clock).
+    At { ns: u64 },
+    /// The system can tell that nobody read the text.
+    Nowhere,
+}
+
+/// What a platform provides. The layer keeps the backup itself: its type differs per system.
+pub service Desk {
+    /// Handle clipboard requests and window messages for `ms`.
+    fn wait(ms: u32)
+    fn now_ns() -> u64
+    fn cancelled() -> bool
+    /// Why the system would drop our keys (user-facing).
+    fn blocked() -> Option<str>
+    /// macOS: the chord or the backup would fail, so type instead.
+    fn types_instead(text: str, restore: bool) -> bool
+    /// Changes whenever the clipboard does.
+    fn sequence() -> u64
+    /// Back the clipboard up, at most `cap` bytes, and keep it.
+    fn save(cap: u64) -> Saved
+    fn forget()
+    fn restore() -> bool
+    fn put_text(text: str) -> bool
+    /// The text stays: turn a promise into plain data.
+    fn keep_text()
+    fn modifiers_held() -> bool
+    fn to_front() -> bool
+    /// Does the focused element take text? `.None`: cannot be told.
+    fn takes_text() -> Option<bool>
+    fn send_paste() -> bool
+    fn type_text(text: str) -> bool
+    fn delivered() -> Delivery
+}
+
+@derive(Eq, Show)
+pub enum Outcome { Pasted, CopiedOnly { reason: str }, Cancelled, NoTextField, ClipboardPreserved }
+
+pub const HELD: str = "Release the hotkey to paste"
+pub const BUSY: str = "Text could not be placed on the clipboard"
+pub const NO_FOCUS: str = "Text copied — could not return to the original window"
+pub const BLOCKED: str = "Text copied — the paste keystroke was blocked"
+pub const DENIED: str = "Text copied. To have it pasted, allow OpenTalk under Privacy & Security > Paste from Other Apps."
+
+/// A backup at recording start sits in memory for the whole dictation: keep it small.
+pub const EARLY_CAP: u64 = 8388608
+pub const CAP: u64 = 67108864
+
+/// [[Paster.finish]] waits this long for the app to read the text before the clipboard goes back.
+pub const FINISH_NS: u64 = 800000000
+
+/// Wait for the user to let go of the keys that would turn our Ctrl+V into something else.
+priv const HELD_NS: u64 = 1500000000
+
+@derive(Copy, Eq, Show)
+priv enum Backup {
+    None
+    Early
+    /// More than [[EARLY_CAP]], so nothing is kept; the paste reads the clipboard itself.
+    Large
+    /// More than [[CAP]]: the paste need not try.
+    Huge
+    Owed
+}
+
+/// The state between calls, owned by the clipboard thread.
+@derive(Copy)
+pub struct Paster {
+    backup: Backup = .None
+    /// `Early`, `Large`, `Huge`: the clipboard that was looked at. `Owed`: our text, over which the
+    /// backup goes back.
+    seq: u64 = 0
+    due_ns: u64 = 0
+}
+
+/// When [[Paster.tick]] has work (0 = nothing).
+pub fn Paster.due(p: Paster) -> u64 { if p.backup is .Owed { p.due_ns } else { 0 } }
+
+/// At recording start: back up now, off the critical path (an Excel range takes seconds).
+pub fn Paster.prepare(mut p: Paster) needs { Desk } {
+    if p.backup is .Owed { return }
+    let seq = Desk.sequence()
+    if !(p.backup is .None) && p.seq == seq { return }
+    p.discard()
+    p.backup = match Desk.save(EARLY_CAP) { .Kept => .Early, .TooBig => .Large, .Huge => .Huge, _ => .None }
+    p.seq = seq
+}
+
+/// The dictation came to nothing. What an earlier paste owes stays owed.
+pub fn Paster.discard(mut p: Paster) needs { Desk } {
+    if p.backup is .Early { Desk.forget() }
+    if !(p.backup is .Owed) { p.backup = .None }
+}
+
+/// Put the user's clipboard back when it is time, unless something else was copied since.
+pub fn Paster.tick(mut p: Paster) needs { Desk } {
+    if p.backup is .Owed && Desk.now_ns() >= p.due_ns { p.put_back() }
+}
+
+/// The app quits. An owed clipboard goes back now, once the app in front had its time to read the
+/// text; if it asks for more than we can wait, the text stays.
+pub fn Paster.finish(mut p: Paster) needs { Desk } {
+    p.discard()
+    if !(p.backup is .Owed) { return }
+    let end = Desk.now_ns() + FINISH_NS
+    while Desk.now_ns() < p.due_ns && Desk.now_ns() < end { Desk.wait(10) }
+    if Desk.now_ns() >= p.due_ns { p.put_back() } else { p.drop_backup(); Desk.keep_text() }
+}
+
+priv fn Paster.put_back(mut p: Paster) needs { Desk } {
+    if Desk.sequence() == p.seq { let _ = Desk.restore() }
+    Desk.forget()
+    p.backup = .None
+}
+
+/// `.None`: ready to write. Back-to-back pastes keep the first backup: what is on the clipboard now
+/// is our own previous text. If the user copied something in between, that is what comes back.
+priv fn Paster.acquire(mut p: Paster) -> Option<Outcome> needs { Desk } {
+    let current = Desk.sequence() == p.seq
+    if current && (p.backup is .Owed || p.backup is .Early) { return .None }
+    if current && p.backup is .Huge { p.backup = .None; return .Some(.ClipboardPreserved) }
+    p.drop_backup()
+    match Desk.save(CAP) {
+        .Kept => .None
+        .Denied => .Some(.CopiedOnly { reason: DENIED })
+        _ => .Some(.ClipboardPreserved)
+    }
+}
+
+@derive(Copy)
+priv enum Keys { Released, StillHeld, Cancelled }
+
+/// Cancel is looked at first each time, so that it counts within one step.
+priv fn wait_released() -> Keys needs { Desk } {
+    let end = Desk.now_ns() + HELD_NS
+    loop {
+        if Desk.cancelled() { return .Cancelled }
+        if !Desk.modifiers_held() { return .Released }
+        if Desk.now_ns() >= end { return .StillHeld }
+        Desk.wait(5)
+    }
+}
+
+/// The text goes on the clipboard for the user to paste. What an earlier paste owed is void then;
+/// if the clipboard cannot be written, it is still owed.
+priv fn Paster.leave(mut p: Paster, text: str, o: Outcome) -> Outcome needs { Desk } {
+    if !Desk.put_text(text) { return .CopiedOnly { reason: BUSY } }
+    p.stay(o)
+}
+
+pub fn Paster.paste(mut p: Paster, raw: str, spacing: bool, restore: bool) -> Outcome needs { Desk } {
+    let text = if spacing { spaced(raw) } else { raw.clone() }
+    if text.is_empty() { return .Pasted }
+    if Desk.cancelled() { return .Cancelled }
+    if Desk.blocked() is .Some(reason) { p.discard(); return p.leave(text, .CopiedOnly { reason: reason.clone() }) }
+    if Desk.types_instead(text, restore) { p.discard(); return p.type_it(text, restore) }
+    if restore {
+        if p.acquire() is .Some(o) { return if o is .CopiedOnly { .. } { p.leave(text, o) } else { o.clone() } }
+        // From here on a backup exists; it is dropped unless the clipboard is written.
+        if p.backup is .None { p.backup = .Early }
+    } else { p.discard() }
+    if !Desk.put_text(text) { p.discard(); return .CopiedOnly { reason: BUSY } }
+    if restore {
+        p.backup = .Owed
+        p.seq = Desk.sequence()
+        p.due_ns = std.u64.MAX
+    } else { p.drop_backup() }
+    match wait_released() {
+        .StillHeld => return p.stay(.CopiedOnly { reason: HELD })
+        .Cancelled => return p.cancel()
+        .Released => ()
+    }
+    if !Desk.to_front() { return p.stay(.CopiedOnly { reason: NO_FOCUS }) }
+    if Desk.takes_text() == Option.Some(false) { return p.stay(.NoTextField) }
+    Desk.wait(10)
+    if Desk.cancelled() { return p.cancel() }
+    if !Desk.send_paste() { return p.stay(.CopiedOnly { reason: BLOCKED }) }
+    match Desk.delivered() {
+        .Nowhere => return p.stay(.NoTextField),
+        .At { ns } => { p.due_ns = ns },
+    }
+    if !restore { Desk.keep_text() }
+    .Pasted
+}
+
+/// The text stays on the clipboard for good.
+priv fn Paster.stay(mut p: Paster, o: Outcome) -> Outcome needs { Desk } {
+    p.drop_backup()
+    Desk.keep_text()
+    o.clone()
+}
+priv fn Paster.drop_backup(mut p: Paster) needs { Desk } {
+    if p.backup is .Early || p.backup is .Owed { Desk.forget() }
+    p.backup = .None
+}
+priv fn Paster.cancel(mut p: Paster) -> Outcome needs { Desk } {
+    if p.backup is .Owed { p.put_back() } else { Desk.keep_text() }
+    .Cancelled
+}
+
+priv fn Paster.type_it(mut p: Paster, text: str, restore: bool) -> Outcome needs { Desk } {
+    match wait_released() {
+        .StillHeld => return p.leave(text, .CopiedOnly { reason: HELD })
+        .Cancelled => return .Cancelled
+        .Released => ()
+    }
+    if !Desk.to_front() { return p.leave(text, .CopiedOnly { reason: NO_FOCUS }) }
+    if Desk.takes_text() == Option.Some(false) { return p.leave(text, .NoTextField) }
+    if Desk.cancelled() { return .Cancelled }
+    if !Desk.type_text(text) { return p.leave(text, .CopiedOnly { reason: BLOCKED }) }
+    if !restore { let _ = p.leave(text, .Pasted) }
+    .Pasted
+}

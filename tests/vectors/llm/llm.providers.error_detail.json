@@ -1,0 +1,14 @@
+{"fn":"llm.providers.error_detail","cases":[
+{"in":{"body":"slow down","key":"sk-test-key-12345"},"out":"slow down"},
+{"in":{"body":"<html>x</html>","key":"sk-test-key-12345"},"out":"<html>x</html>"},
+{"in":{"body":"{\"error\":{\"code\":404,\"message\":\"No endpoints\"}}","key":"sk-test-key-12345"},"out":"No endpoints"},
+{"in":{"body":"{\"error\":{\"message\":\"bad key sk-test-key-12345\"}}","key":"sk-test-key-12345"},"out":"bad key [redacted]"},
+{"in":{"body":"{\"error\":{\"code\":429,\"message\":\"bad\"}}","key":"k"},"out":"bad"},
+{"in":{"body":"{\"error\":{\"message\":\"boom\"}}","key":"gsk_testkey_123"},"out":"boom"},
+{"in":{"body":"{\"error\":{\"message\":\"bad key\"}}","key":"gsk_testkey_123"},"out":"bad key"},
+{"in":{"body":"{\"error\":{\"message\":\"slow down\"}}","key":"gsk_testkey_123"},"out":"slow down"},
+{"in":{"body":"{\"error\":{\"code\":429,\"message\":\"rate limited\"}}","key":"k"},"out":"rate limited"},
+{"in":{"body":"{\"error\":{\"message\":\"x\",\"type\":\"overloaded_error\"},\"type\":\"error\"}","key":"k"},"out":"x"},
+{"in":{"body":"{\"error\":{\"message\":\"Rate limit exceeded: free-models-per-day\"}}","key":"gsk_testkey_123"},"out":"Rate limit exceeded: free-models-per-day"},
+{"in":{"body":"{\"error\":{\"message\":\"Incorrect API key provided: sk-test-key-12345.\"}}","key":"sk-test-key-12345"},"out":"Incorrect API key provided: [redacted]."}
+]}

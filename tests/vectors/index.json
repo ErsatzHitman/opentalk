@@ -1,0 +1,946 @@
+{
+ "audio.from_wav": {
+  "file": "audio/audio.from_wav.json",
+  "cases": 9
+ },
+ "audio.to_wav": {
+  "file": "audio/audio.to_wav.json",
+  "cases": 3
+ },
+ "audio.vad": {
+  "file": "audio/audio.vad.json",
+  "cases": 61
+ },
+ "core.cleanup.lists.backchannel_pair": {
+  "file": "core/core.cleanup.lists.backchannel_pair.json",
+  "cases": 231
+ },
+ "core.cleanup.lists.collapse": {
+  "file": "core/core.cleanup.lists.collapse.json",
+  "cases": 483
+ },
+ "core.cleanup.lists.in_sentences": {
+  "file": "core/core.cleanup.lists.in_sentences.json",
+  "cases": 635
+ },
+ "core.cleanup.lists.is_hesitation": {
+  "file": "core/core.cleanup.lists.is_hesitation.json",
+  "cases": 1430
+ },
+ "core.cleanup.lists.membership": {
+  "file": "core/core.cleanup.lists.membership.json",
+  "cases": 436
+ },
+ "core.cleanup.prep.is_hallucination": {
+  "file": "core/core.cleanup.prep.is_hallucination.json",
+  "cases": 1500
+ },
+ "core.cleanup.prep.strip_nonspeech": {
+  "file": "core/core.cleanup.prep.strip_nonspeech.json",
+  "cases": 1496
+ },
+ "core.cleanup.prep.words_only": {
+  "file": "core/core.cleanup.prep.words_only.json",
+  "cases": 1459
+ },
+ "core.cleanup.primary_language": {
+  "file": "core/core.cleanup.primary_language.json",
+  "cases": 13
+ },
+ "core.cleanup.process_pre_llm": {
+  "file": "core/core.cleanup.process_pre_llm.json",
+  "cases": 1500
+ },
+ "core.cleanup.repair.url_like": {
+  "file": "core/core.cleanup.repair.url_like.json",
+  "cases": 401
+ },
+ "core.cleanup.stutter.collapse_hyphenated": {
+  "file": "core/core.cleanup.stutter.collapse_hyphenated.json",
+  "cases": 1409
+ },
+ "core.cleanup.tokens.lower": {
+  "file": "core/core.cleanup.tokens.lower.json",
+  "cases": 1416
+ },
+ "core.cleanup.tokens.tokenize": {
+  "file": "core/core.cleanup.tokens.tokenize.json",
+  "cases": 1496
+ },
+ "core.config.default": {
+  "file": "core/core.config.default.json",
+  "cases": 1
+ },
+ "core.config.effective": {
+  "file": "core/core.config.effective.json",
+  "cases": 8
+ },
+ "core.config.load": {
+  "file": "core/core.config.load.json",
+  "cases": 19
+ },
+ "core.config.save": {
+  "file": "core/core.config.save.json",
+  "cases": 30
+ },
+ "core.dictionary.analyze_prompt_fragment": {
+  "file": "core/core.dictionary.analyze_prompt_fragment.json",
+  "cases": 20
+ },
+ "core.dictionary.build_prompt": {
+  "file": "core/core.dictionary.build_prompt.json",
+  "cases": 12
+ },
+ "core.dictionary.hint_words": {
+  "file": "core/core.dictionary.hint_words.json",
+  "cases": 6
+ },
+ "core.dictionary.is_prompt_echo": {
+  "file": "core/core.dictionary.is_prompt_echo.json",
+  "cases": 40
+ },
+ "core.dictionary.is_prompt_fragment": {
+  "file": "core/core.dictionary.is_prompt_fragment.json",
+  "cases": 20
+ },
+ "core.dictionary.nfc.nfc": {
+  "file": "core/core.dictionary.nfc.nfc.json",
+  "cases": 1498
+ },
+ "core.dictionary.snippets.expand_snippets": {
+  "file": "core/core.dictionary.snippets.expand_snippets.json",
+  "cases": 1500
+ },
+ "core.dictionary.terms.case_fix": {
+  "file": "core/core.dictionary.terms.case_fix.json",
+  "cases": 1500
+ },
+ "core.dictionary.terms.fuzzy_fix": {
+  "file": "core/core.dictionary.terms.fuzzy_fix.json",
+  "cases": 1500
+ },
+ "core.dictionary.trim_prompt": {
+  "file": "core/core.dictionary.trim_prompt.json",
+  "cases": 20
+ },
+ "core.dictview.add_words": {
+  "file": "core/core.dictview.add_words.json",
+  "cases": 2
+ },
+ "core.dictview.budget": {
+  "file": "core/core.dictview.budget.json",
+  "cases": 40
+ },
+ "core.dictview.budget_warning": {
+  "file": "core/core.dictview.budget_warning.json",
+  "cases": 15
+ },
+ "core.dictview.export_snippets_json": {
+  "file": "core/core.dictview.export_snippets_json.json",
+  "cases": 1
+ },
+ "core.dictview.export_words_json": {
+  "file": "core/core.dictview.export_words_json.json",
+  "cases": 1
+ },
+ "core.dictview.filter_words": {
+  "file": "core/core.dictview.filter_words.json",
+  "cases": 3
+ },
+ "core.dictview.fitting_count": {
+  "file": "core/core.dictview.fitting_count.json",
+  "cases": 15
+ },
+ "core.dictview.merge_snippets": {
+  "file": "core/core.dictview.merge_snippets.json",
+  "cases": 1
+ },
+ "core.dictview.one_line": {
+  "file": "core/core.dictview.one_line.json",
+  "cases": 1
+ },
+ "core.dictview.parse_import": {
+  "file": "core/core.dictview.parse_import.json",
+  "cases": 17
+ },
+ "core.dictview.parse_words": {
+  "file": "core/core.dictview.parse_words.json",
+  "cases": 23
+ },
+ "core.dictview.prompt_chars": {
+  "file": "core/core.dictview.prompt_chars.json",
+  "cases": 3
+ },
+ "core.dictview.trigger_taken": {
+  "file": "core/core.dictview.trigger_taken.json",
+  "cases": 8
+ },
+ "core.dictview.truncate": {
+  "file": "core/core.dictview.truncate.json",
+  "cases": 2
+ },
+ "core.history.file_ops": {
+  "file": "core/core.history.file_ops.json",
+  "cases": 140
+ },
+ "core.history.parse_line": {
+  "file": "core/core.history.parse_line.json",
+  "cases": 564
+ },
+ "core.histview.format_latency": {
+  "file": "core/core.histview.format_latency.json",
+  "cases": 18
+ },
+ "core.histview.matches": {
+  "file": "core/core.histview.matches.json",
+  "cases": 73
+ },
+ "core.histview.meta_line": {
+  "file": "core/core.histview.meta_line.json",
+  "cases": 3
+ },
+ "core.histview.query_words": {
+  "file": "core/core.histview.query_words.json",
+  "cases": 15
+ },
+ "core.histview.stats": {
+  "file": "core/core.histview.stats.json",
+  "cases": 2
+ },
+ "core.histview.stats_line": {
+  "file": "core/core.histview.stats_line.json",
+  "cases": 3
+ },
+ "core.histview.thousands": {
+  "file": "core/core.histview.thousands.json",
+  "cases": 11
+ },
+ "core.histview.visible": {
+  "file": "core/core.histview.visible.json",
+  "cases": 6
+ },
+ "core.histview.word_count": {
+  "file": "core/core.histview.word_count.json",
+  "cases": 5
+ },
+ "core.http.multipart": {
+  "file": "core/core.http.multipart.json",
+  "cases": 1
+ },
+ "core.http.origin_of": {
+  "file": "core/core.http.origin_of.json",
+  "cases": 82
+ },
+ "core.http.transport_error": {
+  "file": "core/core.http.transport_error.json",
+  "cases": 9
+ },
+ "core.nav.decode": {
+  "file": "core/core.nav.decode.json",
+  "cases": 13
+ },
+ "core.nav.encode": {
+  "file": "core/core.nav.encode.json",
+  "cases": 27
+ },
+ "core.nav.parse": {
+  "file": "core/core.nav.parse.json",
+  "cases": 226
+ },
+ "core.nav.sections": {
+  "file": "core/core.nav.sections.json",
+  "cases": 1
+ },
+ "core.rewrite.detect": {
+  "file": "core/core.rewrite.detect.json",
+  "cases": 1500
+ },
+ "core.rewrite.tokens": {
+  "file": "core/core.rewrite.tokens.json",
+  "cases": 1498
+ },
+ "core.rewrite.trigger_check": {
+  "file": "core/core.rewrite.trigger_check.json",
+  "cases": 1498
+ },
+ "core.rewrite.trim_body": {
+  "file": "core/core.rewrite.trim_body.json",
+  "cases": 1499
+ },
+ "core.rewrite.trim_instructions": {
+  "file": "core/core.rewrite.trim_instructions.json",
+  "cases": 63
+ },
+ "core.rewrite.word_count": {
+  "file": "core/core.rewrite.word_count.json",
+  "cases": 24
+ },
+ "core.secrets.env_var_name": {
+  "file": "core/core.secrets.env_var_name.json",
+  "cases": 13
+ },
+ "core.secrets.mask": {
+  "file": "core/core.secrets.mask.json",
+  "cases": 7
+ },
+ "core.settings_logic.editor_text": {
+  "file": "core/core.settings_logic.editor_text.json",
+  "cases": 3
+ },
+ "core.settings_logic.filler_from_index": {
+  "file": "core/core.settings_logic.filler_from_index.json",
+  "cases": 3
+ },
+ "core.settings_logic.filler_index": {
+  "file": "core/core.settings_logic.filler_index.json",
+  "cases": 3
+ },
+ "core.settings_logic.label_of": {
+  "file": "core/core.settings_logic.label_of.json",
+  "cases": 2
+ },
+ "core.settings_logic.position_index": {
+  "file": "core/core.settings_logic.position_index.json",
+  "cases": 3
+ },
+ "core.settings_logic.retention_index": {
+  "file": "core/core.settings_logic.retention_index.json",
+  "cases": 5
+ },
+ "core.settings_logic.stored_prompt": {
+  "file": "core/core.settings_logic.stored_prompt.json",
+  "cases": 3
+ },
+ "core.settings_logic.warm_index": {
+  "file": "core/core.settings_logic.warm_index.json",
+  "cases": 4
+ },
+ "core.timefmt.civil": {
+  "file": "core/core.timefmt.civil.json",
+  "cases": 188
+ },
+ "core.timefmt.civil_from_days": {
+  "file": "core/core.timefmt.civil_from_days.json",
+  "cases": 60
+ },
+ "core.timefmt.clock": {
+  "file": "core/core.timefmt.clock.json",
+  "cases": 51
+ },
+ "core.timefmt.day_number": {
+  "file": "core/core.timefmt.day_number.json",
+  "cases": 357
+ },
+ "core.timefmt.days_from_civil": {
+  "file": "core/core.timefmt.days_from_civil.json",
+  "cases": 5
+ },
+ "core.timefmt.full": {
+  "file": "core/core.timefmt.full.json",
+  "cases": 46
+ },
+ "core.timefmt.when_label": {
+  "file": "core/core.timefmt.when_label.json",
+  "cases": 360
+ },
+ "daemon.app.latency.format_line": {
+  "file": "daemon/daemon.app.latency.format_line.json",
+  "cases": 70
+ },
+ "daemon.app.latency.parse_line": {
+  "file": "daemon/daemon.app.latency.parse_line.json",
+  "cases": 2
+ },
+ "daemon.app.pipeline.nothing_to_rewrite_card": {
+  "file": "daemon/daemon.app.pipeline.nothing_to_rewrite_card.json",
+  "cases": 3
+ },
+ "daemon.app.pipeline.rewrite_card": {
+  "file": "daemon/daemon.app.pipeline.rewrite_card.json",
+  "cases": 12
+ },
+ "daemon.hotkey.key_name": {
+  "file": "daemon/daemon.hotkey.key_name.json",
+  "cases": 256
+ },
+ "daemon.hotkey.label": {
+  "file": "daemon/daemon.hotkey.label.json",
+  "cases": 143
+ },
+ "daemon.hotkey.parse": {
+  "file": "daemon/daemon.hotkey.parse.json",
+  "cases": 309
+ },
+ "daemon.hotkey.validate": {
+  "file": "daemon/daemon.hotkey.validate.json",
+  "cases": 137
+ },
+ "hotkey.matcher_trace": {
+  "file": "hotkey/hotkey.matcher_trace.json",
+  "cases": 275
+ },
+ "hotkey.stamp": {
+  "file": "hotkey/hotkey.stamp.json",
+  "cases": 4
+ },
+ "llm.enterprise.authority": {
+  "file": "llm/llm.enterprise.authority.json",
+  "cases": 6
+ },
+ "llm.enterprise.azure.accepts_temperature": {
+  "file": "llm/llm.enterprise.azure.accepts_temperature.json",
+  "cases": 13
+ },
+ "llm.enterprise.azure.body_for": {
+  "file": "llm/llm.enterprise.azure.body_for.json",
+  "cases": 23
+ },
+ "llm.enterprise.azure.extract": {
+  "file": "llm/llm.enterprise.azure.extract.json",
+  "cases": 7
+ },
+ "llm.enterprise.azure.normalize_endpoint": {
+  "file": "llm/llm.enterprise.azure.normalize_endpoint.json",
+  "cases": 6
+ },
+ "llm.enterprise.azure.rejects_reasoning_effort": {
+  "file": "llm/llm.enterprise.azure.rejects_reasoning_effort.json",
+  "cases": 7
+ },
+ "llm.enterprise.azure.request_body": {
+  "file": "llm/llm.enterprise.azure.request_body.json",
+  "cases": 6
+ },
+ "llm.enterprise.azure.shape_switch": {
+  "file": "llm/llm.enterprise.azure.shape_switch.json",
+  "cases": 18
+ },
+ "llm.enterprise.azure.supports_reasoning_effort": {
+  "file": "llm/llm.enterprise.azure.supports_reasoning_effort.json",
+  "cases": 4
+ },
+ "llm.enterprise.bedrock.amz_date": {
+  "file": "llm/llm.enterprise.bedrock.amz_date.json",
+  "cases": 8
+ },
+ "llm.enterprise.bedrock.canonical_query": {
+  "file": "llm/llm.enterprise.bedrock.canonical_query.json",
+  "cases": 3
+ },
+ "llm.enterprise.bedrock.canonical_uri": {
+  "file": "llm/llm.enterprise.bedrock.canonical_uri.json",
+  "cases": 8
+ },
+ "llm.enterprise.bedrock.extract": {
+  "file": "llm/llm.enterprise.bedrock.extract.json",
+  "cases": 5
+ },
+ "llm.enterprise.bedrock.request_body": {
+  "file": "llm/llm.enterprise.bedrock.request_body.json",
+  "cases": 13
+ },
+ "llm.enterprise.bedrock.sign": {
+  "file": "llm/llm.enterprise.bedrock.sign.json",
+  "cases": 21
+ },
+ "llm.enterprise.http_error": {
+  "file": "llm/llm.enterprise.http_error.json",
+  "cases": 13
+ },
+ "llm.enterprise.max_tokens_for": {
+  "file": "llm/llm.enterprise.max_tokens_for.json",
+  "cases": 8
+ },
+ "llm.enterprise.uri_encode": {
+  "file": "llm/llm.enterprise.uri_encode.json",
+  "cases": 287
+ },
+ "llm.enterprise.vertex.build_body": {
+  "file": "llm/llm.enterprise.vertex.build_body.json",
+  "cases": 12
+ },
+ "llm.enterprise.vertex.build_jwt": {
+  "file": "llm/llm.enterprise.vertex.build_jwt.json",
+  "cases": 19
+ },
+ "llm.enterprise.vertex.extract": {
+  "file": "llm/llm.enterprise.vertex.extract.json",
+  "cases": 5
+ },
+ "llm.error_answers": {
+  "file": "llm/llm.error_answers.json",
+  "cases": 54
+ },
+ "llm.prompt.language_instruction": {
+  "file": "llm/llm.prompt.language_instruction.json",
+  "cases": 66
+ },
+ "llm.prompt.push_rewrite_instructions": {
+  "file": "llm/llm.prompt.push_rewrite_instructions.json",
+  "cases": 3
+ },
+ "llm.prompt.rewrite_system_prompt": {
+  "file": "llm/llm.prompt.rewrite_system_prompt.json",
+  "cases": 14
+ },
+ "llm.prompt.rewrite_user_message": {
+  "file": "llm/llm.prompt.rewrite_user_message.json",
+  "cases": 7
+ },
+ "llm.prompt.rewrite_user_message_with_instructions": {
+  "file": "llm/llm.prompt.rewrite_user_message_with_instructions.json",
+  "cases": 6
+ },
+ "llm.prompt.system_prompt": {
+  "file": "llm/llm.prompt.system_prompt.json",
+  "cases": 75
+ },
+ "llm.prompt.user_message": {
+  "file": "llm/llm.prompt.user_message.json",
+  "cases": 6
+ },
+ "llm.providers.anthropic.build": {
+  "file": "llm/llm.providers.anthropic.build.json",
+  "cases": 21
+ },
+ "llm.providers.anthropic.parse": {
+  "file": "llm/llm.providers.anthropic.parse.json",
+  "cases": 9
+ },
+ "llm.providers.anthropic.rejects_temperature": {
+  "file": "llm/llm.providers.anthropic.rejects_temperature.json",
+  "cases": 25
+ },
+ "llm.providers.bare_model": {
+  "file": "llm/llm.providers.bare_model.json",
+  "cases": 65
+ },
+ "llm.providers.chat.build": {
+  "file": "llm/llm.providers.chat.build.json",
+  "cases": 47
+ },
+ "llm.providers.chat.endpoint": {
+  "file": "llm/llm.providers.chat.endpoint.json",
+  "cases": 11
+ },
+ "llm.providers.chat.parse": {
+  "file": "llm/llm.providers.chat.parse.json",
+  "cases": 22
+ },
+ "llm.providers.embedded_error": {
+  "file": "llm/llm.providers.embedded_error.json",
+  "cases": 19
+ },
+ "llm.providers.error_detail": {
+  "file": "llm/llm.providers.error_detail.json",
+  "cases": 12
+ },
+ "llm.providers.gemini.build": {
+  "file": "llm/llm.providers.gemini.build.json",
+  "cases": 24
+ },
+ "llm.providers.gemini.parse": {
+  "file": "llm/llm.providers.gemini.parse.json",
+  "cases": 9
+ },
+ "llm.providers.gemini.thinking_config": {
+  "file": "llm/llm.providers.gemini.thinking_config.json",
+  "cases": 7
+ },
+ "llm.providers.gpt_major": {
+  "file": "llm/llm.providers.gpt_major.json",
+  "cases": 33
+ },
+ "llm.providers.max_tokens": {
+  "file": "llm/llm.providers.max_tokens.json",
+  "cases": 7
+ },
+ "llm.providers.openai.build": {
+  "file": "llm/llm.providers.openai.build.json",
+  "cases": 34
+ },
+ "llm.providers.openai.is_reasoning": {
+  "file": "llm/llm.providers.openai.is_reasoning.json",
+  "cases": 10
+ },
+ "llm.providers.openai.parse": {
+  "file": "llm/llm.providers.openai.parse.json",
+  "cases": 10
+ },
+ "llm.providers.openai.reasoning_effort": {
+  "file": "llm/llm.providers.openai.reasoning_effort.json",
+  "cases": 11
+ },
+ "llm.providers.openai_rejects_temperature": {
+  "file": "llm/llm.providers.openai_rejects_temperature.json",
+  "cases": 34
+ },
+ "llm.providers.redact": {
+  "file": "llm/llm.providers.redact.json",
+  "cases": 13
+ },
+ "llm.providers.sanitize.comparison_tokens": {
+  "file": "llm/llm.providers.sanitize.comparison_tokens.json",
+  "cases": 96
+ },
+ "llm.providers.sanitize.is_cleanup_label": {
+  "file": "llm/llm.providers.sanitize.is_cleanup_label.json",
+  "cases": 64
+ },
+ "llm.providers.sanitize.is_duplicated_transcript": {
+  "file": "llm/llm.providers.sanitize.is_duplicated_transcript.json",
+  "cases": 68
+ },
+ "llm.providers.sanitize.sanitize": {
+  "file": "llm/llm.providers.sanitize.sanitize.json",
+  "cases": 97
+ },
+ "llm.providers.sanitize.stem": {
+  "file": "llm/llm.providers.sanitize.stem.json",
+  "cases": 79
+ },
+ "llm.providers.sanitize.strip_fence": {
+  "file": "llm/llm.providers.sanitize.strip_fence.json",
+  "cases": 81
+ },
+ "llm.providers.sanitize.strip_thinking": {
+  "file": "llm/llm.providers.sanitize.strip_thinking.json",
+  "cases": 94
+ },
+ "llm.providers.sanitize.strip_transcript_tags": {
+  "file": "llm/llm.providers.sanitize.strip_transcript_tags.json",
+  "cases": 76
+ },
+ "llm.providers.sanitize.strip_wrapping_quotes": {
+  "file": "llm/llm.providers.sanitize.strip_wrapping_quotes.json",
+  "cases": 69
+ },
+ "llm.providers.sanitize.validate": {
+  "file": "llm/llm.providers.sanitize.validate.json",
+  "cases": 24
+ },
+ "llm.providers.sanitize.validate_guided_rewrite": {
+  "file": "llm/llm.providers.sanitize.validate_guided_rewrite.json",
+  "cases": 17
+ },
+ "llm.providers.sanitize.validate_rewrite": {
+  "file": "llm/llm.providers.sanitize.validate_rewrite.json",
+  "cases": 52
+ },
+ "llm.requests": {
+  "file": "llm/llm.requests.json",
+  "cases": 90
+ },
+ "llm.rewrite_timeout_ms": {
+  "file": "llm/llm.rewrite_timeout_ms.json",
+  "cases": 49
+ },
+ "local.online_segments": {
+  "file": "local/local.online_segments.json",
+  "cases": 4
+ },
+ "local.pe_imports": {
+  "file": "local/local.pe_imports.json",
+  "cases": 3
+ },
+ "local.pe_rename": {
+  "file": "local/local.pe_rename.json",
+  "cases": 4
+ },
+ "local.segment_split": {
+  "file": "local/local.segment_split.json",
+  "cases": 60
+ },
+ "local.server_command": {
+  "file": "local/local.server_command.json",
+  "cases": 45
+ },
+ "local.to_f32": {
+  "file": "local/local.to_f32.json",
+  "cases": 1
+ },
+ "pipeline.choose_ai_text": {
+  "file": "pipeline/pipeline.choose_ai_text.json",
+  "cases": 4
+ },
+ "pipeline.clean_with_calls": {
+  "file": "pipeline/pipeline.clean_with_calls.json",
+  "cases": 1440
+ },
+ "registry.languages": {
+  "file": "registry/registry.languages.json",
+  "cases": 1
+ },
+ "registry.llm": {
+  "file": "registry/registry.llm.json",
+  "cases": 9
+ },
+ "registry.local_models": {
+  "file": "registry/registry.local_models.json",
+  "cases": 15
+ },
+ "registry.secret_names": {
+  "file": "registry/registry.secret_names.json",
+  "cases": 1
+ },
+ "registry.stt": {
+  "file": "registry/registry.stt.json",
+  "cases": 11
+ },
+ "stt.error_answers": {
+  "file": "stt/stt.error_answers.json",
+  "cases": 140
+ },
+ "stt.errors.bad_response_with": {
+  "file": "stt/stt.errors.bad_response_with.json",
+  "cases": 5
+ },
+ "stt.errors.classify_with": {
+  "file": "stt/stt.errors.classify_with.json",
+  "cases": 64
+ },
+ "stt.errors.code_for_status": {
+  "file": "stt/stt.errors.code_for_status.json",
+  "cases": 58
+ },
+ "stt.errors.from_transport_with": {
+  "file": "stt/stt.errors.from_transport_with.json",
+  "cases": 3
+ },
+ "stt.errors.message_for": {
+  "file": "stt/stt.errors.message_for.json",
+  "cases": 66
+ },
+ "stt.errors.redact_patterns": {
+  "file": "stt/stt.errors.redact_patterns.json",
+  "cases": 106
+ },
+ "stt.errors.redact_with": {
+  "file": "stt/stt.errors.redact_with.json",
+  "cases": 111
+ },
+ "stt.errors.sanitize_detail": {
+  "file": "stt/stt.errors.sanitize_detail.json",
+  "cases": 50
+ },
+ "stt.local.catalog.size_label": {
+  "file": "stt/stt.local.catalog.size_label.json",
+  "cases": 17
+ },
+ "stt.local.install.host": {
+  "file": "stt/stt.local.install.host.json",
+  "cases": 1
+ },
+ "stt.local.install.wanted_repo_file": {
+  "file": "stt/stt.local.install.wanted_repo_file.json",
+  "cases": 11
+ },
+ "stt.local.server.result_text": {
+  "file": "stt/stt.local.server.result_text.json",
+  "cases": 6
+ },
+ "stt.providers.base_lang": {
+  "file": "stt/stt.providers.base_lang.json",
+  "cases": 13
+ },
+ "stt.providers.custom.azure_transcription_url": {
+  "file": "stt/stt.providers.custom.azure_transcription_url.json",
+  "cases": 5
+ },
+ "stt.providers.custom.build_api_url": {
+  "file": "stt/stt.providers.custom.build_api_url.json",
+  "cases": 4
+ },
+ "stt.providers.custom.is_azure_endpoint": {
+  "file": "stt/stt.providers.custom.is_azure_endpoint.json",
+  "cases": 8
+ },
+ "stt.providers.custom.is_private_host": {
+  "file": "stt/stt.providers.custom.is_private_host.json",
+  "cases": 6
+ },
+ "stt.providers.custom.is_secure_endpoint": {
+  "file": "stt/stt.providers.custom.is_secure_endpoint.json",
+  "cases": 13
+ },
+ "stt.providers.custom.normalize_base_url": {
+  "file": "stt/stt.providers.custom.normalize_base_url.json",
+  "cases": 13
+ },
+ "stt.providers.custom.resolve_endpoint": {
+  "file": "stt/stt.providers.custom.resolve_endpoint.json",
+  "cases": 8
+ },
+ "stt.providers.custom.split_decorators": {
+  "file": "stt/stt.providers.custom.split_decorators.json",
+  "cases": 15
+ },
+ "stt.providers.custom.with_https_scheme": {
+  "file": "stt/stt.providers.custom.with_https_scheme.json",
+  "cases": 7
+ },
+ "stt.providers.deepgram.query": {
+  "file": "stt/stt.providers.deepgram.query.json",
+  "cases": 25
+ },
+ "stt.providers.gemini.parse_response": {
+  "file": "stt/stt.providers.gemini.parse_response.json",
+  "cases": 9
+ },
+ "stt.providers.join_prompt": {
+  "file": "stt/stt.providers.join_prompt.json",
+  "cases": 24
+ },
+ "stt.providers.mistral.context_bias": {
+  "file": "stt/stt.providers.mistral.context_bias.json",
+  "cases": 5
+ },
+ "stt.providers.openai.parse_sse": {
+  "file": "stt/stt.providers.openai.parse_sse.json",
+  "cases": 5
+ },
+ "stt.providers.openai.should_stream": {
+  "file": "stt/stt.providers.openai.should_stream.json",
+  "cases": 5
+ },
+ "stt.providers.openrouter.clean_transcript": {
+  "file": "stt/stt.providers.openrouter.clean_transcript.json",
+  "cases": 31
+ },
+ "stt.providers.openrouter.is_placeholder": {
+  "file": "stt/stt.providers.openrouter.is_placeholder.json",
+  "cases": 22
+ },
+ "stt.providers.openrouter.is_refusal": {
+  "file": "stt/stt.providers.openrouter.is_refusal.json",
+  "cases": 18
+ },
+ "stt.providers.openrouter.parse_response": {
+  "file": "stt/stt.providers.openrouter.parse_response.json",
+  "cases": 7
+ },
+ "stt.providers.openrouter.system_prompt": {
+  "file": "stt/stt.providers.openrouter.system_prompt.json",
+  "cases": 26
+ },
+ "stt.providers.percent_encode": {
+  "file": "stt/stt.providers.percent_encode.json",
+  "cases": 408
+ },
+ "stt.providers.prompt_limit": {
+  "file": "stt/stt.providers.prompt_limit.json",
+  "cases": 10
+ },
+ "stt.providers.split_terms": {
+  "file": "stt/stt.providers.split_terms.json",
+  "cases": 5
+ },
+ "stt.providers.text_json_with": {
+  "file": "stt/stt.providers.text_json_with.json",
+  "cases": 43
+ },
+ "stt.providers.trim_prompt": {
+  "file": "stt/stt.providers.trim_prompt.json",
+  "cases": 26
+ },
+ "stt.providers.xai.keyterms": {
+  "file": "stt/stt.providers.xai.keyterms.json",
+  "cases": 5
+ },
+ "stt.requests": {
+  "file": "stt/stt.requests.json",
+  "cases": 231
+ },
+ "stt.streaming.assemblyai.normalize": {
+  "file": "stt/stt.streaming.assemblyai.normalize.json",
+  "cases": 10
+ },
+ "stt.streaming.assemblyai.ws_query": {
+  "file": "stt/stt.streaming.assemblyai.ws_query.json",
+  "cases": 11
+ },
+ "stt.streaming.deepgram.listen_path": {
+  "file": "stt/stt.streaming.deepgram.listen_path.json",
+  "cases": 6
+ },
+ "stt.streaming.gemini_live.setup_message": {
+  "file": "stt/stt.streaming.gemini_live.setup_message.json",
+  "cases": 6
+ },
+ "stt.streaming.openai_realtime.session_update": {
+  "file": "stt/stt.streaming.openai_realtime.session_update.json",
+  "cases": 9
+ },
+ "stt.streaming.sessions": {
+  "file": "stt/stt.streaming.sessions.json",
+  "cases": 45
+ },
+ "stt.streaming.util.base_language": {
+  "file": "stt/stt.streaming.util.base_language.json",
+  "cases": 6
+ },
+ "stt.streaming.util.clean_hints": {
+  "file": "stt/stt.streaming.util.clean_hints.json",
+  "cases": 7
+ },
+ "stt.streaming.util.explicit_language": {
+  "file": "stt/stt.streaming.util.explicit_language.json",
+  "cases": 7
+ },
+ "stt.streaming.util.pcm_to_le_bytes": {
+  "file": "stt/stt.streaming.util.pcm_to_le_bytes.json",
+  "cases": 17
+ },
+ "stt.streaming.util.percent_decode": {
+  "file": "stt/stt.streaming.util.percent_decode.json",
+  "cases": 266
+ },
+ "stt.streaming.util.percent_encode": {
+  "file": "stt/stt.streaming.util.percent_encode.json",
+  "cases": 282
+ },
+ "stt.streaming.util.rms": {
+  "file": "stt/stt.streaming.util.rms.json",
+  "cases": 2
+ },
+ "stt.streaming.util.upsample_16k_to_24k": {
+  "file": "stt/stt.streaming.util.upsample_16k_to_24k.json",
+  "cases": 10
+ },
+ "stt.transcribe_with": {
+  "file": "stt/stt.transcribe_with.json",
+  "cases": 4
+ },
+ "unicode.classes": {
+  "file": "unicode/unicode.classes.json",
+  "cases": 9
+ },
+ "unicode.final_sigma": {
+  "file": "unicode/unicode.final_sigma.json",
+  "cases": 800
+ },
+ "unicode.format_float": {
+  "file": "unicode/unicode.format_float.json",
+  "cases": 16
+ },
+ "unicode.sigma_classes": {
+  "file": "unicode/unicode.sigma_classes.json",
+  "cases": 2
+ },
+ "unicode.split_whitespace": {
+  "file": "unicode/unicode.split_whitespace.json",
+  "cases": 9
+ },
+ "unicode.str_to_lowercase": {
+  "file": "unicode/unicode.str_to_lowercase.json",
+  "cases": 14
+ },
+ "unicode.str_to_uppercase": {
+  "file": "unicode/unicode.str_to_uppercase.json",
+  "cases": 14
+ },
+ "unicode.trim": {
+  "file": "unicode/unicode.trim.json",
+  "cases": 9
+ }
+}

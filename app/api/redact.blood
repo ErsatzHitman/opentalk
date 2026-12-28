@@ -1,0 +1,187 @@
+/// Keys never reach a log, the history or the screen: neither the ones we know nor what looks like one.
+namespace api
+
+/// Shorter secrets are replaced only right after words such as `key=` or `Bearer`: anywhere else they
+/// could be an ordinary word. Below the second number they are not looked for at all.
+priv const LONG_SECRET: u64 = 8
+priv const SHORT_SECRET: u64 = 3
+priv const GONE: str = "[redacted]"
+priv const DETAIL_CHARS: u64 = 500
+
+/// Hides `secrets`, also percent-encoded or with the `\/` of JSON, and anything that looks like a key.
+pub fn redact(text: str, secrets: Vec<str>) -> str { hide_patterns(hide_secrets(text, secrets)) }
+
+/// For a log line: redacted, on one line, 500 characters at most.
+priv fn tidy(body: str, secrets: Vec<str>) -> str {
+    let low = lower_ascii(body)
+    if has_any(low, ["<!doctype", "<html", "<body", "<head"]) { return "<HTML response>" }
+    cut_chars(kit.one_line(redact(body, secrets)), DETAIL_CHARS, "\u{2026}")
+}
+
+/// Redacted first, so that a key across the cut does not survive in part; then 300 bytes at most.
+pub fn scrub(text: str, secrets: Vec<str>) -> str {
+    let out = redact(text, secrets)
+    out[..out.floor_char_boundary(std.num.min(out.len(), 300))].clone()
+}
+
+priv fn cut_chars(s: str, max: u64, end: str) -> str {
+    let n = 0u64
+    for i in 0..s.len() {
+        // The first byte of a character
+        if s.byte(i) & 0xc0 != 0x80 { if n == max { return "${s[..i]}$end" }; n += 1 }
+    }
+    s.clone()
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { let b = s.byte(i); out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    out.to_str() ?? ""
+}
+
+priv fn hide_secrets(text: str, secrets: Vec<str>) -> str {
+    let long: Vec<str> = []
+    let short: Vec<str> = []
+    for raw in secrets {
+        let s = kit.trim(raw)
+        if s.len() < SHORT_SECRET { continue }
+        for form in [s.clone(), net.percent_encode_query(s), net.percent_encode(s), s.clone().replace("/", "\\/")] {
+            if s.len() < LONG_SECRET { if !short.contains(form) { short.push(form.clone()) } }
+            else if !long.contains(form) { long.push(form.clone()) }
+        }
+    }
+    long.sort_by { a, b => b.len().cmp(a.len()) }
+    let out = text.clone()
+    for s in long { out = hide_all(out, s) }
+    if short.is_empty() { out } else { hide_short(out, short) }
+}
+
+/// Hex digits after a `%` match in either case.
+priv fn hide_all(text: str, secret: str) -> str {
+    if !secret.contains("%") { return text.replace(secret, GONE) }
+    let hits: Vec<(u64, u64)> = []
+    let i = 0u64
+    while i + secret.len() <= text.len() {
+        if same_escaped(text, i, secret) { hits.push((i, i + secret.len())); i += secret.len() } else { i += 1 }
+    }
+    cover(text, hits)
+}
+
+priv fn same_escaped(text: str, at: u64, secret: str) -> bool {
+    let hex = 0u64
+    for i in 0..secret.len() {
+        let a = text.byte(at + i)
+        let b = secret.byte(i)
+        let same = a == b || (hex > 0 && letter(a) && letter(b) && a | 0x20 == b | 0x20)
+        if !same { return false }
+        hex = if hex > 0 { hex - 1 } else if b == '%' { 2 } else { 0 }
+    }
+    true
+}
+
+/// `text` with the spans hidden; they are in order and may overlap.
+priv fn cover(text: str, spans: Vec<(u64, u64)>) -> str {
+    let out = ""
+    let copied = 0u64
+    for s in spans {
+        if s.0 < copied { continue }
+        out.push(text[copied..s.0])
+        out.push(GONE)
+        copied = s.1
+    }
+    out.push(text[copied..])
+    out
+}
+
+/// Words a key follows; true: a blank must stand between, false: may.
+priv const BEFORE: [(str, bool); 9] = [
+    ("key=", false), ("token=", false), ("key:", false), ("token:", false), ("key\":", false), ("token\":", false),
+    ("authorization:", false), ("bearer", true), ("token", true),
+]
+
+priv fn hide_short(text: str, secrets: Vec<str>) -> str {
+    let low = lower_ascii(text)
+    let hits: Vec<(u64, u64)> = []
+    for (word, needs_blank) in BEFORE {
+        let from = 0u64
+        loop {
+            let p = from + (low[from..].find(word) ?? break) + word.len()
+            from = p
+            let blanks = run(text, p, blank)
+            if needs_blank && blanks == 0 { continue }
+            p += blanks
+            if p < text.len() && (text.byte(p) == '"' || text.byte(p) == '\'') { p += 1 }
+            let end = p
+            for s in secrets { if starts_at(text, p, s) && p + s.len() > end { end = p + s.len() } }
+            if end > p && !goes_on(text, end) { hits.push((p, end)) }
+        }
+    }
+    hits.sort_by { a, b => a.0.cmp(b.0) }
+    cover(text, hits)
+}
+
+priv fn starts_at(text: str, at: u64, s: str) -> bool {
+    if at + s.len() > text.len() { return false }
+    for i in 0..s.len() { if text.byte(at + i) != s.byte(i) { return false } }
+    true
+}
+
+/// The token does not end at `at`. A period at the end of a sentence does end it.
+priv fn goes_on(text: str, at: u64) -> bool {
+    if at >= text.len() { return false }
+    let b = text.byte(at)
+    if b == '.' { at + 1 < text.len() && alnum(text.byte(at + 1)) } else { alnum(b) || b is '_' | '-' | '~' | '%' | '+' | '/' | '=' }
+}
+
+priv fn letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+priv fn alnum(b: u8) -> bool { letter(b) || (b >= '0' && b <= '9') }
+priv fn blank(b: u8) -> bool { b == ' ' || b == '\t' }
+priv fn space(b: u8) -> bool { blank(b) || b is '\n' | '\r' | 12 }
+priv fn in_bearer(b: u8) -> bool { alnum(b) || b is '.' | '_' | '~' | '+' | '/' | '=' | '-' }
+priv fn in_sk(b: u8) -> bool { alnum(b) || b is '_' | '*' | '.' | '-' }
+priv fn in_gsk(b: u8) -> bool { alnum(b) || b == '*' }
+priv fn in_google(b: u8) -> bool { alnum(b) || b is '_' | '-' }
+
+/// How many bytes from `at` on are of a kind.
+priv fn run(text: str, at: u64, ok: fn(u8) -> bool) -> u64 {
+    let n = 0u64
+    while at + n < text.len() && ok(text.byte(at + n)) { n += 1 }
+    n
+}
+
+/// `sk-`, `gsk_`, `xai-`, `AIza`, `Bearer ...` and `Token ...`, at the start of a word.
+priv fn hide_patterns(text: str) -> str {
+    let low = lower_ascii(text)
+    let out = ""
+    let copied = 0u64
+    let i = 0u64
+    while i < text.len() {
+        if i > 0 && (alnum(text.byte(i - 1)) || text.byte(i - 1) == '_') { i += 1; continue }
+        let (end, kept) = key_at(text, low, i)
+        if end == i { i += 1; continue }
+        out.push(text[copied..i])
+        out.push("$kept$GONE")
+        i = end
+        copied = end
+    }
+    out.push(text[copied..])
+    out
+}
+
+/// Where the key that starts at `i` ends (`i`: there is none), and what stays before it.
+priv fn key_at(text: str, low: str, i: u64) -> (u64, str) {
+    let bearer = starts_at(low, i, "bearer")
+    if bearer || starts_at(low, i, "token") {
+        let word = if bearer { 6u64 } else { 5 }
+        let blanks = run(text, i + word, space)
+        let n = if blanks == 0 { 0 } else { run(text, i + word + blanks, in_bearer) }
+        // "Token limit reached" is no key: after that word only long runs are.
+        if n >= if bearer { 4u64 } else { 16 } { return (i + word + blanks + n, if bearer { "Bearer " } else { "Token " }) }
+        return (i, "")
+    }
+    let (skip, n) = if starts_at(text, i, "sk-") { (3u64, run(text, i + 3, in_sk)) }
+        else if starts_at(text, i, "gsk_") || starts_at(text, i, "xai-") { (4u64, run(text, i + 4, in_gsk)) }
+        else if starts_at(text, i, "AIza") { (4u64, run(text, i + 4, in_google)) }
+        else { (0u64, 0u64) }
+    (if n >= 4 { i + skip + n } else { i }, "")
+}

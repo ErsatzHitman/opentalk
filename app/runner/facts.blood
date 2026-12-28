@@ -1,0 +1,78 @@
+/// What the lanes found out, for the pages.
+namespace runner
+
+/// How many dictations are read when no page wants more.
+priv const NEWEST: u32 = 200
+
+pub fn App.learn(mut a: App, move f: Facts) needs { System, Inside } {
+    a.news = true
+    match move f {
+        .Devices { list } => a.data.devices = .Some([page.Device { id: d.id.clone(), name: d.name.clone(), is_default: d.is_default } for d in list])
+        .History { recent, offsets, query, limit } => a.learn_history(move recent, move offsets, move query, limit)
+        .Totals { totals } => a.data.totals = .Some(move totals)
+        .Keys { stored, from_env, state } => {
+            a.data.secrets = move stored
+            a.data.secrets_from_env = move from_env
+            a.data.key_state = move state
+            a.keys_known = true
+        }
+        .Engine { installed, installed_mb, engine_mb, progress } => {
+            let more = installed.any({ m => !a.data.installed.contains(m) })
+            a.data.installed = move installed
+            a.data.installed_mb = move installed_mb
+            a.data.engine_mb = engine_mb
+            a.data.progress = move progress
+            // It may be the model that is waited for.
+            if more && a.core.cfg.stt.engine is .Local { Queues.give(.Warm { cfg: a.core.cfg.clone() }) }
+        }
+        .Login { state } => a.data.login = state
+        .Permissions { now } => a.learn_permissions(move now)
+        .Clipboard { text } => { a.data.clipboard = move text; a.data.clipboard_count += 1 }
+        .AppIcon { target, size, icon } => a.pictured(target, size, icon)
+    }
+}
+
+/// Every answer is shown on its own: a page counts them, and must not miss one that the next replaces.
+priv fn App.learn_history(mut a: App, move recent: hist.Recent, move offsets: Vec<i64>, move query: str, limit: u32) needs { System, Inside } {
+    // With no page open only the newest are wanted, for Home.
+    if query != "" && !a.popup.is_open() { return }
+    a.data.history = move recent
+    a.data.entry_offsets = move offsets
+    a.data.query = move query
+    a.data.history_limit = limit
+    a.tell_news()
+}
+
+priv fn App.learn_permissions(mut a: App, move now: plat.Permissions) needs { System, Inside } {
+    let old = std.mem.replace(mut a.data.permissions, .Some(now.clone()))
+    if old is .Some(o) {
+        if !(o.microphone is .Granted) && now.microphone is .Granted { a.prepare_mic() }
+        if o.control != now.control && now.control is .Granted | .SomeApps { plat.Keys.tell(.Reset) }
+        if o.control != now.control || o.microphone != now.microphone { store.Log.say("permissions", "control ${now.control}, microphone ${now.microphone}") }
+    }
+    if a.lost.take() is .Some(why) && a.may_listen() { a.tell(.HotkeyLost { why: why.clone() }) }
+}
+
+/// The history changes on the disk, and then what the pages know of it.
+pub fn App.change_history(a: App, move o: Order) needs { Queues } {
+    Queues.give(move o)
+    a.fetch_newest()
+    if a.data.totals is .Some(_) { Queues.give(.Fetch { need: .Totals }) }
+}
+pub fn App.fetch_newest(a: App) needs { Queues } { Queues.give(.Fetch { need: .History { limit: a.newest, query: "" } }) }
+
+/// The lane may still be busy when "Reset app data" is pressed. What it gets then comes from before the reset.
+@derive(Copy)
+priv struct Behind { settings: bool = false, entry: bool = false }
+
+/// The data folder is empty, and the settings are those of the first start.
+pub fn App.was_reset(mut a: App) needs { System, Inside } {
+    store.Log.say("reset", "app data was deleted")
+    if a.behind.settings { a.saves += 1; Queues.give(.SaveConfig { cfg: a.core.cfg.clone() }) }
+    if a.behind.entry { Queues.give(.ClearHistory) }
+    a.forget_test()
+    a.data.secrets_failed = []
+    Queues.give(.Fetch { need: .KeyState })
+    a.fetch_newest()
+    if a.data.totals is .Some(_) { Queues.give(.Fetch { need: .Totals }) }
+}

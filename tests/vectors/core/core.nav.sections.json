@@ -1,0 +1,3 @@
+{"fn":"core.nav.sections","cases":[
+{"in":{},"out":[["App",[["Preferences","Preferences"],["Hotkeys","Hotkeys"]]],["AI Models",[["SpeechToText","Speech-to-Text"],["Cleanup","Cleanup & AI"]]],["System",[["Privacy","Privacy & Data"],["About","About"]]]]}
+]}

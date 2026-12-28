@@ -1,0 +1,6 @@
+{"fn":"stt.providers.custom.build_api_url","cases":[
+{"in":{"base":"http://127.0.0.1:1","path":"/audio/transcriptions"},"out":"http://127.0.0.1:1/audio/transcriptions"},
+{"in":{"base":"https://h/v1?a=b","path":"/audio/transcriptions"},"out":"https://h/v1/audio/transcriptions?a=b"},
+{"in":{"base":"http://127.0.0.1:1/v1","path":"/audio/transcriptions"},"out":"http://127.0.0.1:1/v1/audio/transcriptions"},
+{"in":{"base":"https://api.example.com/v1","path":"/audio/transcriptions"},"out":"https://api.example.com/v1/audio/transcriptions"}
+]}

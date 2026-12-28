@@ -1,0 +1,13 @@
+/// The floating pill: state, motion and tree. Pure.
+Package {
+    name: "pill"
+    caps: []
+    deps: [
+        Dep { name: "assets" }
+        Dep { name: "conf" }
+        Dep { name: "core" }
+        Dep { name: "hotkey" }
+        Dep { name: "kit" }
+        Dep { name: "tree" }
+    ]
+}

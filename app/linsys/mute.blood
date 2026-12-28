@@ -1,0 +1,197 @@
+/// The default output's mute switch over libpulse (PulseAudio, or PipeWire through its pulse server).
+/// One short connection per call, stepped by hand, so callbacks only run inside this file's own calls.
+namespace linsys.mute
+
+@derive(Copy) @repr(transparent) priv struct Loop { priv raw: u64 }
+@derive(Copy) @repr(transparent) priv struct Ctx { priv raw: u64 }
+@derive(Copy) @repr(transparent) priv struct Op { priv raw: u64 }
+
+pub shareable extern service Sys {
+    priv fn loop_new() -> Option<Loop> = "pa_mainloop_new"
+    priv fn loop_api(l: Loop) -> u64 = "pa_mainloop_get_api"
+    priv fn loop_free(l: Loop) = "pa_mainloop_free"
+    priv fn prepare(l: Loop, timeout_us: i32) -> i32 = "pa_mainloop_prepare"
+    priv fn poll(l: Loop) -> i32 = "pa_mainloop_poll"
+    priv fn dispatch(l: Loop) -> i32 = "pa_mainloop_dispatch"
+    priv fn wakeup(l: Loop) = "pa_mainloop_wakeup"
+    priv fn on_change(c: Ctx, cb: Option<std.ffi.CFn<u64>>, data: u64) = "pa_context_set_subscribe_callback"
+    priv fn subscribe(c: Ctx, mask: u32, cb: u64, data: u64) -> Option<Op> = "pa_context_subscribe"
+    priv fn ctx_new(api: u64, name: std.ffi.CStr) -> Option<Ctx> = "pa_context_new"
+    priv fn ctx_connect(c: Ctx, server: Option<std.ffi.CStr>, flags: u32, spawn: u64) -> i32 = "pa_context_connect"
+    priv fn ctx_state(c: Ctx) -> i32 = "pa_context_get_state"
+    priv fn ctx_disconnect(c: Ctx) = "pa_context_disconnect"
+    priv fn ctx_unref(c: Ctx) = "pa_context_unref"
+    priv fn op_state(o: Op) -> i32 = "pa_operation_get_state"
+    priv fn op_unref(o: Op) = "pa_operation_unref"
+    priv fn server_info(c: Ctx, cb: std.ffi.CFn<u64>, data: u64) -> Option<Op> = "pa_context_get_server_info"
+    priv fn sink_info(c: Ctx, name: std.ffi.CStr, cb: std.ffi.CFn<u64>, data: u64) -> Option<Op> = "pa_context_get_sink_info_by_name"
+    priv fn sink_mute(c: Ctx, name: std.ffi.CStr, on: i32, cb: u64, data: u64) -> Option<Op> = "pa_context_set_sink_mute_by_name"
+    priv fn alloc(n: std.ffi.CSize, size: std.ffi.CSize) -> u64 = "calloc"
+    priv fn free(p: u64) = "free"
+    priv fn copy(to: u64, from: u64, n: std.ffi.CSize) -> u64 = "memmove"
+    priv fn copy_str(to: u64, from: u64, n: std.ffi.CSize) -> u64 = "strncpy"
+    priv fn fetch(@ptr mut to: [u8], from: u64, n: std.ffi.CSize) -> u64 = "memmove"
+}
+/// The callbacks' addresses.
+pub shareable extern service Entry {
+    @c_symbol("ot_pa_server") priv fn on_server() -> std.ffi.CFn<u64>
+    @c_symbol("ot_pa_sink") priv fn on_sink() -> std.ffi.CFn<u64>
+    @c_symbol("ot_pa_change") priv fn on_change() -> std.ffi.CFn<u64>
+}
+
+// The callbacks copy what they were given into a zeroed 520-byte cell: 512 bytes of name, then `mute`.
+priv const CELL: u64 = 520
+/// One byte into the cell, from a static text: a callback may not allocate for long.
+priv fn mark(at: u64, one: bool) needs { Sys } { let _ = Sys.copy(at, (if one { c"\u{2}" } else { c"\u{1}" }).as_ptr(), std.ffi.CSize.from_u64(1)) }
+@target(os: "linux") @c_fn("ot_pa_server") pub fn on_server(_c: u64, info: u64, cell: u64) needs { Sys } {
+    if info == 0 { return }
+    // pa_server_info.default_sink_name is at 48.
+    let b = Vec.filled<u8>(8, 0)
+    let _ = Sys.fetch(mut b, info + 48, std.ffi.CSize.from_u64(8))
+    let name = std.bytes.load_u64_le(b, 0)
+    if name != 0 { let _ = Sys.copy_str(cell, name, std.ffi.CSize.from_u64(511)) }
+}
+@target(os: "linux") @c_fn("ot_pa_sink") pub fn on_sink(_c: u64, info: u64, _eol: i32, cell: u64) needs { Sys } {
+    if info == 0 { return }
+    // pa_sink_info.mute is at 304; stored as mute + 1 so that 0 means "no answer".
+    let b = Vec.filled<u8>(4, 0)
+    let _ = Sys.fetch(mut b, info + 304, std.ffi.CSize.from_u64(4))
+    mark(cell + 512, std.bytes.load_u32_le(b, 0) != 0)
+}
+/// `kind`: the lowest four bits say what (0 sink, 1 source, 7 server), the next two how (0 new, 1 changed, 2 gone).
+/// A changed volume is not worth an event; a changed server means another default device.
+@target(os: "linux") @c_fn("ot_pa_change") pub fn on_change(_c: u64, kind: u32, _idx: u32, cell: u64) needs { Sys } {
+    if (kind & 15) == 7 || (kind & 0x30) != 0x10 { mark(cell, true) }
+}
+
+pub linear struct Client { priv l: Loop, priv c: Ctx, priv until: u64 }
+
+/// `None`: no sound server, or it did not answer. `ms` counts for this and every request on the connection together.
+pub fn connect(ms: u64) -> Option<Client> needs { Sys, linsys.os.Libc } {
+    let .Some(l) = Sys.loop_new() else { return .None }
+    let .Some(c) = Sys.ctx_new(Sys.loop_api(l), c"OpenTalk") else { Sys.loop_free(l); return .None }
+    let me = Client { l, c, until: linsys.os.now_ms() + ms }
+    let up = Sys.ctx_connect(c, .None, 1, 0) >= 0 // 1: PA_CONTEXT_NOAUTOSPAWN
+    while up && !me.ready() {
+        let s = Sys.ctx_state(c)
+        up = s != 5 && s != 6 && linsys.os.now_ms() < me.until && me.step(50)
+    }
+    if up { return .Some(move me) }
+    close(move me)
+    .None
+}
+/// Run what is due, after waiting for it at most `ms`. `false`: the connection is broken.
+pub fn Client.step(me: Client, ms: i32) -> bool needs { Sys } {
+    Sys.prepare(me.l, ms * 1000) >= 0 && Sys.poll(me.l) >= 0 && Sys.dispatch(me.l) >= 0
+}
+/// The same, at most `ms` or (-1) without limit, and until [[wake]] after the pipe `stop` was closed: then `false`.
+pub fn Client.step_until(me: Client, ms: i32, stop: i32) -> bool needs { Sys, linsys.os.Libc } {
+    // `pa_mainloop_prepare` forgets a wakeup that came before it, so `stop` is looked at between it and the wait.
+    if Sys.prepare(me.l, if ms < 0 { -1 } else { ms * 1000 }) < 0 || linsys.os.wait([stop], 0)[0] { return false }
+    Sys.poll(me.l) >= 0 && Sys.dispatch(me.l) >= 0
+}
+pub fn Client.ready(me: Client) -> bool needs { Sys } { Sys.ctx_state(me.c) == 4 }
+/// For [[wake]], valid until [[close]].
+pub fn Client.pointer(me: Client) -> u64 { me.l.raw }
+/// End a wait in [[Client.step_until]] from another thread.
+pub fn wake(l: u64) needs { Sys } { Sys.wakeup(Loop { raw: l }) }
+pub fn close(move me: Client) needs { Sys } {
+    let Client { l, c, .. } = me
+    Sys.ctx_disconnect(c)
+    Sys.ctx_unref(c)
+    Sys.loop_free(l)
+}
+/// Hear about devices; [[take_change]] reads `cell`, which must live until [[Client.unsubscribe]].
+pub fn Client.subscribe(me: Client, cell: u64) -> bool needs { Sys, Entry, linsys.os.Libc } {
+    Sys.on_change(me.c, .Some(Entry.on_change()), cell)
+    me.finish(Sys.subscribe(me.c, 0x83, 0, 0)) // sinks, sources, server
+}
+pub fn Client.unsubscribe(me: Client) needs { Sys } { Sys.on_change(me.c, .None, 0) }
+
+priv fn Client.finish(me: Client, op: Option<Op>) -> bool needs { Sys, linsys.os.Libc } {
+    let .Some(o) = op else { return false }
+    defer Sys.op_unref(o)
+    while Sys.op_state(o) == 0 && linsys.os.now_ms() < me.until { if !me.step(50) { return false } }
+    Sys.op_state(o) == 1
+}
+
+/// Zeroed memory a callback may write to; it goes to [[free]] once no callback can come any more.
+pub fn cell() -> u64 needs { Sys } { Sys.alloc(std.ffi.CSize.from_u64(1), std.ffi.CSize.from_u64(CELL)) }
+pub fn free(cell: u64) needs { Sys } { Sys.free(cell) }
+/// Was there a change since the last time?
+pub fn take_change(cell: u64) -> bool needs { Sys } {
+    let hit = cell_bytes(cell)[0] != 0
+    if hit { let _ = Sys.copy(cell, c"".as_ptr(), std.ffi.CSize.from_u64(1)) }
+    hit
+}
+priv fn cell_bytes(p: u64) -> Vec<u8> needs { Sys } {
+    let b = Vec.filled<u8>(CELL, 0)
+    let _ = Sys.fetch(mut b, p, std.ffi.CSize.from_u64(CELL))
+    b
+}
+
+/// The name of the default output: a stable id.
+priv fn Client.default_output(me: Client) -> Option<str> needs { Sys, Entry, linsys.os.Libc } {
+    let p = cell()
+    let ok = me.finish(Sys.server_info(me.c, Entry.on_server(), p))
+    let b = cell_bytes(p)
+    if !ok { return .None } // the request may still come: its cell stays (a few hundred bytes, once per hanging server)
+    Sys.free(p)
+    let n: u64 = 0
+    while n < 511 && b[n] != 0 { n += 1 }
+    if n == 0 { .None } else { .Some(std.text.from_utf8(b[0..n].to_vec()) ?? return .None) }
+}
+/// `None`: the device is gone or the server does not answer.
+priv fn Client.is_muted(me: Client, name: str) -> Option<bool> needs { Sys, Entry, linsys.os.Libc } {
+    provide { std.mem.Arena } {
+        let n = std.ffi.CStr.from_str(name) ?? return .None
+        let p = cell()
+        let ok = me.finish(Sys.sink_info(me.c, n, Entry.on_sink(), p))
+        let b = cell_bytes(p)
+        if !ok { return .None }
+        Sys.free(p)
+        if b[512] == 0 { .None } else { .Some(b[512] == 2) }
+    }
+}
+priv fn Client.set_muted(me: Client, name: str, on: bool) -> bool needs { Sys, linsys.os.Libc } {
+    provide { std.mem.Arena } {
+        let n = std.ffi.CStr.from_str(name) ?? return false
+        me.finish(Sys.sink_mute(me.c, n, if on { 1 } else { 0 }, 0, 0))
+    }
+}
+
+/// For one whole call of the layer: the start of a recording waits for it.
+priv const CALL_MS: u64 = 800
+
+pub fn mute(tell: |str| -> ()) -> Option<str> needs { Sys, Entry, linsys.os.Libc } {
+    let .Some(me) = connect(CALL_MS) else { return .None }
+    defer close(move me)
+    let name = me.default_output() ?? return .None
+    if me.is_muted(name) != Option.Some(false) { return .None }
+    tell(name)
+    // The answer may be late although the device obeyed; undoing what is not muted does no harm.
+    let _ = me.set_muted(name, true)
+    .Some(name)
+}
+pub fn unmute(name: str) -> bool needs { Sys, Entry, linsys.os.Libc } {
+    let .Some(me) = connect(CALL_MS) else { return false }
+    defer close(move me)
+    match me.is_muted(name) { .None => false, .Some(false) => true, .Some(true) => me.set_muted(name, false) }
+}
+
+/// One line per device in `muted-device.txt`: its name, a tab, and an empty label.
+pub fn tokens(file: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in file.lines() {
+        let id = line.split("\t")[0].clone()
+        if id.len() > 0 && !out.contains(id) { out.push(id) }
+    }
+    out
+}
+/// At most eight, so that a device that never comes back does not fill the file; the oldest goes first.
+pub fn file(tokens: Vec<str>) -> str {
+    let out = ""
+    let from = if tokens.len() > 8 { tokens.len() - 8 } else { 0 }
+    for i in from..tokens.len() { out.push(tokens[i]); out.push("\t\n") }
+    out
+}

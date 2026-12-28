@@ -1,0 +1,3 @@
+{"fn":"stt.local.install.host","cases":[
+{"in":{"url":"https://files.pythonhosted.org/packages/x.whl"},"out":"files.pythonhosted.org"}
+]}

@@ -1,0 +1,392 @@
+namespace macin
+
+priv fn state(spec: str) -> State fails { hotkey.BadHotkey } {
+    State.new(hotkey.parse(spec, .Mac)?, us_layout().vk)
+}
+
+/// The events noted since the last call, as codes.
+priv fn took(mut s: State) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for i in 0..s.n { v.push(s.ring[i].0) }
+    s.n = 0
+    v
+}
+
+test "ctrl+cmd from raw event-tap fields, and a joining key" {
+    let s = state("Control+Super")?
+    assert !s.decide(12, 0x3B, 0x40001, false, false, false, 1000000)
+    assert took(mut s).is_empty()
+    assert !s.decide(12, 0x37, 0x140009, false, false, false, 2000000)
+    assert took(mut s) == [hotkey.Event.Down.code()]
+    // Q joins within the first second: the app is told, the key is not eaten
+    assert !s.decide(10, 0x0C, 0x140009, false, false, false, 100000000)
+    assert took(mut s) == [hotkey.Event.Interrupted.code()]
+    assert !s.decide(12, 0x37, 0x40001, false, false, false, 200000000)
+    assert took(mut s) == [hotkey.Event.Up.code()]
+}
+
+test "the main key is swallowed down, repeating and up" {
+    let s = state("Alt+Space")?
+    assert !s.decide(12, 0x3A, 0x80020, false, false, false, 1)
+    assert s.decide(10, 0x31, 0x80020, false, false, false, 2)
+    assert s.decide(10, 0x31, 0x80020, true, false, false, 3)
+    assert s.decide(11, 0x31, 0x80020, false, false, false, 4)
+    assert took(mut s) == [hotkey.Event.Down.code(), hotkey.Event.Up.code()]
+}
+
+test "fn as the hotkey swallows the globe key too" {
+    let s = state("Fn")?
+    let _ = s.decide(12, 0x3F, 0x800000, false, false, false, 1)
+    assert s.decide(10, 0xB3, 0x800000, false, false, false, 2)
+    let _ = s.decide(12, 0x3F, 0, false, false, false, 3)
+    assert took(mut s) == [hotkey.Event.Down.code(), hotkey.Event.Up.code()]
+}
+
+test "typed text is cut between characters" {
+    assert pieces("").is_empty()
+    let p = pieces("aaaaaaaaaaaaaaaaaaae\u{301} end")
+    assert p[0].len() == 19 && p[1][0] == 'e' && p[1][1] == 0x301
+    let q = pieces("aaaaaaaaaaaaaaaaaaa👨‍👩‍👧 end")
+    assert q[0].len() == 19 && q[1].len() == 12
+    assert typeable("Hello, wörld. ") && !typeable("two\nlines") && !typeable("a\tb")
+}
+
+test "our own keys never reach the decoding, and those of other programs only when that is allowed" {
+    assert PASTE_MARK == 0x4F545053
+    let s = state("Alt+Space")?
+    assert !s.decide(12, 0x3A, 0x80020, false, true, false, 1) && !s.decide(10, 0x31, 0x80020, false, true, false, 2)
+    assert took(mut s).is_empty() && s.injected == 2
+    s.m.allow_injected = true
+    let _ = s.decide(12, 0x3A, 0x80020, false, true, false, 3)
+    assert s.decide(10, 0x31, 0x80020, false, true, false, 4)
+    assert took(mut s) == [hotkey.Event.Down.code()]
+}
+
+test "left and right modifiers both hold the hotkey" {
+    for (kc, flags) in [(0x3Au32, 0x80020u64), (0x3Du32, 0x80040u64)] {
+        let s = state("Alt+Space")?
+        let _ = s.decide(12, kc, flags, false, false, false, 1)
+        assert s.decide(10, 0x31, flags, false, false, false, 2)
+        assert took(mut s) == [hotkey.Event.Down.code()]
+    }
+}
+
+test "esc is reported and hidden only while it is wanted" {
+    let s = state("Alt+Space")?
+    assert !s.decide(10, 0x35, 0, false, false, false, 1) && !s.decide(11, 0x35, 0, false, false, false, 2)
+    assert took(mut s).is_empty()
+    s.m.esc_capture = true
+    assert s.decide(10, 0x35, 0, false, false, false, 3) && s.decide(11, 0x35, 0, false, false, false, 4)
+    assert took(mut s) == [hotkey.Event.Escape.code()]
+}
+
+test "caps lock always passes" {
+    let s = state("Alt+Space")?
+    assert !s.decide(12, 0x39, 0x10000, false, false, false, 1) && took(mut s).is_empty()
+    // not even while a hotkey is recorded, because the lock has changed already
+    let _ = s.m.begin_capture(hotkey.Held {}, 0.0)
+    assert !s.decide(12, 0x39, 0, false, false, false, 2)
+}
+
+test "a hotkey that is one modifier is held as long as the flags say so" {
+    let s = state("RightAlt")?
+    let _ = s.decide(12, 0x3D, 0x80040, false, false, false, 1000000)
+    assert took(mut s) == [hotkey.Event.Down.code()]
+    let _ = s.decide(10, 0x00, 0x80040, false, false, false, 1200000000)
+    let _ = s.decide(11, 0x00, 0x80040, false, false, false, 1300000000)
+    assert took(mut s).is_empty()
+    let _ = s.decide(12, 0x3D, 0, false, false, false, 1400000000)
+    assert took(mut s) == [hotkey.Event.Up.code()]
+    assert modifier_down(hotkey.VK_LWIN, 0x100000) == .Some(true) && modifier_down(hotkey.VK_RWIN, 0x100000) == .Some(false)
+    assert modifier_down(hotkey.VK_FN, 0x800000) == .Some(true) && modifier_down(hotkey.VK_SPACE, std.u64.MAX) is .None
+}
+
+test "a lost release does not make the hotkey deaf" {
+    let s = state("F13")?
+    assert s.decide(10, 0x69, 0, false, false, false, 1)
+    assert s.decide(10, 0x69, 0, false, false, false, 2)
+    assert took(mut s) == [hotkey.Event.Down.code(), hotkey.Event.Up.code(), hotkey.Event.Down.code()]
+}
+
+test "the loop takes every note once" {
+    let s = state("F13")?
+    let _ = s.decide(10, 0x69, 0, false, false, false, 7)
+    s.privacy = true
+    s.disabled = true
+    let f = s.collect()
+    assert f.n == 1 && f.ring[0] == (hotkey.Event.Down.code(), 7u64) && f.privacy && f.disabled
+    let g = s.collect()
+    assert g.n == 0 && !g.privacy && !g.disabled
+}
+
+test "more notes than there is room for are dropped, not written past the end" {
+    let s = state("F13")?
+    for i in 0..40u64 { s.note(1, i) }
+    assert s.n == 16
+}
+
+test "the keys to ask the system about follow the layout" {
+    let s = state("Alt+A")?
+    s.vk[12] = 'A'
+    s.vk[0] = 'Q'
+    let keys = s.main_keys()
+    assert keys[12] && !keys[0] && !keys[1]
+    let f = state("Fn")?
+    let none = f.main_keys()
+    for i in 0..128 { assert !none[i] }
+}
+
+test "a missing permission is looked for, a given one is not" {
+    let s: u64 = 1000000000
+    let p = Pulse {}
+    assert p.due(0)
+    // not allowed: every two seconds
+    p.looked(0, false, false)
+    assert p.sleep(0) == 2.0 && !p.due(1 * s) && p.due(2 * s)
+    // allowed, and the tap is there: until something happens
+    p.looked(2 * s, true, true)
+    assert !p.due(1000 * s) && p.sleep(3 * s) == 86400.0
+    // a privacy setting changed: at once and half a second later
+    p.stir(10 * s)
+    assert p.due(10 * s)
+    p.looked(10 * s, true, true)
+    assert !p.due(10 * s) && p.due(10 * s + s / 2)
+    p.looked(10 * s + s / 2, true, true)
+    assert !p.due(1000 * s)
+}
+
+test "allowed but without a tap: tried twelve times" {
+    let s: u64 = 1000000000
+    let p = Pulse {}
+    let now: u64 = 0
+    let n: u32 = 0
+    while p.due(now) && n < 100 { n += 1; p.looked(now, true, false); now += 5 * s }
+    assert n == 13
+    p.stir(now)
+    assert p.due(now)
+}
+
+// --- the app in front
+
+priv fn app(pid: u32, exe: str, id: str) -> plat.Target { plat.Target { id: pid.to_u64(), pid, exe: exe.clone(), path: "/Applications/$exe", class_name: id.clone() } }
+
+test "system surfaces and our own windows are ignored" {
+    for id in TRANSIENT_APPS { assert ignored(app(7, "Some.app", id), 4242) }
+    assert ignored(app(7, "Dock.app", "com.apple.Dock"), 4242)
+    assert ignored(app(4242, "OpenTalk.app", BUNDLE_ID), 4242)
+    for (id, exe) in [("com.apple.finder", "Finder.app"), ("com.apple.TextEdit", "TextEdit.app"), ("", "tool")] { assert !ignored(app(7, exe, id), 4242) }
+}
+
+test "the last real app stays the target behind a system surface" {
+    let editor = app(7, "TextEdit.app", "com.apple.TextEdit")
+    let dock = app(8, "Dock.app", "com.apple.dock")
+    let mail = app(9, "Mail.app", "com.apple.mail")
+    assert resolve(.Some(mail.clone()), .Some(editor.clone()), 1) == Option.Some(mail)
+    assert resolve(.Some(dock.clone()), .Some(editor.clone()), 1) == Option.Some(editor.clone())
+    assert resolve(.None, .Some(editor.clone()), 1) == Option.Some(editor)
+    assert resolve(.Some(dock), .None, 1) == Option<plat.Target>.None
+}
+
+test "another app is reported once, a system surface never" {
+    let out: std.sync.Channel<News> = std.sync.Channel.unbounded()
+    let last = no_target()
+    let w = Watch { last: last.share(), out: out.sink(), own_pid: 1 }
+    let editor = app(7, "TextEdit.app", "com.apple.TextEdit")
+    w.see(editor)
+    w.see(editor)
+    w.see(app(8, "Dock.app", "com.apple.dock"))
+    w.see(app(1, "OpenTalk.app", BUNDLE_ID))
+    w.see(editor)
+    let list: Vec<News> = []
+    assert out.drain(mut list) == 1
+    assert list[0] is .Event { e: .Front { target } } && target == editor
+    w.close()
+    drop_target(move last)
+    drop_news(move out)
+}
+
+test "terminals and remote desktops are known by bundle id" {
+    for id in TERMINALS { assert is_terminal(id) && !is_remote_desktop(id) }
+    for id in REMOTE_DESKTOPS { assert is_remote_desktop(id) && !is_terminal(id) }
+    assert is_terminal("com.apple.terminal") && is_remote_desktop("com.apple.screensharing")
+    for id in ["", "com.apple.TextEdit", "com.microsoft.VSCode", "com.apple.TerminalX"] { assert !is_terminal(id) && !is_remote_desktop(id) }
+}
+
+test "file names keep their capitals" {
+    assert last_part("/Applications/Visual Studio Code.app") == "Visual Studio Code.app"
+    assert last_part("tool") == "tool" && last_part("") == ""
+}
+
+test "browsers that lose a paste are told by their framework" {
+    provide { std.sys.MemFs() } {
+        for (name, framework, version) in [
+            ("a.app", "Google Chrome Framework.framework", "155.0.7780.81"), ("b.app", "Brave Browser Framework.framework", "156.1.90.2"),
+            ("c.app", "Google Chrome Framework.framework", "157.0.7900.1"), ("d.app", "Electron Framework.framework", "A"), ("e.app", "Sparkle.framework", "155.0.0.0"),
+        ] { std.sys.Fs.make_dir_all("/apps/$name/Contents/Frameworks/$framework/Versions/$version")? }
+        assert loses_paste("/apps/a.app") && loses_paste("/apps/b.app")
+        for no in ["/apps/c.app", "/apps/d.app", "/apps/e.app", "/no/such.app", ""] { assert !loses_paste(no) }
+    }
+}
+
+// --- permission
+
+test "the pane has the name this macOS gives it" {
+    assert pane((15, 7)) == "Accessibility" && pane((26, 9)) == "Accessibility"
+    assert pane((27, 0)) == "Device Control and Data Access" && pane((27, 2)) == "Device Control and Data Access"
+    assert pane((27, 3)) == "System & App Protection Override" && pane((28, 0)) == "System & App Protection Override"
+    assert version_of("15.4.1") == (15, 4) && version_of("26") == (26, 0) && version_of("") == (0, 0)
+}
+
+test "a paste that macOS would drop is blocked with the reason" {
+    assert blocked_text(.Full, (27, 3), false) == Option<str>.None
+    assert blocked_text(.None, (15, 0), true) == Option.Some("Text copied — turn on Accessibility for OpenTalk")
+    assert blocked_text(.ChosenAppsOnly, (27, 3), true) == Option<str>.None
+    assert blocked_text(.ChosenAppsOnly, (27, 3), false) == Option.Some("Text copied — macOS does not let OpenTalk paste into this app")
+}
+
+test "only plain controls are a veto" {
+    for r in TEXT_ROLES { assert role_takes_text(r, false) == Option.Some(true) }
+    for r in OTHER_ROLES { assert role_takes_text(r, false) == Option.Some(false) }
+    assert role_takes_text("AXGroup", true) == Option.Some(true)
+    for r in ["AXWebArea", "AXGroup", "AXWindow", "AXTable", "AXCell", "AXScrollArea", ""] { assert role_takes_text(r, false) == Option<bool>.None }
+}
+
+// --- keyboard layout
+
+priv fn typing(list: Vec<(u64, u32)>) -> Option<[u32; 128]> {
+    let t = NO_CHARACTERS
+    for (kc, c) in list { t[kc] = c }
+    .Some(t)
+}
+
+test "a layout without latin letters gives way to the ascii one" {
+    let russian = typing([(0u64, 0x444u32), (9u64, 0x43Cu32), (18u64, '1')])
+    let french = typing([(0u64, 'q'), (12u64, 'a')])
+    assert letters(russian, french)[12] == 'a'
+    assert letters(french, russian)[0] == 'q'
+    assert letters(.None, french)[12] == 'a' && letters(.None, .None)[12] == 0
+    assert us_layout().vk[9] == 'V' && us_layout().v_key == 9
+}
+
+test "the paste key is the first that gives v with cmd" {
+    assert v_in(typing([(47u64, 'v')])) == Option.Some(47u32)
+    assert v_in(typing([(9u64, 'v'), (47u64, 'v')])) == Option.Some(9u32)
+    assert v_in(typing([(9u64, 0x43Cu32)])) == Option<u32>.None && v_in(.None) == Option<u32>.None
+}
+
+test "the chord holds the left cmd and ends without it" {
+    assert chord(47, false) == [(47u32, true, 0x100008u64), (47u32, false, 0x100008u64)]
+    assert chord(9, true) == [(0x37u32, true, 0x100008u64), (9u32, true, 0x100008u64), (9u32, false, 0x100008u64), (0x37u32, false, 0u64)]
+}
+
+test "only short text on one line is typed" {
+    assert typeable("") && typeable("Hello, wörld. 👋") && typeable("a".repeat(2000))
+    for s in ["two\nlines", "a\tb", "\r", "a\u{85}b", "\u{7f}"] { assert !typeable(s) }
+    assert !typeable("a".repeat(2001)) && !typeable("👋".repeat(1001)) && typeable("👋".repeat(1000))
+}
+
+test "no piece is longer than an event and none is cut inside a character" {
+    let text = "👋🏽 naïve café — ".repeat(9)
+    let all: Vec<u16> = []
+    for p in pieces(text) {
+        assert p.len() > 0 && p.len() <= 20
+        assert p[0] < 0xDC00 || p[0] > 0xDFFF
+        for u in p { all.push(u) }
+    }
+    assert all == std.utf16.utf8_to_utf16(text)
+    // one character longer than an event
+    let long = pieces("e\u{301}${"x".repeat(25)}")
+    assert long.len() == 2
+    let zalgo = pieces("e${"\u{301}".repeat(45)}")
+    assert zalgo.len() == 3 && zalgo[0].len() == 20
+}
+
+// --- the pasteboard
+
+test "the clipboard comes back after the read, not before 450 ms" {
+    let r = Reads {}
+    assert r.restore_at() == 0
+    // a clipboard tool read it before the keystroke
+    r.note(5)
+    r.sent_ns = 1000
+    assert r.before && r.restore_at() == 1000001000
+    r.note(2000)
+    assert r.restore_at() == 450001000
+    // only the first read counts
+    r.note(900000000)
+    assert r.after_ns == 2000
+    let late = Reads { sent_ns: 1000, after_ns: 900000000 }
+    assert late.restore_at() == 950000000
+    assert Reads { sent_ns: 1000 }.restore_at() == 0
+}
+
+test "the limits bound what is kept" {
+    assert take("public.png", true, 0, 100, 100, 100) == Take.Keep && take("public.png", true, 1, 100, 100, 100) == Take.TooMuch
+    assert take("public.tiff", true, 1, 100, 100, 100) == Take.LeaveOut && take("public.tiff", false, 1, 100, 100, 100) == Take.TooMuch
+    // a TIFF that is too much for now still belongs to the clipboard
+    assert take("public.tiff", true, 1, 100, 100, 101) == Take.Measure && take("public.png", true, 1, 100, 100, 101) == Take.Measure
+}
+
+test "file promises and links into the owning app are left out" {
+    for t in ["com.apple.pasteboard.promised-file-url", "com.apple.pasteboard.promised-file-content-type", "com.apple.NSFilePromiseItemMetaData",
+        "Apple files promise pasteboard type", "com.microsoft.LinkSource", "com.microsoft.ObjectLink"] { assert skipped(t) }
+    for t in ["public.utf8-plain-text", "public.file-url", "public.png", ""] { assert !skipped(t) }
+}
+
+test "ask and always deny keep us from reading the clipboard" {
+    assert may_read(0) && !may_read(1) && may_read(2) && !may_read(3)
+}
+
+// --- quitting
+
+priv struct Bench { now: u64 = 0, delivered_at: u64 = 0, log: str = "", seq: u64 = 1 }
+priv fn bench<R>(h: u64, f: |mut Bench| -> R from { f }) -> R { std.hot.with_box_mut<Bench, R>(h, f) }
+priv layer Words(h: u64): flow.Desk {
+    fn wait(ms: u32) { bench<()>(h, { mut b => b.now += ms.to_u64() * 1000000 }) }
+    fn now_ns() -> u64 { bench<u64>(h, { mut b => b.now }) }
+    fn cancelled() -> bool { false }
+    fn blocked() -> Option<str> { .None }
+    fn types_instead(_text: str, _restore: bool) -> bool { false }
+    fn sequence() -> u64 { bench<u64>(h, { mut b => b.seq }) }
+    fn save(_cap: u64) -> flow.Saved { .Kept }
+    fn forget() { bench<()>(h, { mut b => b.log.push("forget ") }) }
+    fn restore() -> bool { bench<bool>(h, { mut b => b.log.push("restore "); true }) }
+    fn put_text(_text: str) -> bool { bench<bool>(h, { mut b => b.seq += 1; true }) }
+    fn keep_text() { bench<()>(h, { mut b => b.log.push("keep ") }) }
+    fn modifiers_held() -> bool { false }
+    fn to_front() -> bool { true }
+    fn takes_text() -> Option<bool> { .None }
+    fn send_paste() -> bool { true }
+    fn type_text(_text: str) -> bool { true }
+    fn delivered() -> flow.Delivery { .At { ns: bench<u64>(h, { mut b => b.delivered_at }) } }
+}
+
+/// What a finish does after a paste whose restore is due at `due_ms`, and how long it takes.
+priv fn finished(due_ms: u64) -> (str, u64) {
+    let h = std.hot.box_new_shared<Bench>(Bench { delivered_at: due_ms * 1000000 })
+    let p = flow.Paster {}
+    provide { Words(h) } {
+        let _ = p.paste("hi", false, true)
+        let start = flow.Desk.now_ns()
+        bench<()>(h, { mut b => b.log = "" })
+        finish(mut p)
+        assert p.due() == 0
+        let out = (bench<str>(h, { mut b => b.log.clone() }), (flow.Desk.now_ns() - start) / 1000000)
+        std.hot.box_drop<Bench>(h)
+        out
+    }
+}
+
+test "quitting gives the clipboard back in time, or keeps the text" {
+    let (log, ms) = finished(450)
+    // the last step does nothing after a restore that worked
+    assert log == "restore forget keep " && ms <= 460
+    let (log2, ms2) = finished(5000)
+    assert log2 == "forget keep keep " && ms2 == 800
+}
+
+test "quitting with nothing owed still writes out a text that is only promised" {
+    let h = std.hot.box_new_shared<Bench>(Bench {})
+    provide { Words(h) } { let p = flow.Paster {}; finish(mut p); assert bench<str>(h, { mut b => b.log.clone() }) == "keep " }
+    std.hot.box_drop<Bench>(h)
+}

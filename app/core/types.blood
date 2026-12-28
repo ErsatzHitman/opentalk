@@ -1,0 +1,175 @@
+/// The words between the core and the runner.
+namespace core
+
+/// Hold mode records only after the key was down this long.
+pub const ARM_MS: u32 = 150
+pub const MAX_RECORDING_MS: u32 = 300000
+pub const PRUNE_MS: u32 = 86400000
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Idle
+    /// Hold mode: the key is down, nothing was started.
+    Arming
+    /// `hold`: the release of the key ends it.
+    Recording { hold: bool }
+    /// Transcribing, cleaning, pasting.
+    Thinking
+}
+/// The answer to "query phase" from another process.
+pub fn Phase.code(p: Phase) -> u64 { match p { .Idle => 1, .Arming => 2, .Recording { .. } => 3, .Thinking => 4 } }
+/// Esc belongs to us and is kept from the app in front.
+pub fn Phase.busy(p: Phase) -> bool { p is .Recording { .. } || p is .Thinking }
+
+@derive(Copy, Eq, Show)
+pub enum Timer { Arm, Cap, Prune }
+
+/// A message to the user. The pill shows the title; the body goes to the log.
+@derive(Eq, Show)
+pub struct Card { pub title: str, pub body: str = "" }
+
+/// What a finished job may still save: the settings when it began. Compared with the settings now,
+/// so that switching history off, or clearing it, also counts for jobs already running.
+@derive(Copy, Eq, Show)
+pub struct Ticket { pub history: bool, pub audio: bool, pub history_epoch: u64, pub audio_epoch: u64 }
+
+@derive(Eq, Show)
+pub enum Outcome {
+    /// `card`: copied but not pasted, or the rewrite fell back. `copied`: nothing took text.
+    Done { card: Option<Card>, copied: bool }
+    Nothing
+    /// `kept`: the runner still holds the recording under the job's number.
+    Failed { card: Card, kept: bool }
+    Cancelled
+}
+
+/// When the recording or job that goes on began and ended, on the clock of [[State.at_ns]]; 0 =
+/// not at all. The latency line counts from these.
+@derive(Copy, Eq, Show)
+pub struct Times {
+    /// The key went down (or the click, or the order came). The first sound counts from here.
+    pub pressed_ns: u64 = 0
+    /// Recording began: the same moment, or the end of arming. The pill counts from here.
+    pub started_ns: u64 = 0
+    /// The sound was handed on.
+    pub stopped_ns: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum PillMode {
+    Hidden, Idle, Preparing, Recording, Thinking
+    /// The microphone went away while it recorded and may come back. Nothing here sends it: a lost
+    /// microphone ends the recording.
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum Source {
+    /// Recording `seq` that was just stopped.
+    Live
+    /// The recording kept from failed job `seq`.
+    Kept { seq: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TestKind { Speech, Ai }
+@derive(Eq, Show)
+pub struct TestResult { pub kind: TestKind, pub ok: bool, pub badge: str, pub text: str }
+
+@derive(Eq, Show)
+pub enum Msg {
+    // --- the user
+    KeyDown
+    KeyUp
+    /// The keys were the start of another shortcut.
+    Interrupted
+    Escape
+    PillClick
+    CancelClick
+    RetryClick
+    /// "Hide for now" and its opposite.
+    ShowPill { on: bool }
+    // --- another process, the tray, the popup
+    Toggle
+    Start
+    Stop
+    Cancel
+    Retry
+    Quit
+    // --- answers; `seq` says to what
+    /// The start was refused: no key, no model, no permission.
+    Refused { seq: u64, card: Card }
+    MicLive { seq: u64 }
+    MicFailed { seq: u64, card: Card }
+    /// `entry`: the history line of the job; also comes when the job was cancelled too late.
+    JobDone { seq: u64, ticket: Ticket, outcome: Outcome, entry: Option<hist.Entry> }
+    /// `turn` is the one the timer was set with.
+    TimerFired { timer: Timer, turn: u64 }
+    /// The app in front changed.
+    Front { target: plat.Target }
+    /// The computer is about to sleep: a recording ends here and what was said is kept.
+    Sleeping
+    /// Nobody listens for the hotkey (see [[plat.KeyEvent.Lost]]). Not for a permission that the
+    /// user still has to give: the setup page asks for that.
+    HotkeyLost { why: str }
+    // --- settings
+    /// From a page (`save`) or read again from disk.
+    Settings { cfg: conf.Config, save: bool }
+    SecretsChanged
+    ClearHistory
+    DeleteEntry { id: i64 }
+    /// The data folder was emptied: start from defaults.
+    WasReset
+    RunTest { kind: TestKind }
+    TestDone { token: u64, result: TestResult }
+}
+
+@derive(Eq, Show)
+pub enum Cmd {
+    /// Replaces a running timer of that name. A timer is never stopped: an old `turn` is ignored.
+    SetTimer { timer: Timer, turn: u64, ms: u32 }
+    /// Always sent when `Phase` changed: answer to other processes, tray, popup.
+    Phase { phase: Phase }
+    EscCapture { on: bool }
+    // --- pill
+    /// Move the pill to the display under the pointer.
+    PillHere
+    Pill { mode: PillMode }
+    /// Name and icon of the app the text will go to.
+    PillApp { seq: u64, target: plat.Target }
+    Toast { card: Card, retry: bool }
+    ToastCopied
+    // --- one dictation
+    /// Check that everything is set up, else answer `Refused`; then open the live connection if the
+    /// model streams, and the microphone. Answer `MicLive` or `MicFailed`, within 5 s.
+    OpenMic { seq: u64 }
+    /// End the recording and keep its sound for `RunJob`.
+    CloseMic { seq: u64 }
+    /// End the recording and throw everything away.
+    DropMic { seq: u64 }
+    /// Exactly one `JobDone` answers, also after `CancelJob`.
+    RunJob { seq: u64, source: Source, ticket: Ticket, target: Option<plat.Target> }
+    CancelJob { seq: u64 }
+    DropKept { seq: u64 }
+    SaveClipboard
+    ForgetClipboard
+    /// See `room.Task`.
+    RoomBegin { seq: u64, cue: bool, pause: bool, mute: bool }
+    RoomEnd { seq: u64, cue: bool }
+    RoomUnmute { seq: u64 }
+    // --- settings and history
+    SetHotkey { spec: hotkey.Spec }
+    /// The new settings are in `State.cfg`; do what `diff` names.
+    Apply { diff: conf.Diff }
+    SaveConfig
+    AddEntry { entry: hist.Entry }
+    ClearHistory
+    DeleteEntry { id: i64 }
+    Prune { days: u32 }
+    /// A line in the open popup page.
+    Say { text: str }
+    StartTest { token: u64, kind: TestKind }
+    ShowTest { result: TestResult }
+    /// Leave, in the order of ARCHITECTURE.md section 5.4.
+    Shutdown
+}

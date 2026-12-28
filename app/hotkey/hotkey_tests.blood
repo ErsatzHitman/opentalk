@@ -1,0 +1,202 @@
+/// The matcher against scripts of physical keys. A script is "+LC +LW -LC": press left Ctrl, press
+/// left Win, release left Ctrl. `*K` presses K and loses its release; `!K` is a synthetic press.
+/// The answer has one word per key: D(own) U(p) E(sc) I(nterrupted) u(pdate) d(one) c(ancel), then
+/// `s` if the key was swallowed and `m` if the menu mask is due; `.` if nothing.
+namespace hotkey
+
+struct Rig { m: Matcher, down: Vec<u32>, now: f64 }
+
+fn rig(spec: str, os: Os) -> Rig fails { BadHotkey } { Rig { m: Matcher.new(os, parse(spec, os)?), down: [], now: 1.0 } }
+
+fn vk_of(n: str, os: Os) -> u32 {
+    if n == "LC" { VK_LCONTROL } else if n == "RC" { VK_RCONTROL } else if n == "LW" { VK_LWIN } else if n == "RW" { VK_RWIN }
+    else if n == "LA" { VK_LMENU } else if n == "RA" { VK_RMENU } else if n == "LS" { VK_LSHIFT } else if n == "RS" { VK_RSHIFT }
+    else { key_by_name(n, os) ?? 0 }
+}
+
+fn Rig.held(r: Rig) -> Held {
+    let mods: u32 = 0
+    for vk in r.down { mods = mods | mod_bit(vk) }
+    Held { mods, main: r.down.contains(r.m.main_key()) }
+}
+
+fn Rig.key(mut r: Rig, vk: u32, down: bool, injected: bool, lost: bool) -> str {
+    let held = r.held()
+    let o = r.m.step(vk, down, injected, held, r.now)
+    // The system learns of a key after the hook, and on Windows and macOS never of a swallowed one.
+    r.down.retain({ x => x != vk })
+    if down && !lost && (!o.swallow || r.m.os is .Linux || vk == VK_FN) { r.down.push(vk) }
+    let s = ""
+    for e in o.events() {
+        s.push(match e { .Down => "D", .Up => "U", .Escape => "E", .Interrupted => "I", .CaptureUpdate => "u", .CaptureDone => "d", .CaptureCancel => "c" })
+    }
+    if o.swallow { s.push("s") }
+    if o.mask { s.push("m") }
+    if s.is_empty() { "." } else { s }
+}
+
+fn Rig.play(mut r: Rig, script: str) -> str {
+    let out: Vec<str> = []
+    for tok in script.split(" ") {
+        let vk = vk_of(tok[1..tok.len()], r.m.os)
+        out.push(r.key(vk, tok.byte(0) != '-', tok.byte(0) == '!', tok.byte(0) == '*'))
+    }
+    std.text.join(out, " ")
+}
+
+fn go(spec: str, os: Os, script: str) -> str fails { BadHotkey } { let r = rig(spec, os)?; r.play(script) }
+
+test "accelerators read as in the Rust app" {
+    let w = Os.Windows
+    for s in ["Control+Super", "super+control", "CmdOrCtrl+Win", "ctrl + command"] { assert parse(s, w)? == Spec { ctrl: true, win: true } }
+    assert parse("CommandOrControl+Shift+Space", w)? == Spec { ctrl: true, shift: true, vk: VK_SPACE }
+    assert parse("Ctrl++", w)? == Spec { ctrl: true, vk: VK_OEM_PLUS } && parse("+", w)?.vk == VK_OEM_PLUS
+    for (s, vk) in [("a", 0x41u32), ("7", 0x37u32), ("F8", 0x77u32), ("F24", 0x87u32), ("Num9", 0x69u32), ("numpad0", 0x60u32), ("0x75", 0x75u32),
+        ("Esc", VK_ESCAPE), ("PgUp", VK_PRIOR), ("Right", VK_RIGHT), ("RightAlt", VK_RMENU), ("RightCmd", VK_RWIN), ("`", VK_OEM_3), ("\\", VK_OEM_5),
+        ("VolumeUp", VK_VOLUME_UP), ("MediaPrev", VK_MEDIA_PREV_TRACK), ("Capslock", VK_CAPITAL)] { assert parse(s, w)?.vk == vk }
+    for s in ["", "  ", "Ctrl+", "+Ctrl", "Ctrl+Foo", "A+B", "Ctrl+F1+F2", "F0", "F25", "F01", "0x00", "0x1FF", "0xZZ", "0x", "0x1000000000000000000000001", "Fn"] {
+        assert (try parse(s, w)).is_err()
+    }
+    assert parse("Globe", .Mac)?.vk == VK_FN
+}
+
+test "every nameable key survives name -> parse and agrees with the hook's check" {
+    for os in [Os.Windows, Os.Mac, Os.Linux] {
+        for vk in 1u32..256u32 {
+            assert is_nameable(vk, os) == key_name(vk, os).is_some()
+            if key_name(vk, os) is .Some(n) { assert parse("Control+$n", os)?.vk == vk }
+        }
+    }
+}
+
+test "labels and validation speak each system's language" {
+    assert label("Control+Super", .Windows) == "Ctrl + Win" && label("Control+Super", .Mac) == "Ctrl + Cmd" && label("Control+Super", .Linux) == "Ctrl + Super"
+    assert label("ctrl+alt+shift+win+a", .Mac) == "Ctrl + Option + Shift + Cmd + A" && label("Alt+Backspace", .Mac) == "Option + Delete"
+    assert label("Ctrl+Num5", .Windows) == "Ctrl + Num 5" && label("RightAlt", .Windows) == "Right Alt" && label(" not a key ", .Windows) == "not a key"
+    assert validate("F9", .Windows) is .None && validate("Control+Super", .Mac) is .None && validate("Fn", .Mac) is .None
+    assert validate("Super", .Linux).is_some() && validate("A", .Windows).is_some() && validate("Control+Capslock", .Mac).is_some()
+}
+
+test "a modifier-only hotkey fires in any order, on either side, once per press" {
+    for os in [Os.Windows, Os.Mac, Os.Linux] {
+        assert go("Control+Super", os, "+LC +LW -LC -LW")? == ". D U m"
+        assert go("Control+Super", os, "+LW +LC -LW -LC")? == ". D Um ."
+        assert go("Control+Super", os, "+RC +RW -RW")? == ". D Um"
+        assert go("Control+Super", os, "+LS +LC +LW -LS +LW -LC")? == ". . D . . U"
+        assert go("Alt+Shift", os, "+LA +LS -LS +LS")? == ". D U D"
+    }
+    assert go("Control+Super", .Windows, "+LC +C -C +LS")? == ". . . ."
+    assert go("Control+Super", .Windows, "+LC +LW +Q")? == ". D ."
+}
+
+test "a joining key interrupts a modifier-only press once, and only soon after it" {
+    for os in [Os.Mac, Os.Linux] {
+        let r = rig("Control+Super", os)?
+        assert r.play("+LC +LW +LS +Q +Q -LW") == ". D . I . Um"
+        assert r.play("+LW") == "D"
+        r.now += INTERRUPT_MS + 1.0
+        assert r.play("+Q -LW") == ". Um"
+        assert go("Control+Shift+Space", os, "+LC +LS +Space")? == ". . Ds"
+    }
+}
+
+test "the main key is swallowed with its repeats and release, modifiers are not" {
+    for os in [Os.Windows, Os.Mac, Os.Linux] {
+        assert go("F8", os, "+F8 +F8 -F8 +F9 -F9 +F8 -F8")? == "Ds s Us . . Ds Us"
+        assert go("Control+Shift+Space", os, "+LC +LS +Space +Space -Space -LS -LC +Space -Space")? == ". . Ds s Us . . . ."
+        assert go("Control+Shift+Space", os, "+LC +Space -Space")? == ". . ."
+        // Ctrl released first: Space is still ours until it is up.
+        assert go("Control+Space", os, "+LC +Space -LC +Space -Space +Space")? == ". Ds U s s ."
+        assert go("RightAlt", os, "+RA +RA -RA")? == "D . U"
+    }
+}
+
+test "a lost release never leaves a press or a swallow behind" {
+    // Win+L: the release went to the secure desktop.
+    assert go("Control+Super", .Windows, "+LC *LW +A")? == ". D U"
+    assert go("F8", .Windows, "*F8 +A -A +F8 -F8")? == "Ds U . Ds Us"
+    assert go("Control+Space", .Windows, "*LC +LC *Space")? == ". . Ds"
+    let r = rig("F8", .Windows)?
+    assert r.play("*F8") == "Ds"
+    assert r.m.reset(Held {}) == Option.Some(Event.Up) && r.m.reset(Held {}) is .None
+    // Linux: the server knows the state of a swallowed key, so any event heals.
+    assert go("F8", .Linux, "*F8 +LS")? == "Ds U"
+    let n = rig("F8", .Mac)?
+    assert n.play("*F8") == "Ds" && n.m.new_press(VK_F1 + 7) == Option.Some(Event.Up) && n.play("+F8 -F8") == "Ds Us"
+}
+
+test "menus stay shut: the mask is due when a used Win or Alt goes up" {
+    assert go("Alt+F9", .Windows, "+LA +F9 -F9 -LA +LA -LA")? == ". Ds Us m . ."
+    assert go("Alt+F9", .Windows, "+LA +F9 -LA -F9")? == ". Ds Um s"
+    assert go("F8", .Windows, "+LW +F8 -F8 -LW")? == ". Ds Us m"
+    assert go("Control+Shift+Space", .Windows, "+LC +LS +Space +LA -LA -Space")? == ". . Ds . m Us"
+    let r = rig("Control+Super", .Windows)?
+    r.m.mask_enabled = false
+    assert r.play("+LC +LW -LW") == ". D U"
+}
+
+test "Esc belongs to us only while a dictation runs" {
+    let r = rig("Control+Super", .Windows)?
+    assert r.play("+Esc -Esc") == ". ."
+    r.m.esc_capture = true
+    assert r.play("+Esc +Esc") == "Es s"
+    r.m.esc_capture = false
+    assert r.play("-Esc +Esc -Esc") == "s . ."
+}
+
+test "keys of other programs do nothing unless allowed" {
+    let r = rig("F8", .Windows)?
+    assert r.play("!F8") == "."
+    r.m.allow_injected = true
+    assert r.play("!F8") == "Ds"
+}
+
+test "Fn is a hotkey of its own on a Mac" {
+    assert go("Fn", .Mac, "+Fn -Fn +Fn +E -E +X")? == "Ds Us Ds I . ."
+    assert go("Control+Super", .Mac, "+LC +LW +Fn -Fn +LW -LW")? == ". D . . . Um"
+    let r = rig("Fn", .Mac)?
+    assert r.m.claims_fn(false) && !r.m.claims_fn(true) && !rig("Control+Fn", .Mac)?.m.claims_fn(false)
+}
+
+test "capture records and swallows a combination, then the hotkey works again" {
+    for os in [Os.Windows, Os.Mac, Os.Linux] {
+        for (script, answer, want) in [
+            ("+LC +LW -LW -LC", "us us s ds", "Control+Super"), ("+RC +LS +F9 -F9 -LS -RC", "us us us s s ds", "Control+Shift+F9"),
+            ("+LA +LA +Space -LA -Space", "us s us s ds", "Alt+Space"), ("+F1 +F2 -F1 -F2", "us us s ds", "F2"), ("+LC +Esc -Esc -LC", "us us s ds", "Control+Escape"),
+        ] {
+            let r = rig("F8", os)?
+            let _ = r.m.begin_capture(Held {}, 0.0)
+            assert r.play(script) == answer
+            assert r.m.capture_result() == Option.Some(want.clone())
+            let _ = r.m.end_capture(Held {})
+            assert r.play("+F8 -F8") == "Ds Us"
+        }
+    }
+}
+
+test "capture: Esc alone cancels, odd keys are refused, time runs out, leftovers stay swallowed" {
+    let r = rig("F8", .Windows)?
+    let _ = r.m.begin_capture(Held {}, 0.0)
+    assert r.play("+Esc +Esc -Esc") == "cs s s" && r.m.capture_result() is .None
+    let _ = r.m.begin_capture(Held {}, 0.0)
+    assert r.play("+VolumeUp -VolumeUp +LC") == "us s us" && r.m.capture_preview() == "Control"
+    r.m.capture_rearm()
+    let _ = r.m.end_capture(Held {})
+    assert r.play("-LC +LC -LC") == "s . ."
+    let _ = r.m.begin_capture(Held {}, 0.0)
+    r.now = CAPTURE_LIMIT_MS + 1.0
+    assert r.play("+A -A +F8") == "c . Ds"
+    assert r.m.begin_capture(Held {}, r.now) == Option.Some(Event.Up)
+}
+
+test "a step costs no allocation" {
+    let r = rig("Control+Space", .Windows)?
+    let before = std.perf.heap_allocs()
+    for i in 0..1000 {
+        let _ = r.m.step(VK_LCONTROL, i % 2 == 0, false, Held {}, 1.0)
+        let _ = r.m.step(VK_SPACE, i % 3 == 0, false, Held { mods: 1 }, 1.0)
+    }
+    let _ = r.m.begin_capture(Held {}, 0.0)
+    for i in 0..1000 { let _ = r.m.step(VK_OEM_7, i % 2 == 0, false, Held {}, 1.0) }
+    assert std.perf.heap_allocs() == before
+}

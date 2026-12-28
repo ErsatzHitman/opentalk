@@ -1,0 +1,6 @@
+{"fn":"local.online_segments","cases":[
+{"in":["junk"],"out":[""]},
+{"in":["Done!"],"out":[""]},
+{"in":["{\"text\":\"b\",\"segment\":1}","{\"text\":\"a\",\"segment\":0}"],"out":["b","b a"]},
+{"in":["{\"text\":\" hello\",\"segment\":0,\"is_final\":false}","{\"text\":\" hello world\",\"segment\":0,\"is_final\":true}","{\"text\":\" next\",\"segment\":1}"],"out":["hello","hello world","hello world next"]}
+]}

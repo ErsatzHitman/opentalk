@@ -1,0 +1,4 @@
+{"fn":"core.settings_logic.label_of","cases":[
+{"in":{"code":"de"},"out":"German"},
+{"in":{"code":"xx"},"out":"Auto-detect"}
+]}

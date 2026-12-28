@@ -1,0 +1,167 @@
+/// A page is data: items from a function of its state and the app's `Data`; input comes back as
+/// events and turns into effects.
+namespace page
+
+// Item numbers (`id: u32`) are stable for one page, so that focus and scroll survive a new tree.
+
+@derive(Copy, Eq, Show)
+pub enum Tone { Info, Warn, Ok, Err }
+@derive(Copy, Eq, Show)
+pub enum FieldKind { Text, Secret, Multiline { rows: u8 }, Hotkey, Search }
+@derive(Copy, Eq, Show)
+pub enum Button { Primary, Outline, Destructive, Link }
+@derive(Eq, Show)
+pub enum Trailing { None, Chevron, Value { text: str }, Badge { text: str, tone: Tone }, Delete, Copy }
+@derive(Eq, Show)
+pub enum Lead { None, Icon { icon: assets.Icon }, App { target: plat.Target, name: str } }
+@derive(Copy, Eq, Show)
+pub enum ToolTone { Plain, Primary, Danger }
+@derive(Eq, Show)
+pub struct Tool { pub id: u32, pub icon: assets.Icon, pub tip: str, pub tone: ToolTone = .Plain, pub enabled: bool = true }
+
+@derive(Eq, Show)
+pub struct Row {
+    pub id: u32
+    pub lead: Lead = .None
+    pub primary: str
+    pub secondary: str = ""
+    pub meta: str = ""
+    pub chips: Vec<(str, Tone)> = []
+    pub trailing: Trailing = .None
+    pub height: f32 = 44.0
+}
+
+@derive(Eq, Show)
+pub enum Item {
+    Group { text: str }
+    Note { text: str }
+    Text { text: str }
+    Banner { tone: Tone, text: str }
+    Toggle { id: u32, label: str, desc: str, on: bool }
+    Segmented { id: u32, label: str, options: Vec<str>, selected: u32 }
+    Choice { id: u32, label: str, value: str }
+    Radio { id: u32, label: str, desc: str, on: bool }
+    /// While the field has the focus its text is the bridge's; raise `rev` to replace it.
+    Field { id: u32, label: str, hint: str, value: str, rev: u32, kind: FieldKind, error: Option<str>, max: u32 }
+    Press { id: u32, label: str, style: Button, enabled: bool }
+    Tools { label: str, sub: str, tools: Vec<Tool> }
+    Result { ok: bool, badge: str, text: str }
+    Line { row: Row }
+    Divider
+    Space { h: f32 }
+}
+
+/// `rows` rows of `row_h` come after `head`; ask for each with `row(i)`.
+@derive(Eq, Show)
+pub struct Body { pub head: Vec<Item>, pub rows: u32 = 0, pub row_h: f32 = 0.0, pub tail: Vec<Item> = [] }
+
+@derive(Eq, Show)
+pub enum Event {
+    Toggled { on: bool }
+    Picked { index: u32 }
+    Edited { text: str }
+    /// Enter, focus lost, page left, popup closed; always comes for a changed field.
+    Committed { text: str }
+    Pressed
+    Deleted
+    Copy
+    /// Hotkey recording: so far, or (`done`) the result.
+    Captured { accel: str, done: bool }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Confirm {
+    ClearHistory, DeleteEntry { id: i64 }, ClearDictionary, ClearSnippets, DeleteSnippet { index: u64 }, Reset
+    RemoveKey { id: u32 }, Download { index: u32 }, StopDownload { index: u32 }, RemoveModel { index: u32 }
+}
+
+/// Things the page needs from a worker; the answer is a new `Data`.
+@derive(Eq, Show)
+pub enum Need { Devices, History { limit: u32, query: str }, Totals, ClipboardText, KeyState }
+
+@derive(Eq, Show)
+pub enum Effect {
+    Go { route: nav.Route }
+    Back
+    Toast { text: str }
+    CopyText { text: str }
+    Open { target: str }
+    BeginCapture { id: u32 }
+    EndCapture
+    Test { kind: core.TestKind }
+    Ask { title: str, body: str, action: str, destructive: bool, then: Confirm }
+    /// The page changed `cfg`: save and apply it.
+    Saved
+    SetSecret { name: str, value: Option<str> }
+    AskForKeys
+    Login { on: bool }
+    OpenLoginSettings
+    ClearHistory
+    DeleteEntry { id: i64 }
+    Reset
+    Retry
+    Install { model: str }
+    CancelInstall { model: str }
+    RemoveModel { model: str }
+    AskPermission { microphone: bool }
+    OpenPermission { microphone: bool }
+    Focus { id: u32 }
+    Fetch { need: Need }
+}
+
+/// What the app knows, as the pages may show it. The runner fills it; a page never fetches.
+pub struct Data {
+    pub os: hotkey.Os
+    pub version: str
+    pub now_ms: i64
+    /// Offset east of UTC now; entries bring their own in `entry_offsets`.
+    pub utc_offset: i64
+    pub paths: Paths
+    pub secrets: Vec<str> = []
+    pub secrets_from_env: Vec<str> = []
+    /// Names whose last `SetSecret` failed, until the next one for them.
+    pub secrets_failed: Vec<str> = []
+    pub key_state: plat.KeyState = .Ready
+    /// `.None` while the list is being made.
+    pub devices: Option<Vec<Device>> = .None
+    pub history: hist.Recent = hist.Recent {}
+    pub entry_offsets: Vec<i64> = []
+    /// The query `history` answers. Every answer reaches the page on its own, in the order of the questions.
+    pub query: str = ""
+    /// The limit `history` answers; 0 before the first answer.
+    pub history_limit: u32 = 0
+    pub totals: Option<hist.Totals> = .None
+    pub installed: Vec<str> = []
+    /// MB on disk of each model of `installed`, in its order; empty when nobody measured.
+    pub installed_mb: Vec<u32> = []
+    /// Downloads, and failed ones until they are tried again. A model that could not be deleted is `Failed` too.
+    pub progress: Vec<catalog.Progress> = []
+    /// MB of the local engine that the first download fetches as well; 0 once it is here.
+    pub engine_mb: u32 = 0
+    /// The built-in cleanup prompt for the language of the settings, for the editor.
+    pub cleanup_prompt: str = ""
+    pub login: plat.LoginState = .Off
+    pub permissions: Option<plat.Permissions> = .None
+    pub key_route: plat.KeyRoute = .Direct
+    /// The hotkey also reaches the apps, or why there is none.
+    pub key_trouble: Option<str> = .None
+    /// The test that runs now. `.None` too once a change of the settings made it worthless.
+    pub testing: Option<core.TestKind> = .None
+    /// Of the last test; `.None` as soon as another one starts.
+    pub result: Option<core.TestResult> = .None
+    /// How many tests have answered since the app started: tells the same words again from no answer yet.
+    pub answers: u32 = 0
+    pub can_retry: bool = false
+    pub clipboard: Option<str> = .None
+    /// Goes up with every answer to `Need.ClipboardText`, also when there was no text.
+    pub clipboard_count: u32 = 0
+    /// The desktop shows our tray icon. Some Linux desktops have no place for it.
+    pub tray: bool = true
+    /// The user hid the floating pill until the next start, or until Home shows it again.
+    pub pill_hidden: bool = false
+}
+/// A microphone.
+@derive(Eq, Show)
+pub struct Device { pub id: str, pub name: str, pub is_default: bool }
+@derive(Eq, Show)
+pub struct Paths { pub data: str, pub config: str, pub history: str, pub logs: str, pub models: str }

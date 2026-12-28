@@ -1,0 +1,7 @@
+{"fn":"core.histview.word_count","cases":[
+{"in":{"s":""},"out":0},
+{"in":{"s":"first"},"out":1},
+{"in":{"s":"third İ"},"out":2},
+{"in":{"s":"four five"},"out":2},
+{"in":{"s":"one two three"},"out":3}
+]}

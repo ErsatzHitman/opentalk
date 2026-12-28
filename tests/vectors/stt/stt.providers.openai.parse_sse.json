@@ -1,0 +1,7 @@
+{"fn":"stt.providers.openai.parse_sse","cases":[
+{"in":{"body":"event: x\ndata: not json\n\n"},"out":""},
+{"in":{"body":"data: {\"type\":\"transcript.text.done\",\"text\":\"ok\"}\n\ndata: [DONE]\n\n"},"out":"ok"},
+{"in":{"body":"data:{\"type\":\"transcript.text.delta\",\"delta\":\"Hel\"}\n\ndata: {\"type\":\"transcript.text.segment\",\"text\":\"lo\"}\n\ndata: [DONE]\n"},"out":"Hello"},
+{"in":{"body":"data: {\"type\":\"transcript.text.delta\",\"delta\":\"Hi \"}\n\ndata: {\"type\":\"transcript.text.delta\",\"delta\":\"there\"}\n\ndata: [DONE]\n\n"},"out":"Hi there"},
+{"in":{"body":"data: {\"type\":\"transcript.text.delta\",\"delta\":\"Hel\"}\n\ndata: {\"type\":\"transcript.text.delta\",\"delta\":\"lo\"}\n\ndata: {\"type\":\"transcript.text.done\",\"text\":\"Hello!\"}\n\ndata: [DONE]\n\n"},"out":"Hello!"}
+]}

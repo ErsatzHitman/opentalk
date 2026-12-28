@@ -1,0 +1,30 @@
+/// Which app a dictation points at while the user goes from window to window.
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum Change {
+    /// This window is the target already.
+    Same
+    /// Another window of the same app: the text goes there, the bubble stays as it is.
+    Window
+    App
+}
+
+/// Active from the start of a dictation that shows the bubble to its end.
+@derive(Eq, Show)
+pub struct Follow { active: bool = false, shown: Option<plat.Target> = .None }
+
+pub fn Follow.begin(mut f: Follow, target: Option<plat.Target>) { f.active = true; f.shown = target.clone() }
+
+pub fn Follow.observe(mut f: Follow, seen: plat.Target) -> Change {
+    if !f.active { return .Same }
+    let change: Change = if f.shown is .Some(t) { if t.id == seen.id { .Same } else if same_app(t, seen) { .Window } else { .App } } else { .App }
+    if !(change is .Same) { f.shown = .Some(seen.clone()) }
+    change
+}
+
+/// By program file; by process when the system does not tell the file.
+priv fn same_app(a: plat.Target, b: plat.Target) -> bool {
+    if a.path.is_empty() || b.path.is_empty() { return a.path.is_empty() && b.path.is_empty() && a.pid == b.pid }
+    a.path.eq_ignore_ascii_case(b.path)
+}

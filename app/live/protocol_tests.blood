@@ -1,0 +1,309 @@
+/// The protocols without a socket: what the scripts of `vectors_tests` leave out.
+namespace live
+
+priv fn deepgram() -> Deepgram { Deepgram { url: "", key: "" } }
+priv fn assembly() -> Assembly { Assembly { server: "", key: "", model: "", hints: [] } }
+priv fn realtime() -> Realtime { Realtime { url: "", key: "", setup: "{}" } }
+priv fn gemini() -> Gemini { Gemini { url: "", key: "", setup: "{}" } }
+
+priv fn turn_says(text: str, end: bool, formatted: bool, order: u64) -> str {
+    "{\"type\":\"Turn\",\"turn_order\":$order,\"turn_is_formatted\":$formatted,\"end_of_turn\":$end,\"transcript\":\"$text\"}"
+}
+priv fn item_says(what: str, id: str, more: str) -> str { "{\"type\":\"$what\",\"item_id\":\"$id\"$more}" }
+priv fn over(text: str) -> Vec<Act> { [.Final { t: stt.Transcript { text: text.clone() } }] }
+
+test "assemblyai keeps each turn once" {
+    let p = assembly()
+    assert !Protocol.ready(p)
+    assert hear(mut p, r#"{"type":"Begin","id":"abc"}"#) == [] && Protocol.ready(p)
+    assert hear(mut p, turn_says("hello wor", false, false, 0)) == [] && Protocol.pending(p)
+    assert Protocol.text(p) == "hello wor"
+    assert hear(mut p, turn_says("hello world", true, false, 0)) == [] && !Protocol.pending(p)
+    assert finish(mut p) == [.Send { text: r#"{"type":"ForceEndpoint"}"# }]
+    // The formatted copy takes the place of the raw one.
+    assert hear(mut p, turn_says("Hello, world.", true, true, 0)) == over("Hello, world.")
+    let out: Vec<Act> = []
+    assert digest(mut p, turn_says("Second turn.", true, true, 1), mut out) && Protocol.text(p) == "Hello, world. Second turn."
+    assert !digest(mut p, turn_says("Second turn.", true, true, 1), mut out) && p.turns.len() == 2
+}
+
+test "assemblyai: the copy of an earlier turn does not end the open one" {
+    let p = assembly()
+    let _ = hear(mut p, turn_says("first turn", true, false, 0))
+    let _ = hear(mut p, turn_says("second tu", false, false, 1))
+    let _ = finish(mut p)
+    assert hear(mut p, turn_says("First turn.", true, true, 0)) == [] && Protocol.pending(p)
+    assert hear(mut p, turn_says("Second turn.", true, true, 1)) == over("First turn. Second turn.")
+    // A formatted copy that says the same as the raw one still ends the session.
+    let q = assembly()
+    let _ = hear(mut q, turn_says("Yes.", true, false, 0))
+    let _ = finish(mut q)
+    assert hear(mut q, turn_says("Yes.", true, true, 0)) == over("Yes.")
+}
+
+test "assemblyai: who says the same word twice gets it twice" {
+    let p = assembly()
+    let _ = hear(mut p, turn_says("Yes.", true, true, 0))
+    let _ = hear(mut p, turn_says("yes", true, false, 1))
+    let _ = finish(mut p)
+    assert hear(mut p, turn_says("Yes.", true, true, 1)) == over("Yes. Yes.")
+    // Without a number only the words tell that it is a copy.
+    let q = assembly()
+    let _ = hear(mut q, r#"{"type":"Turn","end_of_turn":true,"transcript":"yes"}"#)
+    let _ = finish(mut q)
+    assert hear(mut q, turn_says("Yes.", true, true, 0)) == over("Yes.")
+}
+
+test "a session the server ends in the middle of the sound has no text" {
+    let p = assembly()
+    let _ = hear(mut p, turn_says("Half of it.", true, true, 0))
+    // Also when it does not hang up: the end of the sound must not make a text of this.
+    let r = hear(mut p, r#"{"type":"Termination"}"#)
+    assert r.len() == 1 && r[0] is .Broken { fault } && fault.code == .Unreachable
+    assert hung_up(mut p, 1000, "") is .Broken { fault } && fault.code == .Unreachable
+}
+
+test "assemblyai: a raw copy can close the last open turn" {
+    let p = assembly()
+    let _ = hear(mut p, turn_says("hello there", true, false, 0))
+    let _ = hear(mut p, turn_says("hello", false, false, 0))
+    let _ = finish(mut p)
+    assert hear(mut p, r#"{"type":"Termination"}"#) == []
+    assert hear(mut p, turn_says("hello there", true, false, 0)) == over("hello there")
+}
+
+priv fn results_say(t: str, final: bool, last: bool) -> str {
+    "{\"type\":\"Results\",\"is_final\":$final,\"from_finalize\":$last,\"channel\":{\"alternatives\":[{\"transcript\":\"$t\"}]}}"
+}
+
+test "deepgram joins segments" {
+    let p = deepgram()
+    assert hear(mut p, results_say("hel", false, false)) == [] && Protocol.pending(p) && Protocol.text(p) == "hel"
+    assert hear(mut p, results_say("hello there", true, false)) == [] && !Protocol.pending(p)
+    let _ = finish(mut p)
+    assert hear(mut p, results_say("general kenobi", true, true)) == over("hello there general kenobi")
+    let out: Vec<Act> = []
+    assert !digest(mut p, r#"{"type":"Metadata","request_id":"x"}"#, mut out)
+}
+
+test "openai puts items in the order they were committed" {
+    let p = realtime()
+    assert hear(mut p, r#"{"type":"session.created"}"#) == [.Send { text: "{}" }]
+    assert hear(mut p, r#"{"type":"session.created"}"#) == [] && !Protocol.ready(p)
+    let _ = hear(mut p, r#"{"type":"session.updated"}"#)
+    assert Protocol.ready(p)
+    for id in ["a", "b"] { let _ = hear(mut p, item_says("input_audio_buffer.committed", id, "")) }
+    let _ = hear(mut p, item_says("conversation.item.input_audio_transcription.delta", "b", ",\"delta\":\"seco\""))
+    assert Protocol.pending(p)
+    let _ = hear(mut p, item_says("conversation.item.input_audio_transcription.completed", "b", ",\"transcript\":\" second \""))
+    let _ = finish(mut p)
+    // Nothing was left to commit, but one item has no text yet.
+    assert hear(mut p, r#"{"type":"error","error":{"code":"input_audio_buffer_commit_empty","message":"x"}}"#) == []
+    assert hear(mut p, item_says("conversation.item.input_audio_transcription.completed", "a", ",\"transcript\":\"first\"")) == over("first second")
+}
+
+test "openai: a partial item is not lost, and one that fails is a hole in the text" {
+    let p = realtime()
+    p.key = "k-3f9a1c77b25e"
+    let _ = hear(mut p, item_says("input_audio_buffer.committed", "a", ""))
+    let _ = hear(mut p, item_says("conversation.item.input_audio_transcription.completed", "a", ",\"transcript\":\"first part\""))
+    for d in ["second", " part"] { let _ = hear(mut p, item_says("conversation.item.input_audio_transcription.delta", "b", ",\"delta\":\"$d\"")) }
+    assert Protocol.text(p) == "first part second part"
+    let _ = finish(mut p)
+    assert hear(mut p, item_says("input_audio_buffer.committed", "b", "")) == []
+    let r = hear(mut p, item_says("conversation.item.input_audio_transcription.failed", "b", ",\"error\":{\"message\":\"no luck with k-3f9a1c77b25e\"}"))
+    assert r == [.Broken { fault: api.Fault { code: .Other, message: "OpenAI could not transcribe a part of the recording.", detail: "no luck with [redacted]" } }]
+}
+
+test "openai: the server's own commit is no answer to ours" {
+    let p = realtime()
+    let _ = hear(mut p, item_says("input_audio_buffer.speech_stopped", "a", ",\"audio_end_ms\":900"))
+    let _ = finish(mut p)
+    // It ended item a when our question was on its way; the last words are in item b.
+    assert hear(mut p, item_says("input_audio_buffer.committed", "a", "")) == []
+    assert hear(mut p, item_says("conversation.item.input_audio_transcription.completed", "a", ",\"transcript\":\"first\"")) == []
+    assert hear(mut p, item_says("input_audio_buffer.committed", "b", "")) == []
+    assert hear(mut p, item_says("conversation.item.input_audio_transcription.completed", "b", ",\"transcript\":\"last\"")) == over("first last")
+    // Or nothing is left, and it says so.
+    let q = realtime()
+    let _ = hear(mut q, item_says("input_audio_buffer.speech_stopped", "a", ""))
+    let _ = finish(mut q)
+    let _ = hear(mut q, item_says("input_audio_buffer.committed", "a", ""))
+    assert hear(mut q, item_says("conversation.item.input_audio_transcription.completed", "a", ",\"transcript\":\"all\"")) == []
+    assert hear(mut q, r#"{"type":"error","error":{"code":"input_audio_buffer_commit_empty","message":"x"}}"#) == over("all")
+}
+
+priv fn speaks(mut s: Spoken, pcm: [i16], n: u64) { for _ in 0..n { let _ = s.sent(pcm) } }
+
+test "which speech the server has not answered" {
+    let (loud, quiet) = (Vec.filled<i16>(800, 8000), Vec.filled<i16>(800, 0))
+    let s = Spoken {}
+    speaks(mut s, loud, 5)
+    s.turn_over(true)
+    assert !s.unanswered()
+    // Two pieces, one answer: the second may be missing, unless it is an old one.
+    for (rest, open) in [(3u64, true), (50, false)] {
+        let t = Spoken {}
+        speaks(mut t, loud, 5); speaks(mut t, quiet, 12); speaks(mut t, loud, rest)
+        t.turn_over(true)
+        assert t.unanswered() == open
+        t.turn_over(true)
+        assert !t.unanswered()
+    }
+    // An answer while someone speaks cannot be about all of it. In a pause it is.
+    let u = Spoken {}
+    speaks(mut u, loud, 5)
+    u.turn_over(false)
+    assert u.unanswered()
+    speaks(mut u, quiet, 6)
+    u.turn_over(false)
+    assert !u.unanswered()
+}
+
+test "gemini replaces partial text and takes the finished turns off it" {
+    let p = gemini()
+    let _ = hear(mut p, r#"{"setupComplete":{}}"#)
+    assert Protocol.ready(p)
+    for t in ["The quick brown", "the quick brown fox"] { let _ = hear(mut p, "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"$t\"}}}") }
+    assert Protocol.text(p) == "the quick brown fox" && Protocol.pending(p)
+    let _ = hear(mut p, r#"{"serverContent":{"inputTranscription":{"text":" The quick brown fox. "},"generationComplete":true}}"#)
+    assert !Protocol.pending(p)
+    let _ = hear(mut p, r#"{"serverContent":{"interimInputTranscription":{"text":"The quick brown fox.Jumps over"}}}"#)
+    assert Protocol.text(p) == "The quick brown fox. Jumps over"
+}
+
+test "gemini: loud sound opens the next turn" {
+    let hi = r#"{"serverContent":{"inputTranscription":{"text":"hi"},"generationComplete":true}}"#
+    let end: Act = .Send { text: r#"{"realtimeInput":{"audioStreamEnd":true}}"# }
+    // The turn is over already: nothing to wait for.
+    let p = gemini()
+    let _ = hear(mut p, hi)
+    let _ = Protocol.frame(mut p, Vec.filled<i16>(800, 0).view_of())
+    assert finish(mut p) == [end.clone(), .Final { t: stt.Transcript { text: "hi" } }]
+    let q = gemini()
+    let _ = hear(mut q, hi)
+    let _ = Protocol.frame(mut q, Vec.filled<i16>(800, 8000).view_of())
+    assert finish(mut q) == [end]
+    assert hear(mut q, r#"{"serverContent":{"inputTranscription":{"text":"again"},"generationComplete":true}}"#) == over("hi again")
+}
+
+test "keys stay out of every message, however they are written" {
+    let l = stt.Login { key: " key with/odd+chars=1 " }
+    let p = Gemini.new(stt.Options { model: "" }, l) ?? gemini()
+    assert Protocol.request(p).url.ends_with("?key=key%20with%2Fodd%2Bchars%3D1")
+    let a = hung_up(mut p, 1008, "GET /?key=key%20with%2fodd%2Bchars%3D1 and key with/odd+chars=1")
+    assert a is .Broken { fault } && fault.code == .AuthFailed && !"$fault".contains("odd")
+    let q = Deepgram.new(stt.Options { model: "" }, stt.Login { key: "dg3f9a1c77b25e0d84aa6c1e" }) ?? deepgram()
+    // Across the cut at 300 bytes.
+    assert hung_up(mut q, 4000, "${"x".repeat(297)}dg3f9a1c77b25e0d84aa6c1e") is .Broken { fault } && !fault.detail.contains("dg3f")
+}
+
+priv fn at(base: str) -> str { server(stt.Login { base_url: base.clone() }, "wss://api.openai.com") }
+priv fn ask(p: conf.SttProvider, model: str, prefer: bool) -> bool {
+    let c = conf.Config {}
+    c.stt.provider = p
+    if model != "" { c.stt.models.insert(p.id().clone(), model.clone()) }
+    c.stt.prefer_streaming = prefer
+    wanted(c)
+}
+
+test "which address, and which models stream" {
+    // Of a finished recording, not of a socket.
+    for other in ["", "https://api.openai.com/v1", "ws://example.com", "ws://127.0.0.1.example.com", "ws://127.0.0.1@example.com"] { assert at(other) == "wss://api.openai.com" }
+    assert at(" ws://127.0.0.1:9/ ") == "ws://127.0.0.1:9" && at("wss://proxy.example.com/a") == "wss://proxy.example.com/a"
+
+    let c = conf.Config {}
+    assert !wanted(c)
+    let streams = [
+        (conf.SttProvider.Deepgram, "nova-3", true, false), (.Assemblyai, "universal-3-5-pro", true, true), (.Assemblyai, "", true, true), (.Assemblyai, "universal-streaming-english", true, true)
+        (.Assemblyai, "universal-streaming-multilingual", true, true), (.Openai, "gpt-4o-mini-transcribe", true, false), (.Openai, "gpt-4o-transcribe", true, false), (.Openai, "gpt-transcribe", false, false)
+        (.Openai, "whisper-1", false, false), (.Gemini, "gemini-3.5-transcribe-live", true, true), (.Gemini, "gemini-3.5-transcribe", false, false), (.Groq, "whisper-large-v3", false, false)
+        // The table of models says that Corti streams; nobody wrote its transport.
+        (.Corti, "corti-transcribe", false, false), (.Tinfoil, "voxtral-small-24b", false, false), (.Custom, "whisper-1", false, false), (.Deepgram, "nova-9", false, false), (.Openai, "no-such-model", false, false)
+    ]
+    for (p, model, preferred, always) in streams { assert ask(p, model, true) == preferred && ask(p, model, false) == always }
+    c.stt.provider = .Assemblyai
+    assert wanted(c)
+    c.stt.engine = .Local
+    assert !wanted(c)
+}
+
+test "without a key there is no session" {
+    for key in ["", "  "] {
+        let l = stt.Login { key: key.clone() }
+        assert (try Deepgram.new(stt.Options { model: "" }, l)) is .Err(f) && f.code == .NotConfigured && f.message == "Add your Deepgram API key in Settings."
+        assert (try Gemini.new(stt.Options { model: "" }, l)) is .Err(f) && f.message == "Add your Gemini API key in Settings."
+    }
+}
+
+// ---- any messages in any order
+
+priv const ALPHABET: [str; 34] = [
+    r#"{"type":"Results","is_final":false,"channel":{"alternatives":[{"transcript":"par"}]}}"#
+    r#"{"type":"Results","is_final":true,"channel":{"alternatives":[{"transcript":"seg"}]}}"#
+    r#"{"type":"Results","from_finalize":true,"channel":{"alternatives":[{"transcript":""}]}}"#
+    r#"{"type":"Results","from_finalize":true}"#, r#"{"type":"Results","channel":7}"#, r#"{"type":"Results","channel":{"alternatives":{}}}"#
+    r#"{"type":"Begin"}"#, r#"{"type":"Termination"}"#
+    r#"{"type":"Turn","turn_order":0,"end_of_turn":false,"transcript":"par"}"#, r#"{"type":"Turn","turn_order":1,"end_of_turn":true,"transcript":"seg"}"#
+    r#"{"type":"Turn","turn_order":1,"end_of_turn":true,"turn_is_formatted":true,"transcript":"Seg."}"#
+    r#"{"type":"Turn","turn_order":-1,"end_of_turn":true,"turn_is_formatted":true,"transcript":"?!"}"#, r#"{"type":"Turn","turn_order":1e999,"transcript":[]}"#
+    r#"{"type":"session.created"}"#, r#"{"type":"session.updated"}"#
+    r#"{"type":"input_audio_buffer.committed","item_id":"a"}"#, r#"{"type":"input_audio_buffer.committed","item_id":"b"}"#, r#"{"type":"input_audio_buffer.committed","item_id":4}"#
+    r#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"a","delta":"par"}"#
+    r#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"a","transcript":"seg"}"#
+    r#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"b"}"#, r#"{"type":"conversation.item.input_audio_transcription.failed","item_id":"b"}"#
+    r#"{"type":"conversation.item.input_audio_transcription."}"#, r#"{"type":"error","error":{"code":"input_audio_buffer_commit_empty"}}"#
+    r#"{"setupComplete":{}}"#, r#"{"serverContent":{"interimInputTranscription":{"text":"seg par"}}}"#, r#"{"serverContent":{"inputTranscription":{"text":"seg"}}}"#
+    r#"{"serverContent":{"generationComplete":true}}"#, r#"{"serverContent":[]}"#, r#"{"setupComplete":null}"#
+    "null", "[1,2", "", "\u{0}\u{ffff}"
+]
+
+/// Any order of messages, some of them damaged, with the end of the sound somewhere: no trap, no text
+/// before that end, and never one while words are still open.
+priv fn wander<P: Protocol>(mut p: P, seed: u64) -> str {
+    let x = seed * 7919 + 1
+    let ended = false
+    for _ in 0..40u64 {
+        x = (x * 1_103_515_245 + 12_345) % 2_147_483_648
+        let pick = x >> 8
+        let acts: Vec<Act> = if !ended && pick % 11 == 0 { ended = true; finish(mut p) } else {
+            let m = ALPHABET[pick % 34].clone()
+            if pick % 7 == 0 && m.len() > 0 { m = damaged(m, x >> 4) }
+            hear(mut p, m)
+        }
+        for i in 0..acts.len() {
+            match acts[i] {
+                .Final { t } => {
+                    if !ended || i + 1 != acts.len() { return "too early: ${t.text}" }
+                    if Protocol.pending(p) || !Protocol.done(p) { return "words were open: ${t.text}" }
+                    return ""
+                }
+                .Broken { .. } => return ""
+                _ => {}
+            }
+        }
+        let _ = Protocol.frame(mut p, [1, -32768, 32767])
+    }
+    if hung_up(mut p, (seed % 65536).to_u16(), "bye") is .Broken { .. } { "" } else { "not broken" }
+}
+/// One byte changed, or cut there.
+priv fn damaged(m: str, x: u64) -> str {
+    let b = std.bytes.of_str(m)
+    let at = x % b.len()
+    if x & 64 == 0 { return std.text.from_utf8_lossy(b[..at]) }
+    b[at] = (x >> 7 & 255).to_u8()
+    std.text.from_utf8_lossy(b)
+}
+
+test "any messages in any order" {
+    for seed in 0..3000u64 {
+        let (a, b, c, d) = (deepgram(), assembly(), realtime(), gemini())
+        assert wander(mut a, seed) == ""
+        assert wander(mut b, seed) == ""
+        assert wander(mut c, seed) == ""
+        assert wander(mut d, seed) == ""
+    }
+    // Deeper than any reader of JSON goes.
+    let p = gemini()
+    assert hear(mut p, "[".repeat(300_000)) == [] && hear(mut p, "{\"a\":".repeat(100_000)) == []
+}

@@ -1,0 +1,172 @@
+/// Talking to the running server over its WebSocket.
+///
+/// Whole recordings: `[i32 rate][i32 bytes][f32 samples ...]` over one or more binary messages, one answer in JSON,
+/// then "Done" from us. Streams: binary messages of f32 samples while the user speaks, then "Done"; the server sends
+/// a text for each segment again and again as it learns more, and "Done!" at the end.
+namespace local
+
+/// Sound in one message, at most: 1 MiB of f32 samples.
+priv const MESSAGE_BYTES: u64 = 1_048_576
+/// Samples that are gathered before a message goes out: 100 ms at 16 kHz.
+priv const STAGE: u64 = 1600
+/// How soon a cancelled dictation is noticed.
+priv const LOOK_MS: u64 = 50
+priv const CONNECT_MS: u64 = 3000
+/// Longest silence of the server after the end of a stream, and longest wait for its last word.
+priv const QUIET_MS: u64 = 15_000
+priv const LAST_MS: u64 = 60_000
+
+priv fn fault(code: api.Code, message: str, detail: str) -> api.Fault { api.Fault { code, message: message.clone(), detail: detail.clone() } }
+priv fn lost(detail: str) -> api.Fault { fault(.Unavailable, "The local model stopped answering. Try again.", detail) }
+priv fn too_long(detail: str) -> api.Fault { fault(.Timeout, "The local model took too long.", detail) }
+
+priv fn to_f32(s: i16) -> f32 { s.to_f32() / 32768.0f32 }
+priv fn put_samples(mut out: std.bytes.Bytes, samples: [i16]) { for s in samples { out.push_u32_le(std.f32.to_bits(to_f32(s))) } }
+
+/// The `text` of an answer; the whole message when it is not JSON.
+priv fn result_text(msg: str) -> str {
+    let v = std.json.decode<std.json.Value>(msg) ?? { return kit.trim(msg).clone() }
+    kit.trim(field_text(v)).clone()
+}
+priv fn field_text(v: std.json.Value) -> str { let t = v.get("text") ?? { return "" }; t.as_str() ?? "" }
+
+/// The latest text of each segment, in the order in which the segments came up.
+priv struct Segments { all: Vec<(i64, str)> = [] }
+
+priv fn hear(mut s: Segments, msg: str) {
+    let v = std.json.decode<std.json.Value>(msg) ?? { return }
+    let id: i64 = try { v.get("segment")?.as_i64() ?? 0 } catch { std.NotFound {} => 0 }
+    let text = kit.trim(field_text(v)).clone()
+    for i in 0..s.all.len() { if s.all[i].0 == id { s.all[i] = (id, text); return } }
+    s.all.push((id, text))
+}
+priv fn heard(s: Segments) -> str { std.text.join([p.1.clone() for p in s.all if p.1 != ""], " ") }
+
+/// Opens the socket; the server listens already.
+priv fn dial(seq: u64, port: u16) -> net.Call needs { net.Http, api.Cancels } fails { api.Fault } {
+    let c = net.Http.connect(net.Request { url: "ws://127.0.0.1:$port", timeout_ms: CONNECT_MS, connect_ms: CONNECT_MS })
+    let why: Option<api.Fault> = .None
+    let waited: u64 = 0
+    loop {
+        match net.Http.next(c, LOOK_MS) {
+            .Some(.Open { .. }) => return move c
+            .Some(e) => { why = .Some(ended(e)); break }
+            .None => { waited += LOOK_MS; if waited > CONNECT_MS + 2000 { why = .Some(lost("handshake: no answer")); break } }
+        }
+        if api.Cancels.is_cancelled(seq) { why = .Some(api.live_cancelled()); break }
+    }
+    net.Http.close(move c)
+    fail why ?? lost("handshake")
+}
+
+/// What the end of a connection means to a caller who still waits.
+priv fn ended(e: net.Event) -> api.Fault {
+    match e {
+        .Refused { status, .. } => lost("handshake: HTTP $status")
+        .Failed { why } => lost(why.text())
+        .Closed { code, reason } => lost("closed: $code $reason")
+        _ => lost("an unexpected answer")
+    }
+}
+
+/// One piece of sound through the server for whole recordings.
+priv fn decode(seq: u64, port: u16, samples: [i16], rate: u32) -> str needs { net.Http, api.Cancels, std.sys.Clock } fails { api.Fault } {
+    let c = dial(seq, port)?
+    let r = try { ask(seq, c, samples, rate)? }
+    if r is .Ok(_) { net.Http.say(c, .Text { text: "Done" }); part(c) }
+    net.Http.close(move c)
+    match move r { .Ok(text) => text, .Err(f) => fail f }
+}
+/// Says goodbye and gives the server a moment to answer it, so that it does not log a broken connection.
+priv fn part(c: net.Call) needs { net.Http } {
+    net.Http.bye(c, 1000, "")
+    for _ in 0..20u64 { if net.Http.next(c, 10) is .Some(.Closed { .. } | .Failed { .. }) { return } }
+}
+
+priv fn ask(seq: u64, c: net.Call, samples: [i16], rate: u32) -> str needs { net.Http, api.Cancels, std.sys.Clock } fails { api.Fault } {
+    let size = samples.len * 4
+    let out = std.bytes.Bytes.with_capacity(std.num.min(size, MESSAGE_BYTES) + 8)
+    out.push_u32_le(rate)
+    out.push_u32_le(size.to_u32())
+    let at: u64 = 0
+    loop {
+        let end = std.num.min(at + MESSAGE_BYTES / 4, samples.len)
+        put_samples(mut out, samples[at..end])
+        net.Http.say(c, .Binary { bytes: out.into_vec() })
+        at = end
+        if at >= samples.len { break }
+        out = std.bytes.Bytes.with_capacity(MESSAGE_BYTES)
+    }
+    // A large model on a slow computer is about as fast as speech
+    let limit = 30_000 + samples.len / std.num.max(rate.to_u64(), 1) * 3000
+    let start = std.sys.Clock.now()
+    loop {
+        match net.Http.next(c, LOOK_MS) {
+            .Some(.Text { text }) => return result_text(text)
+            .Some(.Binary { .. }) | .None => {}
+            .Some(e) => fail ended(e)
+        }
+        if api.Cancels.is_cancelled(seq) { fail api.live_cancelled() }
+        if (std.sys.Clock.now() - start) / 1_000_000 > limit { fail too_long("no result within ${limit / 1000} s") }
+    }
+}
+
+/// Sends the packets of `next` as they come, until an empty one, and returns what the server heard.
+priv fn online(seq: u64, port: u16, next: || -> Vec<i16> from { next }) -> str needs { net.Http, api.Cancels, std.sys.Clock } fails { api.Fault } {
+    let c = dial(seq, port)?
+    let r = try { converse(seq, c, next)? }
+    if r is .Ok(_) { part(c) }
+    net.Http.close(move c)
+    match move r { .Ok(text) => text, .Err(f) => fail f }
+}
+
+priv fn converse(seq: u64, c: net.Call, next: || -> Vec<i16> from { next }) -> str needs { net.Http, api.Cancels, std.sys.Clock } fails { api.Fault } {
+    let segs = Segments {}
+    let staged: Vec<i16> = []
+    loop {
+        let packet = next()
+        if api.Cancels.is_cancelled(seq) { fail api.live_cancelled() }
+        for s in packet { staged.push(s) }
+        if staged.len() >= STAGE || (packet.is_empty() && !staged.is_empty()) {
+            let out = std.bytes.Bytes.with_capacity(staged.len() * 4)
+            put_samples(mut out, staged)
+            net.Http.say(c, .Binary { bytes: out.into_vec() })
+            staged = []
+            // The server may have ended meanwhile: say so now and not when the user has finished
+            if collect(c, mut segs, 1)? { return heard(segs) }
+        }
+        if packet.is_empty() { break }
+    }
+    net.Http.say(c, .Text { text: "Done" })
+    finish(seq, c, mut segs)?
+    heard(segs)
+}
+
+/// Takes what has come within `wait_ms`; true: the server has said its last word.
+priv fn collect(c: net.Call, mut segs: Segments, wait_ms: u64) -> bool needs { net.Http } fails { api.Fault } {
+    while net.Http.next(c, wait_ms) is .Some(e) {
+        match e {
+            .Text { text } => { if text == "Done!" { return true }; hear(mut segs, text) }
+            .Binary { .. } => {}
+            _ => fail ended(e)
+        }
+    }
+    false
+}
+
+priv fn finish(seq: u64, c: net.Call, mut segs: Segments) needs { net.Http, api.Cancels, std.sys.Clock } fails { api.Fault } {
+    let start = std.sys.Clock.now()
+    let spoke = start
+    loop {
+        match net.Http.next(c, LOOK_MS) {
+            .Some(.Text { text }) => { if text == "Done!" { return }; hear(mut segs, text); spoke = std.sys.Clock.now() }
+            // The server hangs up after its last word
+            .Some(.Closed { .. }) => return
+            .Some(.Binary { .. }) | .None => {}
+            .Some(e) => fail ended(e)
+        }
+        if api.Cancels.is_cancelled(seq) { fail api.live_cancelled() }
+        let now = std.sys.Clock.now()
+        if (now - spoke) / 1_000_000 > QUIET_MS || (now - start) / 1_000_000 > LAST_MS { fail too_long("no final result") }
+    }
+}

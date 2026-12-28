@@ -1,0 +1,75 @@
+namespace hotkey
+
+test "flagsChanged gives the key and its direction" {
+    assert mac_flags_edge(0x3B, 0x40001) is .Some((0xA2, true))
+    // the left one released while the right one stays down
+    assert mac_flags_edge(0x3B, 0x42000) is .Some((0xA2, false))
+    // a synthetic event has the generic bit only
+    assert mac_flags_edge(0x36, 0x100000) is .Some((0x5C, true))
+    assert mac_flags_edge(KC_FN, F_FN) is .Some((v, true)) && v == VK_FN
+    assert mac_flags_edge(0x00, 0) is .None && mac_flags_edge(KC_CAPS_LOCK, 0x10100) is .None
+    // Words of a real keyboard: Ctrl, Cmd, Ctrl up while Cmd stays; both Cmd keys, the right one up.
+    for (keycode, flags, vk, down) in [(0x3Bu32, 0x40101u64, VK_LCONTROL, true), (0x37, 0x140109, VK_LWIN, true), (0x3B, 0x100108, VK_LCONTROL, false),
+        (0x36, 0x100118, VK_RWIN, true), (0x36, 0x100108, VK_RWIN, false), (0x36, 0, VK_RWIN, false), (KC_FN, 0x800100, VK_FN, true), (KC_FN, 0x100, VK_FN, false)] {
+        assert mac_flags_edge(keycode, flags) == .Some((vk, down))
+    }
+}
+
+test "modifiers from flags" {
+    assert mac_mods(0x40001 | 0x100008) == M_LCTRL | M_LWIN
+    assert mac_mods(0x42000) == M_RCTRL
+    assert mac_mods(0x40000) == M_LCTRL
+    assert mac_mods(0) == 0
+    // One side at a time; without the side bits the generic one is the left key.
+    assert mac_mods(0x100008) == M_LWIN && mac_mods(0x100010) == M_RWIN && mac_mods(0x100018) == M_LWIN | M_RWIN
+    assert mac_mods(0x1E0000) == M_LSHIFT | M_LCTRL | M_LALT | M_LWIN && mac_mods(F_FN) == 0
+}
+
+test "every key of a US keyboard has one place" {
+    for (keycode, vk) in [(0x00u32, 0x41u32), (0x31, VK_SPACE), (0x32, VK_OEM_3), (0x33, VK_BACK), (0x75, VK_DELETE), (0x35, VK_ESCAPE), (0x1D, 0x30), (0x7A, VK_F1),
+        (0x64, 0x77), (0x69, 0x7C), (0x5A, 0x83), (0x7E, VK_UP), (0x59, 0x67), (0x5C, 0x69), (0x0A, VK_UNMAPPED), (KC_GLOBE_ACTION, VK_UNMAPPED)] { assert mac_ansi_vk(keycode) == vk }
+    for vk in 1u32..0xFFu32 {
+        let n: u32 = 0
+        for keycode in 0u32..128u32 { if mac_ansi_vk(keycode) == vk { n += 1 } }
+        // Return and the Enter of the number pad are the same key; F1 to F20 all exist.
+        assert if vk == VK_RETURN { n == 2 } else if vk >= VK_F1 && vk <= 0x83 { n == 1 } else { n <= 1 }
+    }
+    let nothing = mac_layout([0u32; 128])
+    for keycode in 0u32..128u32 { assert nothing[keycode.to_u64()].to_u32() == mac_ansi_vk(keycode) }
+}
+
+/// The character each key of a US keyboard gives without Shift.
+priv fn us_chars() -> [u32; 128] {
+    let out: [u32; 128] = [0u32; 128]
+    for keycode in 0u32..0x33u32 {
+        let vk = mac_ansi_vk(keycode)
+        if vk >= 0x41 && vk <= 0x5A { out[keycode.to_u64()] = vk + 32 } else if vk >= 0x30 && vk <= 0x39 { out[keycode.to_u64()] = vk }
+        for c in [0x3Bu32, 0x3D, 0x2C, 0x2D, 0x2E, 0x2F, 0x60, 0x5B, 0x5C, 0x5D, 0x27] { if vk_of_char(c) == vk { out[keycode.to_u64()] = c } }
+    }
+    out
+}
+
+test "a whole azerty layout: moved letters, moved signs, and a place that is taken" {
+    let chars = us_chars()
+    let moved: [(u64, u32); 9] = [(0x00, 'q'), (0x0C, 'a'), (0x06, 'w'), (0x0D, 'z'), (0x29, 'm'), (0x2E, ','), (0x12, '&'), (0x1B, ')'), (0x18, '-')]
+    for (keycode, c) in moved { chars[keycode] = c }
+    let t = mac_layout(chars)
+    assert t[0x00] == 'Q' && t[0x0C] == 'A' && t[0x29] == 'M' && t[0x12] == '1' && t[0x18].to_u32() == VK_OEM_MINUS && t[0x7A].to_u32() == VK_F1
+    // Its US key, the minus, sits elsewhere here.
+    assert t[0x1B].to_u32() == VK_UNMAPPED
+    for vk in t { assert vk != 0 }
+}
+
+test "letters follow the layout and the azerty digit row keeps its place" {
+    let us: [u32; 128] = [0u32; 128]
+    for kc in 0u32..0x33u32 { let vk = mac_ansi_vk(kc); if vk >= 0x30 && vk <= 0x5A { us[kc.to_u64()] = vk } }
+    let t = mac_layout(us)
+    for kc in 0u32..128u32 { assert t[kc.to_u64()].to_u32() == mac_ansi_vk(kc) }
+    // AZERTY: Q and A change places, Z and W too; the 1 key gives '&'
+    let fr = us
+    fr[0x00] = 'q'
+    fr[0x0C] = 'a'
+    fr[0x12] = '&'
+    let f = mac_layout(fr)
+    assert f[0x00] == 'Q' && f[0x0C] == 'A' && f[0x12] == '1'
+}

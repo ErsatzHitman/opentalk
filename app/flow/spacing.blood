@@ -1,0 +1,21 @@
+namespace flow
+
+/// Scripts written without spaces, with their punctuation. Not Hangul: Korean separates words.
+priv const UNSPACED: [(u32, u32); 17] = [
+    (0x2E80, 0x2FDF), (0x3000, 0x303F), (0x3041, 0x3096), (0x309D, 0x30FF), (0x31F0, 0x31FF), (0x32D0, 0x32FE), (0x3300, 0x3357),
+    (0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xF900, 0xFAFF), (0xFE10, 0xFE1F), (0xFE30, 0xFE4F), (0xFF00, 0xFF65), (0xFF66, 0xFF9F),
+    (0x1B000, 0x1B16F), (0x1F200, 0x1F200), (0x20000, 0x323AF),
+]
+
+priv fn is_space(c: u32) -> bool {
+    c >= 9 && c <= 13 || c == 0x20 || c == 0x85 || c == 0xA0 || c == 0x1680 || c >= 0x2000 && c <= 0x200A || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// One space after the text, so that the next dictation does not stick to it.
+pub fn spaced(text: str) -> str {
+    let last: u32 = 0x20
+    for c: u32 in text.chars() { last = c }
+    let whole = is_space(last)
+    for (a, b) in UNSPACED { if last >= a && last <= b { whole = true } }
+    if whole { text.clone() } else { "$text " }
+}

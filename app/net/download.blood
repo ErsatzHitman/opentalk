@@ -1,0 +1,205 @@
+/// Large downloads to a file: progress, cancel, resume, and checks of length and SHA-256.
+namespace net
+
+@derive(Eq, Show)
+pub enum DownloadError {
+    Net { why: NetError },
+    /// The server's answer was neither 200 nor 206.
+    Status { status: u32 },
+    /// Writing failed (disk full, no permission).
+    Disk { path: str },
+    /// The finished file does not have the expected SHA-256. It was deleted.
+    BadHash,
+    /// The server's file is not as long as `Fetch.size` says, or longer than `Fetch.max`.
+    WrongSize { size: u64 },
+    Cancelled,
+}
+
+pub struct Fetch {
+    url: str,
+    dest: str,
+    sha256: Option<str> = .None,
+    /// How long the file must be, if known.
+    size: Option<u64> = .None,
+    /// Never more bytes than this; 0 = no limit. Give one wherever `size` is unknown, so that a
+    /// broken server cannot fill the disk.
+    max: u64 = 0,
+}
+
+pub fn download(url: str, dest: str, sha256: Option<str>, on: |u64, Option<u64>| -> bool from { on }) -> u64 needs { Http, crypt.Crypt, std.sys.Fs } fails { DownloadError } {
+    fetch(Fetch { url: url.clone(), dest: dest.clone(), sha256: sha256.clone() }, on)?
+}
+
+/// Fetches into `dest` (through `dest.part`, renamed only when complete and checked); returns the
+/// length. A server that sends nothing for a minute counts as a network failure.
+///
+/// `on(done, total)` runs about ten times a second; false cancels. After a network failure the
+/// `.part` file stays and the next call goes on from there: `dest.part.tag` keeps the server's
+/// `ETag`, sent as `If-Range`, so a file that changed meanwhile starts over. After any other failure
+/// both are deleted.
+pub fn fetch(f: Fetch, on: |u64, Option<u64>| -> bool from { on }) -> u64 needs { Http, crypt.Crypt, std.sys.Fs } fails { DownloadError } {
+    let p = Partial { part: "${f.dest}.part", tag: "${f.dest}.part.tag" }
+    let r = attempt(f, p, resume_point(f, p), on)
+    if r is .Err(.Unusable) {
+        // What is here does not fit what the server has.
+        wipe(p)
+        r = attempt(f, p, 0, on)
+    }
+    match move r {
+        .Ok(done) => {
+            std.sys.Fs.remove(p.tag) ?? ()
+            std.sys.Fs.rename(p.part, f.dest) ?? { wipe(p); fail .Disk { path: f.dest.clone() } }
+            done
+        }
+        .Err(.Unusable) => { wipe(p); fail .Net { why: .Network { msg: "a wrong part of the file came" } } }
+        .Err(.Over { e }) => {
+            if !(e is .Net) { wipe(p) }
+            fail e
+        }
+    }
+}
+
+priv struct Partial { part: str, tag: str }
+
+/// `Unusable`: the server cannot go on where the `.part` file ends.
+priv enum Stop { Unusable, Over { e: DownloadError } }
+
+priv fn over(e: DownloadError) -> Stop { .Over { e: e.clone() } }
+
+priv fn resume_point(f: Fetch, p: Partial) -> u64 needs { std.sys.Fs } {
+    if (std.sys.Fs.read_text(p.tag) ?? "") == "" { return 0 }
+    let have = try { std.sys.Fs.stat(p.part)?.len } catch { std.sys.IoError { .. } => 0 }
+    if f.size is .Some(n) && have > n { 0 } else { have }
+}
+
+priv fn attempt(f: Fetch, p: Partial, have: u64, on: |u64, Option<u64>| -> bool from { on }) -> Result<u64, Stop> needs { Http, crypt.Crypt, std.sys.Fs } {
+    let sha = crypt.Crypt.sha_begin()
+    let r = fill(f, p, have, mut sha, on)
+    let digest = crypt.hex(crypt.Crypt.sha_finish(move sha))
+    if r is .Ok(_) && f.sha256 is .Some(want) && !eq_ignore_case(want, digest) { return .Err(over(.BadHash)) }
+    r
+}
+
+priv fn fill(f: Fetch, p: Partial, have: u64, mut sha: crypt.Sha, on: |u64, Option<u64>| -> bool from { on }) -> Result<u64, Stop> needs { Http, crypt.Crypt, std.sys.Fs } {
+    if have > 0 && f.size == .Some(have) {
+        // All of it came last time; only the end of that call is missing.
+        return match hash_file(p.part, have, f.size, mut sha, on) { .Some(e) => .Err(over(e)), .None => .Ok(have) }
+    }
+    let req = Request { url: f.url.clone(), redirects: 8, stall_ms: 60_000, resume_from: have }
+    if have > 0 { req = req.with("If-Range", std.sys.Fs.read_text(p.tag) ?? "") }
+    let c = Http.start(move req)
+    let r = receive_file(c, f, p, have, mut sha, on)
+    Http.close(move c)
+    r
+}
+
+priv fn receive_file(c: Call, f: Fetch, p: Partial, have: u64, mut sha: crypt.Sha, on: |u64, Option<u64>| -> bool from { on }) -> Result<u64, Stop> needs { Http, crypt.Crypt, std.sys.Fs } {
+    let (status, headers) = match wait_head(c, on) { .Ok(h) => h, .Err(e) => return .Err(over(e)) }
+    let resumed = have > 0 && status == 206
+    if have > 0 && (status == 416 || (resumed && range_start(headers) != have)) { return .Err(.Unusable) }
+    if !resumed && status != 200 { return .Err(over(.Status { status })) }
+
+    let from = if resumed { have } else { 0u64 }
+    let length = number(find_header(headers, "Content-Length") ?? "")
+    let total: Option<u64> = if length is .Some(n) { Option<u64>.Some(from + n) } else { f.size }
+    if total is .Some(n) && !fits(f, n, true) { return .Err(over(.WrongSize { size: n })) }
+    if resumed {
+        if hash_file(p.part, have, total, mut sha, on) is .Some(e) { return .Err(over(e)) }
+    } else {
+        // First, so that no old part is ever found beside the new tag.
+        std.sys.Fs.remove(p.part) ?? ()
+        // A weak tag cannot be used with If-Range.
+        let tag = find_header(headers, "ETag") ?? ""
+        if !write_text(p.tag, if tag.starts_with("W/") { "" } else { tag }) { return .Err(over(.Disk { path: p.tag.clone() })) }
+    }
+    match pour(c, f, p.part, from, total, mut sha, on) { .Ok(n) => .Ok(n), .Err(e) => .Err(over(e)) }
+}
+
+priv fn wait_head(c: Call, on: |u64, Option<u64>| -> bool from { on }) -> Result<(u32, Vec<Header>), DownloadError> needs { Http } {
+    loop {
+        match Http.next(c, 100) {
+            .Some(.Head { status, headers }) => return .Ok((status, move headers))
+            .Some(.Failed { why }) => return .Err(.Net { why })
+            .Some(_) => {}
+            .None => if !on(0, .None) { return .Err(.Cancelled) }
+        }
+    }
+}
+
+/// `bytes 100-199/200` -> 100.
+priv fn range_start(headers: Vec<Header>) -> u64 {
+    let r = find_header(headers, "Content-Range") ?? ""
+    if !has_prefix(r, "bytes ") { return std.u64.MAX }
+    number(r[6..r.find("-") ?? r.len()]) ?? std.u64.MAX
+}
+
+priv fn number(s: str) -> Option<u64> {
+    try { Option<u64>.Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// `whole`: this is the final length, not only what came so far.
+priv fn fits(f: Fetch, n: u64, whole: bool) -> bool {
+    if f.max > 0 && n > f.max { return false }
+    match f.size { .Some(want) => n == want || (!whole && n < want), .None => true }
+}
+
+/// Writes the rest of the answer behind the first `done` bytes.
+priv fn pour(c: Call, f: Fetch, part: str, done: u64, total: Option<u64>, mut sha: crypt.Sha, on: |u64, Option<u64>| -> bool from { on }) -> Result<u64, DownloadError> needs { Http, crypt.Crypt, std.sys.Fs } {
+    let fd = std.sys.Fs.open(part, if done > 0 { .Append } else { .Truncate }) ?? return .Err(.Disk { path: part.clone() })
+    defer std.sys.Fs.close_quiet(move fd)
+    let at = done
+    let told = 0u64
+    loop {
+        let now = std.perf.now_ns()
+        if now - told >= 100_000_000 {
+            told = now
+            if !on(at, total) { return .Err(.Cancelled) }
+        }
+        match Http.next(c, 100) {
+            .Some(.Data { bytes }) => {
+                at += bytes.len()
+                if !fits(f, at, false) { return .Err(.WrongSize { size: at }) }
+                crypt.Crypt.sha_add(mut sha, bytes)
+                std.sys.Fs.write_all(fd, bytes) ?? return .Err(.Disk { path: part.clone() })
+            }
+            .Some(.Failed { why }) => return .Err(.Net { why })
+            .Some(.Done) => {
+                if !fits(f, at, true) { return .Err(.WrongSize { size: at }) }
+                std.sys.Fs.sync(fd, .Ordered) ?? return .Err(.Disk { path: part.clone() })
+                let _ = on(at, .Some(at))
+                return .Ok(at)
+            }
+            .Some(_) | .None => {}
+        }
+    }
+}
+
+/// Adds the first `len` bytes of a file to `sha`.
+priv fn hash_file(path: str, len: u64, total: Option<u64>, mut sha: crypt.Sha, on: |u64, Option<u64>| -> bool from { on }) -> Option<DownloadError> needs { crypt.Crypt, std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) ?? return .Some(.Disk { path: path.clone() })
+    defer std.sys.Fs.close_quiet(move fd)
+    let at = 0u64
+    let told = std.perf.now_ns()
+    while at < len {
+        let buf = std.bytes.Bytes.with_capacity(1_048_576)
+        let n = std.sys.Fs.read_at(fd, at, 1_048_576, mut buf) ?? 0
+        if n == 0 { return .Some(.Disk { path: path.clone() }) }
+        crypt.Crypt.sha_add(mut sha, buf)
+        at += n
+        let now = std.perf.now_ns()
+        if now - told >= 100_000_000 {
+            told = now
+            if !on(at, total) { return .Some(.Cancelled) }
+        }
+    }
+    .None
+}
+
+priv fn wipe(p: Partial) needs { std.sys.Fs } {
+    std.sys.Fs.remove(p.part) ?? ()
+    std.sys.Fs.remove(p.tag) ?? ()
+}
+
+priv fn write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.write(path, std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
+}

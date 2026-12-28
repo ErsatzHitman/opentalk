@@ -1,0 +1,12 @@
+/// Settings: types, defaults, reading and writing `config.json`. Pure; the app does the file work.
+Package {
+    name: "conf"
+    caps: []
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "kit" }
+    ]
+    test_deps: [
+        Dep { name: "golden", caps: [.Fs, .Env] }
+    ]
+}

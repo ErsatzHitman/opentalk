@@ -1,0 +1,118 @@
+/// Every case recorded from Rust's own functions and from the Rust app's for time, composition and lists.
+namespace kit
+
+test "text comes out as from Rust" {
+    provide { std.sys.Host } {
+        for f in ["str_to_lowercase", "final_sigma"] { assert golden.mismatches("unicode/unicode.$f.json", { x => std.json.encode(lower(golden.text(x, "s")?)) })? == "" }
+        assert golden.mismatches("unicode/unicode.str_to_uppercase.json", { x => std.json.encode(upper(golden.text(x, "s")?)) })? == ""
+        assert golden.mismatches("unicode/unicode.trim.json", { x => std.json.encode(trim(golden.text(x, "s")?)) })? == ""
+        assert golden.mismatches("unicode/unicode.split_whitespace.json", { x => std.json.encode(words(golden.text(x, "s")?)) })? == ""
+        assert golden.mismatches("core/core.dictionary.nfc.nfc.json", { x => std.json.encode(nfc(golden.text(x, "s")?)) })? == ""
+        assert golden.mismatches("core/core.dictview.one_line.json", { x => std.json.encode(one_line(golden.text(x, "s")?)) })? == ""
+        assert golden.mismatches("core/core.dictview.truncate.json", { x => std.json.encode(truncate(golden.text(x, "s")?, golden.uint(x, "max")?)) })? == ""
+    }
+}
+
+test "decimal numbers come out as from Rust" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("unicode/unicode.format_float.json", { x =>
+            let n = x.as_f64() ?? 0.0
+            let out = std.json.object()
+            out.push("{:.0}", .Str { value: fixed(n, 0) })
+            out.push("{:.1}", .Str { value: fixed(n, 1) })
+            out.push("{}", .Str { value: shortest(n) })
+            out.finish().encode()
+        })? == ""
+    }
+}
+
+priv fn civil_json(ts_ms: i64, offset_secs: i64) -> str {
+    let c = civil(ts_ms, offset_secs)
+    "{\"day\":${c.day},\"hour\":${c.hour},\"minute\":${c.minute},\"month\":${c.month},\"year\":${c.year}}"
+}
+
+priv fn date_json(days: i64) -> str {
+    let (y, m, d) = civil_from_days(days)
+    "[$y,$m,$d]"
+}
+
+test "calendar and labels come out as from Rust" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("core/core.timefmt.civil_from_days.json", { x => date_json(golden.int(x, "z")?) })? == ""
+        assert golden.mismatches("core/core.timefmt.days_from_civil.json", { x =>
+            std.json.encode(days_from_civil(golden.int(x, "y")?.to_i32(), golden.uint(x, "m")?.to_u32(), golden.uint(x, "d")?.to_u32()))
+        })? == ""
+        assert golden.mismatches("core/core.timefmt.civil.json", { x => civil_json(golden.int(x, "ts_ms")?, golden.int(x, "offset_secs")?) })? == ""
+        assert golden.mismatches("core/core.timefmt.day_number.json", { x => std.json.encode(day_number(golden.int(x, "ts_ms")?, golden.int(x, "offset_secs")?)) })? == ""
+        assert golden.mismatches("core/core.timefmt.clock.json", { x => std.json.encode(clock_label(golden.int(x, "ts_ms")?, golden.int(x, "offset_secs")?)) })? == ""
+        assert golden.mismatches("core/core.timefmt.full.json", { x => std.json.encode(full_label(golden.int(x, "ts_ms")?, golden.int(x, "offset_secs")?)) })? == ""
+        assert golden.mismatches("core/core.timefmt.when_label.json", { x =>
+            let offset = golden.int(x, "offset_secs")?
+            std.json.encode(when_label(golden.int(x, "ts_ms")?, offset, golden.int(x, "now_ms")?, offset))
+        })? == ""
+    }
+}
+
+/// First and last character of each range for which `is` holds, as in the vectors.
+priv fn ranges(is: |std.text.Char| -> bool) -> str {
+    let out = "["
+    let first: Option<u32> = .None
+    for cp in 0u32..0x110001 {
+        let yes = if std.text.Char.check(cp) is .Some(c) { is(c) } else { false }
+        if yes && first is .None { first = .Some(cp) }
+        if !yes && first is .Some(from) {
+            if out.len() > 1 { out.push(",") }
+            out.push("[$from,${cp - 1}]")
+            first = .None
+        }
+    }
+    out.push("]")
+    out
+}
+
+/// Every character that `change` alters, with what it becomes, as in the vectors.
+priv fn changes(change: |str| -> str) -> str {
+    let out = "["
+    for cp in 0u32..0x110000 {
+        if std.text.Char.check(cp) is .None { continue }
+        let before = std.text.from_scalar(cp)
+        let after = change(before)
+        if after == before { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push("[$cp,${std.json.encode([after.scalar_at(at) for (at, _) in after.char_indices()])}]")
+    }
+    out.push("]")
+    out
+}
+
+test "every character has the class and the case it has in Rust" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("unicode/unicode.classes.json", { x =>
+            let class = golden.text(x, "class")?
+            if class == "alphabetic" { ranges({ c => is_alphabetic(c) }) }
+            else if class == "alphanumeric" { ranges({ c => is_alphanumeric(c) }) }
+            else if class == "whitespace" { ranges({ c => is_whitespace(c) }) }
+            else if class == "control" { ranges({ c => is_control(c) }) }
+            else if class == "numeric" { ranges({ c => is_numeric(c) }) }
+            else if class == "uppercase" { ranges({ c => is_uppercase(c) }) }
+            else if class == "lowercase" { ranges({ c => is_lowercase(c) }) }
+            else if class == "to_lowercase" { changes({ s => lower(s) }) }
+            else if class == "to_uppercase" { changes({ s => upper(s) }) }
+            else { "unknown class" }
+        })? == ""
+    }
+}
+
+/// Whether a sigma behind `c` is a final one: seen from what `lower` does, not from the table made of the vectors.
+priv fn ends_word(c: std.text.Char) -> bool { lower("${std.text.from_scalar(c)}Σ").ends_with("ς") }
+
+test "the neighbours of a sigma are judged as in Rust" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("unicode/unicode.sigma_classes.json", { x =>
+            let class = golden.text(x, "class")?
+            if class == "cased" { ranges({ c => ends_word(c) }) }
+            else if class == "case_ignorable" { ranges({ c => !ends_word(c) && lower("AΣ${std.text.from_scalar(c)}A").contains("σ") }) }
+            else { "unknown class" }
+        })? == ""
+    }
+}

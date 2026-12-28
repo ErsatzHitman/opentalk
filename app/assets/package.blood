@@ -1,0 +1,5 @@
+/// Icons, sample sound and other files as constants. Generated: `tools/gen/assets.py`.
+Package {
+    name: "assets"
+    caps: []
+}

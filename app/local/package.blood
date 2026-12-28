@@ -1,0 +1,23 @@
+/// The local speech engine: download, unpack, run and talk to sherpa-onnx.
+Package {
+    name: "local"
+    entry: "local.main"
+    deps: [
+        Dep { name: "api", allow_ffi: true }
+        Dep { name: "catalog" }
+        Dep { name: "conf" }
+        Dep { name: "crypt", allow_ffi: true }
+        Dep { name: "kit" }
+        Dep { name: "mic", allow_ffi: true }
+        Dep { name: "net", allow_ffi: true }
+        Dep { name: "plat" }
+        Dep { name: "stt", allow_ffi: true }
+    ]
+    test_deps: [
+        Dep { name: "golden", caps: [.Env, .Fs] }
+    ]
+    ffi: Ffi {
+        symbols: ["getenv", "GetEnvironmentVariableW", "statvfs", "GetDiskFreeSpaceExW", "sysctlbyname", "sched_getaffinity", "GetActiveProcessorCount", "CF*", "kCF*", "memcpy"]
+        macos: Link { frameworks: ["CoreFoundation"] }
+    }
+}

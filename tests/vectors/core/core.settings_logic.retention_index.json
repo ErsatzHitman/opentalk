@@ -1,0 +1,7 @@
+{"fn":"core.settings_logic.retention_index","cases":[
+{"in":{"days":0},"out":0},
+{"in":{"days":30},"out":2},
+{"in":{"days":45},"out":3},
+{"in":{"days":365},"out":4},
+{"in":{"days":4000},"out":0}
+]}

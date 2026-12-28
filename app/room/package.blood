@@ -1,0 +1,11 @@
+/// The order of cues, muting and pausing around a recording. Rules are pure; one lane runs them.
+Package {
+    name: "room"
+    deps: [
+        Dep { name: "mic", allow_ffi: true }
+        Dep { name: "plat" }
+    ]
+    test_deps: [
+        Dep { name: "fake", caps: [.Clock, .Fs] }
+    ]
+}

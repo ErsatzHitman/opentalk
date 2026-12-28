@@ -1,0 +1,34 @@
+/// The calls most callers need.
+namespace net
+
+/// Runs a request and collects the whole answer. Any status is an answer.
+pub fn send(move req: Request) -> Response needs { Http } fails { NetError } {
+    let max = req.max_body
+    // libcurl enforces the deadline (DNS and TLS included); this is only a safety net.
+    let guard = if req.timeout_ms == 0 { 0u64 } else { std.num.min(req.timeout_ms, LONGEST_MS) + 2_000 }
+    let c = Http.start(move req)
+    let out = collect(c, guard, max)
+    Http.close(move c)
+    match move out { .Ok(r) => r, .Err(e) => fail e }
+}
+
+/// Starts a request that nobody waits for, such as a clean-up: it goes on until its `timeout_ms`, whatever
+/// becomes of the caller. An answer of more than 4 MB is not read to its end.
+pub fn send_off(move req: Request) needs { Http } { forget(Http.start(move req)) }
+
+priv fn collect(c: Call, guard: u64, max: u64) -> Result<Response, NetError> needs { Http } {
+    let r = Response { status: 0, headers: [], body: [] }
+    loop {
+        match Http.next(c, guard) {
+            .Some(.Head { status, headers }) => { r.status = status; r.headers = move headers }
+            .Some(.Data { bytes }) => {
+                if r.body.len() + bytes.len() > max { return .Err(.TooLarge) }
+                if r.body.is_empty() { r.body = move bytes } else { r.body.push_bytes(bytes) }
+            }
+            .Some(.Done) => return .Ok(move r)
+            .Some(.Failed { why }) => return .Err(move why)
+            .Some(_) => {}
+            .None => return .Err(.Timeout)
+        }
+    }
+}

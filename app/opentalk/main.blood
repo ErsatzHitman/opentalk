@@ -1,0 +1,126 @@
+/// The entry: what the command line asks for, and the layers of the system it runs on.
+namespace opentalk
+
+pub const VERSION: str = "2.0.0"
+pub const APP_ID: str = "com.opentalk.OpenTalk"
+pub const NAME: str = "OpenTalk"
+
+/// What the C libraries of all systems are reached through; the layers of one system are in the file of its name.
+pub bundle Libraries = {
+    net.Curl, crypt.Crypt.Os, local.Os, cmd.Win, ui.Raw, mic.Mem, Terminal, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Env,
+    std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Threads
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Threads } {
+    // Nothing may come before this, `std.os.args()` included: see `widen`.
+    if std.os.target() is .Windows { provide { Crt } { widen_windows() } } else { provide { Posix } { widen() } }
+    let began = std.sys.Clock.now()
+    let args = std.os.args()
+    provide { std.tasks.PoolTasks, Posix, Crt, Terminal, net.Curl, crypt.Crypt.Os, local.Os, cmd.Win, ui.Raw, mic.Mem } {
+        if std.os.target() is .Windows {
+            provide { std.Unsafe } { provide { winsys.sys.W, winsys.com.V, winsys.HostEntry, winput.Win, winput.Com, mic.Com, mic.Win } {
+                provide { winsys.WinShell, winsys.WinHost(), winsys.WinGuard } {
+                    let ready = match move begin_windows(args) { .Ok(r) => r, .Err(code) => return code.to_u8() }
+                    provide {
+                        winput.WinKeys(), winput.WinBoard(), winsys.WinOutput, winsys.WinPlayers(), winsys.WinLogin, winsys.WinApps,
+                        winsys.WinConsent, mic.Capture.Wasapi, mic.Speaker.PlaySound
+                    } { return on_windows(ready, began).to_u8() }
+                }
+            } }
+        }
+        provide { std.sys.ProcSys } { again(args) }
+        if std.os.target() is .MacOs {
+            provide { macsys.Mac, seal.Sys, macin.Os, mic.Hal, mic.HalCallbacks, mic.Ring } {
+                // Never runs. Without these calls the callbacks of the two packages are left out of the program.
+                if false { macsys.keep_callbacks(); macin.keep_callbacks() }
+                return on_mac(args, began).to_u8()
+            }
+        }
+        provide { OnLinux } { on_linux(args, began).to_u8() }
+    }
+}
+
+/// The command line as [[cmd.parse]] reads it; `.None`: it was wrong, and the user has been told.
+priv fn asked(args: Vec<str>) -> Option<cmd.Run> needs { std.sys.Stdio } {
+    match move try cmd.parse(args) {
+        .Ok(run) => .Some(run)
+        .Err(bad) => { std.sys.Stdio.eprintln(bad.why); .None }
+    }
+}
+
+/// What needs nothing of the system but files, a socket or Rune without a screen. `.None`: `run` is something else.
+priv fn plain(run: cmd.Run) -> Option<i32> needs { Libraries } {
+    match run {
+        .Help => shown(cmd.help())
+        .Version => shown("$NAME $VERSION\n")
+        .Licences => shown(assets.licences())
+        .MockStt { port, mock } => .Some(cmd.mock_stt(port, mock))
+        .RenderPill { args } => .Some(visual.render_pill(args))
+        .RenderPopup { args } => .Some(visual.render_popup(args, VERSION))
+        .ShowPill { args } => .Some(pill_demo(args))
+        .ShowPopup { args } => .Some(popup_demo(args))
+        _ => .None
+    }
+}
+priv fn shown(text: str) -> Option<i32> needs { std.sys.Stdio } { .Some(if (try std.sys.Stdio.write_out(text)) is .Ok(_) { 0 } else { 1 }) }
+
+/// The first word of the command line, for the name of the log: the app itself writes `daemon.log`.
+priv fn log_name(run: cmd.Run, args: Vec<str>) -> str {
+    match run {
+        .App { .. } | .Background | .Tell { .. } => ""
+        _ => (args.get(0) ?? "").clone()
+    }
+}
+
+/// Variables for tests and scripts.
+priv struct Settings {
+    /// `OPENTALK_HOME`: a test instance, which leaves the entries of the real one in the system alone.
+    apart: bool
+    /// `OPENTALK_ALLOW_INJECTED=1`
+    allow_injected: bool
+    /// `OPENTALK_LOG=debug`
+    debug: bool
+    speech_url: str
+    live_url: str
+    ai_url: str
+    /// A recording to play instead of the microphone; empty: the microphone.
+    recording: Vec<i16>
+    recording_ms: u64
+    /// `OPENTALK_SELFTEST_OUT`: a file for what `--selftest` says.
+    report: str
+    /// The data folder of a self-test that was given none. It is removed afterwards.
+    scratch: str
+    /// `OPENTALK_WINE`: said by the scripts that run the Windows program under Wine. The self-test then says what Wine lacks, and
+    /// does not count it.
+    wine: bool
+}
+priv fn settings(run: cmd.Run) -> Settings needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, Posix, Crt } {
+    let scratch = if run is .SelfTest && var("OPENTALK_HOME") == "" { scratch_home() } else { "" }
+    let recording: Vec<i16> = []
+    let path = var(mic.INJECT_WAV)
+    if path != "" {
+        let bytes = std.sys.Fs.read(path) ?? []
+        recording = mic.inject_samples(bytes) ?? []
+        if recording.is_empty() { std.sys.Stdio.eprintln("${mic.INJECT_WAV}: $path is no WAV file that can be played; using the microphone") }
+    }
+    Settings {
+        apart: var("OPENTALK_HOME") != "", allow_injected: var("OPENTALK_ALLOW_INJECTED") == "1", debug: var("OPENTALK_LOG") == "debug"
+        speech_url: var("OPENTALK_STT_BASE_URL"), live_url: var("OPENTALK_STT_WS_BASE_URL"), ai_url: var("OPENTALK_LLM_BASE_URL")
+        recording: move recording, recording_ms: std.num.parse_u64(var(mic.INJECT_START_MS)) ?? 0
+        report: var("OPENTALK_SELFTEST_OUT"), scratch, wine: var("OPENTALK_WINE") != ""
+    }
+}
+priv fn var(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+/// Makes a folder and names it `OPENTALK_HOME`, before a layer looks for that. "": there is no room for one.
+priv fn scratch_home() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, Posix, Crt } {
+    let name = "opentalk-selftest-"
+    for b in std.sys.Random.bytes(8) ?? [] { name.push("$b") }
+    let dir = std.path.join(std.sys.temp_dir(), name)
+    std.sys.Fs.create_dir_mode(dir, 0o700) ?? return ""
+    provide { std.mem.Arena } {
+        let value = std.ffi.CStr.from_str(dir) ?? return ""
+        let _ = if std.os.target() is .Windows { Crt.putenv_s(c"OPENTALK_HOME", value) } else { Posix.setenv(c"OPENTALK_HOME", value, 1) }
+    }
+    dir
+}

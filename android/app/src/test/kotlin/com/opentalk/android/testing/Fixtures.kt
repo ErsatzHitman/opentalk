@@ -145,6 +145,6 @@ object Fixtures {
 
     fun testdata(name: String): String = File(testdataDir(), name).readText(Charsets.UTF_8)
 
-    /** The repository root (`D:\opentalk`), for tests that read desktop files or fixtures. */
-    fun repoRoot(): File = File(requireNotNull(System.getProperty("opentalk.repoRoot")) { "opentalk.repoRoot is not set" })
+    /** The `android` folder, for tests that read sources of the Rust crate or golden pictures. */
+    fun androidDir(): File = File(requireNotNull(System.getProperty("opentalk.androidDir")) { "opentalk.androidDir is not set" })
 }

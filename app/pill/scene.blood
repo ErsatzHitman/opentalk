@@ -1,0 +1,284 @@
+/// The tree of the pill's window. Sizes in points, places from the window's top left.
+namespace pill
+
+priv const DOCK: f32 = 12.0
+priv const CIRCLE: f32 = 40.0
+priv const CAPSULE: (f32, f32) = (98.0, 36.0)
+/// Between the pill and what stands beside or above it.
+priv const APART: f32 = 8.0
+priv const LOGO: f32 = 22.0
+priv const LANE: (f32, f32) = (52.0, 24.0)
+
+priv const CROSS_SVG: str = "<svg viewBox=\"0 0 14 14\"><path fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.354\" stroke-linecap=\"round\" d=\"M3.21 3.21L10.79 10.79M10.79 3.21L3.21 10.79\"/></svg>"
+priv const CHECK_SVG: str = "<svg viewBox=\"0 0 13 13\"><path fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\" d=\"M2 6.5L5.2 9.5L11 2.9\"/></svg>"
+priv const ALERT_SVG: str = "<svg viewBox=\"0 0 13 13\"><g fill=\"none\" stroke=\"currentColor\" stroke-linecap=\"round\"><circle cx=\"6.5\" cy=\"6.5\" r=\"5.1\" stroke-width=\"1.3\"/><path stroke-width=\"1.4\" d=\"M6.5 3.9V7\"/></g><circle cx=\"6.5\" cy=\"9.1\" r=\"0.75\" fill=\"currentColor\"/></svg>"
+
+/// Everything a tree needs, worked out.
+pub struct Scene {
+    c: Skin
+    dark: bool
+    still: bool
+    mode: core.PillMode
+    w: f32
+    /// The pill at rest, before the cancel button pushes it.
+    x: f32, y: f32, wide: f32, tall: f32
+    /// How far the cancel button pushes it to the left.
+    push: f32
+    /// Seconds until the circle opens, and until the bars appear.
+    hold: f32, bars: f32
+    bubble: Option<App>
+    /// The bubble comes from here, relative to its place.
+    from: f32
+    swapped: bool
+    cancel: bool
+    hot: bool
+    over: Over
+    /// The toast, or the last one, which slides back when it is not `told`.
+    toast: Option<Toast>, told: bool
+    tip: Option<str>
+    position: conf.PanelPosition
+    status: str
+    /// The window has a ground of its own.
+    opaque: bool
+}
+
+pub fn Pill.scene(p: Pill, rest: bool) -> Scene {
+    let mode = if rest { core.PillMode.Idle } else { p.mode }
+    let open = is_wide(mode)
+    let (wide, tall) = if open { CAPSULE } else { (CIRCLE, CIRCLE) }
+    let bubble = p.bubble() && !rest
+    let slot = if bubble { tall + APART } else { 0.0 }
+    let (w, high) = p.size()
+    let x: f32 = match p.cfg.panel_position {
+        .BottomRight => w - DOCK - wide
+        .BottomLeft => DOCK + slot
+        .BottomCenter => (w - (slot + wide)) / 2.0 + slot
+    }
+    let cancel = p.cancel_since is .Some(_) && !rest
+    let since = p.now - (p.began ?? 0)
+    let opening = p.began is .Some(_) && since < HOLD_MS + 300
+    let circle: f32 = match p.cfg.panel_position { .BottomRight => w - DOCK - CIRCLE, .BottomLeft => DOCK, .BottomCenter => (w - CIRCLE) / 2.0 }
+    let start = if opening { circle } else if p.cfg.panel_position is .BottomLeft { DOCK } else { x }
+    Scene {
+        c: skin(p.dark, p.os is .Mac && !p.win.solid), dark: p.dark, still: p.still || p.win.opaque, mode, w, x, y: high - DOCK - tall, wide, tall
+        push: if cancel && p.cfg.panel_position is .BottomRight { APART + tall } else { 0.0 }
+        hold: p.left(HOLD_MS), bars: p.left(BARS_MS)
+        bubble: if bubble { p.app.clone() } else { .None }, from: start - (x - slot), swapped: p.swapped
+        cancel, hot: mode is .Idle && p.over.group && !rest, over: if rest { Over {} } else { p.over }
+        toast: if rest { .None } else if p.toast is .Some(_) { p.toast.clone() } else { p.last.clone() }, told: p.toast is .Some(_), tip: if rest { .None } else { p.tip() }
+        position: p.cfg.panel_position, status: p.status(), opaque: p.win.opaque
+    }
+}
+/// Seconds until `ms` after the recording began.
+priv fn Pill.left(p: Pill, ms: u64) -> f32 {
+    let .Some(began) = p.began else { return 0.0 }
+    let at = began + ms
+    if at > p.now { (at - p.now).to_f32() / 1000.0 } else { 0.0 }
+}
+/// The words over the pill or the bubble, while the pointer is on one of them and no toast has the place.
+/// None where the window would have to grow for them.
+pub fn Pill.tip(p: Pill) -> Option<str> {
+    if (p.win.opaque && !p.win.plain) || p.toast is .Some(_) || p.now < p.tuck_until { return .None }
+    let words = if p.over.pill { p.status() } else if p.over.bubble && p.bubble() && p.app is .Some(a) { a.name.clone() } else { "" }
+    if words.is_empty() { .None } else { .Some(words) }
+}
+
+// --- motion
+/// Layout moves on this one.
+priv fn house(delay: f32) -> tree.Curve { tree.Curve { dur: 0.3, delay, x1: 0.2, y1: 0.0, x2: 0.0, y2: 1.0 } }
+priv fn ease(dur: f32) -> tree.Curve { tree.Curve { dur, x1: 0.0, y1: 0.0, x2: 0.58, y2: 1.0 } }
+priv fn quick(dur: f32, delay: f32) -> tree.Curve { tree.Curve { dur, delay, x1: 0.0, y1: 0.0, x2: 0.2, y2: 1.0 } }
+/// How buttons and toasts slide out, a little too far and back, and how they go, without that.
+priv const OUT: (f32, f32) = (0.3696, 0.38)
+priv const BACK: (f32, f32) = (0.2244, 0.0)
+/// Of these the glass is there early, and the signs on it late.
+priv const GLASS_IN: tree.Curve = tree.Curve { dur: 0.075, x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0 }
+priv const GLASS_OUT: tree.Curve = tree.Curve { dur: 0.1, delay: 0.066, x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0 }
+priv const SIGN_IN: tree.Curve = tree.Curve { dur: 0.105, delay: 0.062, x1: 0.33, y1: 0.33, x2: 0.67, y2: 0.67 }
+priv const SIGN_OUT: tree.Curve = tree.Curve { dur: 0.08, x1: 0.33, y1: 0.33, x2: 0.67, y2: 0.67 }
+/// What the button pushes follows it until it is there, and does not swing with it.
+priv const PUSHED: tree.Curve = tree.Curve { dur: 0.168, x1: 0.26, y1: 0.0, x2: 0.53, y2: 0.78 }
+priv const RELEASED: tree.Curve = tree.Curve { dur: 0.28, x1: 0.22, y1: 0.2, x2: 0.12, y2: 1.0 }
+
+/// A place that something slides out of the pill to: it waits at the pill, small, by `x, y`.
+pub fn Scene.slides(s: Scene, mut u: tree.Ui, out: bool, small: f32, x: f32, y: f32) {
+    if !out { u.scale(small); u.offset(x, y) }
+    let (dur, bounce) = if out { OUT } else { BACK }
+    if !s.still { u.motion(dur, bounce) }
+}
+/// Seen only while `out`. It stays in the tree, because what leaves the tree does not move with its parent.
+priv fn Scene.shows(s: Scene, mut u: tree.Ui, out: bool, enter: tree.Curve, leave: tree.Curve) {
+    u.opacity(if out { 1.0 } else { 0.0 }); s.on(mut u, if out { enter } else { leave })
+}
+pub fn Scene.on(s: Scene, mut u: tree.Ui, c: tree.Curve) { if !s.still { u.curve(c) } }
+
+// --- the parts
+pub fn Scene.draw(s: Scene, mut u: tree.Ui) {
+    u.box { mut u =>
+        u.fill_w(); u.fill_h()
+        if s.opaque { u.bg(s.c.desk) }
+        s.button(mut u)
+        u.box { mut u =>
+            u.key("stage"); u.pin(.Some(0.0), .Some(0.0), .None, .None); u.size(s.w, HEIGHT)
+            u.offset(-s.push, 0.0); s.on(mut u, if s.push > 0.0 { PUSHED } else { RELEASED })
+            if s.mode is .Thinking { s.glow(mut u) }
+            if s.bubble is .Some(a) { s.app(mut u, a) }
+            s.card(mut u)
+            s.body(mut u)
+            if s.tip is .Some(words) { s.tooltip(mut u, words) }
+        }
+    }
+}
+
+/// Glass: a face from top to bottom, a hairline, light on the edge, and a shadow.
+pub fn Scene.surface(s: Scene, mut u: tree.Ui, radius: f32) {
+    let c = s.c
+    let face = if s.hot { c.face_hot } else { c.face }
+    let shade = if s.hot { c.shade_hot } else { c.shade }
+    let dim = s.mode is .Preparing || s.mode is .Thinking || s.mode is .Unavailable
+    u.radius(radius)
+    if c.glass { u.material(0) }
+    u.gradient(face.0, face.1)
+    u.border(1.0, if dim { c.line_dim } else { c.line })
+    u.shadow_at(0.0, shade.y, shade.blur, shade.spread, shade.color)
+    if !s.still { u.motion(0.22, 0.0) }
+}
+/// Over the face, inside the border: light all round, stronger along the top.
+pub fn Scene.rim(s: Scene, mut u: tree.Ui, radius: f32) {
+    u.box { mut u =>
+        u.key("rim"); u.inert(); u.pin(.Some(1.0), .Some(1.0), .Some(1.0), .Some(1.0)); u.radius(radius - 1.0)
+        u.inner_shadow(0.0, 0.0, 0.0, 1.0, s.c.rim); u.inner_shadow(0.0, 1.0, 0.0, 0.0, s.c.rim_top); u.inner_shadow(0.0, -1.0, 0.0, 0.0, s.c.rim_bottom)
+        s.on(mut u, house(s.hold))
+    }
+}
+
+priv fn Scene.body(s: Scene, mut u: tree.Ui) {
+    let lost = s.mode is .Unavailable
+    let open = is_wide(s.mode)
+    u.box { mut u =>
+        u.key("pill"); u.hit(); u.role("button"); u.label(match s.mode { .Recording | .Unavailable => "Stop listening", .Preparing | .Thinking => s.status.clone(), _ => "Start listening, ${s.status}" })
+        u.on_press(ON_PILL); u.on_secondary(ON_PILL); u.on_hover(ON_PILL); u.window_drag()
+        u.pointer(if s.mode is .Thinking { .NotAllowed } else { .Hand })
+        u.pin(.Some(s.x), .Some(s.y), .None, .None); u.size(s.wide, s.tall)
+        s.surface(mut u, CIRCLE / 2.0); s.on(mut u, house(s.hold))
+        s.rim(mut u, CIRCLE / 2.0)
+        s.wash(mut u)
+        let (logo, lane): (f32, f32) = if lost { (4.5, 35.5) } else if open { (6.0, 34.0) } else { (9.0, 31.0) }
+        u.box { mut u =>
+            u.key("logo"); u.inert(); u.pin(.Some(logo), .Some(s.tall / 2.0 - LOGO / 2.0), .None, .None); u.size(LOGO, LOGO)
+            s.on(mut u, house(s.hold))
+            if s.mode is .Preparing || lost { s.pulse(mut u) }
+            u.icon(assets.Icon.Logo.number(), LOGO) { mut u => u.fg(if lost { s.c.muted } else if s.mode is .Preparing { fade(s.c.text, 0.7) } else { s.c.text }); s.on(mut u, ease(0.22)) }
+        }
+        if lost {
+            u.box { mut u =>
+                u.key("line"); u.inert(); u.pin(.Some(30.5), .Some(s.tall / 2.0 - 8.0), .None, .None); u.size(1.0, 16.0); u.bg(fade(s.c.divider, 0.6))
+                if !s.still { u.comes_on(tree.Away {}, house(s.hold), house(0.0)) }
+            }
+        }
+        s.lane(mut u, lane, open)
+        if lost {
+            u.box { mut u =>
+                u.key("ring"); u.inert(); u.pin(.Some(1.0), .Some(1.0), .Some(1.0), .Some(1.0)); u.radius(CIRCLE / 2.0 - 1.0); u.border(2.0, fade(s.c.text, 0.3))
+                s.pulse(mut u)
+            }
+        }
+    }
+}
+/// It waits: half gone and back in two seconds.
+priv fn Scene.pulse(s: Scene, mut u: tree.Ui) {
+    if !s.still { u.swing(tree.Curve { dur: 1.0, x1: 0.4, y1: 0.0, x2: 0.6, y2: 1.0 }, tree.Seen {}, tree.Seen { opacity: 0.5 }) }
+}
+/// A light from the top left under the pointer.
+priv fn Scene.wash(s: Scene, mut u: tree.Ui) {
+    u.box { mut u =>
+        u.key("wash"); u.inert(); u.pin(.Some(1.0), .Some(1.0), .None, .None); u.size(s.wide - 2.0, s.tall - 2.0); u.radius(s.tall / 2.0 - 1.0)
+        // From so far away its rings are nearly straight lines across the corners.
+        let far = 4.0 * 1.4142
+        u.radial(-3.0, -3.0, (s.wide - 2.0) * far, (s.tall - 2.0) * far, [(0.75, fade(s.c.text, 0.1)), (1.0, fade(s.c.text, 0.0))])
+        u.opacity(if s.hot { 0.72 } else { 0.0 }); s.on(mut u, quick(0.2, 0.0))
+    }
+}
+priv fn Scene.lane(s: Scene, mut u: tree.Ui, x: f32, open: bool) {
+    let w: f32 = if open { LANE.0 } else { 0.0 }
+    u.box { mut u =>
+        u.key("lane"); u.inert(); u.clip(); u.pin(.Some(x), .Some(s.tall / 2.0 - LANE.1 / 2.0), .None, .None); u.size(w, LANE.1)
+        s.on(mut u, house(s.hold))
+        u.row { mut u =>
+            u.key("bars"); u.pin(.Some((w - LANE.0) / 2.0), .Some(0.0), .None, .None); u.size(LANE.0, LANE.1); u.items(.Center); u.gap(3.0)
+            s.on(mut u, house(s.hold))
+            u.row { mut u =>
+                u.key("wave"); u.size(LANE.0, LANE.1); u.items(.Center); u.gap(3.0)
+                u.opacity(if s.mode is .Recording { 1.0 } else { 0.0 }); s.on(mut u, quick(0.2, s.bars))
+                for i in 0u32..BARS.to_u32() {
+                    u.box { mut u => u.size(2.0, LOW); u.radius(1.0); u.bg(s.c.text); u.bind_on(.Height, WAVE + i, tree.Curve { dur: 0.034, x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }) }
+                }
+            }
+            if s.mode is .Unavailable {
+                u.row { mut u =>
+                    u.key("rest"); u.pin(.Some(0.0), .Some(0.0), .None, .None); u.size(LANE.0, LANE.1); u.items(.Center); u.gap(3.0)
+                    if !s.still { u.comes_on(tree.Away {}, quick(0.2, s.bars), quick(0.2, 0.0)) }
+                    for h in RESTING { u.box { mut u => u.size(2.0, h); u.radius(1.0); u.bg(s.c.text) } }
+                }
+            }
+        }
+    }
+}
+/// The bars of a microphone that is not there.
+priv const RESTING: [f32; 11] = [6.0, 12.0, 5.0, 9.0, 7.0, 22.0, 18.0, 5.0, 20.0, 12.0, 17.0]
+
+/// The app that gets the text.
+priv fn Scene.app(s: Scene, mut u: tree.Ui, a: App) {
+    let d = s.tall
+    u.box { mut u =>
+        u.key("bubble"); u.hit(); u.role("img"); u.label(a.name); u.on_hover(ON_BUBBLE); u.window_drag()
+        u.pin(.Some(s.x - APART - d), .Some(s.y), .None, .None); u.size(d, d)
+        s.surface(mut u, d / 2.0); s.on(mut u, house(s.hold))
+        if !s.still { u.comes_on(tree.Away { x: s.from }, house(s.hold), house(0.0)) }
+        s.rim(mut u, d / 2.0)
+        let at = d / 2.0 - LOGO / 2.0
+        u.box { mut u =>
+            u.key("app${a.icon}${if a.icon == 0 { a.name } else { "" }}"); u.inert(); u.pin(.Some(at), .Some(at), .None, .None); u.size(LOGO, LOGO); u.items(.Center); u.justify(.Center)
+            s.on(mut u, house(s.hold))
+            if !s.still { u.comes_on(tree.Away {}, ease(if s.swapped { 0.18 } else { 0.001 }), ease(0.18)) }
+            if a.icon != 0 { u.image(a.icon) { mut u => u.size(LOGO, LOGO) } } else {
+                u.text(initial(a.name)) { mut u => u.font_with(tree.Font { size: 15.0, weight: 600.0, line: LOGO }); u.fg(s.c.text) }
+            }
+        }
+    }
+}
+/// The first letter or digit of a name.
+priv fn initial(name: str) -> str {
+    let words = kit.one_line(name)
+    for c in words.chars() {
+        if kit.is_alphanumeric(c) {
+            let one = ""
+            one.push_char(c)
+            return kit.upper_first(one)
+        }
+    }
+    "?"
+}
+
+/// The button that ends the dictation without a text.
+priv fn Scene.button(s: Scene, mut u: tree.Ui) {
+    let d = s.tall
+    let x = s.x - s.push + s.wide + APART
+    // The gap belongs to the pill: the pointer crosses it on the way to the button.
+    if s.cancel { u.box { mut u => u.key("gap"); u.hit(); u.on_hover(ON_GAP); u.window_drag(); u.pin(.Some(x - APART - d / 2.0), .Some(s.y), .None, .None); u.size(APART + d, d) } }
+    u.box { mut u =>
+        // Docked to the right it stays where it is and the pill moves.
+        let docked = s.position is .BottomRight
+        u.key("aside"); u.pin(.Some(if docked { s.x + s.wide - d } else { x }), .Some(s.y), .None, .None); u.size(d, d)
+        s.slides(mut u, s.cancel, 0.6, if docked { 0.0 } else { -(APART + d) }, 0.0)
+        u.box { mut u =>
+            u.key("cancel"); u.size(d, d); s.surface(mut u, d / 2.0); s.shows(mut u, s.cancel, GLASS_IN, GLASS_OUT)
+            if s.cancel { u.hit(); u.role("button"); u.label("Cancel"); u.on_press(ON_CANCEL); u.on_hover(ON_CANCEL); u.pointer(.Hand) } else { u.inert() }
+            s.rim(mut u, d / 2.0)
+            u.box { mut u =>
+                u.key("sign"); u.inert(); u.pin(.Some(d / 2.0 - 7.0), .Some(d / 2.0 - 7.0), .None, .None); u.size(14.0, 14.0); s.shows(mut u, s.cancel, SIGN_IN, SIGN_OUT)
+                u.icon(CROSS, 14.0) { mut u => u.fg(if s.over.cancel { s.c.text } else { s.c.muted }); s.on(mut u, tree.Curve { dur: 0.15, x1: 0.4, y1: 0.0, x2: 0.2, y2: 1.0 }) }
+            }
+        }
+    }
+}

@@ -1,0 +1,65 @@
+/// All icons as Rune draws them, beside the picture made from the shapes of the Rust app.
+namespace visual
+
+priv const CELL: u64 = 70
+priv const DRAWN: u64 = 64
+priv const COLUMNS: u64 = 12
+/// Icons in the reference, the first of `assets.icons()`: the left chevron came later, and the logo is not in it.
+priv const REFERENCE: u64 = 24
+
+test "Rune takes every icon and draws it like the reference" {
+    provide { ui.Raw, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/sheet.png"
+        assert with_rune("") { try { draw_sheet(file)?; "" } catch { Failed { why, .. } => why.clone() } } == ""
+        let drawn = read_picture(file)?
+        let want = read_picture("../tests/ref/sheet-icons.png")?
+        assert want.w == COLUMNS * CELL && drawn.w % want.w == 0
+        for i in 0..assets.icons().len() {
+            let (ink, off) = compare(drawn, want, i % COLUMNS * CELL, i / COLUMNS * CELL)
+            // The smallest, a chevron, covers 5 % of its square, the largest half of it.
+            let sized = ink > DRAWN * DRAWN * 255 / 40 && ink < DRAWN * DRAWN * 255 * 6 / 10
+            // The shield was redrawn after the reference: 12 % of its ink.
+            let same = i >= REFERENCE || off * 100 < ink * (if assets.icons()[i] == assets.Icon.Shield { 15 } else { 6 })
+            if !sized || !same { keep("icons", file); std.sys.Stdio.eprintln("icon ${i + 1}: $ink of ink, $off of it elsewhere") }
+            assert sized && same
+        }
+    }
+}
+
+/// Black on white, in the places of the reference.
+priv fn draw_sheet(path: str) needs { ui.Raw, std.sys.Fs } fails { Failed } {
+    let s = Stage.new()
+    let (w, h) = ((COLUMNS * CELL).to_f32(), (3 * CELL).to_f32())
+    s.u.open_window(WIN, "Icons", w, h, 0, .Center)
+    s.u.tree(WIN, 1) { mut u =>
+        u.box { mut u =>
+            u.size(w, h); u.bg(0xFFFFFFFF)
+            for i in assets.icons() {
+                let n = i.number().to_u64() - 1
+                let (x, y) = (n % COLUMNS * CELL, n / COLUMNS * CELL)
+                u.icon(i.number(), DRAWN.to_f32()) { mut u => u.fg(0x000000FF); u.pin(.Some(x.to_f32()), .Some(y.to_f32()), .None, .None) }
+            }
+        }
+    }
+    s.step(0.5)?
+    let _ = s.picture(WIN, path)?
+}
+
+/// The ink of the icon at `x, y` of the sheet, 255 for a black point, and how far the reference is from it.
+priv fn compare(drawn: Picture, want: Picture, x: u64, y: u64) -> (u64, u64) {
+    let k = drawn.w / want.w
+    let (ink, off) = (0u64, 0u64)
+    for dy in 0..DRAWN {
+        for dx in 0..DRAWN {
+            let sum = 0u64
+            for sy in 0..k { for sx in 0..k { sum += drawn.rgba[(((y + dy) * k + sy) * drawn.w + (x + dx) * k + sx) * 4].to_u64() } }
+            let here = 255 - sum / (k * k)
+            let there = 255 - (want.rgba.get(((y + dy) * want.w + x + dx) * 4) ?? 255).to_u64()
+            ink += here
+            off += if here > there { here - there } else { there - here }
+        }
+    }
+    (ink, off)
+}

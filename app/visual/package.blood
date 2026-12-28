@@ -1,0 +1,22 @@
+/// Pictures and scripted clicks: the pill and the popup in a real Rune without a screen.
+Package {
+    name: "visual"
+    entry: "visual.main.main"
+    deps: [
+        Dep { name: "assets" }
+        Dep { name: "conf" }
+        Dep { name: "core" }
+        Dep { name: "hist" }
+        Dep { name: "hotkey" }
+        Dep { name: "kit" }
+        Dep { name: "llm", allow_ffi: true }
+        Dep { name: "look" }
+        Dep { name: "nav" }
+        Dep { name: "page" }
+        Dep { name: "pill" }
+        Dep { name: "plat" }
+        Dep { name: "popup" }
+        Dep { name: "tree" }
+        Dep { name: "ui", allow_ffi: true }
+    ]
+}

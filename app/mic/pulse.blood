@@ -1,0 +1,273 @@
+/// Linux: capture through libpulse, which talks to PulseAudio and to PipeWire (pipewire-pulse).
+/// The server converts to 16 kHz mono.
+///
+/// Everything runs on the calling thread: a private main loop is stepped by hand, so callbacks come
+/// only from inside `pump`. A parked stream is a server connection without a record stream: GNOME and
+/// KDE show their microphone indicator for every record stream, corked or not.
+namespace mic
+
+@repr(C) @derive(Copy)
+priv struct PaSpec { format: u32, rate: u32, channels: u8 }
+@repr(C) @derive(Copy)
+priv struct PaAttr { maxlength: u32, tlength: u32, prebuf: u32, minreq: u32, fragsize: u32 }
+
+pub shareable extern service Pulse {
+    fn loop_new() -> u64 = "pa_mainloop_new"
+    fn loop_free(m: u64) = "pa_mainloop_free"
+    fn loop_api(m: u64) -> u64 = "pa_mainloop_get_api"
+    fn loop_prepare(m: u64, timeout_us: i32) -> i32 = "pa_mainloop_prepare"
+    fn loop_poll(m: u64) -> i32 = "pa_mainloop_poll"
+    fn loop_dispatch(m: u64) -> i32 = "pa_mainloop_dispatch"
+    fn ctx_new(api: u64, name: std.ffi.CStr) -> u64 = "pa_context_new"
+    fn ctx_connect(c: u64, server: u64, flags: u32, spawn: u64) -> i32 = "pa_context_connect"
+    fn ctx_state(c: u64) -> u32 = "pa_context_get_state"
+    fn ctx_disconnect(c: u64) = "pa_context_disconnect"
+    fn ctx_unref(c: u64) = "pa_context_unref"
+    fn ctx_errno(c: u64) -> i32 = "pa_context_errno"
+    fn strerror(e: i32) -> u64 = "pa_strerror"
+    fn sources(c: u64, cb: std.ffi.CFn<fn(u64, u64, i32, u64)>, user: u64) -> u64 = "pa_context_get_source_info_list"
+    fn server_info(c: u64, cb: std.ffi.CFn<fn(u64, u64, u64)>, user: u64) -> u64 = "pa_context_get_server_info"
+    fn op_state(op: u64) -> u32 = "pa_operation_get_state"
+    fn op_unref(op: u64) = "pa_operation_unref"
+    fn prop(p: u64, key: std.ffi.CStr) -> u64 = "pa_proplist_gets"
+    fn stream_new(c: u64, name: std.ffi.CStr, spec: PaSpec, map: u64) -> u64 = "pa_stream_new"
+    fn stream_record(s: u64, dev: std.ffi.CStr, attr: PaAttr, flags: u32) -> i32 = "pa_stream_connect_record"
+    fn stream_play(s: u64, dev: u64, attr: PaAttr, flags: u32, volume: u64, sync: u64) -> i32 = "pa_stream_connect_playback"
+    fn stream_state(s: u64) -> u32 = "pa_stream_get_state"
+    fn stream_device(s: u64) -> u32 = "pa_stream_get_device_index"
+    fn stream_device_name(s: u64) -> u64 = "pa_stream_get_device_name"
+    fn stream_readable(s: u64) -> std.ffi.CSize = "pa_stream_readable_size"
+    fn stream_peek(s: u64, mut data: u64, mut n: u64) -> i32 = "pa_stream_peek"
+    fn stream_drop(s: u64) -> i32 = "pa_stream_drop"
+    fn stream_write(s: u64, data: [u8], free: u64, offset: i64, seek: u32) -> i32 = "pa_stream_write"
+    fn stream_disconnect(s: u64) -> i32 = "pa_stream_disconnect"
+    fn stream_unref(s: u64) = "pa_stream_unref"
+}
+
+pub shareable extern service PulseCallbacks {
+    @c_symbol("mic_pa_source") fn on_source() -> std.ffi.CFn<fn(u64, u64, i32, u64)>
+    @c_symbol("mic_pa_server") fn on_server() -> std.ffi.CFn<fn(u64, u64, u64)>
+}
+
+pub bundle PulseSys = { Mem, Pulse, PulseCallbacks }
+
+priv const PA_CONTEXT_READY: u32 = 4
+priv const PA_CONTEXT_FAILED: u32 = 5
+priv const PA_STREAM_READY: u32 = 2
+priv const PA_STREAM_FAILED: u32 = 3
+priv const PA_S16LE: u32 = 3
+priv const PA_ADJUST_LATENCY: u32 = 0x2000
+priv const PA_DONT_MOVE: u32 = 0x0200
+/// The server's name for whatever source is the default at the moment.
+priv const PA_DEFAULT: str = "@DEFAULT_SOURCE@"
+priv const PA_NO_VALUE: u32 = 0xFFFF_FFFF
+/// How long the server may take to answer: both tries of a start fit into the 5 s the app waits.
+priv const PA_PATIENCE_NS: u64 = 2_200_000_000
+
+/// Copied out of a callback: the callback's memory is gone when it returns.
+priv struct PaFound {
+    devices: Vec<Device>
+    /// Bluetooth sources, by id.
+    slow: Vec<str>
+    default_id: str
+}
+
+
+/// `pa_source_info_cb_t`. Field offsets of `pa_source_info` (64-bit): name 0, description 16,
+/// monitor_of_sink 308, proplist 344.
+@target(os: "linux") @c_fn("mic_pa_source") pub fn on_pa_source(_ctx: u64, info: u64, eol: i32, user: u64) needs { Mem, Pulse } {
+    if eol != 0 || info == 0 { return }
+    let raw: Vec<u8> = Vec.with_capacity(352)
+    read_bytes(info, 352, mut raw)
+    let id = read_cstr(u64_at(raw, 0))
+    let text = read_cstr(u64_at(raw, 16))
+    let slow = read_cstr(Pulse.prop(u64_at(raw, 344), c"device.bus")) == "bluetooth"
+    let monitor = u32_at(raw, 308) != PA_NO_VALUE
+    let _ = std.hot.try_with_box_mut<PaFound, ()>(user) { mut f =>
+        if slow { f.slow.push(id.clone()) }
+        // What the speakers play is not a microphone.
+        if !monitor { f.devices.push(Device { name: if text.is_empty() { id.clone() } else { text.clone() }, id: id.clone(), is_default: false }) }
+    }
+}
+
+/// `pa_server_info_cb_t`; default_source_name is at 56.
+@target(os: "linux") @c_fn("mic_pa_server") pub fn on_pa_server(_ctx: u64, info: u64, user: u64) needs { Mem } {
+    let id = if info == 0 { "" } else {
+        let raw: Vec<u8> = Vec.with_capacity(64)
+        read_bytes(info, 64, mut raw)
+        read_cstr(u64_at(raw, 56))
+    }
+    let _ = std.hot.try_with_box_mut<PaFound, ()>(user) { mut f => f.default_id = id.clone() }
+}
+
+/// Run callbacks that are due, waiting for one up to `wait_ms`. False when the loop is broken.
+priv fn pump(m: u64, wait_ms: u32) -> bool needs { Pulse } {
+    Pulse.loop_prepare(m, (wait_ms * 1000).to_i32()) >= 0 && Pulse.loop_poll(m) >= 0 && Pulse.loop_dispatch(m) >= 0
+}
+
+priv fn pa_fail(what: str, ctx: u64) -> MicError needs { Pulse, Mem } {
+    let e = Pulse.ctx_errno(ctx)
+    MicError.System { what: "$what: ${if e == 0 { "timed out" } else { read_cstr(Pulse.strerror(e)) }}" }
+}
+
+/// A connection: (main loop, context).
+priv fn pa_connect() -> (u64, u64) needs { Pulse, Mem } fails { MicError } {
+    let m = Pulse.loop_new()
+    if m == 0 { fail .System { what: "pa_mainloop_new" } }
+    let c = Pulse.ctx_new(Pulse.loop_api(m), c"OpenTalk")
+    if c == 0 {
+        Pulse.loop_free(m)
+        fail .System { what: "pa_context_new" }
+    }
+    let t0 = std.perf.now_ns()
+    let ok = Pulse.ctx_connect(c, 0, 0, 0) >= 0
+    while ok && Pulse.ctx_state(c) != PA_CONTEXT_READY {
+        ok = Pulse.ctx_state(c) < PA_CONTEXT_FAILED && std.perf.now_ns() - t0 < PA_PATIENCE_NS && pump(m, 100)
+    }
+    if !ok {
+        let e = pa_fail("no sound server", c)
+        pa_close(m, c)
+        fail e
+    }
+    (m, c)
+}
+
+priv fn pa_close(m: u64, c: u64) needs { Pulse } {
+    if c != 0 {
+        Pulse.ctx_disconnect(c)
+        Pulse.ctx_unref(c)
+    }
+    if m != 0 { Pulse.loop_free(m) }
+}
+
+/// Wait until the server has answered `op` and its callback ran.
+priv fn pa_finish(m: u64, op: u64) needs { Pulse } {
+    if op == 0 { return }
+    let t0 = std.perf.now_ns()
+    while Pulse.op_state(op) == 0 && std.perf.now_ns() - t0 < PA_PATIENCE_NS && pump(m, 100) {}
+    Pulse.op_unref(op)
+}
+
+priv fn pa_look(m: u64, c: u64) -> PaFound needs { PulseSys } {
+    let found = PaFound { devices: [], slow: [], default_id: "" }
+    let user = std.hot.box_new(move found)
+    pa_finish(m, Pulse.server_info(c, PulseCallbacks.on_server(), user))
+    pa_finish(m, Pulse.sources(c, PulseCallbacks.on_source(), user))
+    std.hot.box_into_inner<PaFound>(user)
+}
+
+// Handles in `Stream.h`: 0 main loop, 1 context, 2 record stream (0 while parked), 3 the source it
+// was last seen on.
+
+pub layer Capture.Pulse: Capture needs { PulseSys } {
+    fn enter_thread() {}
+
+    fn devices() -> Vec<Device> {
+        let (m, c) = pa_connect() catch { _ => { return [] } }
+        let found = pa_look(m, c)
+        pa_close(m, c)
+        for d in mut found.devices { d.is_default = d.id == found.default_id }
+        move found.devices
+    }
+
+    fn resolve(requested: Option<str>) -> str fails { MicError } {
+        let (m, c) = pa_connect()?
+        let found = pa_look(m, c)
+        pa_close(m, c)
+        if requested is .Some(id) {
+            // What the speakers play is not in the list, but a test may ask for it.
+            if id.ends_with(".monitor") { return id.clone() }
+            for d in found.devices { if d.id == id { return id.clone() } }
+        }
+        // Without any microphone the server's default is a monitor of the speakers.
+        if found.devices.is_empty() { fail .NoDevice }
+        // Not its name: the server then moves the stream along when the default changes, as it does
+        // when a Bluetooth headset switches to its headset profile.
+        PA_DEFAULT
+    }
+
+    fn open(id: str) -> Stream fails { MicError } {
+        let (m, c) = pa_connect()?
+        Stream {
+            h: [m, c, 0, 0, 0, 0]
+            id: id.clone()
+            desc: "16000 Hz mono s16 (converted by the sound server)"
+            rate: SAMPLE_RATE
+            conv: Converter.new(.I16, 1, SAMPLE_RATE)
+            live_at_start: false
+            slow: false
+        }
+    }
+
+    fn is_stale(s: Stream) -> bool { !pump(s.h[0], 0) || Pulse.ctx_state(s.h[1]) != PA_CONTEXT_READY }
+
+    fn start(mut s: Stream) -> () fails { MicError } {
+        let spec = PaSpec { format: PA_S16LE, rate: SAMPLE_RATE, channels: 1 }
+        let st = Pulse.stream_new(s.h[1], c"Dictation", spec, 0)
+        if st == 0 { fail pa_fail("pa_stream_new", s.h[1]) }
+        s.h[2] = st
+        // Fragments of 10 ms; everything else as the server likes.
+        let attr = PaAttr { maxlength: PA_NO_VALUE, tlength: PA_NO_VALUE, prebuf: PA_NO_VALUE, minreq: PA_NO_VALUE, fragsize: 320 }
+        let ok = provide { std.mem.Arena } {
+            let dev = try { std.ffi.CStr.from_str(s.id)? } catch { _ => c"" }
+            Pulse.stream_record(st, dev, attr, if s.id == PA_DEFAULT { PA_ADJUST_LATENCY } else { PA_ADJUST_LATENCY | PA_DONT_MOVE }) >= 0
+        }
+        let t0 = std.perf.now_ns()
+        while ok && Pulse.stream_state(st) != PA_STREAM_READY {
+            ok = Pulse.stream_state(st) < PA_STREAM_FAILED && std.perf.now_ns() - t0 < PA_PATIENCE_NS && pump(s.h[0], 100)
+        }
+        if !ok { fail pa_fail("pa_stream_connect_record ${s.id}", s.h[1]) }
+        s.h[3] = Pulse.stream_device(st).to_u64()
+        // Asked now: the default may be another one than when the stream was opened.
+        s.slow = pa_look(s.h[0], s.h[1]).slow.contains(read_cstr(Pulse.stream_device_name(st)))
+    }
+
+    fn read(mut s: Stream, wait_ms: u32, mut out: Vec<i16>) -> Got {
+        let got = Got {}
+        let st = s.h[2]
+        if Pulse.stream_readable(st).to_u64() == 0 && !pump(s.h[0], wait_ms) { return Got { health: .Dead } }
+        if Pulse.stream_state(st) != PA_STREAM_READY { return Got { health: .Dead } }
+        // When the last microphone goes, the server moves the stream to what the speakers play.
+        let source = Pulse.stream_device(st).to_u64()
+        if source != s.h[3] {
+            if read_cstr(Pulse.stream_device_name(st)).ends_with(".monitor") { return Got { health: .Dead } }
+            s.h[3] = source
+        }
+        let raw: Vec<u8> = []
+        while true {
+            let left = Pulse.stream_readable(st).to_u64()
+            if left == std.u64.MAX { return Got { health: .Dead, ..got } }
+            if left == 0 { break }
+            let data: u64 = 0
+            let n: u64 = 0
+            if Pulse.stream_peek(st, mut data, mut n) < 0 { return Got { health: .Dead, ..got } }
+            if n == 0 { break }
+            raw.clear()
+            // A hole: the server lost `n` bytes, which stay silent.
+            if data != 0 { read_bytes(data, n, mut raw) } else { got.gaps += 1 }
+            s.conv.push(raw, n / 2, data == 0, mut out)
+            let _ = Pulse.stream_drop(st)
+            got.packets += 1
+        }
+        got
+    }
+
+    fn park(mut s: Stream) -> bool {
+        if s.h[2] != 0 {
+            let _ = Pulse.stream_disconnect(s.h[2])
+            Pulse.stream_unref(s.h[2])
+            s.h[2] = 0
+        }
+        pump(s.h[0], 0) && Pulse.ctx_state(s.h[1]) == PA_CONTEXT_READY
+    }
+
+    fn close(move s: Stream) {
+        if s.h[2] != 0 {
+            let _ = Pulse.stream_disconnect(s.h[2])
+            Pulse.stream_unref(s.h[2])
+        }
+        pa_close(s.h[0], s.h[1])
+    }
+
+    fn silence_reason(id: str) -> str { "The microphone sent no sound at all. Check that it is not muted, or choose another microphone in Settings." }
+}

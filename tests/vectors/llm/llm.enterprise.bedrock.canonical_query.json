@@ -1,0 +1,5 @@
+{"fn":"llm.enterprise.bedrock.canonical_query","cases":[
+{"in":{"query":""},"out":""},
+{"in":{"query":"a=%2F&b=c%20d"},"out":"a=%2F&b=c%20d"},
+{"in":{"query":"Param2=value2&Param1=value1"},"out":"Param1=value1&Param2=value2"}
+]}

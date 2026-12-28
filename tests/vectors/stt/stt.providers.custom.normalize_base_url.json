@@ -1,0 +1,15 @@
+{"fn":"stt.providers.custom.normalize_base_url","cases":[
+{"in":{"value":"http://127.0.0.1:1"},"out":"http://127.0.0.1:1"},
+{"in":{"value":"  "},"out":""},
+{"in":{"value":"http://example.com/v1"},"out":"http://example.com/v1"},
+{"in":{"value":"http://stt.example.com/v1"},"out":"http://stt.example.com/v1"},
+{"in":{"value":"https://api.example.com/v1/"},"out":"https://api.example.com/v1"},
+{"in":{"value":"https://my-res.openai.azure.com"},"out":"https://my-res.openai.azure.com"},
+{"in":{"value":"https://api.example.com/V1/Models"},"out":"https://api.example.com/v1"},
+{"in":{"value":"https://contoso.openai.azure.com/"},"out":"https://contoso.openai.azure.com"},
+{"in":{"value":"http://127.0.0.1:1/v1/audio/transcriptions"},"out":"http://127.0.0.1:1/v1"},
+{"in":{"value":"https://api.example.com/v1/chat/completions"},"out":"https://api.example.com/v1"},
+{"in":{"value":"https://api.example.com/audio/transcriptions/"},"out":"https://api.example.com"},
+{"in":{"value":"https://api.example.com/v1/audio/transcriptions"},"out":"https://api.example.com/v1"},
+{"in":{"value":"https://x.openai.azure.com/openai/v1/audio/transcriptions?api-version=2024-10-21"},"out":"https://x.openai.azure.com/openai/v1?api-version=2024-10-21"}
+]}

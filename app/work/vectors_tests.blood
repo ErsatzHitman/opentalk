@@ -1,0 +1,80 @@
+/// Every case recorded from the Rust app's pipeline and its latency line.
+namespace work
+
+@derive(std.Json) priv struct GivenHttp { status: u32, detail: str }
+@derive(std.Json) priv struct GivenText { text: str, detected_language: Option<str> = .None }
+@derive(std.Json) priv struct GivenCase { config: conf.Config, llm_reply: std.json.Value, speech_ms: u64, transcript: GivenText }
+
+/// `"Timeout"` or `{"Http":{..}}`, the errors of the Rust app, as ours.
+priv fn fault_of(v: std.json.Value) -> api.Fault fails { std.NotFound, std.json.Bad } {
+    if v.as_str() is .Some(name) { return if name == "Timeout" { api.ai_broken(.Timeout, []) } else { api.ai_not_configured() } }
+    if v.get_view("Http") is .Some(h) { let g = std.json.decode<GivenHttp>(h.encode())?; return api.ai_refused(g.status, g.detail) }
+    if v.get_view("Network") is .Some(m) { return api.ai_broken(.Network { msg: m.as_str() ?? "" }, []) }
+    api.ai_invalid(v.get("InvalidOutput")?.as_str() ?? "")
+}
+priv fn reply_of(v: std.json.Value) -> Result<str, api.Fault> fails { std.NotFound, std.json.Bad } {
+    if v.get_view("ok") is .Some(text) { .Ok(text.as_str() ?? "") } else { .Err(fault_of(v.get("err")?)?) }
+}
+
+/// The result in the words of the recorded one, with every question to the model.
+priv fn cleaned_json(x: std.json.Value) -> str needs { std.sys.Clock, store.Log } fails { std.NotFound, std.json.Bad } {
+    let g = std.json.decode<GivenCase>(x.encode())?
+    let reply = reply_of(g.llm_reply)?
+    let calls: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let out = polish_with(g.config, stt.Transcript { text: g.transcript.text.clone(), language: g.transcript.detected_language.clone() }, g.speech_ms
+        { text => calls.with { mut v => v.push("{\"cleanup\":${json(text)}}") }; reply.clone() }
+        { text, how => calls.with { mut v => v.push("{\"rewrite\":${json(text)},\"instructions\":${std.json.encode(how)}}") }; reply.clone() })
+    let asked = calls.into_inner()
+    assert out.raw == g.transcript.text
+    "{\"ai_cleaned\":${out.ai_cleaned},\"cleanup_error\":${std.json.encode(out.cleanup_error)},\"llm_calls\":[${std.text.join(asked, ",")}],\"original\":${std.json.encode(out.original)},\"rewrite\":${json(out.rewrite.label())},\"text\":${json(out.text)}}"
+}
+
+test "a transcript becomes the same text with the same questions to the model" {
+    provide { std.sys.Host, Lines() } {
+        assert golden.cases("pipeline/pipeline.clean_with_calls.json")?.len() == 1440
+        assert golden.mismatches("pipeline/pipeline.clean_with_calls.json", { x => cleaned_json(x)? })? == ""
+        // What was said and what came back never reach the log
+        assert logged("cleanup answered") && logged("rewrite failed")
+        for part in ["polished", "meeting", "Kubernetes", "ok thanks", "Hello", "Spanish"] { assert !logged(part) }
+    }
+}
+
+test "an answer without a word keeps the text" {
+    provide { std.sys.Host, Lines() } {
+        assert golden.mismatches("pipeline/pipeline.choose_ai_text.json", { x =>
+            let c = conf.Config {}
+            c.ai_cleanup.enabled = true
+            let reply = reply_of(x.get("reply")?)?
+            let out = with_cleanup(c, "", golden.text(x, "text")?, { _ => reply.clone() })
+            std.json.encode(if out.ai_cleaned { Option.Some(out.text.clone()) } else { Option<str>.None })
+        })? == ""
+    }
+}
+
+priv fn card_json(c: core.Card) -> str { "[${json(c.title)},${json(c.body)}]" }
+
+test "the cards of the rewrite are those of the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("daemon/daemon.app.pipeline.rewrite_card.json", { x => card_json(rewrite_card(conf.Config {}, fault_of(x.get("e")?)?)) })? == ""
+        assert golden.mismatches("daemon/daemon.app.pipeline.nothing_to_rewrite_card.json", { x => card_json(no_text_card(std.json.decode<conf.Config>(x.get("cfg")?.encode())?)) })? == ""
+    }
+}
+
+@derive(std.Json) priv struct GivenSample {
+    seq: u64, hotkey_pill: f64, hotkey_audio: f64, prep: f64, stt: f64, cleanup: f64, paste: f64, total: f64
+    audio_ms: u64, upload_bytes: u64, streamed: bool, provider: str, model: str
+}
+
+test "the latency line is that of the Rust app" {
+    provide { std.sys.Host } {
+        assert golden.mismatches("daemon/daemon.app.latency.format_line.json", { x =>
+            let g = std.json.decode<GivenSample>(x.get("s")?.encode())?
+            let s = Sample {
+                seq: g.seq, pill: g.hotkey_pill, sound: g.hotkey_audio, prep: g.prep, speech: g.stt, cleanup: g.cleanup, paste: g.paste, total: g.total
+                audio_ms: g.audio_ms, bytes: g.upload_bytes, streamed: g.streamed, provider: g.provider.clone(), model: g.model.clone()
+            }
+            json(s.line())
+        })? == ""
+    }
+    assert Sample { model: "my own model", pill: 0.05, sound: 12.25 }.line().ends_with("streamed=0 provider= model=my_own_model")
+}

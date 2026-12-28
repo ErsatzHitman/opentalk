@@ -1,13 +1,13 @@
 //! Mirror of desktop `crate::llm`: only the pure parts (prompts, registry, output sanitising).
-#[path = "../../../../src/llm/prompt.rs"]
+#[path = "../../shared/llm/prompt.rs"]
 pub mod prompt;
-#[path = "../../../../src/llm/registry.rs"]
+#[path = "../../shared/llm/registry.rs"]
 pub mod registry;
 pub mod providers;
 
 use crate::core::config::{Config, DEFAULT_REWRITE_TIMEOUT_MS};
 
-/// Verbatim copy of the desktop `LlmError` (`src/llm/mod.rs:18-32`): `sanitize.rs` returns it.
+/// Verbatim copy of the desktop `LlmError` (`llm/mod.rs`): `sanitize.rs` returns it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LlmError {
     /// No key / endpoint / model configured.
@@ -29,7 +29,7 @@ impl std::fmt::Display for LlmError {
 const REWRITE_TIMEOUT_MIN_MS: u64 = 250;
 const REWRITE_TIMEOUT_MAX_MS: u64 = 60_000;
 
-/// Copy of desktop `llm::rewrite_timeout_ms` (`src/llm/mod.rs:103-108`); the `config.rs` tests call it.
+/// Copy of desktop `llm::rewrite_timeout_ms` (`llm/mod.rs`); the `config.rs` tests call it.
 pub fn rewrite_timeout_ms(cfg: &Config) -> u64 {
     match cfg.ai_cleanup.rewrite_timeout_ms {
         0 => DEFAULT_REWRITE_TIMEOUT_MS,

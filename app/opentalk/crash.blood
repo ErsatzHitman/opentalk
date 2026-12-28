@@ -1,0 +1,71 @@
+/// What a trap printed is not lost: from the start of the app on, standard error is `logs/crash.log`, and the next
+/// start copies the reason into the log.
+namespace opentalk
+
+pub shareable extern service Terminal {
+    priv fn dup(fd: i32) -> i32 = "dup"
+    priv fn write(fd: i32, bytes: [u8], n: std.ffi.CSize) -> i64 = "write"
+}
+
+priv const MARKS: [str; 4] = ["blood trap:", "blood failure:", "panicked at", "runebridge: internal error:"]
+/// A trace of the calls is longer than the reason, which comes first.
+priv const MOST: u64 = 4000
+
+/// Only for the first instance: standard error of a running app must stay where it is.
+priv fn last_words(dir: str) needs { plat.Shell, store.Log, std.sys.Fs } {
+    let logs = std.path.join(dir, "logs")
+    let file = std.path.join(logs, "crash.log")
+    if (try std.sys.Fs.read(file)) is .Ok(bytes) {
+        let why = reason(std.text.from_utf8_lossy(bytes))
+        if why != "" { store.Log.error("", "the last run ended with an error:\n$why") }
+        let _ = try std.sys.Fs.remove(file)
+    }
+    let _ = try std.sys.Fs.make_dir_all(logs)
+    if !plat.Shell.stderr_to(file) { store.Log.warn("", "standard error cannot be written to $file") }
+}
+
+/// From the first mark on. Libraries write chatter there too, which is no reason to worry.
+priv fn reason(text: str) -> str {
+    let from = text.len()
+    for m in MARKS { if (try text.find(m)) is .Ok(at) { from = std.num.min(from, at) } }
+    let part = std.text.from_utf8_lossy(std.bytes.of_str(text)[from..std.num.min(text.len(), from + MOST)].to_vec())
+    kit.trim(part).clone()
+}
+
+/// A terminal, or whatever standard error was, for the words that a user who typed `opentalk` has to see. -1 on
+/// Windows, where the app has none.
+priv fn keep_terminal() -> i32 needs { Terminal } { if std.os.target() is .Windows { -1 } else { Terminal.dup(2) } }
+
+/// The windows never came, or went. `code` is that of [[runner.run_ui]].
+priv fn say_why(terminal: i32, dir: str, code: i32) needs { Terminal, store.Log, std.sys.Fs } {
+    let file = std.path.join(std.path.join(dir, "logs"), "crash.log")
+    let text = no_windows(code, std.sys.Fs.read_text(file) ?? "")
+    store.Log.error("ui", text)
+    if std.os.target() is .Windows || terminal < 0 { return }
+    let bytes = std.bytes.of_str("$text\n")
+    let _ = Terminal.write(terminal, bytes, std.ffi.CSize.from_u64(bytes.len()))
+}
+/// `said`: what the libraries wrote to standard error.
+priv fn no_windows(code: i32, said: str) -> str {
+    if code == ui.WRONG_LIBRARY { return "$NAME cannot start: the library of its windows beside the program belongs to another version. Install $NAME again." }
+    let last = ""
+    for line in said.lines() { if kit.trim(line) != "" { last = kit.trim(line).clone() } }
+    "$NAME cannot show its windows${if last == "" { "" } else { ": $last" }}"
+}
+
+test "the reason of a crash is found, and chatter is none" {
+    assert reason("MESA: warning\nlibEGL: x\n") == ""
+    assert reason("MESA: warning\nblood trap: index out of range in a.b at c.blood:3\n  frame\n") == "blood trap: index out of range in a.b at c.blood:3\n  frame"
+    // As `say_panics` of the bridge writes it; its other lines are no crash.
+    assert reason("runebridge: overlay 1: x\nrunebridge: internal error: boom (a.rs:3)\n") == "runebridge: internal error: boom (a.rs:3)"
+    let long = "blood failure: ä"
+    for _ in 0..3000 { long.push("ä") }
+    let cut = reason(long)
+    assert cut.starts_with("blood failure: ää") && cut.len() < MOST + 3
+}
+
+test "a program without windows says why" {
+    assert no_windows(ui.WRONG_LIBRARY, "x").contains("another version")
+    assert no_windows(1, "a\nno display \n\n") == "OpenTalk cannot show its windows: no display"
+    assert no_windows(1, "") == "OpenTalk cannot show its windows"
+}

@@ -1,0 +1,72 @@
+/// `history.jsonl`: one compact object per line, appended; the Rust app may write to it as well.
+namespace hist
+
+@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "kebab-case")
+pub enum Status { Ok, Failed, Discarded }
+
+/// Field order is the file's. The writer is hand-made: `app_path`, `cleanup_failed` and `original`
+/// are left out when empty, everything else is always there (06, section 4.4).
+@derive(std.Json, Eq, Show)
+pub struct Entry {
+    pub id: i64 = 0
+    pub ts: i64 = 0
+    pub text: str = ""
+    pub raw: str = ""
+    pub status: Status = .Ok
+    pub error: Option<str> = .None
+    pub app_name: Option<str> = .None
+    pub app_exe: Option<str> = .None
+    pub app_path: Option<str> = .None
+    pub provider: str = ""
+    pub model: str = ""
+    pub duration_ms: u64 = 0
+    pub latency_ms: u64 = 0
+    pub ai_cleaned: bool = false
+    pub cleanup_failed: bool = false
+    pub rewritten: bool = false
+    pub original: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct Recent { pub entries: Vec<Entry> = [], pub more: bool = false }
+
+/// One line of the file, without its end.
+pub fn line(e: Entry) -> str {
+    let out = "{\"id\":${e.id},\"ts\":${e.ts}"
+    member(mut out, "text", std.json.encode(e.text))
+    member(mut out, "raw", std.json.encode(e.raw))
+    member(mut out, "status", std.json.encode(e.status))
+    member(mut out, "error", std.json.encode(e.error))
+    member(mut out, "app_name", std.json.encode(e.app_name))
+    member(mut out, "app_exe", std.json.encode(e.app_exe))
+    if e.app_path is .Some(_) { member(mut out, "app_path", std.json.encode(e.app_path)) }
+    member(mut out, "provider", std.json.encode(e.provider))
+    member(mut out, "model", std.json.encode(e.model))
+    member(mut out, "duration_ms", "${e.duration_ms}")
+    member(mut out, "latency_ms", "${e.latency_ms}")
+    member(mut out, "ai_cleaned", "${e.ai_cleaned}")
+    if e.cleanup_failed { member(mut out, "cleanup_failed", "true") }
+    member(mut out, "rewritten", "${e.rewritten}")
+    if e.original is .Some(_) { member(mut out, "original", std.json.encode(e.original)) }
+    out.push("}")
+    out
+}
+
+priv fn member(mut out: str, name: str, json: str) { out.push(",\""); out.push(name); out.push("\":"); out.push(json) }
+
+/// `.None`: blank, torn, or not an entry. Every missing field gets its default. A file edited by hand may
+/// have a byte order mark at its start and `\r` at the ends of its lines.
+pub fn parse_line(line: str) -> Option<Entry> {
+    let body = line.strip_suffix("\r") ?? line
+    body = body.strip_prefix("\u{feff}") ?? body
+    let entry: Option<Entry> = try std.json.decode<Entry>(body)
+    // Rust reads an empty list as an entry without fields
+    if entry is .None && body == "[]" { return .Some(Entry {}) }
+    entry
+}
+
+/// Newest first: by time, then by id. Of two that are equal the later in `entries` comes first.
+pub fn newest_first(mut entries: Vec<Entry>) {
+    entries.reverse()
+    entries.sort_by { a, b => if a.ts != b.ts { b.ts.cmp(a.ts) } else { b.id.cmp(a.id) } }
+}

@@ -1,0 +1,5 @@
+{"fn":"core.settings_logic.filler_from_index","cases":[
+{"in":{"i":0},"out":"off"},
+{"in":{"i":1},"out":"standard"},
+{"in":{"i":2},"out":"aggressive"}
+]}

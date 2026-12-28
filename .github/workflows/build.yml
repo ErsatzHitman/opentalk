@@ -1,0 +1,115 @@
+# Builds the packages for Windows and Linux, unpacks them on clean systems and starts them there with
+# `opentalk --selftest`, which loads every library, opens the pill and the popup, uses a scratch data folder and makes one
+# HTTPS request that succeeds and one to a self-signed server that is refused. What counts as a pass is in
+# tools/ci/selftest.sh. Called by ci.yml and release.yml, so both test the same files. The Mac's package is made and
+# started in macos.yml.
+name: build
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native
+      - name: Build and pack
+        shell: pwsh
+        run: tools\windows\package.ps1
+      - uses: actions/upload-artifact@v4
+        with: { name: opentalk-windows, path: dist/*, compression-level: 0, if-no-files-found: error }
+
+  # The packages are started when their own is there, whatever became of the others
+  windows-start:
+    needs: windows
+    strategy:
+      fail-fast: false
+      matrix: { runner: [windows-2022, windows-2025] }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: opentalk-windows, path: dl }
+      - shell: pwsh
+        run: |
+          Expand-Archive dl\OpenTalk-windows-x64.zip app-unpacked
+          # No graphics card here: Rune paints the windows itself, on the processor
+          tools\ci\selftest.ps1 app-unpacked\OpenTalk\opentalk.exe
+      # As on a computer whose card is too old for Direct3D 12 or fails: named like this, Windows' own renderer WARP counts
+      # as the card. On windows-2022 its device is gone before the first picture, and the bridge has to help itself.
+      - name: With a graphics card that may fail
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        env: { WGPU_ADAPTER_NAME: Microsoft Basic Render Driver, RUNE_GPU_LOG: "1" }
+        run: |
+          foreach ($dll in "d3d10warp.dll", "d3d12.dll", "d3dcompiler_47.dll") { "$dll $((Get-Item "$env:SystemRoot\System32\$dll").VersionInfo.ProductVersion)" }
+          tools\ci\selftest.ps1 app-unpacked\OpenTalk\opentalk.exe
+
+  linux:
+    outputs: # "true" for each package there is; one job's outputs serve the whole matrix, so each has its own name
+      x86_64: ${{ steps.made.outputs.x86_64 }}
+      aarch64: ${{ steps.made.outputs.aarch64 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    # A program made on the runner itself would need its newer glibc. RHEL 9's is 2.34, older than Ubuntu 22.04's.
+    container: almalinux:9@sha256:02df05719ef287ebd0df0a1eedb9172a00bd70703aed7b25660e426b8e0d6047
+    continue-on-error: ${{ matrix.arch == 'aarch64' }} # nobody has run it yet; publish.sh takes it when it is there
+    timeout-minutes: 90
+    defaults:
+      run: { shell: bash }
+    steps:
+      - name: What checkout needs
+        run: dnf install -y -q git-core tar gzip
+      - uses: actions/checkout@v4
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Compilers and libraries
+        run: tools/linux/build_packages.sh
+      - uses: ./.github/actions/native
+      - name: Build and pack
+        run: tools/linux/package.sh dist
+      - uses: actions/upload-artifact@v4
+        with: { name: "opentalk-linux-${{ matrix.arch }}", path: dist/*, compression-level: 0, if-no-files-found: error }
+      - id: made
+        run: echo "${{ matrix.arch }}=true" >> "$GITHUB_OUTPUT"
+
+  linux-start:
+    needs: linux
+    if: ${{ !cancelled() && needs.linux.outputs.x86_64 == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix: { image: ["ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04", "debian:12", "fedora:44"] }
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: opentalk-linux-x86_64, path: dl }
+      - run: tools/linux/smoke.sh dl
+        shell: bash
+
+  linux-arm64-start:
+    needs: linux
+    if: ${{ !cancelled() && needs.linux.outputs.aarch64 == 'true' }}
+    runs-on: ubuntu-24.04-arm
+    container: debian:12
+    continue-on-error: true # as its build: these packages are extra
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: opentalk-linux-aarch64, path: dl }
+      - run: tools/linux/smoke.sh dl
+        shell: bash

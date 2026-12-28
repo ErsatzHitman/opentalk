@@ -1,0 +1,86 @@
+namespace work
+
+/// A session that "hears" the number of samples it was given.
+priv fn count_lane() needs { Sessions } {
+    while Sessions.next() is .Some(t) {
+        let n: u64 = 0
+        loop {
+            let p = Sessions.packet(t.seq)
+            if p.is_empty() { break }
+            n += p.len()
+        }
+        Sessions.answer(t.seq, .Text { t: stt.Transcript { text: "$n" } })
+    }
+}
+priv fn text(h: Heard) -> str { if h is .Text { t } { t.text.clone() } else { "nothing" } }
+
+test "a session hears its own packets, all of them, and answers once" {
+    provide { Sessions.Live(), std.tasks.PoolTasks } {
+        scope {
+            let lane = fork { count_lane() }
+            for seq in 1u64..200 {
+                assert Sessions.open(seq, conf.Config {}) == 0
+                for _ in 0..seq { Sessions.feed(seq, [1, 2, 3]) }
+                Sessions.feed(seq, [])
+                assert text(Sessions.wait(seq, 5000)) == "${seq * 3}"
+                Sessions.drop(seq)
+            }
+            Sessions.stop()
+            std.tasks.Task.join_ok(move lane)
+        }
+    }
+}
+
+test "a cancelled session neither keeps the lane nor leaks into the next" {
+    provide { Sessions.Live(), std.tasks.PoolTasks } {
+        scope {
+            let lane = fork { count_lane() }
+            for i in 0u64..200 {
+                let (old, new) = (2 * i + 1, 2 * i + 2)
+                let _ = Sessions.open(old, conf.Config {})
+                Sessions.feed(old, [1])
+                if i % 3 == 0 { Sessions.drop(old) }
+                // No end packet for `old`: the new one takes over.
+                let _ = Sessions.open(new, conf.Config {})
+                Sessions.feed(old, [1, 1, 1])
+                Sessions.feed(new, [1, 1])
+                Sessions.feed(old, [])
+                Sessions.feed(new, [])
+                assert Sessions.wait(old, 1000) is .Nothing
+                assert text(Sessions.wait(new, 5000)) == "2"
+                Sessions.drop(new)
+            }
+            assert Sessions.wait(9999, 60000) is .Nothing
+            Sessions.stop()
+            std.tasks.Task.join_ok(move lane)
+        }
+    }
+}
+
+test "a job that still waits for a cancelled session leaves the answer of the next to its job" {
+    provide { Sessions.Live(), std.tasks.PoolTasks, std.sys.Clock.Live } {
+        scope {
+            let _ = Sessions.open(1, conf.Config {})
+            let old = fork { Sessions.wait(1, 5_000) }
+            nap(20)
+            let _ = Sessions.open(2, conf.Config {})
+            Sessions.answer(2, .Text { t: stt.Transcript { text: "two" } })
+            nap(20)
+            assert text(Sessions.wait(2, 1_000)) == "two"
+            assert std.tasks.Task.join_ok(move old) is .Nothing
+        }
+    }
+}
+
+test "stop ends a lane that waits for a packet" {
+    provide { Sessions.Live(), std.tasks.PoolTasks } {
+        scope {
+            let lane = fork { count_lane() }
+            let _ = Sessions.open(1, conf.Config {})
+            Sessions.feed(1, [1])
+            Sessions.stop()
+            std.tasks.Task.join_ok(move lane)
+            assert Sessions.wait(1, 1000) is .Nothing
+        }
+    }
+}

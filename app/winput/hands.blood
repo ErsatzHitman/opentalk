@@ -1,0 +1,131 @@
+/// The clipboard and the keys as `flow.Paster` wants them. One thread owns all of it.
+namespace winput
+
+pub const ELEVATED: str = "Text copied — the target app is running as administrator"
+
+/// Nobody tells when an app has read the text. It has this long; then the user's clipboard comes back.
+priv const READ_NS: u64 = 500000000
+/// A program that takes longer to make its formats keeps its clipboard, and the text is not pasted.
+priv const BACKUP_NS: u64 = 10000000000
+
+pub linear struct Hands {
+    pub clip: Clip
+    eyes: Eyes
+    /// Texts taken back while they wait.
+    taken_back: Shared<Mutex<Vec<u64>>>
+    /// The paste under way.
+    seq: u64 = 0
+    target: Option<plat.Target> = .None
+    /// The user's clipboard.
+    saved: Vec<Rep> = []
+    /// The number of the clipboard that `saved` still stands for: the user's own, later the one with our
+    /// text. `.None`: nothing is saved.
+    good_for: Option<u32> = .None
+    /// The number of the clipboard that has our text.
+    ours: u32 = 0
+    /// When the last Ctrl+V went out.
+    sent_ns: u64 = 0
+    /// Windows refused our keys for lack of rights.
+    pub denied: bool = false
+    /// Quitting: no try for the clipboard begins after this.
+    pub until_ns: u64 = std.u64.MAX
+}
+
+pub fn Hands.open(bell: Bell, move taken_back: Shared<Mutex<Vec<u64>>>) -> Hands needs { std.sys.Threads, Win, Com } {
+    Hands { clip: Clip.open(), eyes: Eyes.open(bell), taken_back: move taken_back }
+}
+pub fn Hands.close(move h: Hands) needs { Win } {
+    let Hands { clip, eyes, taken_back, .. } = move h
+    clip.close()
+    eyes.close()
+    Shared.release_mutex(move taken_back)
+}
+
+/// Begins a paste. The app names the target of the dictation; without one it is the window in front.
+pub fn Hands.aim(mut h: Hands, job: plat.PasteJob) needs { Win } {
+    h.seq = job.seq
+    h.denied = false
+    h.target = match job.target { .Some(t) => .Some(t.clone()), .None => front_now() }
+}
+
+pub fn Hands.is_cancelled(h: Hands) -> bool { let seq = h.seq; h.taken_back.with_mutex() { mut list => list.contains(seq) || list.contains(ALL) } }
+
+/// An app that has not read the last text yet would get the next one twice. Comes before the look at the
+/// clipboard, because the user may copy something meanwhile.
+pub fn Hands.let_app_read(h: Hands) needs { Win } {
+    while h.sent_ns != 0 && std.perf.now_ns() < h.sent_ns + READ_NS && !h.is_cancelled() { pump(5) }
+}
+
+pub fn Hands.forget(mut h: Hands) { h.saved = []; h.good_for = .None }
+
+pub fn Hands.save(mut h: Hands, cap: u64) -> flow.Saved needs { Win } {
+    h.forget()
+    let end = std.perf.now_ns() + BACKUP_NS
+    h.keep(h.clip.read(cap, { => std.perf.now_ns() < end }))
+}
+priv fn Hands.keep(mut h: Hands, move r: ClipRead) -> flow.Saved {
+    match move r {
+        .Data { reps, seq } => { h.saved = move reps; h.good_for = .Some(seq); .Kept }
+        .TooBig => .TooBig
+        .Huge => .Huge
+        .Failed => .Failed
+    }
+}
+
+pub fn Hands.put_text(mut h: Hands, text: str) -> bool needs { Win } {
+    // Another program can copy until the clipboard is ours, and holds it while it does. That goes into the
+    // backup too; what cannot is not written over.
+    let newer: Option<ClipRead> = .None
+    let good_for = h.good_for
+    let end = std.perf.now_ns() + BACKUP_NS
+    let done = h.clip.put_text(text, h.until_ns) { =>
+        if good_for is .Some(seq) && seq != Win.sequence() { newer = .Some(read_open(flow.CAP, { => std.perf.now_ns() < end })) }
+        !(newer is .Some(r)) || r is .Data { .. }
+    }
+    if move newer is .Some(r) { let _ = h.keep(move r) }
+    if !done { return false }
+    h.ours = Win.sequence()
+    if h.good_for is .Some(_) { h.good_for = .Some(h.ours) }
+    true
+}
+
+pub fn Hands.send_paste(mut h: Hands) -> bool needs { Win } {
+    let terminal = match h.target { .Some(t) => is_terminal(t.class_name, t.exe), .None => false }
+    let sent = send_paste(terminal)
+    h.denied = sent is .Denied
+    h.sent_ns = std.perf.now_ns()
+    sent is .All
+}
+
+/// `h` is a `std.hot` box with the [[Hands]].
+priv layer Fingers(h: u64): flow.Desk needs { Win } {
+    fn wait(ms: u32) { pump(ms) }
+    fn now_ns() -> u64 { std.perf.now_ns() }
+    fn cancelled() -> bool { std.hot.with_box<Hands, bool>(h, { a => a.is_cancelled() }) }
+    fn blocked() -> Option<str> {
+        let pid = std.hot.with_box<Hands, u32>(h, { a => match a.target { .Some(t) => t.pid, .None => 0 } })
+        if pid != 0 && is_above_us(pid) { .Some(ELEVATED) } else { .None }
+    }
+    fn types_instead(_text: str, _restore: bool) -> bool { false }
+    fn sequence() -> u64 { Win.sequence().to_u64() }
+    fn save(cap: u64) -> flow.Saved { let a = std.hot.box_take<Hands>(h); let r = a.save(cap); std.hot.box_put(h, move a); r }
+    fn forget() { std.hot.with_box_mut<Hands, ()>(h, { mut a => a.forget() }) }
+    // Another program may hold the clipboard for longer than one wait, and what the user had copied is lost
+    // when this gives up. Once it is written, or no longer ours, there is nothing to try again.
+    fn restore() -> bool {
+        let a = std.hot.box_take<Hands>(h)
+        let done = false
+        for _ in 0..3 { if !done { done = a.clip.restore(a.saved, a.ours, a.until_ns) } }
+        std.hot.box_put(h, move a)
+        done
+    }
+    fn put_text(text: str) -> bool { let a = std.hot.box_take<Hands>(h); let r = a.put_text(text); std.hot.box_put(h, move a); r }
+    // It is plain data that outlives us.
+    fn keep_text() {}
+    fn modifiers_held() -> bool { modifiers_held() }
+    fn to_front() -> bool { bring_to_front(std.hot.with_box<Hands, u64>(h, { a => match a.target { .Some(t) => t.id, .None => 0 } })) }
+    fn takes_text() -> Option<bool> { let a = std.hot.box_take<Hands>(h); let r = a.eyes.takes_text(); std.hot.box_put(h, move a); r }
+    fn send_paste() -> bool { let a = std.hot.box_take<Hands>(h); let r = a.send_paste(); std.hot.box_put(h, move a); r }
+    fn type_text(text: str) -> bool { type_text(text) is .All }
+    fn delivered() -> flow.Delivery { .At { ns: std.perf.now_ns() + READ_NS } }
+}

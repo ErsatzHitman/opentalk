@@ -1,0 +1,9 @@
+/// Text helpers that behave like the Rust app's, and calendar arithmetic. Pure.
+Package {
+    name: "kit"
+    caps: []
+    test_caps: [.Fs, .Env]
+    test_deps: [
+        Dep { name: "golden", caps: [.Fs, .Env] }
+    ]
+}

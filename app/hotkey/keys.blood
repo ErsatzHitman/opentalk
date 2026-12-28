@@ -1,0 +1,354 @@
+/// Accelerator text ("Control+Super", "F8") <-> virtual keys. Windows virtual-key codes are the
+/// app's neutral key alphabet on every system; each shell translates its own codes into them.
+namespace hotkey
+
+/// Which system's rules and names apply. A value (not `std.os.target()`), so every system's rules
+/// are tested on every system.
+@derive(Copy, Eq, Show)
+pub enum Os { Windows, Mac, Linux }
+
+pub fn Os.current() -> Os {
+    match std.os.target() { .MacOs => .Mac, .Windows => .Windows, _ => .Linux }
+}
+
+pub const VK_BACK: u32 = 0x08
+pub const VK_TAB: u32 = 0x09
+pub const VK_RETURN: u32 = 0x0D
+pub const VK_SHIFT: u32 = 0x10
+pub const VK_CONTROL: u32 = 0x11
+pub const VK_MENU: u32 = 0x12
+pub const VK_PAUSE: u32 = 0x13
+pub const VK_CAPITAL: u32 = 0x14
+pub const VK_ESCAPE: u32 = 0x1B
+pub const VK_SPACE: u32 = 0x20
+pub const VK_PRIOR: u32 = 0x21
+pub const VK_NEXT: u32 = 0x22
+pub const VK_END: u32 = 0x23
+pub const VK_HOME: u32 = 0x24
+pub const VK_LEFT: u32 = 0x25
+pub const VK_UP: u32 = 0x26
+pub const VK_RIGHT: u32 = 0x27
+pub const VK_DOWN: u32 = 0x28
+pub const VK_SNAPSHOT: u32 = 0x2C
+pub const VK_INSERT: u32 = 0x2D
+pub const VK_DELETE: u32 = 0x2E
+pub const VK_LWIN: u32 = 0x5B
+pub const VK_RWIN: u32 = 0x5C
+pub const VK_APPS: u32 = 0x5D
+pub const VK_NUMPAD0: u32 = 0x60
+pub const VK_MULTIPLY: u32 = 0x6A
+pub const VK_ADD: u32 = 0x6B
+pub const VK_SUBTRACT: u32 = 0x6D
+pub const VK_DECIMAL: u32 = 0x6E
+pub const VK_DIVIDE: u32 = 0x6F
+pub const VK_F1: u32 = 0x70
+pub const VK_NUMLOCK: u32 = 0x90
+pub const VK_SCROLL: u32 = 0x91
+/// The Fn / Globe key of a Mac keyboard: our own code, unassigned on Windows, never named elsewhere.
+pub const VK_FN: u32 = 0x97
+pub const VK_LSHIFT: u32 = 0xA0
+pub const VK_RSHIFT: u32 = 0xA1
+pub const VK_LCONTROL: u32 = 0xA2
+pub const VK_RCONTROL: u32 = 0xA3
+pub const VK_LMENU: u32 = 0xA4
+pub const VK_RMENU: u32 = 0xA5
+pub const VK_VOLUME_MUTE: u32 = 0xAD
+pub const VK_VOLUME_DOWN: u32 = 0xAE
+pub const VK_VOLUME_UP: u32 = 0xAF
+pub const VK_MEDIA_NEXT_TRACK: u32 = 0xB0
+pub const VK_MEDIA_PREV_TRACK: u32 = 0xB1
+pub const VK_MEDIA_STOP: u32 = 0xB2
+pub const VK_MEDIA_PLAY_PAUSE: u32 = 0xB3
+pub const VK_OEM_1: u32 = 0xBA
+pub const VK_OEM_PLUS: u32 = 0xBB
+pub const VK_OEM_COMMA: u32 = 0xBC
+pub const VK_OEM_MINUS: u32 = 0xBD
+pub const VK_OEM_PERIOD: u32 = 0xBE
+pub const VK_OEM_2: u32 = 0xBF
+pub const VK_OEM_3: u32 = 0xC0
+pub const VK_OEM_4: u32 = 0xDB
+pub const VK_OEM_5: u32 = 0xDC
+pub const VK_OEM_6: u32 = 0xDD
+pub const VK_OEM_7: u32 = 0xDE
+/// Unassigned VK that cancels the Start menu (AutoHotkey's #MenuMaskKey default).
+pub const VK_MASK: u32 = 0xE8
+/// A key with no name; it still counts as "another key went down".
+pub const VK_UNMAPPED: u32 = 0xFF
+
+/// One key's three names: `accel` is what capture writes and settings store ("" = capture refuses
+/// the key), `label` what the UI shows, `alias` further spellings `parse` accepts (lower case).
+pub struct KeyRow { vk: u32, accel: str, label: str, alias: str }
+
+pub const KEY_ROWS: [KeyRow; 52] = [
+    KeyRow { vk: VK_BACK, accel: "Backspace", label: "Backspace", alias: "" },
+    KeyRow { vk: VK_TAB, accel: "Tab", label: "Tab", alias: "" },
+    KeyRow { vk: VK_RETURN, accel: "Enter", label: "Enter", alias: "return" },
+    KeyRow { vk: VK_PAUSE, accel: "Pause", label: "Pause", alias: "" },
+    KeyRow { vk: VK_CAPITAL, accel: "Capslock", label: "CapsLock", alias: "" },
+    KeyRow { vk: VK_ESCAPE, accel: "Escape", label: "Esc", alias: "esc" },
+    KeyRow { vk: VK_SPACE, accel: "Space", label: "Space", alias: "spacebar" },
+    KeyRow { vk: VK_PRIOR, accel: "PageUp", label: "PageUp", alias: "pgup prior" },
+    KeyRow { vk: VK_NEXT, accel: "PageDown", label: "PageDown", alias: "pgdn pgdown next" },
+    KeyRow { vk: VK_END, accel: "End", label: "End", alias: "" },
+    KeyRow { vk: VK_HOME, accel: "Home", label: "Home", alias: "" },
+    KeyRow { vk: VK_LEFT, accel: "Left", label: "Left", alias: "leftarrow" },
+    KeyRow { vk: VK_UP, accel: "Up", label: "Up", alias: "uparrow" },
+    KeyRow { vk: VK_RIGHT, accel: "Right", label: "Right", alias: "rightarrow" },
+    KeyRow { vk: VK_DOWN, accel: "Down", label: "Down", alias: "downarrow" },
+    KeyRow { vk: VK_SNAPSHOT, accel: "PrintScreen", label: "PrintScreen", alias: "prtsc snapshot" },
+    KeyRow { vk: VK_INSERT, accel: "Insert", label: "Insert", alias: "ins" },
+    KeyRow { vk: VK_DELETE, accel: "Delete", label: "Delete", alias: "del" },
+    KeyRow { vk: VK_LWIN, accel: "", label: "Left Win", alias: "leftsuper leftwin leftmeta leftcommand leftcmd lwin" },
+    KeyRow { vk: VK_RWIN, accel: "", label: "Right Win", alias: "rightsuper rightwin rightmeta rightcommand rightcmd rwin" },
+    KeyRow { vk: VK_APPS, accel: "", label: "Menu", alias: "menu apps" },
+    KeyRow { vk: VK_MULTIPLY, accel: "nummult", label: "Num *", alias: "nummultiply" },
+    KeyRow { vk: VK_ADD, accel: "numadd", label: "Num +", alias: "numplus" },
+    KeyRow { vk: VK_SUBTRACT, accel: "numsub", label: "Num -", alias: "numminus numsubtract" },
+    KeyRow { vk: VK_DECIMAL, accel: "numdec", label: "Num .", alias: "numdecimal" },
+    KeyRow { vk: VK_DIVIDE, accel: "numdiv", label: "Num /", alias: "numdivide" },
+    KeyRow { vk: VK_NUMLOCK, accel: "Numlock", label: "NumLock", alias: "" },
+    KeyRow { vk: VK_SCROLL, accel: "Scrolllock", label: "ScrollLock", alias: "" },
+    KeyRow { vk: VK_LSHIFT, accel: "", label: "Left Shift", alias: "leftshift lshift" },
+    KeyRow { vk: VK_RSHIFT, accel: "", label: "Right Shift", alias: "rightshift rshift" },
+    KeyRow { vk: VK_LCONTROL, accel: "", label: "Left Ctrl", alias: "leftcontrol leftctrl lctrl" },
+    KeyRow { vk: VK_RCONTROL, accel: "", label: "Right Ctrl", alias: "rightcontrol rightctrl rctrl" },
+    KeyRow { vk: VK_LMENU, accel: "", label: "Left Alt", alias: "leftalt leftoption lalt" },
+    KeyRow { vk: VK_RMENU, accel: "", label: "Right Alt", alias: "rightalt rightoption ralt" },
+    KeyRow { vk: VK_VOLUME_MUTE, accel: "", label: "Volume Mute", alias: "volumemute" },
+    KeyRow { vk: VK_VOLUME_DOWN, accel: "", label: "Volume Down", alias: "volumedown" },
+    KeyRow { vk: VK_VOLUME_UP, accel: "", label: "Volume Up", alias: "volumeup" },
+    KeyRow { vk: VK_MEDIA_NEXT_TRACK, accel: "", label: "Next Track", alias: "medianexttrack medianext" },
+    KeyRow { vk: VK_MEDIA_PREV_TRACK, accel: "", label: "Previous Track", alias: "mediaprevioustrack mediaprev" },
+    KeyRow { vk: VK_MEDIA_STOP, accel: "", label: "Stop Media", alias: "mediastop" },
+    KeyRow { vk: VK_MEDIA_PLAY_PAUSE, accel: "", label: "Play/Pause", alias: "mediaplaypause mediaplay" },
+    KeyRow { vk: VK_OEM_1, accel: ";", label: ";", alias: "semicolon" },
+    KeyRow { vk: VK_OEM_PLUS, accel: "=", label: "=", alias: "+ equal equals plus" },
+    KeyRow { vk: VK_OEM_COMMA, accel: ",", label: ",", alias: "comma" },
+    KeyRow { vk: VK_OEM_MINUS, accel: "-", label: "-", alias: "minus" },
+    KeyRow { vk: VK_OEM_PERIOD, accel: ".", label: ".", alias: "period dot" },
+    KeyRow { vk: VK_OEM_2, accel: "/", label: "/", alias: "slash" },
+    KeyRow { vk: VK_OEM_3, accel: "`", label: "`", alias: "backquote backtick grave tilde" },
+    KeyRow { vk: VK_OEM_4, accel: "[", label: "[", alias: "leftbracket lbracket openbracket" },
+    KeyRow { vk: VK_OEM_5, accel: "\\", label: "\\", alias: "backslash" },
+    KeyRow { vk: VK_OEM_6, accel: "]", label: "]", alias: "rightbracket rbracket closebracket" },
+    KeyRow { vk: VK_OEM_7, accel: "'", label: "'", alias: "quote apostrophe" },
+]
+
+/// What a Mac keyboard calls the keys it labels differently.
+priv fn mac_label(vk: u32) -> Option<str> {
+    if vk == VK_BACK { .Some("Delete") }
+    else if vk == VK_DELETE { .Some("Forward Delete") }
+    else if vk == VK_RETURN { .Some("Return") }
+    else if vk == VK_INSERT { .Some("Help") }
+    else if vk == VK_NUMLOCK { .Some("Clear") }
+    else if vk == VK_LWIN { .Some("Left Cmd") }
+    else if vk == VK_RWIN { .Some("Right Cmd") }
+    else if vk == VK_LMENU { .Some("Left Option") }
+    else if vk == VK_RMENU { .Some("Right Option") }
+    else if vk == VK_FN { .Some("Fn") }
+    else { .None }
+}
+
+/// The side keys carry the word that [[win_label]] uses.
+priv fn linux_label(vk: u32) -> Option<str> {
+    if vk == VK_LWIN { .Some("Left Super") } else if vk == VK_RWIN { .Some("Right Super") } else { .None }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Spec {
+    ctrl: bool = false
+    alt: bool = false
+    shift: bool = false
+    /// Win on Windows, Command on macOS, Super on Linux.
+    win: bool = false
+    /// Main key; 0 = modifier-only combination.
+    vk: u32 = 0
+}
+
+pub fn Spec.is_empty(s: Spec) -> bool { !s.has_modifiers() && s.vk == 0 }
+pub fn Spec.has_modifiers(s: Spec) -> bool { s.ctrl || s.alt || s.shift || s.win }
+
+@derive(Eq, Show)
+pub struct BadHotkey { reason: str }
+
+/// ASCII lower case of a short key name.
+priv fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Unicode's white space, which `str.trim` does not know.
+priv fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) ||
+        c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+priv fn trim(s: str) -> str {
+    let start = s.len()
+    let end = s.len()
+    for (at, c) in s.char_indices() {
+        let code: u32 = c
+        if is_space(code) {
+            if start < at && end == s.len() { end = at }
+        } else {
+            if start == s.len() { start = at }
+            end = s.len()
+        }
+    }
+    s[start..end].clone()
+}
+
+/// Upper-case hexadecimal, at least two digits.
+priv fn hex(v: u32) -> str {
+    let out = ""
+    let shift: u32 = 28
+    loop {
+        let d = (v >> shift) & 15
+        if out.len() > 0 || shift <= 4 || d != 0 { out.push_byte(if d < 10 { '0' + d.to_u8() } else { 'A' + (d - 10).to_u8() }) }
+        if shift == 0 { return out }
+        shift -= 4
+    }
+}
+
+priv fn has_word(words: str, w: str) -> bool {
+    for x in words.split(" ") { if x == w && x.len() > 0 { return true } }
+    false
+}
+
+priv fn digits(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    s.len() > 0
+}
+
+/// Leading zeros are fine; what grows past the last key is not one.
+priv fn hex_vk(h: str) -> Option<u32> {
+    let v: u32 = 0
+    for i in 0..h.len() {
+        let b = h.byte(i)
+        let d = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { return .None }
+        v = v * 16 + d.to_u32()
+        if v > 0xFE { return .None }
+    }
+    if v >= 1 && v <= 0xFE { .Some(v) } else { .None }
+}
+
+/// A non-modifier key name (any case) -> virtual key.
+pub fn key_by_name(name: str, os: Os) -> Option<u32> {
+    let n = lower(name)
+    if n.len() == 1 {
+        let b = n.byte(0)
+        if b >= 'a' && b <= 'z' { return .Some((b - 32).to_u32()) }
+        if b >= '0' && b <= '9' { return .Some(b.to_u32()) }
+    }
+    // F1..F24, without leading zeros
+    if n.len() >= 2 && n.len() <= 3 && n.byte(0) == 'f' && digits(n[1..n.len()]) && n.byte(1) != '0' {
+        let i = std.num.parse_u64(n[1..n.len()]) ?? 0
+        return if i >= 1 && i <= 24 { .Some(VK_F1 + i.to_u32() - 1) } else { .None }
+    }
+    for prefix in ["numpad", "num"] {
+        if n.starts_with(prefix) && n.len() == prefix.len() + 1 {
+            let b = n.byte(prefix.len())
+            if b >= '0' && b <= '9' { return .Some(VK_NUMPAD0 + (b - '0').to_u32()) }
+        }
+    }
+    if n.starts_with("0x") { return hex_vk(n[2..n.len()]) }
+    if os is .Mac && (n == "fn" || n == "globe") { return .Some(VK_FN) }
+    for row in KEY_ROWS {
+        if (row.accel.len() > 0 && lower(row.accel) == n) || has_word(row.alias, n) { return .Some(row.vk) }
+    }
+    .None
+}
+
+/// Read an Electron-style accelerator. Unknown keys are an error.
+pub fn parse(spec: str, os: Os) -> Spec fails { BadHotkey } {
+    let s = trim(spec)
+    if s.is_empty() { fail BadHotkey { reason: "empty hotkey" } }
+    // A trailing "+" key ("Ctrl++") would otherwise read as an empty token.
+    let plus = s == "+" || s.ends_with("++")
+    let head: str = if s == "+" { "" } else if plus { s[0..s.len() - 2].clone() } else { s.clone() }
+    let out = Spec { vk: if plus { VK_OEM_PLUS } else { 0 } }
+    if head.is_empty() { return out }
+    for tok in head.split("+") {
+        let t = trim(tok)
+        if t.is_empty() { fail BadHotkey { reason: "empty key in hotkey '$s'" } }
+        let l = lower(t)
+        if has_word("commandorcontrol cmdorctrl control ctrl", l) { out.ctrl = true }
+        else if has_word("alt option", l) { out.alt = true }
+        else if l == "shift" { out.shift = true }
+        else if has_word("super meta win windows command cmd", l) { out.win = true }
+        else {
+            let .Some(vk) = key_by_name(t, os) else { fail BadHotkey { reason: "unknown key '$t' in hotkey '$s'" } }
+            if out.vk != 0 { fail BadHotkey { reason: "hotkey '$s' has more than one non-modifier key" } }
+            out.vk = vk
+        }
+    }
+    out
+}
+
+priv fn plain_name(vk: u32, num: str) -> Option<str> {
+    if (vk >= 0x30 && vk <= 0x39) || (vk >= 0x41 && vk <= 0x5A) {
+        let s = ""
+        s.push_byte(vk.to_u8())
+        .Some(s)
+    } else if vk >= 0x60 && vk <= 0x69 { .Some("$num${vk - VK_NUMPAD0}") }
+    else if vk >= 0x70 && vk <= 0x87 { .Some("F${vk - VK_F1 + 1}") }
+    else { .None }
+}
+
+/// The accelerator name of a key (what capture writes and [[parse]] reads); `.None` = unnameable.
+pub fn key_name(vk: u32, os: Os) -> Option<str> {
+    if os is .Mac && vk == VK_FN { return .Some("Fn") }
+    if plain_name(vk, "num") is .Some(n) { return .Some(n.clone()) }
+    for row in KEY_ROWS { if row.vk == vk && row.accel.len() > 0 { return .Some(row.accel.clone()) } }
+    .None
+}
+
+/// `key_name(vk) is .Some`, without allocating: this runs inside the keyboard hook.
+pub fn is_nameable(vk: u32, os: Os) -> bool {
+    if (vk >= 0x30 && vk <= 0x39) || (vk >= 0x41 && vk <= 0x5A) || (vk >= 0x60 && vk <= 0x69) || (vk >= 0x70 && vk <= 0x87) {
+        return true
+    }
+    if vk == VK_FN { return os is .Mac }
+    for row in KEY_ROWS { if row.vk == vk { return row.accel.len() > 0 } }
+    false
+}
+
+pub fn alt_label(os: Os) -> str { if os is .Mac { "Option" } else { "Alt" } }
+pub fn win_label(os: Os) -> str { match os { .Mac => "Cmd", .Windows => "Win", .Linux => "Super" } }
+
+/// "Ctrl + Win", "Ctrl + Cmd", "Ctrl + Super", "Ctrl + Shift + Space".
+pub fn label(accel: str, os: Os) -> str {
+    let p = parse(accel, os) catch { _ => { return trim(accel) } }
+    let parts: Vec<str> = []
+    if p.ctrl { parts.push("Ctrl") }
+    if p.alt { parts.push(alt_label(os)) }
+    if p.shift { parts.push("Shift") }
+    if p.win { parts.push(win_label(os)) }
+    if p.vk != 0 {
+        let name: Option<str> = match os { .Mac => mac_label(p.vk), .Linux => linux_label(p.vk), .Windows => .None }
+        if name is .None { name = plain_name(p.vk, "Num ") }
+        for row in KEY_ROWS { if name is .None && row.vk == p.vk { name = .Some(row.label.clone()) } }
+        parts.push(name ?? "0x${hex(p.vk)}")
+    }
+    std.text.join(parts, " + ")
+}
+
+/// Why an accelerator cannot be the dictation hotkey (`.None` = fine).
+pub fn validate(accel: str, os: Os) -> Option<str> {
+    let parts = accel.split("+")
+    if os is .Mac && parts.contains("Capslock") {
+        return .Some("Caps Lock only switches on and off on a Mac, so it cannot be held. Choose another key.")
+    }
+    if parts.len() >= 2 { return .None }
+    let k = parts[0].clone()
+    if k.len() >= 2 && k.byte(0) == 'F' && digits(k[1..k.len()]) { return .None }
+    if os is .Mac && k == "Fn" { return .None }
+    if k == "Control" || k == "Alt" || k == "Shift" || k == "Super" {
+        return .Some("A single modifier would trigger constantly. Combine it with another key.")
+    }
+    .Some("Add a modifier (Ctrl, ${alt_label(os)}, Shift or ${win_label(os)}) so normal typing is not captured.")
+}

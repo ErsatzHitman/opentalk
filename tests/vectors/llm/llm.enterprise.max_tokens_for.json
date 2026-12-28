@@ -1,0 +1,10 @@
+{"fn":"llm.enterprise.max_tokens_for","cases":[
+{"in":{"user":"<transcript>\num so can you uh send me the report by friday\n</transcript>\n\nOutput only the concise rewrite."},"out":256},
+{"in":{"user":"<transcript>\num so can you uh send me the report by friday\n</transcript>\n\nOutput only the cleaned transcript."},"out":256},
+{"in":{"user":"<transcript>\num so can you uh send me the report by friday\n</transcript>\n\nOutput only the rewrite, following the extra instructions."},"out":256},
+{"in":{"user":"U"},"out":256},
+{"in":{"user":"u"},"out":256},
+{"in":{"user":"x"},"out":256},
+{"in":{"user":"USR"},"out":256},
+{"in":{"user":"<transcript>\nso I was thinking that maybe we could possibly move the meeting from Thursday to Friday afternoon if that works for everyone because the client is out on Thursday\n</transcript>\n\nOutput only the concise rewrite."},"out":256}
+]}

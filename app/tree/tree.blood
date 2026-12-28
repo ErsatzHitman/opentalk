@@ -1,0 +1,399 @@
+/// The language of the bridge: writes trees and commands, reads events. Bytes only, no C.
+/// `bridge/PROTOCOL.md` has every number; `ui`'s tests compare it with these functions.
+namespace tree
+
+/// Writes a batch of commands and the trees in them.
+pub struct Ui { b: std.bytes.Bytes }
+
+pub fn Ui.new() -> Ui { Ui { b: std.bytes.Bytes.new() } }
+
+pub fn Ui.u8(mut u: Ui, v: u8) { u.b.push_byte(v) }
+pub fn Ui.u32(mut u: Ui, v: u32) { u.b.push_u32_le(v) }
+pub fn Ui.f32(mut u: Ui, v: f32) { u.b.push_u32_le(v.to_bits()) }
+pub fn Ui.s(mut u: Ui, v: str) { u.b.push_u32_le(v.len().to_u32()); u.b.push_str(v) }
+pub fn Ui.block(mut u: Ui, v: [u8]) { u.u32(v.len().to_u32()); u.b.push_bytes(v) }
+priv fn Ui.flag(mut u: Ui, on: bool) { u.u8(if on { 1 } else { 0 }) }
+priv fn Ui.op1(mut u: Ui, op: u8, v: f32) { u.u8(op); u.f32(v) }
+priv fn Ui.f4(mut u: Ui, a: f32, b: f32, c: f32, d: f32) { u.f32(a); u.f32(b); u.f32(c); u.f32(d) }
+priv fn Ui.op4(mut u: Ui, op: u8, a: f32, b: f32, c: f32, d: f32) { u.u8(op); u.f4(a, b, c, d) }
+priv fn Ui.opf(mut u: Ui, op: u8, on: bool) { u.u8(op); u.flag(on) }
+priv fn Ui.opc(mut u: Ui, op: u8, v: u32) { u.u8(op); u.u32(v) }
+priv fn Ui.opt(mut u: Ui, op: u8, token: u64) { u.u8(op); u.b.push_u64_le(token) }
+priv fn Ui.ops(mut u: Ui, op: u8, v: str) { u.u8(op); u.s(v) }
+
+/// The batch as bytes for `ui.send`; empty when nothing was written.
+pub fn Ui.bytes(u: Ui) -> Vec<u8> { u.b.view_of().to_vec() }
+pub fn Ui.clear(mut u: Ui) { u.b.clear() }
+pub fn Ui.is_empty(u: Ui) -> bool { u.b.len() == 0 }
+
+// --- nodes: each takes a block that writes properties first or children, in any order
+pub fn Ui.end(mut u: Ui) { u.u8(0) }
+pub fn Ui.row(mut u: Ui, f: |mut Ui| -> ()) { u.u8(1); f(mut u); u.end() }
+pub fn Ui.col(mut u: Ui, f: |mut Ui| -> ()) { u.u8(2); f(mut u); u.end() }
+pub fn Ui.box(mut u: Ui, f: |mut Ui| -> ()) { u.u8(3); f(mut u); u.end() }
+pub fn Ui.text(mut u: Ui, s: str, f: |mut Ui| -> ()) { u.ops(4, s); f(mut u); u.end() }
+pub fn Ui.icon(mut u: Ui, id: u32, size: f32, f: |mut Ui| -> ()) { u.opc(5, id); u.f32(size); f(mut u); u.end() }
+pub fn Ui.image(mut u: Ui, id: u32, f: |mut Ui| -> ()) { u.opc(6, id); f(mut u); u.end() }
+/// An editable field. `key` keeps its text, caret and undo in the bridge; raise `rev` to set the text again.
+pub fn Ui.input(mut u: Ui, key: str, initial: str, rev: u32, f: |mut Ui| -> ()) { u.ops(7, initial); u.key(key); u.opc(154, rev); f(mut u); u.end() }
+/// The rows come from `rows_reset` and `row_put`.
+pub fn Ui.list(mut u: Ui, id: u32, row_h: f32, f: |mut Ui| -> ()) { u.opc(8, id); u.f32(row_h); f(mut u); u.end() }
+/// What `live_shape` draws.
+pub fn Ui.shape(mut u: Ui, id: u32, f: |mut Ui| -> ()) { u.opc(9, id); f(mut u); u.end() }
+
+// --- layout
+pub fn Ui.w(mut u: Ui, v: f32) { u.op1(16, v) }
+pub fn Ui.h(mut u: Ui, v: f32) { u.op1(17, v) }
+pub fn Ui.size(mut u: Ui, w: f32, h: f32) { u.w(w); u.h(h) }
+pub fn Ui.fill_w(mut u: Ui) { u.u8(18) }
+pub fn Ui.fill_h(mut u: Ui) { u.u8(19) }
+pub fn Ui.grow(mut u: Ui) { u.op1(20, 1.0) }
+pub fn Ui.grow_by(mut u: Ui, share: f32) { u.op1(20, share) }
+/// May get narrower than its content.
+pub fn Ui.shrink(mut u: Ui) { u.u8(21) }
+pub fn Ui.min_w(mut u: Ui, v: f32) { u.op1(22, v) }
+pub fn Ui.max_w(mut u: Ui, v: f32) { u.op1(23, v) }
+pub fn Ui.min_h(mut u: Ui, v: f32) { u.op1(24, v) }
+pub fn Ui.max_h(mut u: Ui, v: f32) { u.op1(25, v) }
+pub fn Ui.pad(mut u: Ui, x: f32, y: f32) { u.op4(26, x, y, x, y) }
+pub fn Ui.pad4(mut u: Ui, l: f32, t: f32, r: f32, b: f32) { u.op4(26, l, t, r, b) }
+pub fn Ui.margin(mut u: Ui, l: f32, t: f32, r: f32, b: f32) { u.op4(27, l, t, r, b) }
+pub fn Ui.gap(mut u: Ui, v: f32) { u.op1(28, v) }
+@derive(Copy)
+pub enum At { Start, Center, End, Stretch, Baseline }
+priv fn at_code(a: At) -> u8 { match a { At.Start => 0, At.Center => 1, At.End => 2, At.Stretch => 3, At.Baseline => 4 } }
+pub fn Ui.items(mut u: Ui, a: At) { u.u8(29); u.u8(at_code(a)) }
+/// `Stretch` puts the space between the children.
+pub fn Ui.justify(mut u: Ui, a: At) { u.u8(30); u.u8(at_code(a)) }
+/// Its own place across the parent: `Start`, `Center` or `End`.
+pub fn Ui.align_self(mut u: Ui, a: At) { u.u8(31); u.u8(at_code(a)) }
+/// Children that do not fit go to a next line.
+pub fn Ui.wrap_children(mut u: Ui) { u.u8(33) }
+/// Width as a part of the parent's.
+pub fn Ui.w_part(mut u: Ui, part: f32) { u.op1(34, part) }
+/// Out of the flow, by its distances from the parent's sides.
+pub fn Ui.pin(mut u: Ui, l: Option<f32>, t: Option<f32>, r: Option<f32>, b: Option<f32>) {
+    u.u8(32)
+    let m: u8 = 0
+    if l is .Some(_) { m = m | 1 }
+    if t is .Some(_) { m = m | 2 }
+    if r is .Some(_) { m = m | 4 }
+    if b is .Some(_) { m = m | 8 }
+    u.u8(m); u.f32(l ?? 0.0); u.f32(t ?? 0.0); u.f32(r ?? 0.0); u.f32(b ?? 0.0)
+}
+
+// --- paint; colours are 0xRRGGBBAA
+pub fn Ui.bg(mut u: Ui, c: u32) { u.opc(40, c) }
+pub fn Ui.border(mut u: Ui, w: f32, c: u32) { u.op1(41, w); u.u32(c) }
+pub fn Ui.radius(mut u: Ui, r: f32) { u.op1(42, r) }
+/// Corners that begin to bend earlier, as Apple draws them.
+pub fn Ui.smooth_corners(mut u: Ui) { u.u8(43) }
+pub fn Ui.shadow(mut u: Ui, y: f32, blur: f32, c: u32) { u.op4(44, 0.0, y, blur, 0.0); u.u32(c) }
+pub fn Ui.shadow_at(mut u: Ui, x: f32, y: f32, blur: f32, spread: f32, c: u32) { u.op4(44, x, y, blur, spread); u.u32(c) }
+pub fn Ui.inner_shadow(mut u: Ui, x: f32, y: f32, blur: f32, spread: f32, c: u32) { u.op4(57, x, y, blur, spread); u.u32(c) }
+pub fn Ui.gradient(mut u: Ui, top: u32, bottom: u32) { u.opc(45, top); u.u32(bottom) }
+priv fn Ui.stops(mut u: Ui, stops: [(f32, u32)]) {
+    u.u8(stops.len().to_u8())
+    for (at, c) in stops { u.f32(at); u.u32(c) }
+}
+/// Angle 0 is up; radians, clockwise. `Live.ConicAngle` and `spin` turn it.
+pub fn Ui.conic(mut u: Ui, angle: f32, stops: [(f32, u32)]) { u.op1(51, angle); u.stops(stops) }
+/// The centre `x, y` as parts of its size, the radii in points.
+pub fn Ui.radial(mut u: Ui, x: f32, y: f32, rx: f32, ry: f32, stops: [(f32, u32)]) { u.op4(56, x, y, rx, ry); u.stops(stops) }
+pub fn Ui.opacity(mut u: Ui, v: f32) { u.op1(46, v) }
+pub fn Ui.clip(mut u: Ui) { u.u8(47) }
+/// Blurs what this window draws behind it; for what other windows draw there is `material`.
+pub fn Ui.backdrop_blur(mut u: Ui, r: f32) { u.op1(49, r) }
+pub fn Ui.blur(mut u: Ui, r: f32) { u.op1(50, r) }
+/// The point that `scale` and `rotate` keep, as parts of its size.
+pub fn Ui.origin(mut u: Ui, x: f32, y: f32) { u.op1(54, x); u.f32(y) }
+pub fn Ui.rotate(mut u: Ui, angle: f32) { u.op1(55, angle) }
+pub fn Ui.scale(mut u: Ui, v: f32) { u.op1(58, v) }
+/// Moves what is drawn; the layout stays.
+pub fn Ui.offset(mut u: Ui, x: f32, y: f32) { u.op1(59, x); u.f32(y) }
+/// 0 glass, 1 popover, 2 sidebar, 3 backdrop: the system's own material, where there is one.
+pub fn Ui.material(mut u: Ui, kind: u8) { u.u8(48); u.u8(kind) }
+pub fn Ui.font(mut u: Ui, size: f32, weight: f32) { u.op4(60, size, weight, 0.0, 0.0); u.u8(0) }
+/// `line` 0 is the font's own height.
+@derive(Copy)
+pub struct Font { size: f32, weight: f32 = 400.0, line: f32 = 0.0, tracking: f32 = 0.0, mono: bool = false, italic: bool = false }
+pub fn Ui.font_with(mut u: Ui, f: Font) { u.op4(60, f.size, f.weight, f.line, f.tracking); u.u8((if f.mono { 1 } else { 0 }) | if f.italic { 2 } else { 0 }) }
+pub fn Ui.fg(mut u: Ui, c: u32) { u.opc(61, c) }
+/// One line that ends with an ellipsis where it has no more room.
+pub fn Ui.truncate(mut u: Ui) { u.u8(62) }
+pub fn Ui.wrap(mut u: Ui) { u.u8(63) }
+pub fn Ui.max_lines(mut u: Ui, n: u32) { u.opc(64, n) }
+pub fn Ui.text_align(mut u: Ui, a: At) { u.u8(65); u.u8(at_code(a)) }
+pub fn Ui.selectable(mut u: Ui) { u.u8(66) }
+pub fn Ui.hover_bg(mut u: Ui, c: u32) { u.opc(70, c) }
+pub fn Ui.press_bg(mut u: Ui, c: u32) { u.opc(71, c) }
+pub fn Ui.hover_border(mut u: Ui, c: u32) { u.opc(72, c) }
+pub fn Ui.press_scale(mut u: Ui, v: f32) { u.op1(73, v) }
+/// Seen when it has keys from the keyboard.
+pub fn Ui.focus_ring(mut u: Ui, w: f32, offset: f32, c: u32) { u.op1(74, w); u.f32(offset); u.u32(c) }
+@derive(Copy)
+pub enum Pointer { Arrow, Hand, Text, Grab, Grabbing, NotAllowed }
+pub fn Ui.pointer(mut u: Ui, p: Pointer) {
+    u.u8(75)
+    u.u8(match p { .Arrow => 0, .Hand => 1, .Text => 2, .Grab => 3, .Grabbing => 4, .NotAllowed => 5 })
+}
+
+// --- identity
+pub fn Ui.key(mut u: Ui, k: str) { u.ops(80, k) }
+pub fn Ui.role(mut u: Ui, r: str) { u.ops(81, r) }
+pub fn Ui.label(mut u: Ui, t: str) { u.ops(82, t) }
+pub fn Ui.help(mut u: Ui, t: str) { u.ops(83, t) }
+pub fn Ui.checked(mut u: Ui, on: bool) { u.opf(84, on) }
+pub fn Ui.expanded(mut u: Ui, on: bool) { u.opf(85, on) }
+/// The value of a slider or a progress bar.
+pub fn Ui.range(mut u: Ui, value: f32, low: f32, high: f32) { u.op1(86, value); u.f32(low); u.f32(high) }
+/// Screen readers read it out when it changes.
+pub fn Ui.read_changes(mut u: Ui) { u.u8(87) }
+pub fn Ui.heading(mut u: Ui) { u.u8(88) }
+
+// --- events: the token comes back with the event
+pub fn Ui.on_press(mut u: Ui, token: u64) { u.opt(90, token) }
+pub fn Ui.on_secondary(mut u: Ui, token: u64) { u.opt(91, token) }
+pub fn Ui.on_hover(mut u: Ui, token: u64) { u.opt(92, token) }
+pub fn Ui.on_drag(mut u: Ui, token: u64) { u.opt(93, token) }
+pub fn Ui.on_submit(mut u: Ui, token: u64) { u.opt(94, token) }
+pub fn Ui.on_edit(mut u: Ui, token: u64) { u.opt(95, token) }
+pub fn Ui.on_focus(mut u: Ui, token: u64) { u.opt(96, token) }
+pub fn Ui.on_escape(mut u: Ui, token: u64) { u.opt(97, token) }
+/// `swallow`: nobody else gets the keys, not even Tab and Escape.
+pub fn Ui.on_key(mut u: Ui, token: u64, swallow: bool) { u.opt(98, token); u.flag(swallow) }
+pub fn Ui.on_double(mut u: Ui, token: u64) { u.opt(99, token) }
+/// Arrow keys on something with a `range`.
+pub fn Ui.on_step(mut u: Ui, token: u64) { u.opt(100, token) }
+pub fn Ui.on_visible(mut u: Ui, token: u64) { u.opt(101, token) }
+
+// --- behaviour
+pub fn Ui.disabled(mut u: Ui, on: bool) { u.opf(110, on) }
+pub fn Ui.focusable(mut u: Ui) { u.u8(111) }
+pub fn Ui.scroll(mut u: Ui) { u.u8(112) }
+/// Dragging it moves the window. On an overlay a press that moved it is no press.
+pub fn Ui.window_drag(mut u: Ui) { u.u8(113) }
+pub fn Ui.hit(mut u: Ui) { u.u8(114) }
+/// Keeps the keys inside; `Dismiss` with the token when the user wants it gone.
+pub fn Ui.modal(mut u: Ui, token: u64) { u.opt(115, token) }
+@derive(Copy)
+pub enum Side { Top, Bottom, Left, Right }
+/// Floats beside the node with this key.
+pub fn Ui.beside(mut u: Ui, key: str, side: Side, align: At, gap: f32) {
+    u.ops(116, key)
+    u.u8(match side { .Top => 0, .Bottom => 1, .Left => 2, .Right => 3 })
+    u.u8(at_code(align)); u.f32(gap)
+}
+/// Pressed by Return from anywhere in the window.
+pub fn Ui.default_button(mut u: Ui) { u.u8(117) }
+pub fn Ui.autofocus(mut u: Ui) { u.u8(118) }
+pub fn Ui.no_tab(mut u: Ui) { u.u8(119) }
+/// Pressing it does not take the keys from where they are.
+pub fn Ui.keep_focus(mut u: Ui) { u.u8(120) }
+pub fn Ui.sticky_top(mut u: Ui) { u.u8(121) }
+/// No pointer, no keys, not read out.
+pub fn Ui.inert(mut u: Ui) { u.u8(122) }
+
+// --- fields
+pub fn Ui.placeholder(mut u: Ui, t: str, c: u32) { u.ops(150, t); u.u32(c) }
+pub fn Ui.secure(mut u: Ui) { u.u8(151) }
+pub fn Ui.single_line(mut u: Ui) { u.u8(152) }
+/// Return begins a new line and does not submit.
+pub fn Ui.return_newline(mut u: Ui) { u.u8(153) }
+pub fn Ui.max_len(mut u: Ui, chars: u32) { u.opc(155, chars) }
+
+// --- motion: without any, a node changes, comes and goes at once
+/// A spring for the layout and colours of it and all in it. Bounce 0 does not overshoot.
+pub fn Ui.motion(mut u: Ui, dur: f32, bounce: f32) { u.op1(130, dur); u.f32(bounce) }
+/// Seconds and a CSS cubic bezier, `ease` when not said. `proportional`: turning back half way takes less time.
+@derive(Copy)
+pub struct Curve { dur: f32, delay: f32 = 0.0, x1: f32 = 0.25, y1: f32 = 0.1, x2: f32 = 0.25, y2: f32 = 1.0, proportional: bool = false }
+priv fn Ui.curve_of(mut u: Ui, c: Curve) { u.f32(c.dur); u.f32(c.delay); u.f4(c.x1, c.y1, c.x2, c.y2); u.flag(c.proportional) }
+/// For its own place, size, opacity, offset, scale, rotation, blur and text colour, and what the pointer changes.
+pub fn Ui.curve(mut u: Ui, c: Curve) { u.u8(133); u.curve_of(c) }
+/// Where a node comes from and goes to. `pop`: the others take its room while it still goes.
+@derive(Copy)
+pub struct Away { fade: bool = true, pop: bool = false, x: f32 = 0.0, y: f32 = 0.0, scale: f32 = 1.0 }
+priv fn Ui.away(mut u: Ui, op: u8, a: Away) {
+    u.u8(op); u.u8((if a.fade { 1 } else { 0 }) | if a.pop { 2 } else { 0 }); u.f32(a.x); u.f32(a.y); u.f32(a.scale)
+}
+/// Comes and goes on springs of `(duration, bounce)`.
+pub fn Ui.comes(mut u: Ui, a: Away, enter: (f32, f32), leave: (f32, f32)) {
+    u.away(131, a); u.f32(enter.0); u.f32(enter.1); u.f32(leave.0); u.f32(leave.1)
+}
+pub fn Ui.comes_on(mut u: Ui, a: Away, enter: Curve, leave: Curve) { u.away(134, a); u.curve_of(enter); u.curve_of(leave) }
+/// It and all in it change at once, whatever is around it.
+pub fn Ui.instant(mut u: Ui) { u.u8(132) }
+/// Turns the `conic` gradient once in `period` seconds, for ever.
+pub fn Ui.spin(mut u: Ui, period: f32) { u.op1(52, period) }
+/// Opacity from `low` to `high` and back in `period` seconds, for ever.
+pub fn Ui.pulse(mut u: Ui, period: f32, low: f32, high: f32) { u.op1(53, period); u.f32(low); u.f32(high) }
+@derive(Copy)
+pub struct Seen { opacity: f32 = 1.0, scale: f32 = 1.0, x: f32 = 0.0, y: f32 = 0.0 }
+/// From one look to the other in `each.dur` seconds and back in the same time, for ever.
+pub fn Ui.swing(mut u: Ui, each: Curve, from: Seen, to: Seen) {
+    u.op1(135, each.dur * 2.0); u.f32(each.delay); u.f4(each.x1, each.y1, each.x2, each.y2)
+    u.f4(from.opacity, from.scale, from.x, from.y); u.f4(to.opacity, to.scale, to.x, to.y)
+}
+
+@derive(Copy)
+pub enum Live { Height, HeightFrac, WidthFrac, Opacity, Offset, Rotation, Scale, ConicAngle, Trim, Range, Text }
+priv fn live_code(p: Live) -> u8 {
+    match p { Live.Height => 1, Live.HeightFrac => 2, Live.WidthFrac => 3, Live.Opacity => 4, Live.Offset => 5, Live.Rotation => 6,
+        Live.Scale => 7, Live.ConicAngle => 8, Live.Trim => 9, Live.Range => 10, Live.Text => 20 }
+}
+/// Binds a property to live value `id`; with `smooth`, on a spring of that duration and bounce.
+pub fn Ui.bind(mut u: Ui, p: Live, id: u32, smooth: Option<(f32, f32)>) {
+    u.u8(140); u.u8(live_code(p)); u.u32(id)
+    match smooth { .Some((dur, bounce)) => { u.u8(1); u.f32(dur); u.f32(bounce) }, .None => u.u8(0) }
+}
+pub fn Ui.bind_on(mut u: Ui, p: Live, id: u32, c: Curve) { u.u8(140); u.u8(live_code(p)); u.u32(id); u.u8(2); u.curve_of(c) }
+
+// --- commands
+@derive(Copy)
+pub enum Place { Edge { bottom: bool, margin: f32, align: At, inset: f32 }, Point { x: f32, y: f32 }, Tray { gap: f32 }, Center, Pointer { dx: f32, dy: f32 } }
+priv fn Ui.place(mut u: Ui, p: Place) {
+    match p {
+        // Panels, Dock and menu bar are left out.
+        Place.Edge { bottom, margin, align, inset } => {
+            let a: f32 = match align { At.Start => 1.0, At.End => 2.0, _ => 0.0 }
+            u.op4(0, if bottom { 1.0 } else { 0.0 }, margin, a, inset)
+        },
+        Place.Point { x, y } => u.op4(1, x, y, 0.0, 0.0),
+        Place.Tray { gap } => u.op4(2, gap, 0.0, 0.0, 0.0),
+        Place.Center => u.op4(3, 0.0, 0.0, 0.0, 0.0),
+        Place.Pointer { dx, dy } => u.op4(4, dx, dy, 0.0, 0.0),
+    }
+}
+/// `Nth` counts the `Displays` event from 0.
+@derive(Copy)
+pub enum Display { Primary, Pointer, Nth { n: u8 } }
+priv fn Ui.display(mut u: Ui, d: Display) { u.u8(match d { .Primary => 0, .Pointer => 1, .Nth { n } => n + 2 }) }
+
+// What a window may be; `PROTOCOL.md` says which are for overlays.
+pub const HIDDEN: u32 = 1
+pub const TRANSPARENT: u32 = 2
+pub const BORDERLESS: u32 = 4
+pub const TOP: u32 = 8
+pub const RESIZABLE: u32 = 16
+pub const NO_CAPTURE: u32 = 32
+pub const FOLLOW: u32 = 64
+pub const KEYS: u32 = 128
+pub const NO_TASKBAR: u32 = 256
+pub const FIT_HEIGHT: u32 = 512
+pub const OUTSIDE: u32 = 1024
+pub fn Ui.open_window(mut u: Ui, win: u32, title: str, w: f32, h: f32, flags: u32, p: Place) { u.open(Open { win, title: title.clone(), w, h, flags, place: p }) }
+pub fn Ui.open_overlay(mut u: Ui, win: u32, w: f32, h: f32, flags: u32, p: Place) { u.open(Open { win, overlay: true, w, h, flags, place: p }) }
+/// An overlay is transparent, without a frame and over everything.
+pub struct Open { win: u32, overlay: bool = false, title: str = "", w: f32, h: f32, min_w: f32 = 0.0, min_h: f32 = 0.0, flags: u32 = 0, place: Place = Place.Center, display: Display = Display.Primary }
+pub fn Ui.open(mut u: Ui, o: Open) {
+    u.opc(1, o.win); u.flag(o.overlay); u.s(o.title); u.f4(o.w, o.h, o.min_w, o.min_h); u.u32(o.flags); u.place(o.place); u.display(o.display)
+}
+/// The window's new tree: `f` writes exactly one node.
+pub fn Ui.tree(mut u: Ui, win: u32, serial: u32, f: |mut Ui| -> ()) { u.opc(2, win); u.u32(serial); u.u8(0); f(mut u) }
+/// As `tree`, but nothing in it moves or fades.
+pub fn Ui.tree_at_once(mut u: Ui, win: u32, serial: u32, f: |mut Ui| -> ()) { u.opc(2, win); u.u32(serial); u.u8(1); f(mut u) }
+pub fn Ui.show(mut u: Ui, win: u32, focus: bool) { u.opc(3, win); u.flag(focus) }
+pub fn Ui.hide(mut u: Ui, win: u32) { u.opc(4, win) }
+pub fn Ui.close(mut u: Ui, win: u32) { u.opc(5, win) }
+pub fn Ui.move_to(mut u: Ui, win: u32, p: Place) { u.move_on(win, p, .Primary) }
+pub fn Ui.move_on(mut u: Ui, win: u32, p: Place, d: Display) { u.opc(6, win); u.place(p); u.display(d) }
+pub fn Ui.resize(mut u: Ui, win: u32, w: f32, h: f32) { u.opc(7, win); u.f32(w); u.f32(h) }
+/// 0 click-through, 1 only `hit()` elements, 2 everything.
+pub fn Ui.input_mode(mut u: Ui, win: u32, mode: u8) { u.opc(8, win); u.u8(mode) }
+pub fn Ui.focus(mut u: Ui, win: u32, key: str) { u.opc(9, win); u.s(key) }
+pub fn Ui.scroll_to(mut u: Ui, win: u32, key: str) { u.opc(10, win); u.s(key) }
+pub fn Ui.title(mut u: Ui, win: u32, title: str) { u.opc(11, win); u.s(title) }
+/// The list has `count` rows, and the bridge knows none of them; `Visible` says which to send.
+pub fn Ui.rows_reset(mut u: Ui, list: u32, count: u32) { u.opc(20, list); u.u32(count) }
+pub fn Ui.row_put(mut u: Ui, list: u32, index: u32, key: str, f: |mut Ui| -> ()) { u.opc(21, list); u.u32(index); u.s(key); f(mut u) }
+pub fn Ui.icon_def(mut u: Ui, id: u32, svg: str) { u.opc(30, id); u.s(svg) }
+priv fn Ui.picture_of(mut u: Ui, w: u32, h: u32, rgba: [u8]) { u.u32(w); u.u32(h); u.block(rgba) }
+/// What `image` shows: not premultiplied, four bytes a pixel.
+pub fn Ui.picture(mut u: Ui, id: u32, w: u32, h: u32, rgba: [u8]) { u.opc(31, id); u.picture_of(w, h, rgba) }
+pub fn Ui.live_text(mut u: Ui, id: u32, t: str) { u.opc(32, id); u.s(t) }
+/// What `shape` draws, in points of that node.
+pub fn Ui.live_shape(mut u: Ui, id: u32, s: Shape) { u.opc(33, id); u.block(s.u.b.view_of()) }
+@derive(Copy)
+pub enum Kept { Lives, Texts, Shapes, Icons, Pictures, Lists }
+/// Frees what the ids `from` to `to`, both included, held.
+pub fn Ui.forget(mut u: Ui, what: Kept, from: u32, to: u32) {
+    u.u8(34)
+    u.u8(match what { .Lives => 0, .Texts => 1, .Shapes => 2, .Icons => 3, .Pictures => 4, .Lists => 5 })
+    u.u32(from); u.u32(to)
+}
+/// No label: a line between items. `checked` shows only with `check`.
+pub struct Item { id: u32, label: str, disabled: bool = false, check: bool = false, checked: bool = false }
+pub fn line() -> Item { Item { id: 0, label: "" } }
+priv fn Ui.items_of(mut u: Ui, items: [Item]) {
+    u.u32(items.len().to_u32())
+    for i in items {
+        u.u32(i.id); u.s(i.label)
+        u.u8((if i.disabled { 1 } else { 0 }) | (if i.checked { 2 } else { 0 }) | if i.check { 4 } else { 0 })
+    }
+}
+pub fn Ui.tray(mut u: Ui, w: u32, h: u32, rgba: [u8], tooltip: str) { u.tray_with(w, h, rgba, false, tooltip, [], false) }
+/// `template`: only its alpha counts, macOS and Windows colour it for their bar. `menu_on_press`: the
+/// first button opens the menu too, and no `TrayActivate` comes. A new icon takes the place of the old.
+pub fn Ui.tray_with(mut u: Ui, w: u32, h: u32, rgba: [u8], template: bool, tooltip: str, items: [Item], menu_on_press: bool) {
+    u.u8(40); u.picture_of(w, h, rgba); u.flag(template); u.s(tooltip); u.items_of(items); u.flag(menu_on_press)
+}
+/// The icon looks pressed while its window is open (macOS).
+pub fn Ui.tray_highlight(mut u: Ui, on: bool) { u.opf(41, on) }
+/// No `chord` gives it back.
+pub fn Ui.hold_shortcut(mut u: Ui, id: u32, chord: str, desktop_id: str, description: str) { u.opc(42, id); u.s(chord); u.s(desktop_id); u.s(description) }
+pub fn Ui.clip_set(mut u: Ui, t: str) { u.ops(50, t); u.u8(0) }
+/// Not kept by clipboard histories, and gone after a minute.
+pub fn Ui.clip_set_secret(mut u: Ui, t: str) { u.ops(50, t); u.u8(1) }
+pub fn Ui.clip_get(mut u: Ui, req: u32) { u.opc(51, req) }
+pub fn Ui.displays(mut u: Ui, req: u32) { u.opc(52, req) }
+pub fn Ui.open_url(mut u: Ui, url: str) { u.ops(53, url) }
+pub fn Ui.notify(mut u: Ui, id: str, title: str, body: str, sound: bool) { u.ops(54, id); u.s(title); u.s(body); u.flag(sound) }
+/// `MenuItem` says what was picked, 0 for nothing. Linux has none: `Refused`, and an overlay does it.
+pub fn Ui.menu(mut u: Ui, win: u32, x: f32, y: f32, items: [(u32, str)]) {
+    let all: Vec<Item> = []
+    for (id, label) in items { all.push(Item { id, label: label.clone() }) }
+    u.menu_with(win, x, y, all.view_of())
+}
+pub fn Ui.menu_with(mut u: Ui, win: u32, x: f32, y: f32, items: [Item]) { u.opc(55, win); u.f32(x); u.f32(y); u.items_of(items) }
+@derive(Copy)
+pub enum Scheme { System, Light, Dark }
+pub fn Ui.scheme(mut u: Ui, s: Scheme) { u.u8(56); u.u8(match s { .System => 0, .Light => 1, .Dark => 2 }) }
+/// A screen reader says it.
+pub fn Ui.announce(mut u: Ui, win: u32, t: str) { u.opc(58, win); u.s(t) }
+/// macOS: opens the picker for emoji and symbols, whose choice comes as typed text. Elsewhere it is refused.
+pub fn Ui.symbols(mut u: Ui) { u.u8(59) }
+/// Ends `ui.run`; also the answer to `QuitRequested`.
+pub fn Ui.quit(mut u: Ui) { u.u8(57) }
+
+// --- headless only
+pub fn Ui.t_step(mut u: Ui, req: u32, seconds: f32) { u.opc(90, req); u.f32(seconds) }
+pub fn Ui.t_press(mut u: Ui, req: u32, win: u32, key: str) { u.opc(91, req); u.u32(win); u.s(key); u.u8(0) }
+pub fn Ui.t_rpress(mut u: Ui, req: u32, win: u32, key: str) { u.opc(91, req); u.u32(win); u.s(key); u.u8(1) }
+/// Picks `item` of the menu that is open (or presses the tray icon with 0).
+pub fn Ui.t_pick(mut u: Ui, req: u32, item: u32) { u.opc(100, req); u.u32(item) }
+pub fn Ui.t_text(mut u: Ui, req: u32, win: u32, t: str) { u.opc(92, req); u.u32(win); u.s(t) }
+/// `mods`: the keys that are held, as in `Event.Key`.
+pub fn Ui.t_key(mut u: Ui, req: u32, win: u32, key: str, mods: u8) { u.opc(93, req); u.u32(win); u.s(key); u.u8(mods) }
+pub fn Ui.t_wheel(mut u: Ui, req: u32, win: u32, key: str, dy: f32) { u.opc(94, req); u.u32(win); u.s(key); u.f32(dy) }
+pub fn Ui.t_hover(mut u: Ui, req: u32, win: u32, key: str) { u.opc(95, req); u.u32(win); u.s(key) }
+pub fn Ui.t_drag(mut u: Ui, req: u32, win: u32, key: str, dx: f32, dy: f32) { u.opc(98, req); u.u32(win); u.s(key); u.f32(dx); u.f32(dy) }
+pub fn Ui.t_env(mut u: Ui, req: u32, dark: bool, scale: f32, reduced: bool) { u.opc(99, req); u.flag(dark); u.f32(scale); u.flag(reduced) }
+/// Whose shortcuts `t_key` presses and the fields know, for windows that are open and those to come.
+pub enum Keyboard { Here, Windows, Mac, Linux }
+pub fn Ui.t_keyboard(mut u: Ui, req: u32, k: Keyboard) { u.opc(102, req); u.u8(match k { .Here => 0, .Windows => 1, .Mac => 2, .Linux => 3 }) }
+/// Sends back an event as it stands, for what no test can bring about.
+pub fn Ui.t_event(mut u: Ui, req: u32, record: [u8]) { u.opc(101, req); u.block(record) }
+pub fn Ui.t_png(mut u: Ui, req: u32, win: u32, path: str) { u.opc(96, req); u.u32(win); u.s(path) }
+pub fn Ui.t_dump(mut u: Ui, req: u32, win: u32) { u.opc(97, req); u.u32(win) }
+
+// --- a drawing
+/// Paths for `live_shape`. `fill` and `stroke` paint the path so far and begin a new one.
+pub struct Shape { u: Ui }
+pub fn Shape.new() -> Shape { Shape { u: Ui.new() } }
+pub fn Shape.move_to(mut s: Shape, x: f32, y: f32) { s.u.op1(1, x); s.u.f32(y) }
+pub fn Shape.line_to(mut s: Shape, x: f32, y: f32) { s.u.op1(2, x); s.u.f32(y) }
+pub fn Shape.curve_to(mut s: Shape, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) { s.u.op4(3, x1, y1, x2, y2); s.u.f32(x); s.u.f32(y) }
+pub fn Shape.close(mut s: Shape) { s.u.u8(4) }
+pub fn Shape.fill(mut s: Shape, c: u32) { s.u.opc(5, c) }
+pub fn Shape.stroke(mut s: Shape, w: f32, c: u32) { s.u.op1(6, w); s.u.u32(c) }

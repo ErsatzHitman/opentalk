@@ -1,0 +1,346 @@
+/// What comes over a wire: streams in any pieces, messages of the providers, orders of another process, D-Bus values.
+namespace models
+
+priv const LINE_ENDS: [str; 3] = ["\n", "\r\n", "\r"]
+
+/// Whatever the pieces are, the events are the ones that were sent.
+priv fn sse_split(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let sent: Vec<net.SseEvent> = []
+    let wire = ""
+    let items = d.items(0, 5)
+    while d.more(mut items)? {
+        let end = pick(mut d, LINE_ENDS)?
+        let name = pick(mut d, ["", "message", "error"])?
+        let lines = std.text.split(d.text(0, 5)?.replace("\r", "\n"), "\n")
+        if d.index(4)? == 3 { wire.push(": nothing$end") }
+        if name != "" { wire.push("event:${if d.bool()? { " " } else { "" }}$name$end") }
+        for l in lines { wire.push("data: $l$end") }
+        if d.index(4)? == 3 { wire.push("id: 5${end}retry$end") }
+        // The empty line may end in another way than the rest; only "\r" and then "\n" would be one end and not two
+        let last = pick(mut d, LINE_ENDS)?
+        wire.push(if end == "\r" && last == "\n" { "\r\n" } else { last })
+        sent.push(net.SseEvent { name, data: std.text.join(lines, "\n") })
+    }
+    d.note("stream", std.json.encode(wire))
+    let bytes = std.bytes.of_str(wire)
+    let noise = d.index(5)? == 4
+    if noise { for b in d.bytes(0, 20)? { bytes.push(b) } }
+    let reads = d.chunks(bytes)?
+    if reads.len() > 1 { d.label("several reads") }
+    d.note("reads", "${[r.len() for r in reads]}")
+    let one = net.Sse.new()
+    let whole = one.feed(bytes)
+    let s = net.Sse.new()
+    let got: Vec<net.SseEvent> = []
+    for r in reads { if bug { s = net.Sse.new() }; for e in s.feed(r) { got.push(e.clone()) } }
+    d.same("the same in pieces", "$whole", "$got")?
+    if !noise { d.same("the events that were sent", "$sent", "$got")? }
+}
+
+// ---- Live protocols ---------------------------------------------------------------------------
+
+priv const NOISE: [str; 9] = [
+    "", "{", "[]", "null", "{\"type\":5}", "{\"type\":\"ping\"}", "{\"type\":\"SpeechStarted\",\"timestamp\":1}", "{\"type\":\"rate_limits.updated\",\"rate_limits\":[]}"
+    "{\"usageMetadata\":{\"totalTokenCount\":12}}",
+]
+
+/// What a server says of `words`, spoken one after another: each first in part, then for good, with the end asked for
+/// in between. The answer to the end comes last.
+priv fn script(mut d: tearkit.pbt.Draw, server: u64, words: Vec<str>) -> Vec<str> needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let out: Vec<str> = []
+    if server == 1 { out.push("{\"type\":\"Begin\",\"id\":\"s\"}") }
+    if server == 2 { out.push("{\"type\":\"session.created\"}"); out.push("{\"type\":\"session.updated\"}") }
+    if server == 3 { out.push("{\"setupComplete\":{}}") }
+    let late: Vec<str> = []
+    for i in 0..words.len() {
+        let w = words[i]
+        let part = w[..1]
+        match server {
+            0 => {
+                if d.bool()? { out.push(deepgram(part, "\"is_final\":false")) }
+                out.push(deepgram(w, "\"is_final\":true"))
+            }
+            1 => {
+                if d.bool()? { out.push(assembly(i, part, "\"end_of_turn\":false,\"turn_is_formatted\":false")) }
+                out.push(assembly(i, w, "\"end_of_turn\":true,\"turn_is_formatted\":false"))
+                out.push(assembly(i, w, "\"end_of_turn\":true,\"turn_is_formatted\":true"))
+            }
+            2 => {
+                out.push("{\"type\":\"input_audio_buffer.committed\",\"item_id\":\"i$i\"}")
+                if d.bool()? { out.push("{\"type\":\"conversation.item.input_audio_transcription.delta\",\"item_id\":\"i$i\",\"delta\":\"$part\"}") }
+                let done = "{\"type\":\"conversation.item.input_audio_transcription.completed\",\"item_id\":\"i$i\",\"transcript\":\"$w\"}"
+                // The texts may come in another order than the sound
+                if d.bool()? { late.push(done) } else { out.push(done) }
+            }
+            _ => {
+                if d.bool()? { out.push("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"$part\"}}}") }
+                out.push("{\"serverContent\":{\"inputTranscription\":{\"text\":\"$w\"}}}")
+            }
+        }
+    }
+    late.reverse()
+    for l in late { out.push(l.clone()) }
+    let noisy: Vec<str> = []
+    for m in out {
+        if d.index(4)? == 3 { d.label("noise"); noisy.push(pick(mut d, NOISE)?) }
+        noisy.push(m.clone())
+    }
+    noisy
+}
+priv fn deepgram(words: str, rest: str) -> str { "{\"type\":\"Results\",$rest,\"channel\":{\"alternatives\":[{\"transcript\":\"$words\"}]}}" }
+priv fn assembly(order: u64, words: str, rest: str) -> str { "{\"type\":\"Turn\",\"turn_order\":$order,$rest,\"transcript\":\"$words\"}" }
+/// The answer to the end of the sound.
+priv fn last_word(server: u64, n: u64) -> str {
+    match server {
+        0 => "{\"type\":\"Results\",\"from_finalize\":true,\"is_final\":true,\"channel\":{\"alternatives\":[{\"transcript\":\"\"}]}}"
+        1 => "{\"type\":\"Termination\"}"
+        2 => "{\"type\":\"error\",\"error\":{\"code\":\"input_audio_buffer_commit_empty\",\"message\":\"none\"}}"
+        _ => "{\"serverContent\":{\"generationComplete\":true}}"
+    }
+}
+
+/// Until the text or an error: there the session ends.
+priv fn played<P: live.Protocol>(mut p: P, messages: Vec<str>, last: str) -> Vec<live.Act> {
+    let out: Vec<live.Act> = []
+    for i in 0..messages.len() + 2 {
+        for a in if i < messages.len() { live.hear(mut p, messages[i]) } else if i == messages.len() { live.finish(mut p) } else { live.hear(mut p, last) } {
+            out.push(a.clone())
+            if a is .Final { .. } | .Broken { .. } { return out }
+        }
+    }
+    out
+}
+priv fn played_by(server: u64, messages: Vec<str>, last: str) -> Vec<live.Act> fails { api.Fault } {
+    let (o, l) = (stt.Options { model: "" }, stt.Login { key: "k" })
+    match server {
+        0 => { let p = live.Deepgram.new(o, l)?; played(mut p, messages, last) }
+        1 => { let p = live.Assembly.new(o, l)?; played(mut p, messages, last) }
+        2 => { let p = live.Realtime.new(o, l)?; played(mut p, messages, last) }
+        _ => { let p = live.Gemini.new(o, l)?; played(mut p, messages, last) }
+    }
+}
+
+priv fn live_order(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let server = d.index(4)?
+    let words: Vec<str> = []
+    let items = d.items(0, 5)
+    while d.more(mut items)? { words.push("${pick(mut d, ["one", "Two", "drei", "Ünü", "a b"])?}${words.len()}".replace("Ü", "U")) }
+    if words.len() > 1 { d.label("two texts") }
+    let messages = script(mut d, server, words)?
+    d.note("server", ["Deepgram", "AssemblyAI", "OpenAI", "Gemini"][server])
+    d.note("messages", std.text.join(messages, "\n"))
+    let acts = played_by(server, messages, last_word(server, words.len())) catch { e => fail .Fail { name: "a key is enough", message: e.message } }
+    if bug && words.len() > 2 { words.swap(0, 1) }
+    let last = if acts.is_empty() { "nothing" } else { "${acts[acts.len() - 1]}" }
+    d.same("all texts in their order", "${live.Act.Final { t: stt.Transcript { text: std.text.join(words, " ") } }}", last)?
+}
+
+/// Pieces of what a provider might send, at places where nobody expects them.
+priv const JUNK: [str; 34] = [
+    "{", "}", "[", "]", ":", ",", "null", "true", "1", "-1e99", "\"\"", "\"x\"", "\"type\":\"Results\"", "\"type\":\"Turn\"", "\"type\":\"Error\"", "\"type\":\"error\"", "\"type\":\"Termination\""
+    "\"channel\":{\"alternatives\":[]}", "\"channel\":[]", "\"is_final\":true", "\"from_finalize\":true", "\"end_of_turn\":true", "\"turn_order\":-1", "\"transcript\":\" \"", "\"transcript\":{}"
+    "\"serverContent\":{\"inputTranscription\":{\"text\":\"a\"}}", "\"serverContent\":7", "\"type\":\"input_audio_buffer.committed\"", "\"item_id\":\"\""
+    "\"type\":\"conversation.item.input_audio_transcription.failed\"", "\"type\":\"conversation.item.input_audio_transcription.\"", "\"error\":\"why\"", "\"error\":{\"message\":[]}", "\"generationComplete\":true"
+]
+
+/// No message ends the app, and a message that is no JSON says nothing at all.
+priv fn live_noise(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let server = d.index(4)?
+    let messages: Vec<str> = []
+    let items = d.items(0, 6)
+    while d.more(mut items)? {
+        messages.push(match d.index(3)? {
+            0 => { let parts: Vec<str> = []; let some = d.items(0, 4); while d.more(mut some)? { parts.push(pick(mut d, JUNK[12..])?) }; "{${std.text.join(parts, ",")}}" }
+            1 => d.text_of(JUNK, 0, 8)?
+            _ => d.text(0, 8)?
+        })
+    }
+    d.note("server", "$server")
+    d.note("messages", std.json.encode(messages))
+    let acts = played_by(server, messages, "{") catch { e => fail .Fail { name: "a key is enough", message: e.message } }
+    if !acts.is_empty() && acts[0] is .Broken { .. } { d.label("an error") }
+    let json = [m.clone() for m in messages if (try std.json.Value.parse(m)).is_ok() || (bug && m == "{")]
+    let fewer = played_by(server, json, "{") catch { e => fail .Fail { name: "a key is enough", message: e.message } }
+    d.same("only JSON counts", "$fewer", "${if bug { acts[..acts.len() - 1].to_vec() } else { acts.clone() }}")?
+}
+
+// ---- Sockets ----------------------------------------------------------------------------------
+
+/// A frame of a server, which never masks. `wide`: a longer form of the length than needed, which is allowed to be read.
+priv fn frame(mut out: std.bytes.Bytes, op: u8, last: bool, body: [u8]) {
+    out.push_byte(op | if last { 0x80 } else { 0 })
+    let n = body.len()
+    if n < 126 { out.push_byte(n.to_u8()) }
+    else if n < 65536 { out.push_byte(126); out.push_byte((n >> 8).to_u8()); out.push_byte(n.to_u8()) }
+    else { out.push_byte(127); for i in 0..8u64 { out.push_byte((n >> (56 - 8 * i)).to_u8()) } }
+    out.push_bytes(body)
+}
+
+/// Sends `pieces` on a socket and returns what the client makes of them, until the end. `cut`: the server hangs up at
+/// once. If the client has just sent something, that resets the connection, and what it has not read yet is lost. Without
+/// it the server waits for the client's goodbye.
+priv fn through_socket(pieces: Vec<Vec<u8>>, cut: bool) -> Vec<str> needs { net.Curl, std.sys.Random, std.sys.Net, std.tasks.Tasks } {
+    let acts: Vec<net.Act> = [.Accept { headers: [] }]
+    // Without a pause the system may put two pieces together
+    for p in pieces { acts.push(.Raw { bytes: p.clone() }); if acts.len() < 12 { acts.push(.Wait { ms: 1 }) } }
+    if cut { acts.push(.Cut) }
+    let out: Vec<str> = []
+    provide { net.Mock.Live(0), net.Http.Live(net.Config { proxy: .Some("") }) } {
+        scope {
+            let engine = fork { net.Http.run() }
+            let server = fork { net.serve({ a => if a.what == .Request { acts.clone() } else { [] } }) }
+            let c = net.Http.connect(net.Request.get("${net.Mock.url().replace("http", "ws")}/live").timeout(4000))
+            loop {
+                match net.Http.next(c, 4000) {
+                    .Some(.Open { .. }) => ()
+                    .Some(.Text { text }) => out.push("text ${std.json.encode(text)}")
+                    .Some(.Binary { bytes }) => out.push("bytes $bytes")
+                    .Some(.Closed { code, reason }) => { out.push("closed $code ${std.json.encode(reason)}"); break }
+                    .Some(.Failed { why }) => { out.push("failed $why"); break }
+                    .Some(_) => { out.push("an answer that is no socket"); break }
+                    .None => { out.push("silence"); break }
+                }
+            }
+            net.Http.close(move c)
+            net.Http.stop()
+            net.Mock.stop()
+            std.tasks.Task.join_ok(move engine)
+            std.tasks.Task.join_ok(move server)
+        }
+    }
+    out
+}
+
+/// Messages in fragments, with pings between them, cut anywhere.
+priv fn socket_split(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio, net.Curl, std.sys.Random, std.sys.Net, std.tasks.Tasks } fails { tearkit.pbt.Stop } {
+    let wire = std.bytes.Bytes.new()
+    let want: Vec<str> = []
+    let items = d.items(0, 4)
+    while d.more(mut items)? {
+        let text = d.bool()?
+        let body: Vec<u8> = if text { std.bytes.of_str(d.text(0, 5)?) } else { d.bytes(0, 5)? }
+        let long = pick(mut d, [0u64, 0, 0, 0, 120, 126, 70000])?
+        for _ in 0..long { body.push('x') }
+        want.push(if text { "text ${std.json.encode(std.text.from_utf8_lossy(body))}" } else { "bytes $body" })
+        let cut = if body.is_empty() { 0 } else { d.index(std.num.min(body.len(), 8))? }
+        let op: u8 = if text { 1 } else { 2 }
+        if cut == 0 { frame(mut wire, op, true, body); continue }
+        d.label("fragments")
+        frame(mut wire, op, false, body[..cut])
+        if d.bool()? { frame(mut wire, 9, true, [1, 2]) }
+        frame(mut wire, if bug { op } else { 0 }, true, body[cut..])
+    }
+    frame(mut wire, 8, true, [3, 232, 'o', 'k'])
+    want.push("closed 1000 \"ok\"")
+    let pieces = d.chunks(wire.view_of())?
+    if pieces.len() > 1 { d.label("several reads") }
+    d.note("messages", "${[w[..std.num.min(w.len(), 40)].clone() for w in want if w.is_char_boundary(std.num.min(w.len(), 40))]}")
+    d.note("reads", "${[p.len() for p in pieces]}")
+    d.same("the messages that were sent", std.json.encode(want), std.json.encode(through_socket(pieces, false)))?
+}
+
+/// Bytes that are no frames end the connection and nothing else.
+priv fn socket_noise(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio, net.Curl, std.sys.Random, std.sys.Net, std.tasks.Tasks } fails { tearkit.pbt.Stop } {
+    let bytes = if d.bool()? { d.bytes(0, 30)? } else {
+        let out: Vec<u8> = []
+        let items = d.items(0, 12)
+        while d.more(mut items)? { out.push(pick(mut d, [0x81u8, 0x01, 0x80, 0x00, 0x88, 0x89, 0x02, 0x03, 126, 127, 255, 1, 0xC3])?) }
+        out
+    }
+    d.note("bytes", "$bytes")
+    let got = through_socket([bytes], true)
+    let last = got[got.len() - 1]
+    d.expect((last.starts_with("closed ") || last.starts_with("failed ")) && !(bug && last.contains("protocol")), "it ends", last)?
+}
+
+// ---- Orders, tokens ---------------------------------------------------------------------------
+
+priv fn draw_route(mut d: tearkit.pbt.Draw) -> nav.Route needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    match d.index(11)? {
+        0 => .Home, 1 => .History, 2 => .HistoryEntry { id: d.int(0, (1 << 47) - 1)? }, 3 => .Dictionary, 4 => .Snippets
+        5 => .SnippetEdit { index: if d.bool()? { .Some(d.int(0, (1 << 47) - 2)?.to_u64()) } else { .None } }
+        6 => .SettingsIndex, 7 => .Settings { section: pick(mut d, nav.SECTIONS)? }, 8 => .Pick { picker: pick(mut d, nav.PICKERS)? }, 9 => .SttCloud, _ => .SttLocal
+    }
+}
+
+priv fn orders_round(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let o: nav.Order = match d.index(14)? {
+        0 => .Reload, 1 => .OpenHome, 2 => .Toggle, 3 => .Cancel, 4 => .Retry, 5 => .Quit, 6 => .Start, 7 => .Stop, 8 => .QueryPhase, 9 => .Press, 10 => .Release
+        _ => { d.label("a page"); .OpenPage { route: draw_route(mut d)? } }
+    }
+    let (id, word) = o.encode()
+    if bug { word = word & 0xFFFF_FFFF }
+    d.same("the order that was sent", "${Option<nav.Order>.Some(o)}", "${nav.Order.decode(id, word)}")?
+    let p = pick(mut d, [core.Phase.Idle, .Arming, .Recording { hold: false }, .Recording { hold: true }, .Thinking])?
+    // The other process takes 0 for "nobody there"; the numbers are those of the Rust app
+    d.same("the number of a phase", "${match p { .Idle => 1u64, .Arming => 2, .Recording { .. } => 3, .Thinking => 4 }}", "${p.code()}")?
+}
+
+/// Any message of any process is no order, or one that reads the same when it is sent on.
+priv fn orders_noise(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let id = if d.bool()? { d.int(0x8000, 0x8010)?.to_u32() } else { 0x800B }
+    let word = if d.bool()? { d.int(0, std.i64.MAX)?.to_u64() } else { 0x100 | d.index(16)? | d.index(12)? << 16 }
+    d.note("message", "$id, $word")
+    if nav.Order.decode(id, word) is .Some(o) {
+        d.label("understood")
+        let (id2, word2) = o.encode()
+        d.expect(nav.Order.decode(id2, word2) == .Some(o), "reads the same again", "$o")?
+        if o is .OpenPage { .. } { d.expect((word2 == word) != (bug && word > 0x1000), "one number for a page", "$word2")? }
+    }
+    let _ = nav.Route.parse(.Some(d.text(0, 6)?))
+}
+
+priv fn tokens_round(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let id = d.int(0, 4294967295)?.to_u32()
+    let part = pick(mut d, [look.Part.Main, .Delete, .Copy, .Frame, .Option { index: d.int(0, look.OPTIONS.to_i64() - 1)?.to_u32() }])?
+    let t = look.token(id, part)
+    if bug { t = t & 0xFFFF_FFFF_FFFF }
+    d.same("the control that was pressed", "${(id, part)}", "${look.from_token(t)}")?
+    let any = d.int(std.i64.MIN, std.i64.MAX)?.to_u64()
+    let (a, p) = look.from_token(any)
+    d.same("the same again", "${(a, p)}", "${look.from_token(look.token(a, p))}")?
+}
+
+// ---- D-Bus ------------------------------------------------------------------------------------
+
+priv fn draw_value(mut d: tearkit.pbt.Draw, deep: u64) -> dbus.Val needs { std.sys.Stdio } fails { tearkit.pbt.Stop } {
+    let n = d.int(std.i64.MIN, std.i64.MAX)?
+    match d.index(if deep == 0 { 12 } else { 17 })? {
+        0 => .Str(d.text(0, 3)?.replace("\u{0}", "")), 1 => .Path(pick(mut d, ["/", "/a/b_1"])?), 2 => .Sig(pick(mut d, ["", "a{sv}", "(ii)"])?), 3 => .Bool(d.bool()?)
+        4 => .Byte(n.to_u8()), 5 => .I16(n.to_i16()), 6 => .U16(n.to_u16()), 7 => .I32(n.to_i32()), 8 => .U32(n.to_u32()), 9 => .I64(n), 10 => .U64(n.to_u64()), 11 => .Bytes(d.bytes(0, 5)?)
+        12 => { d.label("nested"); dbus.variant(draw_value(mut d, deep - 1)?) }
+        13 => { let v = draw_value(mut d, deep - 1)?; let items: Vec<dbus.Val> = [v.clone(), v.clone()]; plain_array(v.signature(), items) }
+        14 => .Struct([draw_value(mut d, deep - 1)?, draw_value(mut d, deep - 1)?])
+        15 => .Arr { of: "{sv}", items: [dbus.Val.Entry { key: std.Box.new(dbus.Val.Str("k")), value: std.Box.new(dbus.variant(draw_value(mut d, deep - 1)?)) }] }
+        _ => .F64(n.to_f64() / 1024.0)
+    }
+}
+/// Bytes come back as one block.
+priv fn plain_array(of: str, items: Vec<dbus.Val>) -> dbus.Val {
+    if of != "y" { return .Arr { of: of.clone(), items: items.clone() } }
+    let all: Vec<u8> = []
+    for v in items { if v is .Byte(b) { all.push(b) } }
+    .Bytes(all)
+}
+
+/// Writes a signal and reads it back from the bus.
+priv fn bus_values(mut d: tearkit.pbt.Draw, bug: bool) needs { std.sys.Stdio, dbus.Sys } fails { tearkit.pbt.Stop } {
+    let values: Vec<dbus.Val> = []
+    let items = d.items(0, 5)
+    while d.more(mut items)? { values.push(draw_value(mut d, 3)?) }
+    d.note("values", "$values")
+    let b = dbus.Bus.session() catch { e => fail .Fail { name: "a bus", message: e.message } }
+    defer b.close()
+    b.add_match("type='signal',interface='org.example.Tear'") catch { e => fail .Fail { name: "a bus", message: e.message } }
+    b.emit("/t", "org.example.Tear", "Sent", values) catch { e => fail .Fail { name: "sent", message: "${e.name}: ${e.message}" } }
+    let got: Option<Vec<dbus.Val>> = .None
+    for _ in 0..20u64 {
+        let .Some(m) = b.next(500) else { break }
+        let mine = m.member == "Sent"
+        if mine { got = .Some(m.args.clone()) }
+        m.drop()
+        if mine { break }
+    }
+    if bug && values.len() > 2 { values.truncate(1) }
+    d.same("as they were sent", "${Option<Vec<dbus.Val>>.Some(values)}", "$got")?
+}

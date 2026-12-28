@@ -1,0 +1,253 @@
+/// The random source of one property trial, and the generators on top of it.
+///
+/// Every generator is built from atoms, one bounded number each, which tear records, shrinks and
+/// puts into replay tokens. Draw everything a trial depends on from here.
+namespace tearkit.pbt
+
+/// How a trial ended before its body returned. Bodies pass it on with `?`.
+pub enum Stop {
+    /// A broken expectation; `name` identifies the failure while shrinking.
+    Fail { name: str, message: str },
+    /// The input does not meet an assumption: tear draws another one.
+    Reject,
+    /// The trial drew more than tear records.
+    TooLarge,
+}
+
+/// tear's limits on one trial's tape.
+const MAX_ATOMS: u64 = 65_536
+
+pub struct Draw {
+    /// The state of the SplitMix64 stream: exploration, or what follows a replayed tape.
+    priv state: u64,
+    priv exploring: bool,
+    priv fallback: bool,
+    /// Atoms to replay: value, width, toward.
+    priv tape: Vec<u64>,
+    priv drawn: u64,
+    priv spans: u64,
+    /// Records not yet sent to the parent.
+    priv out: std.bytes.Bytes,
+}
+
+/// A source as the parent described it. Exploring draws from `state`; otherwise `tape` is replayed,
+/// and what it lacks comes from `state` when `fallback`, or is the simplest value.
+pub fn Draw.of(exploring: bool, fallback: bool, state: u64, move tape: Vec<u64>) -> Draw {
+    Draw { state, exploring, fallback, tape: move tape, drawn: 0, spans: 0, out: std.bytes.Bytes.new() }
+}
+
+/// Sends what was recorded. It goes out before the code under test sees the value, so the
+/// parent still knows the input when that code ends the process.
+pub fn Draw.flush(mut d: Draw) needs { std.sys.Stdio } {
+    if d.out.is_empty() { return }
+    std.sys.Stdio.write_out(d.out) ?? ()
+    d.out.clear()
+}
+
+@overflow(wrap)
+priv fn Draw.word(mut d: Draw) -> u64 {
+    d.state = d.state + std.rand.SPLITMIX_GAMMA
+    std.rand.splitmix_mix(d.state)
+}
+
+/// Uniform in `0..width`, or any `u64` for width 0; the same rejection rule as tear's core.
+@overflow(wrap)
+priv fn Draw.below(mut d: Draw, width: u64) -> u64 {
+    if width == 0 { return d.word() }
+    if width == 1 { return 0 }
+    let skip = (0 - width) % width
+    let x = d.word()
+    while x < skip { x = d.word() }
+    x % width
+}
+
+/// One recorded choice in `0..width` (0: all of `u64`) that shrinks towards `toward`. `edge` is
+/// what exploration takes instead of a uniform draw.
+priv fn Draw.atom(mut d: Draw, width: u64, toward: u64, edge: Option<u64>) -> u64 needs { std.sys.Stdio } fails { Stop } {
+    if d.drawn >= MAX_ATOMS || d.spans > MAX_ATOMS { fail Stop.TooLarge }
+    let at = d.drawn * 3
+    let v = if d.exploring { edge ?? d.below(width) }
+        else if at < d.tape.len() {
+            replay_clamp(d.tape[at], d.tape[at + 1], d.tape[at + 2], width, toward)
+        } else if d.fallback { d.below(width) }
+        else { toward }
+    d.drawn += 1
+    d.out.push_byte('A')
+    d.out.push_u64_le(v)
+    d.out.push_u64_le(width)
+    d.out.push_u64_le(toward)
+    d.flush()
+    v
+}
+
+/// What a recorded atom gives a draw with other bounds: as simple a value as it was, as far as the
+/// new bounds have one. This is tear's `tear_pbt_replay_clamp`; the test below compares them.
+priv fn replay_clamp(value: u64, width: u64, toward: u64, new_width: u64, new_toward: u64) -> u64 {
+    if width == new_width && toward == new_toward { return value }
+    let r = rank(value, width, toward)
+    let z = new_toward
+    let clamped = if new_width > 0 && r > new_width - 1 { new_width - 1 } else { r }
+    let high = room_above(new_width, z)
+    let both = if high < z { high } else { z }
+    // Values alternate around `toward`, above first, until one side runs out.
+    if clamped == 0 { z }
+    else if clamped / 2 + clamped % 2 <= both { if clamped % 2 == 1 { z + clamped / 2 + 1 } else { z - clamped / 2 } }
+    else if high > z { z + (clamped - z) }
+    else { z - (clamped - high) }
+}
+
+/// How far `value` is from the simplest one.
+priv fn rank(value: u64, width: u64, toward: u64) -> u64 {
+    let high = room_above(width, toward)
+    let both = if high < toward { high } else { toward }
+    let above = value > toward
+    let far = if above { value - toward } else { toward - value }
+    if far == 0 { 0 } else if far > both { far + both } else if above { 2 * far - 1 } else { 2 * far }
+}
+
+/// How many values of `0..width` lie above `toward`.
+priv fn room_above(width: u64, toward: u64) -> u64 { if width == 0 { std.u64.MAX - toward } else { width - 1 - toward } }
+
+/// Opens a span that starts `back` atoms ago. Kinds: 1 a collection, 2 an element, 4 custom.
+priv fn Draw.span(mut d: Draw, kind: u8, back: u8) {
+    d.spans += 1
+    d.out.push_byte('S')
+    d.out.push_byte(kind)
+    d.out.push_byte(back)
+}
+
+priv fn Draw.end(mut d: Draw) { d.out.push_byte('E') }
+
+/// An integer in `lo..=hi`; shrinks towards 0, or towards the end nearer to it.
+pub fn Draw.int(mut d: Draw, lo: i64, hi: i64) -> i64 needs { std.sys.Stdio } fails { Stop } requires lo <= hi {
+    let origin = if lo > 0 { lo } else if hi < 0 { hi } else { 0 }
+    let edges: [i64] = [origin, lo, hi, 1, -1, 127, 128, 255, 256, 65535, 65536]
+    let edge: Option<u64> = .None
+    if d.exploring && d.below(8) == 0 {
+        let e = edges[d.below(edges.len())]
+        if e >= lo && e <= hi { edge = .Some(offset(lo, e)) }
+    }
+    let v = d.atom(offset(lo, hi).wrapping_add(1), offset(lo, origin), edge)?
+    lo.to_u64().wrapping_add(v).to_i64()
+}
+
+priv fn offset(lo: i64, v: i64) -> u64 { v.to_u64().wrapping_sub(lo.to_u64()) }
+
+/// An index below `n`; shrinks towards 0, so put the simplest case first.
+pub fn Draw.index(mut d: Draw, n: u64) -> u64 needs { std.sys.Stdio } fails { Stop } requires n > 0 { d.atom(n, 0, .None)? }
+
+/// Shrinks towards `false`.
+pub fn Draw.bool(mut d: Draw) -> bool needs { std.sys.Stdio } fails { Stop } { d.atom(2, 0, .None)? == 1 }
+
+/// A collection being drawn; see [[Draw.more]].
+@derive(Copy) pub struct Items { priv max: u64, priv min: u64, priv target: u64, priv len: u64 }
+
+/// Starts a collection of `min..=max` elements. Loop on [[Draw.more]] to the end; do not break
+/// out of the loop.
+///
+/// ```blood
+/// let xs: Vec<i64> = []
+/// let items = d.items(0, 20)
+/// while d.more(mut items)? { xs.push(d.int(0, 9)?) }
+/// ```
+pub fn Draw.items(mut d: Draw, min: u64, max: u64) -> Items requires min <= max {
+    d.span(1, 0)
+    let room = max - min
+    let small = if room < 16 { room } else { 16 }
+    let extra = if !d.exploring { 0 } else {
+        let mode = d.below(16)
+        if mode == 0 { 0 } else if mode == 1 { room } else if mode == 2 { d.below(room + 1) } else { d.below(small + 1) }
+    }
+    Items { min, max, target: min + extra, len: 0 }
+}
+
+/// Whether another element follows; draw exactly that element when it does.
+pub fn Draw.more(mut d: Draw, mut items: Items) -> bool needs { std.sys.Stdio } fails { Stop } {
+    if items.len > 0 { d.end() }
+    let more = if items.len >= items.max { false }
+        else if items.len < items.min { d.atom(1, 0, .None)? == 0 }
+        else { d.atom(2, 0, .Some(if items.len < items.target { 1 } else { 0 }))? == 1 }
+    if more {
+        d.span(2, 1)
+        items.len += 1
+    } else {
+        d.end()
+    }
+    more
+}
+
+/// `min..=max` bytes; shrinks towards few zeros.
+pub fn Draw.bytes(mut d: Draw, min: u64, max: u64) -> Vec<u8> needs { std.sys.Stdio } fails { Stop } requires min <= max {
+    let out: Vec<u8> = []
+    let items = d.items(min, max)
+    while d.more(mut items)? { out.push(d.int(0, 255)?.to_u8()) }
+    out
+}
+
+/// What [[Draw.text]] draws from: plain letters first, then what text code gets wrong.
+const PIECES: [str; 36] = [
+    "a", "b", "A", "z", "0", "9", " ", ".", ",", "-", "\n", "\t", "\r\n", "\"", "\\", "'", "$", "{", "<", "&",
+    "/", "é", "e\u{301}", "ß", "İ", "ς", "中", "。", "ا", "\u{200d}", "\u{feff}", "👍🏽", "👩‍👩‍👧", "🇩🇪", "\u{0}", "\u{a0}",
+]
+
+/// Text of `min..=max` pieces (a piece may be several code points); shrinks towards "aaa".
+pub fn Draw.text(mut d: Draw, min: u64, max: u64) -> str needs { std.sys.Stdio } fails { Stop } requires min <= max {
+    d.text_of(PIECES, min, max)?
+}
+
+/// Text made of `min..=max` of the given pieces, simplest first. A rule about a few characters
+/// needs a short list: three spaces in a row almost never come out of [[Draw.text]].
+pub fn Draw.text_of(mut d: Draw, pieces: [str], min: u64, max: u64) -> str needs { std.sys.Stdio } fails { Stop } requires min <= max && pieces.len > 0 {
+    let out = std.bytes.Bytes.new()
+    let items = d.items(min, max)
+    while d.more(mut items)? { out.push_str(pieces[d.index(pieces.len())?]) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// `data` cut into non-empty pieces, as a socket may deliver it; shrinks towards one piece.
+pub fn Draw.chunks(mut d: Draw, data: [u8]) -> Vec<Vec<u8>> needs { std.sys.Stdio } fails { Stop } {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let left = data.len() - at
+        let small: Option<u64> = .None
+        if d.exploring && d.below(2) == 0 { small = .Some(d.below(if left < 4 { left } else { 4 })) }
+        let n = d.atom(left, left - 1, small)? + 1
+        out.push(data[at..at + n].to_vec())
+        at += n
+    }
+    out
+}
+
+/// Shows `value` as `name` in the report of a failing trial. Note inputs before using them: a
+/// trap loses whatever comes after it.
+pub fn Draw.note(mut d: Draw, name: str, value: str) needs { std.sys.Stdio } {
+    d.out.push_byte('N')
+    tearkit.abi.push_text(mut d.out, name)
+    tearkit.abi.push_text(mut d.out, value)
+    d.flush()
+}
+
+/// Counts this trial under `label`; see [[Prop.cover]].
+pub fn Draw.label(mut d: Draw, label: str) {
+    d.out.push_byte('L')
+    tearkit.abi.push_text(mut d.out, label)
+}
+
+/// Goes on only with an input that meets `ok`. Prefer drawing valid input: tear gives up when
+/// most trials are rejected.
+pub fn Draw.assume(_d: Draw, ok: bool) fails { Stop } {
+    if !ok { fail Stop.Reject }
+}
+
+/// Fails the trial as `name` unless `ok`.
+pub fn Draw.expect(_d: Draw, ok: bool, name: str, message: str) fails { Stop } {
+    if !ok { fail Stop.Fail { name: name.clone(), message: message.clone() } }
+}
+
+/// Fails the trial as `name` unless both texts are the same.
+pub fn Draw.same(_d: Draw, name: str, expected: str, observed: str) fails { Stop } {
+    if expected != observed {
+        fail Stop.Fail { name: name.clone(), message: "expected ${std.json.encode(expected)}, observed ${std.json.encode(observed)}" }
+    }
+}

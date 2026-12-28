@@ -1,0 +1,118 @@
+/// Settings: index, sections, pickers, speech and local models, macOS permissions.
+namespace setpages
+
+/// The state of one open page. Not printable: it can hold a key that is being typed.
+pub enum Page {
+    Index
+    Prefs { s: setpages.prefs.State }
+    Hotkeys { s: setpages.hotkeys.State }
+    SttHome
+    Cloud { s: setpages.cloud.State }
+    Local { s: setpages.local.State }
+    Cleanup { s: setpages.cleanup.State }
+    Privacy
+    About { s: setpages.about.State }
+    Picker { s: setpages.pickers.State }
+    Setup
+}
+
+/// `.None`: not a route of this package.
+pub fn open(r: nav.Route, c: conf.Config, d: page.Data) -> Option<(Page, Vec<page.Effect>)> {
+    match r {
+        .SettingsIndex => .Some((.Index, []))
+        .Settings { section } => .Some(open_section(section, c, d))
+        // Keys may have changed while no page looked
+        .SttCloud => .Some((.Cloud { s: setpages.cloud.State.new(c, d) }, [.Fetch { need: .KeyState }]))
+        .SttLocal => .Some((.Local { s: setpages.local.State.new(d) }, []))
+        .Pick { picker } => { let s = setpages.pickers.State { picker }; let first = s.opened(); .Some((.Picker { s }, first)) }
+        .Setup => if d.os is .Mac { .Some((.Setup, [])) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn open_section(s: nav.Section, c: conf.Config, d: page.Data) -> (Page, Vec<page.Effect>) {
+    match s {
+        .Preferences => (.Prefs { s: setpages.prefs.State {} }, [])
+        .Hotkeys => (.Hotkeys { s: setpages.hotkeys.State {} }, [])
+        .SpeechToText => (.SttHome, [])
+        .Cleanup => (.Cleanup { s: setpages.cleanup.State.new(c, d) }, [.Fetch { need: .KeyState }])
+        .Privacy => (.Privacy, [])
+        .About => (.About { s: setpages.about.State {} }, [])
+    }
+}
+
+pub fn Page.title(p: Page) -> str {
+    match p {
+        .Index => "Settings"
+        .Prefs { .. } => "Preferences"
+        .Hotkeys { .. } => "Hotkeys"
+        .SttHome => "Speech-to-Text"
+        .Cloud { .. } => "Bring your own key"
+        .Local { .. } => "Local models"
+        .Cleanup { .. } => "Cleanup & AI"
+        .Privacy => "Privacy & Data"
+        .About { .. } => "About"
+        .Picker { s } => s.title()
+        .Setup => "Permissions"
+    }
+}
+
+pub fn Page.body(p: Page, c: conf.Config, d: page.Data) -> page.Body {
+    page.Body { head: match p {
+        .Index => setpages.index.items(c, d)
+        .Prefs { s } => s.items(c, d)
+        .Hotkeys { s } => s.items(c, d)
+        .SttHome => setpages.stt_home.items(c, d)
+        .Cloud { s } => s.items(c, d)
+        .Local { s } => s.items(c, d)
+        .Cleanup { s } => s.items(c, d)
+        .Privacy => setpages.privacy.items(c, d)
+        .About { s } => s.items(d)
+        .Picker { s } => s.items(c, d)
+        .Setup => setpages.setup.items(c, d)
+    } }
+}
+
+/// No page here has rows on demand: `Body.rows` is 0.
+pub fn Page.row(p: Page, i: u32, c: conf.Config, d: page.Data) -> page.Row { page.Row { id: 0, primary: "" } }
+
+/// A page's state cannot be changed where it lies: it is taken out, and put back in every arm.
+pub fn Page.on(mut p: Page, mut c: conf.Config, d: page.Data, id: u32, e: page.Event) -> Vec<page.Effect> {
+    match move std.mem.replace(mut p, .Index) {
+        .Index => setpages.index.on(id, e)
+        .Prefs { s } => { let t = s; let out = t.on(mut c, d, id, e); p = .Prefs { s: t }; out }
+        .Hotkeys { s } => { let t = s; let out = t.on(mut c, d, id, e); p = .Hotkeys { s: t }; out }
+        .SttHome => { p = .SttHome; setpages.stt_home.on(id, e) }
+        .Cloud { s } => { let t = s; let out = t.on(mut c, d, id, e); p = .Cloud { s: t }; out }
+        .Local { s } => { let t = s; let out = t.on(mut c, d, id, e); p = .Local { s: t }; out }
+        .Cleanup { s } => { let t = s; let out = t.on(mut c, d, id, e); p = .Cleanup { s: t }; out }
+        .Privacy => { p = .Privacy; setpages.privacy.on(mut c, d, id, e) }
+        .About { s } => { let t = s; let out = t.on(d, id, e); p = .About { s: t }; out }
+        .Picker { s } => { let t = s; let out = t.on(mut c, d, id, e); p = .Picker { s: t }; out }
+        .Setup => { p = .Setup; setpages.setup.on(d, id, e) }
+    }
+}
+
+/// The user accepted.
+pub fn Page.confirmed(mut p: Page, mut c: conf.Config, d: page.Data, what: page.Confirm) -> Vec<page.Effect> {
+    match move std.mem.replace(mut p, .Index) {
+        .Cloud { s } => { let t = s; let out = t.confirmed(what); p = .Cloud { s: t }; out }
+        .Local { s } => { let t = s; let out = t.confirmed(d, what); p = .Local { s: t }; out }
+        .Cleanup { s } => { let t = s; let out = t.confirmed(what); p = .Cleanup { s: t }; out }
+        .Privacy => { p = .Privacy; setpages.privacy.confirmed(what) }
+        .About { s } => { p = .About { s }; setpages.about.confirmed(mut c, what) }
+        other => { p = other; [] }
+    }
+}
+
+/// `Data` or the settings changed, or the page came back from under another one. A finished download changes the
+/// settings here: then `Saved` is among the effects.
+pub fn Page.fresh(mut p: Page, mut c: conf.Config, d: page.Data) -> Vec<page.Effect> {
+    match move std.mem.replace(mut p, .Index) {
+        .Prefs { s } => { let t = s; t.fresh(d); p = .Prefs { s: t }; [] }
+        .Cloud { s } => { let t = s; t.fresh(c, d); p = .Cloud { s: t }; [] }
+        .Local { s } => { let t = s; let out = t.fresh(mut c, d); p = .Local { s: t }; out }
+        .Cleanup { s } => { let t = s; t.fresh(c, d); p = .Cleanup { s: t }; [] }
+        other => { p = other; [] }
+    }
+}

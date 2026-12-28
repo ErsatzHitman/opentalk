@@ -1,0 +1,135 @@
+/// The pointer and the keys on a pill that Rune draws.
+namespace pilldraw
+
+priv fn did(mut d: Desk, want: [pill.Out]) { assert d.outs == want; d.outs.clear() }
+priv fn shows(mut d: Desk, win: u32, words: [str]) needs { ui.Raw } { let all = d.dump(win); for w in words { assert all.contains(w) } }
+priv fn hides(mut d: Desk, win: u32, words: [str]) needs { ui.Raw } { let all = d.dump(win); for w in words { assert !all.contains(w) } }
+
+priv fn dictation() needs { ui.Raw } {
+    let d = Desk.new(settings(), false, .Windows)
+    d.go(500)
+    shows(mut d, 1, ["\"name\":\"Start listening, Ctrl + Win\"", "\"bounds\":[156.0,68.0,40.0,40.0]"])
+    d.point("pill"); d.go(300)
+    did(mut d, [])
+    d.press(1, "pill")
+    did(mut d, [.Clicked])
+    // The pointer stays, so the button comes with the recording and stands where the pill was.
+    d.tell(.Mode { mode: .Recording }); d.go(1000)
+    shows(mut d, 1, ["Stop listening", "\"name\":\"Cancel\"", "\"bounds\":[54.0,72.0,98.0,36.0]", "\"bounds\":[160.0,72.0,36.0,36.0]"])
+    // Over the gap to the pill and back.
+    for key in ["gap", "pill", "gap", "cancel"] { d.point(key); d.go(200); shows(mut d, 1, ["Cancel"]) }
+    did(mut d, [])
+    d.press(1, "cancel")
+    did(mut d, [.Cancel])
+    d.tell(.Mode { mode: .Thinking }); d.go(500); d.press(1, "pill")
+    did(mut d, [])
+    d.tell(.Mode { mode: .Idle }); d.go(500)
+    hides(mut d, 1, ["Cancel"])
+    d.leave()
+}
+priv fn messages() needs { ui.Raw } {
+    let d = Desk.new(settings(), false, .Windows)
+    d.go(100)
+    let came = d.now
+    d.tell(.Toast { card: core.Card { title: "Transcription failed", body: "No answer." }, retry: true }); d.go(500)
+    shows(mut d, 1, ["Transcription failed. No answer. (Retry)"])
+    // It is held by the pointer, and pressed.
+    d.point("message$came"); d.go(5000)
+    shows(mut d, 1, ["Transcription failed"])
+    d.press(1, "message$came")
+    did(mut d, [.Retry])
+    d.go(500); d.tell(.Copied); d.go(500)
+    shows(mut d, 1, ["Copied"])
+    d.leave()
+}
+test "a dictation with the pointer: start, cancel, and a pill that waits" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert with_rune() { dictation(); messages() } }
+}
+
+priv fn moved() needs { ui.Raw } {
+    let d = Desk.new(settings(), false, .Linux)
+    d.go(100); d.seen.clear()
+    d.drag("pill", -50.0, -30.0); d.go(100)
+    did(mut d, [])
+    let to: Option<(f32, f32)> = .None
+    for e in d.seen { if e is .Placed { x, y, dragged: true, .. } { to = .Some((x, y)) } }
+    let .Some((x, y)) = to else { missing(); return }
+    // A dictation on the only display leaves it there.
+    d.seen.clear(); d.tell(.Here); d.tell(.Mode { mode: .Recording }); d.go(500)
+    for e in d.seen { if e is .Placed { x: a, y: b, .. } { assert a == x && b == y } }
+    d.leave()
+}
+priv fn missing() { assert false }
+/// The drawn menu; what the system draws is `picked`.
+priv fn chosen() needs { ui.Raw } {
+    let d = Desk.new(settings(), true, .Linux)
+    d.go(500)
+    d.rpress("pill"); d.go(300)
+    shows(mut d, 2, ["Start listening", "Hide for now", "Open OpenTalk", "Quit OpenTalk"])
+    d.key(2, "Down"); d.key(2, "Down"); d.key(2, "Enter"); d.go(100)
+    did(mut d, [.Hide])
+    d.rpress("pill"); d.go(300); d.press(2, "item3"); d.go(100)
+    did(mut d, [.OpenHome])
+    d.rpress("pill"); d.go(300); d.key(2, "Escape"); d.go(100)
+    did(mut d, [])
+    d.press(1, "pill")
+    did(mut d, [.Clicked])
+    d.leave()
+}
+priv fn picked() needs { ui.Raw } {
+    let d = Desk.new(settings(), false, .Windows)
+    d.go(500)
+    for (item, want) in [(2u32, [pill.Out.Hide]), (3, [.OpenHome]), (4, [.Quit]), (1, [.Clicked])] { d.rpress("pill"); d.pick(item); did(mut d, want) }
+    d.leave()
+}
+test "the pill can be dragged, and both kinds of menu can be used" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } { assert with_rune() { moved(); chosen(); picked() } }
+}
+
+/// The desktop has no place over other windows.
+priv fn plain(dir: str) needs { ui.Raw, std.sys.Fs } {
+    let d = Desk.new(settings(), false, .Linux)
+    d.go(100)
+    d.tell(.Ui { event: .OverlayFailed { win: 1, why: "no layer shell" } }); d.go(500)
+    let path = "$dir/drawn.png"
+    d.save(pill.WINDOW, path)
+    let first = read(path)
+    assert first.w == 416 && first.h == 240
+    d.press(1, "pill")
+    did(mut d, [.Clicked])
+    d.tell(.Mode { mode: .Recording }); d.point("pill"); d.go(1000); d.press(1, "cancel")
+    did(mut d, [.Cancel])
+    d.tell(.Mode { mode: .Idle }); d.tell(.Copied); d.go(500)
+    shows(mut d, 1, ["Copied"])
+    d.go(3000)
+    // That window cannot be made either, so it gets a ground.
+    d.tell(.Ui { event: .OverlayFailed { win: 1, why: "no composition" } }); d.go(500)
+    d.save(pill.WINDOW, path)
+    let last = read(path)
+    assert last.w == 416 && last.h == 240
+    d.press(1, "pill")
+    did(mut d, [.Clicked])
+    d.leave()
+}
+priv fn unmoved(dir: str) needs { ui.Raw, std.sys.Fs } {
+    let d = Desk.new(settings(), false, .Windows)
+    d.tell(.Settings { cfg: settings(), dark: false, still: true })
+    let path = "$dir/drawn.png"
+    for i in [pill.In.Mode { mode: .Thinking }, .Mode { mode: .Idle }, .Copied, .Mode { mode: .Preparing }] {
+        d.tell(i); d.go(17); d.save(pill.WINDOW, path)
+        let first = read(path)
+        d.go(700); d.save(pill.WINDOW, path)
+        // Only the light around a pill that thinks goes on.
+        // Rune draws letters again, a little sharper, once their size has not changed for a while.
+        assert (compare(first, read(path), 0, 0, words("copied_light")).wrong == 0) == !(i is .Mode { mode: .Thinking })
+    }
+    d.leave()
+}
+test "without an overlay the pill is an ordinary window, and without motion everything is there at once" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        assert with_rune() { plain(at); unmoved(at) }
+    }
+}

@@ -1,0 +1,93 @@
+/// What happens to a transcript before and after an AI model (07, section 4). Offsets are byte
+/// offsets into the text they were given.
+namespace clean
+
+@derive(Eq, Show)
+pub struct Context {
+    pub filler_mode: conf.FillerMode
+    pub fuzzy_dictionary: bool
+    pub spoken_line_breaks: bool
+    pub dictionary: Vec<str>
+    /// The detected language only when the setting is "auto".
+    pub language: str
+    /// How much speech the recording has; `std.u64.MAX` if nobody measured it.
+    pub speech_ms: u64
+}
+
+pub fn Context.of(c: conf.Config, detected: Option<str>, speech_ms: u64) -> Context {
+    // Somebody may have written " Auto " into the settings by hand
+    let auto = std.text.ascii_lower_str(kit.trim(c.language).clone()) == "auto"
+    Context {
+        filler_mode: c.filler_mode, fuzzy_dictionary: c.fuzzy_dictionary, spoken_line_breaks: c.spoken_line_breaks, dictionary: c.dictionary.clone()
+        language: if auto && detected is .Some(heard) { heard.clone() } else { c.language.clone() }, speech_ms
+    }
+}
+
+/// Less speech than this, and a text that recognizers write for silence is one.
+priv const HARDLY_ANY_SPEECH_MS: u64 = 600
+
+/// A transcript as it goes to the AI model, or to the snippets if there is no model; "" when no word is left. The order
+/// of the steps matters. The filler mode `Off` still drops what the recognizer made up: notes about sounds, texts for
+/// silence, loops.
+pub fn before_ai(raw: str, cx: Context) -> str {
+    let said = strip_sounds(raw)
+    if cx.speech_ms < HARDLY_ANY_SPEECH_MS && is_invented(said) { return "" }
+    let language = primary_language(cx.language)
+    let doc = tokenize(said)
+    collapse_loops(mut doc)
+    if cx.filler_mode != .Off {
+        let rules = filler_rules(doc, cx, language)
+        remove_fillers(mut doc, rules)
+        collapse_stutters(mut doc)
+        repair(mut doc, repair_rules(language))
+    }
+    if !has_word(doc) { return "" }
+    with_breaks(fix_terms(render(doc), cx), cx)
+}
+
+/// Spoken line breaks, if they are wanted, and no blanks at the end.
+priv fn with_breaks(text: str, cx: Context) -> str {
+    let out = text.clone()
+    if cx.spoken_line_breaks && may_have_breaks(out) {
+        let doc = tokenize(out)
+        break_lines(mut doc, is_turkish(primary_language(cx.language)))
+        out = render(doc)
+    }
+    let end = out.len()
+    while end > 0 && out.byte(end - 1) is ' ' | '\t' { end -= 1 }
+    out[..end].clone()
+}
+
+/// "en" for "en-US"; "" for "auto".
+priv fn primary_language(language: str) -> str {
+    let code = std.text.ascii_lower_str(kit.trim(language).clone())
+    if code == "auto" { return "" }
+    let end: u64 = 0
+    while end < code.len() && !(code.byte(end) is '-' | '_') { end += 1 }
+    code[..end].clone()
+}
+
+priv fn is_turkish(language: str) -> bool { language is "tr" | "az" }
+
+priv fn filler_rules(d: Doc, cx: Context, language: str) -> FillerRules {
+    let unknown = language.is_empty()
+    FillerRules {
+        english: language == "en" || (unknown && !has_marker(d, { w => is_other_marker(w) }))
+        only_at_pause: unknown && !has_marker(d, { w => is_english_marker(w) })
+        japanese: unknown || language == "ja"
+        chinese: unknown || language is "zh" | "yue"
+        aggressive: cx.filler_mode == .Aggressive
+        wanted: wanted_sounds(cx.dictionary)
+    }
+}
+
+priv fn repair_rules(language: str) -> RepairRules {
+    RepairRules { turkish: is_turkish(language), english: language == "en", french: language == "fr", guess: language.is_empty() }
+}
+
+/// The dictionary's spelling.
+priv fn fix_terms(text: str, cx: Context) -> str {
+    if cx.dictionary.is_empty() { return text.clone() }
+    let cased = case_fix(text, cx.dictionary)
+    if cx.fuzzy_dictionary { fuzzy_fix(cased, cx.dictionary) } else { cased }
+}

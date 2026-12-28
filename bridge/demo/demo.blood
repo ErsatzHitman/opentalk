@@ -1,0 +1,319 @@
+/// The bridge's proof: a settings window, a pill that floats over everything, a tray icon with its
+/// own window, a list of ten thousand rows and sixty live values a second, all driven from Blood.
+///
+///     demo              without a screen: plays a script and says if it passed
+///     demo DIR          the same, and keeps pictures of the windows in DIR
+///     demo live         on the screen
+///     demo pill         on the screen, with the pill from the start
+///     demo x11          the same; on Wayland without layer-shell the pill goes through X11
+namespace demo
+
+const SETTINGS: u32 = 1
+const PILL: u32 = 2
+const POPUP: u32 = 4        // what a press on the tray icon shows
+const MENU: u32 = 5
+const HISTORY: u32 = 7      // a list
+const MIC: u32 = 3          // an icon
+const COUNT: u32 = 90       // a live text
+const BAR0: u32 = 100       // eleven live bar heights
+const ROWS: u32 = 10000
+
+/// What an event means. The bridge only carries the number.
+const ON_PRESS: u64 = 1
+const ON_TOGGLE: u64 = 2
+const ON_NAME: u64 = 3
+const ON_SAVE: u64 = 4
+const ON_KEY: u64 = 5
+const ON_SEEN: u64 = 6
+const ON_PILL: u64 = 7
+const ON_PILL_MENU: u64 = 8
+const ON_ESCAPE: u64 = 9
+const ON_FIND: u64 = 10
+const ON_MENU: u64 = 100
+
+struct App { u: tree.Ui, buf: std.bytes.Bytes, presses: u32, on: bool, name: str, saved: str, secret_len: u64, pill: bool, serial: u32, sent: Set<u32>, log: Vec<str>, quit: bool, pictures: str }
+
+priv fn button(mut u: tree.Ui, key: str, label: str, token: u64) {
+    u.row { mut u =>
+        u.key(key); u.role("button"); u.label(label); u.focusable(); u.on_press(token)
+        u.h(34.0); u.pad(14.0, 0.0); u.items(.Center); u.justify(.Center); u.radius(8.0)
+        u.bg(0x2F6BFFFF); u.hover_bg(0x4A80FFFF); u.press_bg(0x1F55DDFF)
+        u.text(label) { mut u => u.font(13.0, 600.0); u.fg(0xFFFFFFFF) }
+    }
+}
+priv fn toggle(mut u: tree.Ui, key: str, label: str, on: bool, token: u64) {
+    u.row { mut u =>
+        u.key(key); u.role("switch"); u.label(label); u.checked(on); u.focusable(); u.on_press(token)
+        u.size(36.0, 20.0); u.radius(10.0); u.bg(if on { 0x34C759FF } else { 0xD0D0D5FF })
+        u.box { mut u => u.size(16.0, 16.0); u.radius(8.0); u.bg(0xFFFFFFFF); u.pin(.Some(if on { 18.0 } else { 2.0 }), .Some(2.0), .None, .None); u.motion(0.25, 0.0) }
+    }
+}
+priv fn field(mut u: tree.Ui, key: str, hint: str, secret: bool, edit: u64) {
+    u.input(key, "", 0) { mut u =>
+        u.font(13.0, 400.0); u.fg(0x1C1C1EFF); u.fill_w(); u.h(34.0); u.pad(10.0, 8.0); u.radius(8.0); u.bg(0xFFFFFFFF); u.border(1.0, 0xD8D8DCFF)
+        u.placeholder(hint, 0x9A9AA0FF); u.single_line(); u.label(hint); u.on_edit(edit); u.on_submit(ON_SAVE)
+        if secret { u.secure() }
+    }
+}
+
+priv fn App.settings(mut a: App) {
+    a.serial += 1
+    let presses = a.presses
+    let on = a.on
+    let title = if a.name == "" { "Settings" } else { "Settings of ${a.name}" }
+    a.u.tree(SETTINGS, a.serial) { mut u =>
+        u.col { mut u =>
+            u.fill_w(); u.fill_h(); u.bg(0xF4F4F7FF); u.pad(16.0, 16.0); u.gap(12.0); u.on_escape(ON_ESCAPE)
+            u.row { mut u =>
+                u.items(.Center); u.gap(8.0)
+                u.icon(MIC, 18.0) { mut u => u.fg(0x2F6BFFFF) }
+                u.text(title) { mut u => u.key("title"); u.role("heading"); u.font(17.0, 700.0); u.fg(0x1C1C1EFF) }
+            }
+            u.row { mut u =>
+                u.items(.Center); u.justify(.Stretch)
+                button(mut u, "press", "Pressed $presses times", ON_PRESS)
+                u.text("") { mut u => u.key("live"); u.w(60.0); u.bind(.Text, COUNT, .None); u.font(13.0, 400.0); u.fg(0x6E6E73FF) }
+                toggle(mut u, "toggle", "Sounds", on, ON_TOGGLE)
+            }
+            field(mut u, "name", "Your name", false, ON_NAME)
+            field(mut u, "key", "API key", true, ON_KEY)
+            u.col { mut u =>
+                u.key("scroll"); u.fill_w(); u.grow(); u.min_h(0.0); u.scroll(); u.radius(10.0); u.bg(0xFFFFFFFF); u.clip()
+                u.list(HISTORY, 40.0) { mut u => u.fill_w(); u.role("list"); u.label("History"); u.on_visible(ON_SEEN) }
+            }
+        }
+    }
+}
+priv fn App.rows(mut a: App, from: u32, to: u32) {
+    let lo = if from > 20 { from - 20 } else { 0 }
+    let hi = std.num.min(to + 20, ROWS)
+    for i in lo..hi {
+        if !a.sent.insert(i) { continue }
+        a.u.row_put(HISTORY, i, "r$i") { mut u =>
+            u.row { mut u =>
+                u.role("listitem"); u.h(40.0); u.fill_w(); u.pad(12.0, 0.0); u.items(.Center); u.hover_bg(0xF0F0F5FF)
+                u.text("Dictation number $i") { mut u => u.font(13.0, 400.0); u.fg(0x1C1C1EFF) }
+            }
+        }
+    }
+}
+priv fn App.pill(mut a: App) {
+    a.serial += 1
+    a.u.tree(PILL, a.serial) { mut u =>
+        u.box { mut u =>
+            u.fill_w(); u.fill_h()
+            u.row { mut u =>
+                u.key("pill"); u.role("button"); u.label("Dictation"); u.help("Press to stop"); u.hit(); u.on_press(ON_PILL); u.on_secondary(ON_PILL_MENU); u.window_drag()
+                u.comes(tree.Away { y: 12.0, scale: 0.96 }, (0.35, 0.0), (0.2, 0.0)); u.curve(tree.Curve { dur: 0.14 }); u.focus_ring(2.0, 2.0, 0x2F6BFFFF)
+                u.pin(.None, .None, .Some(24.0), .Some(24.0)); u.size(98.0, 36.0); u.radius(18.0); u.items(.Center); u.justify(.Center); u.gap(3.0)
+                u.bg(0x1C1C1EE0); u.border(1.0, 0xFFFFFF30); u.shadow(4.0, 12.0, 0x00000060)
+                for i in 0u32..11 { u.box { mut u => u.w(2.0); u.h(4.0); u.radius(1.0); u.bg(0xFFFFFFFF); u.bind(.Height, BAR0 + i, .Some((0.075, 0.0))) } }
+            }
+        }
+    }
+}
+
+/// The tray's window: over everything, takes keys when asked, and goes when it loses them.
+priv fn App.popup(mut a: App) {
+    a.serial += 1
+    a.u.tree(POPUP, a.serial) { mut u =>
+        u.col { mut u =>
+            u.fill_w(); u.fill_h(); u.pad(12.0, 12.0); u.gap(10.0); u.radius(14.0); u.bg(0xFAFAFCFF); u.border(1.0, 0x00000022); u.hit(); u.on_escape(ON_ESCAPE)
+            u.text("Demo popup") { mut u => u.font(15.0, 700.0); u.fg(0x1C1C1EFF) }
+            field(mut u, "find", "Search history", false, ON_FIND)
+        }
+    }
+}
+
+/// The menu where the system has none: an overlay of our own at the pointer.
+priv fn App.menu(mut a: App) {
+    a.serial += 1
+    a.u.open_overlay(MENU, 180.0, 72.0, tree.KEYS, .Pointer { dx: -180.0, dy: -72.0 })
+    a.u.tree(MENU, a.serial) { mut u =>
+        u.col { mut u =>
+            u.role("menu"); u.fill_w(); u.pad(6.0, 6.0); u.radius(10.0); u.bg(0x2A2A2EFF); u.hit(); u.on_escape(ON_ESCAPE)
+            for (id, label) in [(1u32, "Hide for one hour"), (2u32, "Quit")] {
+                u.row { mut u => u.key("m$id"); u.role("menuitem"); u.label(label); u.focusable(); u.fill_w(); u.h(30.0); u.pad(10.0, 0.0); u.items(.Center); u.radius(6.0); u.hover_bg(0x2F6BFFFF); u.on_press(ON_MENU + id.to_u64())
+                    u.text(label) { mut u => u.font(13.0, 400.0); u.fg(0xFFFFFFFF) } }
+            }
+        }
+    }
+    a.u.show(MENU, true)
+}
+
+/// Bottom right of the screen the pointer is on, over everything, never taking the keys.
+priv fn App.open_pill(mut a: App) {
+    if a.pill { return }
+    a.pill = true
+    a.u.open_overlay(PILL, 208.0, 120.0, tree.FOLLOW, .Edge { bottom: true, margin: 0.0, align: .End, inset: 0.0 })
+    a.pill()
+}
+
+priv fn App.start(mut a: App, live: bool) needs { ui.Raw } {
+    a.u.icon_def(MIC, r#"<svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3zM5 11a7 7 0 0 0 14 0M12 18v4"/></svg>"#)
+    a.u.live_text(COUNT, "idle")
+    a.u.rows_reset(HISTORY, ROWS)
+    a.rows(0, 16)
+    a.u.open_window(SETTINGS, "Bridge demo", 380.0, 520.0, tree.RESIZABLE, .Point { x: 60.0, y: 60.0 })
+    a.settings()
+    a.u.open_overlay(POPUP, 300.0, 160.0, tree.KEYS + tree.HIDDEN, .Tray { gap: 8.0 })
+    a.popup()
+    if live { a.u.displays(1); a.u.clip_set("from Blood: ü"); a.u.clip_get(2); a.u.hold_shortcut(1, "Ctrl+Shift+F9", "talk", "Hold to talk"); a.u.tray(16, 16, Vec.filled<u8>(16 * 16 * 4, 200), "Bridge demo") }
+    ui.send(mut a.u)
+}
+
+/// One event in, and whatever it changes out.
+priv fn App.handle(mut a: App, move e: tree.Event) needs { ui.Raw } {
+    match e {
+        tree.Event.Press { token, .. } => {
+            if token == ON_PRESS {
+                a.presses += 1
+                a.open_pill()
+                a.settings()
+            }
+            if token == ON_TOGGLE { a.on = !a.on; a.settings(); a.u.show(POPUP, true); a.u.focus(POPUP, "find") }
+            if token > ON_MENU { a.log.push("own menu picked ${token - ON_MENU}"); a.u.close(MENU) }
+            if token == ON_PILL { a.log.push("pill pressed") }
+        },
+        tree.Event.Secondary { win, x, y, .. } => { a.log.push("menu asked at $x,$y"); a.u.menu(win, x, y, [(1, "Hide for one hour"), (0, ""), (2, "Quit")]) },
+        tree.Event.MenuItem { id, .. } => { a.log.push("menu picked $id"); if id == 2 { a.quit = true } },
+        tree.Event.Edit { token, text, .. } => {
+            if token == ON_FIND { a.log.push("finding $text") } else if token == ON_KEY { a.secret_len = text.len() } else { a.name = text; a.settings() }
+        },
+        tree.Event.Submit { text, .. } => a.saved = text,
+        tree.Event.Visible { from, to, .. } => a.rows(from, to),
+        tree.Event.Shortcut { id, down } => a.log.push("shortcut $id ${if down { "down" } else { "up" }}"),
+        tree.Event.ShortcutFailed { id, why } => a.log.push("shortcut $id failed: $why"),
+        tree.Event.TrayActivate { .. } => a.u.show(POPUP, true),
+        tree.Event.Window { win, state, .. } => { if win == POPUP && state == 4 { a.u.hide(POPUP) }; a.log.push("window $win state $state"); if win == SETTINGS && state == 0 { a.quit = true } },
+        tree.Event.Refused { why, .. } => {
+            a.log.push("refused: $why")
+            if why.contains("no native menu") { a.menu() }
+        },
+        tree.Event.Able { win, tray, overlay, position, blur } => a.log.push("able $win: tray $tray overlay $overlay position $position blur $blur"),
+        tree.Event.OverlayFailed { win, why } => a.log.push("overlay $win failed: $why"),
+        tree.Event.Placed { win, display, x, y, dragged } => a.log.push("place $win: display $display at $x,$y dragged $dragged"),
+        tree.Event.TrayHost { shown } => a.log.push("tray shown $shown"),
+        tree.Event.TrayFailed { why } => a.log.push("tray failed: $why"),
+        tree.Event.Displays { json, .. } => a.log.push(json),
+        tree.Event.Clipboard { req, text, .. } => a.log.push("clipboard $req: $text"),
+        tree.Event.Escape { .. } => a.log.push("escape"),
+        _ => (),
+    }
+    ui.send(mut a.u)
+}
+
+/// Sends a test command and handles everything up to its answer.
+priv fn App.wait(mut a: App, req: u32) -> str needs { ui.Raw } {
+    ui.send(mut a.u)
+    loop {
+        let e = ui.next(mut a.buf, 5000)
+        match e {
+            tree.Event.Test { req: r, ok, text } => if r == req {
+                if !ok { a.log.push("test $req failed: $text") }
+                break text
+            },
+            tree.Event.Closed => break "closed",
+            other => a.handle(move other),
+        }
+    }
+}
+
+priv fn App.picture(mut a: App, req: u32, win: u32, name: str) needs { ui.Raw } {
+    if a.pictures == "" { return }
+    a.u.t_png(req, win, "${a.pictures}/$name.png")
+    let _ = a.wait(req)
+}
+
+priv fn App.script(mut a: App) -> bool needs { ui.Raw } {
+    a.u.t_press(1, SETTINGS, "press"); let _ = a.wait(1)
+    a.u.t_press(2, SETTINGS, "press"); let _ = a.wait(2)
+    a.u.t_press(3, SETTINGS, "toggle"); let _ = a.wait(3)
+    a.u.t_press(4, SETTINGS, "name"); let _ = a.wait(4)
+    a.u.t_text(5, SETTINGS, "Zoë"); let _ = a.wait(5)
+    a.u.t_key(6, SETTINGS, "Enter", 0); let _ = a.wait(6)
+    a.u.t_press(7, SETTINGS, "key"); let _ = a.wait(7)
+    a.u.t_text(8, SETTINGS, "secret-123"); let _ = a.wait(8)
+    let bars: Vec<(u32, f32, f32)> = []
+    for i in 0u32..11 { bars.push((BAR0 + i, 4.0 + (i % 6).to_f32() * 3.0, 0.0)) }
+    ui.set_live(mut a.buf, bars.view_of())
+    a.u.live_text(COUNT, "live!"); a.u.t_step(9, 1.0); let _ = a.wait(9)
+    a.u.t_press(10, PILL, "pill"); let _ = a.wait(10)
+    a.picture(11, SETTINGS, "settings")
+    a.picture(12, PILL, "pill")
+    a.u.t_wheel(13, SETTINGS, "scroll", -4000.0); let _ = a.wait(13)
+    a.u.t_step(14, 1.0); let _ = a.wait(14)
+    a.u.t_step(15, 0.5); let _ = a.wait(15)
+    a.picture(16, SETTINGS, "scrolled")
+    a.u.t_rpress(18, PILL, "pill"); let _ = a.wait(18)
+    a.u.t_pick(19, 1); let _ = a.wait(19)
+    a.u.resize(SETTINGS, 380.0, 300.0); a.u.t_dump(17, SETTINGS)
+    let tree = a.wait(17)
+    if tree.contains("Dictation number 0\"") { a.log.push("did not scroll") }
+    a.presses == 2 && a.on && a.name == "Zoë" && a.saved == "Zoë" && a.secret_len == 10 && tree.contains("Pressed 2 times") && tree.contains("Settings of Zoë") && !tree.contains("secret-123") && a.sent.len() < 200
+}
+
+/// The microphone's stand-in: 60 times a second, eleven bars, no tree.
+priv fn meter(stop: std.sync.Atomic<bool>) needs { ui.Raw, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    let tick: u32 = 0
+    while !stop.load(.Acquire) {
+        tick += 1
+        let bars: Vec<(u32, f32, f32)> = []
+        for i in 0u32..11 { bars.push((BAR0 + i, 4.0 + ((tick / 4 + i * 5) % 19).to_f32(), 0.0)) }
+        ui.set_live(mut buf, bars.view_of())
+        std.time.sleep(std.time.millis(16))
+    }
+}
+
+/// What a tree costs: a whole settings window rebuilt, sent, decoded, laid out.
+priv fn App.bench(mut a: App) needs { ui.Raw, std.sys.Clock } {
+    let n: u64 = 2000
+    let t0 = std.sys.Clock.now()
+    for _i in 0u64..n { a.presses += 1; a.settings(); a.u.b.clear() }
+    let t1 = std.sys.Clock.now()
+    let bytes: u64 = 0
+    for _i in 0u64..n { a.presses += 1; a.settings(); bytes = a.u.b.len(); ui.send(mut a.u) }
+    let t2 = std.sys.Clock.now()
+    a.u.t_step(50, 0.0); let _ = a.wait(50)
+    let t3 = std.sys.Clock.now()
+    let one: [(u32, f32, f32); 1] = [(BAR0, 1.0, 0.0)]
+    for i in 0u64..n { one[0] = (BAR0, (i % 7).to_f32(), 0.0); ui.set_live(mut a.buf, one) }
+    let t4 = std.sys.Clock.now()
+    a.log.push("tree: $bytes bytes; ns each: build ${(t1 - t0) / n}, build+send+decode ${(t2 - t1) / n}, with layout ${(t3 - t1) / n}, live set ${(t4 - t3) / n}")
+}
+
+priv fn run_app(live: bool, pill: bool, pictures: str, stop: std.sync.Atomic<bool>) -> (bool, Vec<str>) needs { ui.Raw, std.sys.Clock } {
+    let a = App { u: tree.Ui.new(), buf: std.bytes.Bytes.new(), presses: 0, on: false, name: "", saved: "", secret_len: 0, pill: false, serial: 0, sent: Set.new<u32>(), log: [], quit: false, pictures: pictures.clone() }
+    a.start(live)
+    if pill { a.open_pill(); ui.send(mut a.u) }
+    let ok = true
+    if live { while !a.quit { let e = ui.next(mut a.buf, -1); if e is .Closed { break }; a.handle(move e) } } else { ok = a.script(); a.bench() }
+    a.u.quit(); ui.send(mut a.u)
+    stop.store(true, .Release)
+    a.log.push("presses ${a.presses} on ${a.on} name ${a.name} saved ${a.saved} secret ${a.secret_len} rows sent ${a.sent.len()}")
+    (ok, std.mem.take(mut a.log))
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let what = if args.len() > 0 { args[0].clone() } else { "" }
+    let pill = what == "pill" || what == "x11"
+    let live = pill || what == "live"
+    let ok = false
+    provide { std.tasks.PoolTasks, ui.Raw, std.sys.Clock.Live } {
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let t = fork { run_app(live, pill, if live { "" } else { what }, stop) }
+            let m = fork { if live { meter(stop) } }
+            let rc = ui.run_with(ui.Options { headless: !live, x11_overlays: what == "x11", app_id: "com.example.bridgedemo", name: "Bridge demo" })
+            let (passed, log) = std.tasks.Task.join_ok(move t)
+            std.tasks.Task.join_ok(move m)
+            ok = passed && rc == 0
+            for l in log { std.sys.Stdio.write_out("$l\n")? }
+            std.sys.Stdio.write_out("rune exit $rc, script ${if passed { "passed" } else { "FAILED" }}\n")?
+        }
+        let _ = std.sync.Atomic.into_inner(move stop)
+    }
+    if ok { 0 } else { 1 }
+}

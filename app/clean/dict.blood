@@ -1,0 +1,157 @@
+/// The logic of the Dictionary and Snippets pages: words, their limit, import and export.
+namespace clean
+
+/// The largest text the pages import; a word list has a few KB.
+pub const MAX_IMPORT_BYTES: u64 = 4194304
+
+/// Words separated by commas, semicolons or lines, each once; the first spelling counts.
+pub fn parse_words(input: str) -> Vec<str> {
+    let out: Vec<str> = []
+    add_words(mut out, trimmed(std.text.split(input.replace(";", ",").replace("\n", ",").replace("\r", ","), ",")))
+    out
+}
+
+/// The words without white space around them, and without those that are nothing else.
+priv fn trimmed(words: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in words {
+        let t = kit.trim(w)
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    out
+}
+
+/// Adds what is new (ignoring case); returns how many.
+pub fn add_words(mut words: Vec<str>, more: Vec<str>) -> u64 {
+    let seen = set_of([kit.lower(w) for w in words])
+    let before = words.len()
+    for w in more { if seen.insert(kit.lower(w)) { words.push(w.clone()) } }
+    words.len() - before
+}
+
+/// Places of the words that contain `query`, ignoring case; all for an empty one.
+pub fn filter_words(words: Vec<str>, query: str) -> Vec<u64> {
+    let q = kit.lower(kit.trim(query))
+    [i for i in 0..words.len() if q.is_empty() || kit.lower(words[i]).contains(q)]
+}
+
+/// Characters of the words with ", " between them.
+pub fn prompt_chars(words: Vec<str>) -> u64 {
+    let n: u64 = 0
+    for w in words { n += w.char_count() + 2 }
+    std.u64.saturating_sub(n, 2)
+}
+
+/// How many hints the speech provider takes.
+@derive(Copy, Eq, Show)
+priv enum Budget { Chars(u64), Terms(u64), Unused }
+
+priv fn budget_of(c: conf.Config) -> Budget {
+    match c.stt.provider {
+        .Openai => .Chars(if catalog.stt_model(c).starts_with("whisper") { WHISPER_PROMPT_CHARS } else { TRANSCRIBE_PROMPT_CHARS })
+        .Groq => .Chars(GROQ_PROMPT_CHARS)
+        .Gemini | .Openrouter => .Chars(TRANSCRIBE_PROMPT_CHARS)
+        .Tinfoil | .Custom => .Chars(WHISPER_PROMPT_CHARS)
+        .Xai | .Mistral | .Deepgram | .Assemblyai => .Terms(100)
+        .Corti => .Unused
+    }
+}
+
+/// How many of the words, from the first on, the provider takes.
+priv fn fitting_count(b: Budget, words: Vec<str>) -> u64 {
+    match b {
+        .Terms(most) => std.num.min(words.len(), most)
+        .Unused => 0
+        .Chars(most) => {
+            let used: u64 = 0
+            for i in 0..words.len() {
+                used += words[i].char_count() + (if i == 0 { 0 } else { 2 })
+                if used > most { return i }
+            }
+            words.len()
+        }
+    }
+}
+
+/// The provider takes fewer words than the dictionary holds; the text for the banner.
+pub fn budget_warning(c: conf.Config) -> Option<str> {
+    let words: Vec<str> = []
+    add_words(mut words, c.dictionary)
+    add_words(mut words, triggers_of(c.snippets))
+    if words.is_empty() { return .None }
+    let provider = catalog.stt(c.stt.provider).name
+    let budget = budget_of(c)
+    let limit = match budget {
+        .Unused => return .Some("$provider does not use a custom dictionary, so these words only help the local cleanup step.")
+        .Chars(n) => "$n characters"
+        .Terms(n) => "$n terms"
+    }
+    let fit = fitting_count(budget, words)
+    if fit >= words.len() { return .None }
+    .Some("$provider accepts about $limit of hints, so only the first $fit of ${words.len()} words are sent. Remove rarely used words to stay under the limit.")
+}
+
+@derive(Eq, Show)
+pub struct Imported { pub words: Vec<str>, pub snippets: Vec<conf.Snippet> }
+
+/// Reads what `export_words` and `export_snippets` write, lists of either, and plain words with commas or lines.
+pub fn parse_import(text: str) -> Imported {
+    let start: u64 = 0
+    while text[start..].starts_with("\u{FEFF}") { start += "\u{FEFF}".len() }
+    let plain = kit.trim(text[start..]).clone()
+    let out = Imported { words: [], snippets: [] }
+    let doc: Option<std.json.Value> = if plain.starts_with("[") || plain.starts_with("{") { try std.json.Value.parse(plain) } else { .None }
+    match doc {
+        .Some(v) => collect(v, mut out)
+        .None => out.words = parse_words(plain)
+    }
+    out
+}
+
+/// The parser takes 128 levels, so this ends.
+priv fn collect(v: std.json.Value, mut out: Imported) {
+    match v {
+        .List { items } => for x in items.view_of() { collect(x, mut out) }
+        .Str { value } => for w in parse_words(value) { out.words.push(w.clone()) }
+        .Object { keys, values } => {
+            if text_member(v, "trigger") is .Some(trigger) && text_member(v, "replacement") is .Some(replacement) { out.snippets.push(conf.Snippet { trigger, replacement }) }
+            for key in ["dictionary", "words", "snippets"] { if v.get_view(key) is .Some(x) { collect(x, mut out) } }
+        }
+        _ => {}
+    }
+}
+
+priv fn text_member(v: std.json.Value, key: str) -> Option<str> { if v.get_view(key) is .Some(x) { x.as_str() } else { .None } }
+
+/// The files that are exported, with the members in the order of the Rust app.
+@derive(std.Json)
+priv struct WordsFile { dictionary: Vec<str> }
+@derive(std.Json)
+priv struct SnippetsFile { snippets: Vec<SavedSnippet> }
+@derive(std.Json)
+priv struct SavedSnippet { replacement: str, trigger: str }
+
+pub fn export_words(words: Vec<str>) -> str { std.json.encode_pretty(WordsFile { dictionary: words.clone() }) }
+pub fn export_snippets(snippets: Vec<conf.Snippet>) -> str {
+    std.json.encode_pretty(SnippetsFile { snippets: [SavedSnippet { replacement: s.replacement.clone(), trigger: s.trigger.clone() } for s in snippets] })
+}
+
+/// Adds imported snippets, except those without a trigger or a text and those whose trigger is taken; returns how many.
+pub fn merge_snippets(mut into: Vec<conf.Snippet>, more: Vec<conf.Snippet>) -> u64 {
+    let taken = set_of([kit.lower(kit.trim(s.trigger)) for s in into])
+    let before = into.len()
+    for s in more {
+        let trigger = kit.trim(s.trigger).clone()
+        if trigger.is_empty() || kit.trim(s.replacement).is_empty() || !taken.insert(kit.lower(trigger)) { continue }
+        into.push(conf.Snippet { trigger, replacement: s.replacement.clone() })
+    }
+    into.len() - before
+}
+
+/// Whether a snippet other than number `skip` has this trigger, ignoring case.
+pub fn trigger_taken(snippets: Vec<conf.Snippet>, skip: Option<u64>, trigger: str) -> bool {
+    let wanted = kit.lower(kit.trim(trigger))
+    if wanted.is_empty() { return false }
+    for i in 0..snippets.len() { if skip != .Some(i) && kit.lower(kit.trim(snippets[i].trigger)) == wanted { return true } }
+    false
+}

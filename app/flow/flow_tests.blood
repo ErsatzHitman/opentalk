@@ -1,0 +1,456 @@
+namespace flow
+
+/// A desktop made of words: every action is written down.
+struct World {
+    log: str = "", clip: str = "user", saved: str = "", seq: u64 = 1, now: u64 = 0
+    held_ms: u64 = 0, cancel_at: u64 = 18446744073709551615, front: bool = true, takes: Option<bool> = .None, big: bool = false
+    blocked: bool = false, types: bool = false, nobody: bool = false, denied: bool = false, sent: str = ""
+    /// Bytes on the clipboard, how often it was read and how often the keys were looked at.
+    size: u64 = 1, reads: u32 = 0, probes: u32 = 0
+    /// What does not work.
+    no_put: bool = false, no_type: bool = false, no_send: bool = false
+    /// Esc arrives while the window comes to the front.
+    cancel_in_front: bool = false
+    /// The app reads the text only after this many ms.
+    slow_ms: u64 = 500
+}
+
+layer Fake(h: u64): Desk {
+    fn wait(ms: u32) { std.hot.with_box_mut<World, ()>(h, { mut w => w.now += ms.to_u64() * 1000000 }) }
+    fn now_ns() -> u64 { std.hot.with_box<World, u64>(h, { w => w.now }) }
+    fn cancelled() -> bool { std.hot.with_box<World, bool>(h, { w => w.now >= w.cancel_at }) }
+    fn blocked() -> Option<str> { if std.hot.with_box<World, bool>(h, { w => w.blocked }) { .Some("admin") } else { .None } }
+    fn types_instead(_text: str, _restore: bool) -> bool { std.hot.with_box<World, bool>(h, { w => w.types }) }
+    fn sequence() -> u64 { std.hot.with_box<World, u64>(h, { w => w.seq }) }
+    fn save(cap: u64) -> Saved {
+        std.hot.with_box_mut<World, Saved>(h, { mut w =>
+            w.log.push("save ")
+            w.reads += 1
+            if w.denied { Saved.Denied } else if w.big || w.size > CAP { Saved.Huge } else if w.size > cap { Saved.TooBig } else { w.saved = w.clip.clone(); Saved.Kept }
+        })
+    }
+    fn forget() { std.hot.with_box_mut<World, ()>(h, { mut w => w.saved = "" }) }
+    fn restore() -> bool { std.hot.with_box_mut<World, bool>(h, { mut w => w.log.push("restore "); w.clip = w.saved.clone(); w.seq += 1; true }) }
+    fn put_text(text: str) -> bool { std.hot.with_box_mut<World, bool>(h, { mut w =>
+        if w.no_put { false } else { w.log.push("put "); w.clip = text.clone(); w.seq += 1; w.size = 1; true }
+    }) }
+    fn keep_text() { std.hot.with_box_mut<World, ()>(h, { mut w => w.log.push("keep ") }) }
+    fn modifiers_held() -> bool { std.hot.with_box_mut<World, bool>(h, { mut w => w.probes += 1; w.now < w.held_ms * 1000000 }) }
+    fn to_front() -> bool { std.hot.with_box_mut<World, bool>(h, { mut w => if w.cancel_in_front { w.cancel_at = 0 }; w.front }) }
+    fn takes_text() -> Option<bool> { std.hot.with_box<World, Option<bool>>(h, { w => w.takes }) }
+    fn send_paste() -> bool { std.hot.with_box_mut<World, bool>(h, { mut w => if w.no_send { false } else { w.log.push("send "); let c = w.clip.clone(); w.sent.push(c); true } }) }
+    fn type_text(text: str) -> bool { std.hot.with_box_mut<World, bool>(h, { mut w => if w.no_type { false } else { w.log.push("type "); w.sent.push(text); true } }) }
+    fn delivered() -> Delivery { let (no, now) = std.hot.with_box<World, (bool, u64)>(h, { w => (w.nobody, w.now + w.slow_ms * 1000000) }); if no { .Nowhere } else { .At { ns: now } } }
+}
+
+/// Paste "hi" into `w`; then half a second passes. Returns the outcome and "log|clipboard|sent".
+priv fn go(w: World, restore: bool) -> (Outcome, str) {
+    let h = std.hot.box_new_shared<World>(w.clone())
+    let p = Paster {}
+    let o = provide { Fake(h) } {
+        p.prepare()
+        let o = p.paste("hi", true, restore)
+        Desk.wait(500)
+        p.tick()
+        assert p.due() == 0
+        o
+    }
+    // Whatever the outcome, the user's data does not stay in memory.
+    assert std.hot.with_box<World, str>(h, { w => w.saved.clone() }) == ""
+    let s = std.hot.with_box<World, str>(h, { w => "${w.log}|${w.clip}|${w.sent}" })
+    std.hot.box_drop<World>(h)
+    (o, s)
+}
+
+test "the text arrives and the clipboard comes back" {
+    assert go(World {}, true) == (Outcome.Pasted, "save put send restore |user|hi ")
+    assert go(World { held_ms: 200 }, true) == (Outcome.Pasted, "save put send restore |user|hi ")
+}
+
+test "without restore the text stays" { assert go(World {}, false) == (Outcome.Pasted, "save put send keep |hi |hi ") }
+
+test "the reasons read as in the Rust app, and the limits are its limits" {
+    assert HELD == "Release the hotkey to paste" && BUSY == "Text could not be placed on the clipboard"
+    assert NO_FOCUS == "Text copied \u{2014} could not return to the original window" && BLOCKED == "Text copied \u{2014} the paste keystroke was blocked"
+    assert DENIED == "Text copied. To have it pasted, allow OpenTalk under Privacy & Security > Paste from Other Apps."
+    assert EARLY_CAP == 8 * 1024 * 1024 && CAP == 64 * 1024 * 1024 && HELD_NS == 1500000000
+}
+
+test "the window comes to the front before its field is looked at" {
+    assert go(World { front: false, takes: .Some(false) }, true).0 == Outcome.CopiedOnly { reason: NO_FOCUS }
+    assert go(World { front: false, takes: .Some(false), types: true }, true).0 == Outcome.CopiedOnly { reason: NO_FOCUS }
+}
+
+test "a paste without restore ends what an earlier one owed" {
+    let h = desk(World {})
+    let p = Paster {}
+    provide { Fake(h) } {
+        assert p.paste("a", false, true) is .Pasted && p.due() > 0
+        assert p.paste("b", false, false) is .Pasted && p.due() == 0
+    }
+    let w = done(h)
+    assert w.clip == "b" && w.saved == ""
+}
+
+test "a backup made for a paste that cannot write is dropped" {
+    let h = desk(World { no_put: true })
+    let p = Paster {}
+    provide { Fake(h) } { assert p.paste("a", false, true) == Outcome.CopiedOnly { reason: BUSY } }
+    let w = done(h)
+    assert w.reads == 1 && w.saved == "" && w.clip == "user"
+}
+
+test "what cannot be pasted is left on the clipboard with a reason" {
+    assert go(World { held_ms: 9000 }, true) == (Outcome.CopiedOnly { reason: HELD }, "save put keep |hi |")
+    assert go(World { front: false }, true) == (Outcome.CopiedOnly { reason: NO_FOCUS }, "save put keep |hi |")
+    assert go(World { blocked: true }, true) == (Outcome.CopiedOnly { reason: "admin" }, "save put keep |hi |")
+    assert go(World { takes: .Some(false) }, true) == (Outcome.NoTextField, "save put keep |hi |")
+    assert go(World { nobody: true }, true) == (Outcome.NoTextField, "save put send keep |hi |hi ")
+    assert go(World { denied: true }, true) == (Outcome.CopiedOnly { reason: DENIED }, "save save put keep |hi |")
+}
+
+test "a clipboard that cannot be saved is never replaced" { assert go(World { big: true }, true) == (Outcome.ClipboardPreserved, "save |user|") }
+
+test "cancelling while a key is held puts the clipboard back" {
+    assert go(World { held_ms: 9000, cancel_at: 100000000 }, true) == (Outcome.Cancelled, "save put restore |user|")
+}
+
+test "typing leaves the clipboard alone" { assert go(World { types: true }, true) == (Outcome.Pasted, "save type |user|hi ") }
+
+test "two pastes in a row restore the first clipboard, and a new copy is never overwritten" {
+    let h = std.hot.box_new_shared<World>(World {})
+    let p = Paster {}
+    provide { Fake(h) } {
+        assert p.paste("a", true, true) == Outcome.Pasted
+        Desk.wait(100)
+        p.tick()
+        assert p.paste("b", true, true) == Outcome.Pasted
+        Desk.wait(500)
+        p.tick()
+        assert std.hot.with_box<World, str>(h, { w => "${w.log}|${w.clip}" }) == "save put send put send restore |user"
+        assert p.paste("c", true, true) == Outcome.Pasted
+        std.hot.with_box_mut<World, ()>(h, { mut w => w.clip = "new"; w.seq += 1 })
+        Desk.wait(500)
+        p.tick()
+        assert std.hot.with_box<World, str>(h, { w => w.clip.clone() }) == "new"
+    }
+    std.hot.box_drop<World>(h)
+}
+
+priv fn desk(w: World) -> u64 { std.hot.box_new_shared<World>(w.clone()) }
+/// The desktop as the test left it.
+priv fn done(h: u64) -> World {
+    let out = std.hot.with_box<World, World>(h, { w => w.clone() })
+    std.hot.box_drop<World>(h)
+    out
+}
+priv fn copies(h: u64, text: str) { std.hot.with_box_mut<World, ()>(h, { mut w => w.clip = text.clone(); w.seq += 1 }) }
+priv fn change(h: u64, f: |mut World| -> ()) { std.hot.with_box_mut<World, ()>(h, { mut w => f(mut w) }) }
+
+test "the backup of the start is used once, and only while the clipboard is the same" {
+    let h1 = desk(World {})
+    let p1 = Paster {}
+    provide { Fake(h1) } {
+        p1.prepare()
+        p1.prepare()
+        assert p1.paste("a", false, true) is .Pasted
+        Desk.wait(500)
+        p1.tick()
+        // Nothing was prepared for this one.
+        assert p1.paste("b", false, true) is .Pasted
+        Desk.wait(500)
+        p1.tick()
+    }
+    let w = done(h1)
+    assert w.reads == 2 && w.clip == "user"
+    let h2 = desk(World {})
+    let p2 = Paster {}
+    provide { Fake(h2) } {
+        p2.prepare()
+        copies(h2, "newer")
+        assert p2.paste("a", false, true) is .Pasted
+        Desk.wait(500)
+        p2.tick()
+    }
+    let v = done(h2)
+    assert v.reads == 2 && v.clip == "newer"
+    let h3 = desk(World {})
+    let p3 = Paster {}
+    provide { Fake(h3) } {
+        p3.prepare()
+        copies(h3, "newer")
+        p3.prepare()
+        p3.discard()
+        assert p3.paste("a", false, true) is .Pasted
+    }
+    let u = done(h3)
+    assert u.reads == 3
+}
+
+test "a large clipboard is not kept while talking and is read once more for the paste" {
+    let h = desk(World { size: EARLY_CAP + 1 })
+    let p = Paster {}
+    provide { Fake(h) } {
+        p.prepare()
+        assert std.hot.with_box<World, str>(h, { w => w.saved.clone() }) == ""
+        p.prepare()
+        assert p.paste("a", false, true) is .Pasted
+        Desk.wait(500)
+        p.tick()
+    }
+    let w = done(h)
+    assert w.reads == 2 && w.clip == "user"
+}
+
+test "a clipboard beyond the limit is looked at once and never replaced" {
+    let h1 = desk(World { size: CAP + 1 })
+    let p1 = Paster {}
+    provide { Fake(h1) } {
+        p1.prepare()
+        assert p1.paste("a", false, true) is .ClipboardPreserved
+    }
+    let w = done(h1)
+    assert w.reads == 1 && w.clip == "user" && w.sent == ""
+    // The user made room: now it works.
+    let h2 = desk(World { size: CAP + 1 })
+    let p2 = Paster {}
+    provide { Fake(h2) } {
+        p2.prepare()
+        change(h2) { mut w => { w.size = 5; w.seq += 1 } }
+        assert p2.paste("a", false, true) is .Pasted
+    }
+    let v = done(h2)
+    assert v.reads == 2 && v.sent == "a"
+    // Without a restore the size does not matter.
+    let h3 = desk(World { size: CAP + 1 })
+    let p3 = Paster {}
+    provide { Fake(h3) } {
+        p3.prepare()
+        assert p3.paste("a", false, false) is .Pasted
+    }
+    assert done(h3).clip == "a"
+}
+
+test "an owed clipboard outlives a typed text and a clipboard nobody can write" {
+    let h1 = desk(World {})
+    let p1 = Paster {}
+    provide { Fake(h1) } {
+        assert p1.paste("a", false, true) is .Pasted
+        change(h1) { mut w => w.types = true }
+        assert p1.paste("b", false, true) is .Pasted
+        Desk.wait(500)
+        p1.tick()
+    }
+    let w = done(h1)
+    assert w.clip == "user" && w.sent == "ab"
+    let h2 = desk(World {})
+    let p2 = Paster {}
+    provide { Fake(h2) } {
+        assert p2.paste("a", false, true) is .Pasted
+        change(h2) { mut w => w.no_put = true }
+        assert p2.paste("b", false, true) == Outcome.CopiedOnly { reason: BUSY }
+        Desk.wait(500)
+        p2.tick()
+    }
+    let v = done(h2)
+    assert v.clip == "user" && v.sent == "a"
+}
+
+test "a text that is left on purpose is never replaced by what was owed" {
+    for restore in [true, false] {
+        for step in 0u32..4 {
+            let h = desk(World {})
+            let p = Paster {}
+            provide { Fake(h) } {
+                assert p.paste("a", false, true) is .Pasted
+                change(h) { mut w => if step == 0 { w.blocked = true } else if step == 1 { w.front = false } else if step == 2 { w.types = true; w.no_type = true } else { w.no_send = true } }
+                assert p.paste("b", false, restore) is .CopiedOnly { .. }
+                assert p.due() == 0
+                Desk.wait(500)
+                p.tick()
+            }
+            let w = done(h)
+            assert w.clip == "b"
+        }
+    }
+}
+
+test "what the user copies between two pastes comes back" {
+    let h = desk(World {})
+    let p = Paster {}
+    provide { Fake(h) } {
+        assert p.paste("a", false, true) is .Pasted
+        copies(h, "newer")
+        assert p.paste("b", false, true) is .Pasted
+        Desk.wait(500)
+        p.tick()
+    }
+    let w = done(h)
+    assert w.clip == "newer" && w.sent == "ab"
+}
+
+test "a recording that begins while a clipboard is owed leaves it owed" {
+    let h = desk(World {})
+    let p = Paster {}
+    provide { Fake(h) } {
+        assert p.paste("a", false, true) is .Pasted
+        p.prepare()
+        p.discard()
+        Desk.wait(499)
+        p.tick()
+        assert std.hot.with_box<World, str>(h, { w => w.clip.clone() }) == "a" && p.due() > 0
+        Desk.wait(1)
+        p.tick()
+        assert p.due() == 0
+    }
+    let w = done(h)
+    assert w.clip == "user" && w.reads == 1
+}
+
+test "cancel is honoured until the keystroke and gives the clipboard back at once" {
+    let h1 = desk(World { held_ms: 9000, cancel_at: 10000000 })
+    let p1 = Paster {}
+    provide { Fake(h1) } {
+        assert p1.paste("a", false, true) is .Cancelled
+    }
+    let w = done(h1)
+    assert w.clip == "user" && w.sent == "" && w.now == 10000000 && w.probes == 2
+    let h2 = desk(World { cancel_in_front: true })
+    let p2 = Paster {}
+    provide { Fake(h2) } {
+        assert p2.paste("a", false, true) is .Cancelled
+    }
+    let v = done(h2)
+    assert v.clip == "user" && v.sent == ""
+    let h3 = desk(World { cancel_at: 0 })
+    let p3 = Paster {}
+    provide { Fake(h3) } {
+        assert p3.paste("a", false, true) is .Cancelled
+    }
+    let u = done(h3)
+    assert u.log == "" && u.reads == 0
+    // Without a restore there is nothing to give back.
+    let h4 = desk(World { cancel_in_front: true })
+    let p4 = Paster {}
+    provide { Fake(h4) } {
+        assert p4.paste("a", false, false) is .Cancelled
+    }
+    assert done(h4).log == "put keep "
+    let h5 = desk(World { types: true, cancel_in_front: true })
+    let p5 = Paster {}
+    provide { Fake(h5) } {
+        assert p5.paste("a", false, true) is .Cancelled
+    }
+    assert done(h5).log == ""
+}
+
+test "held keys are waited for, a second and a half and no longer" {
+    let h1 = desk(World { held_ms: 1500 })
+    let p1 = Paster {}
+    provide { Fake(h1) } {
+        assert p1.paste("a", false, true) is .Pasted
+    }
+    assert done(h1).sent == "a"
+    let h2 = desk(World { held_ms: 1501 })
+    let p2 = Paster {}
+    provide { Fake(h2) } {
+        assert p2.paste("a", false, true) == Outcome.CopiedOnly { reason: HELD }
+    }
+    let w = done(h2)
+    assert w.now == HELD_NS && w.probes == 301
+}
+
+test "typed text goes to the clipboard when it is wanted there or cannot be typed" {
+    assert go(World { types: true }, false) == (Outcome.Pasted, "save type put keep |hi |hi ")
+    assert go(World { types: true, no_type: true }, true) == (Outcome.CopiedOnly { reason: BLOCKED }, "save put keep |hi |")
+    assert go(World { types: true, takes: .Some(false) }, true) == (Outcome.NoTextField, "save put keep |hi |")
+    assert go(World { types: true, held_ms: 9000 }, true) == (Outcome.CopiedOnly { reason: HELD }, "save put keep |hi |")
+    assert go(World { types: true, front: false }, true) == (Outcome.CopiedOnly { reason: NO_FOCUS }, "save put keep |hi |")
+}
+
+test "a clipboard that cannot be written says so and nothing is typed or sent" {
+    for w in [World { no_put: true }, World { no_put: true, blocked: true }] {
+        let h1 = desk(w)
+        let p1 = Paster {}
+        provide { Fake(h1) } {
+            p1.prepare()
+            assert p1.paste("a", false, true) == Outcome.CopiedOnly { reason: BUSY }
+            assert p1.due() == 0
+        }
+        let out = done(h1)
+        assert out.clip == "user" && out.sent == "" && out.saved == ""
+    }
+    assert go(World { no_send: true }, true) == (Outcome.CopiedOnly { reason: BLOCKED }, "save put keep |hi |")
+    let h2 = desk(World {})
+    let p2 = Paster {}
+    provide { Fake(h2) } {
+        assert p2.paste("", true, true) is .Pasted
+    }
+    assert done(h2).log == ""
+}
+
+test "quitting gives the clipboard back once the app has read the text, or leaves the text" {
+    let h1 = desk(World {})
+    let p1 = Paster {}
+    provide { Fake(h1) } {
+        assert p1.paste("a", false, true) is .Pasted
+        p1.finish()
+        assert p1.due() == 0
+    }
+    let w = done(h1)
+    assert w.clip == "user" && w.now == 510000000
+    let h2 = desk(World { slow_ms: 60000 })
+    let p2 = Paster {}
+    provide { Fake(h2) } {
+        assert p2.paste("a", false, true) is .Pasted
+        p2.finish()
+        assert p2.due() == 0
+    }
+    let v = done(h2)
+    assert v.clip == "a" && v.log == "save put send keep " && v.now <= 10000000 + FINISH_NS
+    let h3 = desk(World {})
+    let p3 = Paster {}
+    provide { Fake(h3) } {
+        assert p3.paste("a", false, true) is .Pasted
+        copies(h3, "newer")
+        p3.finish()
+    }
+    let u = done(h3)
+    assert u.clip == "newer"
+    let h4 = desk(World {})
+    let p4 = Paster {}
+    provide { Fake(h4) } {
+        p4.prepare()
+        p4.finish()
+    }
+    let n = done(h4)
+    assert n.log == "save " && n.saved == "" && n.now == 0
+}
+
+test "smart spacing adds one space after words and none after white space or unspaced scripts" {
+    for (s, want) in [("hello", "hello "), ("Hello, world.", "Hello, world. "), ("café", "café "), ("한국어", "한국어 "), ("你好 ok", "你好 ok ")] { assert spaced(s) == want }
+    for s in ["", "hi ", "hi\n", "hi\t", " ", "hi\u{A0}", "你好", "です。", "コンピューター", "こんにちは", "\u{FF01}", "\u{FF76}", "\u{20000}", "\u{FE30}", "\u{1F200}"] { assert spaced(s) == s }
+}
+
+/// The character with this number, from 0x800 on, in UTF-8.
+priv fn letter(code: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    if code < 0x10000 { out.push_byte((0xE0 | code >> 12).to_u8()) }
+    else { out.push_byte((0xF0 | code >> 18).to_u8()); out.push_byte((0x80 | code >> 12 & 63).to_u8()) }
+    out.push_byte((0x80 | code >> 6 & 63).to_u8())
+    out.push_byte((0x80 | code & 63).to_u8())
+    out.to_str() ?? ""
+}
+
+test "the unspaced scripts begin and end where the Rust app has them" {
+    let ends: [u32; 34] = [0x2E80, 0x2FDF, 0x3000, 0x303F, 0x3041, 0x3096, 0x309D, 0x30FF, 0x31F0, 0x31FF, 0x32D0, 0x32FE, 0x3300, 0x3357, 0x3400, 0x4DBF, 0x4E00, 0x9FFF,
+        0xF900, 0xFAFF, 0xFE10, 0xFE1F, 0xFE30, 0xFE4F, 0xFF00, 0xFF65, 0xFF66, 0xFF9F, 0x1B000, 0x1B16F, 0x1F200, 0x1F200, 0x20000, 0x323AF]
+    let outside: [u32; 27] = [0x2E7F, 0x2FE0, 0x2FFF, 0x3040, 0x3097, 0x309C, 0x3100, 0x31EF, 0x3200, 0x32CF, 0x32FF, 0x3358, 0x33FF, 0x4DC0, 0x4DFF, 0xA000, 0xF8FF, 0xFB00,
+        0xFE0F, 0xFE20, 0xFE2F, 0xFE50, 0xFEFF, 0xFFA0, 0x1AFFF, 0x1F201, 0x323B0]
+    for (codes, unspaced) in [(ends.to_vec(), true), (outside.to_vec(), false)] {
+        for code in codes {
+            let s = letter(code)
+            assert !s.is_empty() && spaced(s) == if unspaced { s.clone() } else { "$s " }
+        }
+    }
+}

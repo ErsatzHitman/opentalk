@@ -1,0 +1,11 @@
+{"fn":"registry.llm","cases":[
+{"in":"groq","out":{"base_url":"https://api.groq.com/openai/v1","enterprise":false,"key_url":"https://console.groq.com/keys","models":["openai/gpt-oss-20b","openai/gpt-oss-120b","qwen/qwen3.8-27b"],"name":"Groq","secret":"groq"}},
+{"in":"custom","out":{"base_url":"","enterprise":false,"key_url":"","models":[],"name":"Custom","secret":"custom_llm"}},
+{"in":"gemini","out":{"base_url":"https://generativelanguage.googleapis.com/v1beta","enterprise":false,"key_url":"https://aistudio.google.com/apikey","models":["gemini-3.5-flash-lite","gemini-3.5-flash"],"name":"Gemini","secret":"gemini"}},
+{"in":"openai","out":{"base_url":"https://api.openai.com/v1","enterprise":false,"key_url":"https://platform.openai.com/api-keys","models":["gpt-5-nano","gpt-5-mini","gpt-4.1-nano","gpt-4.1-mini"],"name":"OpenAI","secret":"openai"}},
+{"in":"vertex","out":{"base_url":"","enterprise":true,"key_url":"","models":["gemini-3.5-flash-lite"],"name":"Google Vertex AI","secret":"vertex_service_account_json"}},
+{"in":"bedrock","out":{"base_url":"","enterprise":true,"key_url":"","models":["anthropic.claude-haiku-4-5"],"name":"AWS Bedrock","secret":"aws_access_key_id"}},
+{"in":"anthropic","out":{"base_url":"https://api.anthropic.com/v1","enterprise":false,"key_url":"https://console.anthropic.com/settings/keys","models":["claude-haiku-4-5","claude-sonnet-5"],"name":"Anthropic","secret":"anthropic"}},
+{"in":"openrouter","out":{"base_url":"https://openrouter.ai/api/v1","enterprise":false,"key_url":"https://openrouter.ai/keys","models":["nvidia/nemotron-3-super-120b-a12b:free","google/gemma-4-31b-it:free","nvidia/nemotron-3.5-lightning:free"],"name":"OpenRouter","secret":"openrouter"}},
+{"in":"azure-openai","out":{"base_url":"","enterprise":true,"key_url":"","models":[],"name":"Azure OpenAI","secret":"azure_openai"}}
+]}

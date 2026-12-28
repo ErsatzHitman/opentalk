@@ -1,0 +1,11 @@
+{"fn":"llm.providers.anthropic.parse","cases":[
+{"in":{"key":"sk-test-key-12345","v":{}},"out":{"err":{"InvalidOutput":"empty completion (no text in response)"}}},
+{"in":{"key":"sk-test-key-12345","v":{"error":{"code":404,"message":"No endpoints"}}},"out":{"err":{"InvalidOutput":"empty completion (no text in response)"}}},
+{"in":{"key":"sk-test-key-12345","v":{"content":[{"text":"Can you send me the report by Friday?","type":"text"}],"stop_reason":"end_turn"}},"out":{"ok":"Can you send me the report by Friday?"}},
+{"in":{"key":"k","v":{"content":[],"stop_reason":"max_tokens"}},"out":{"err":{"InvalidOutput":"empty completion (max_tokens)"}}},
+{"in":{"key":"k","v":{"error":{"message":"x","type":"overloaded_error"},"type":"error"}},"out":{"err":{"Http":{"detail":"x","status":502}}}},
+{"in":{"key":"sk-ant-test-12345","v":{"content":[{"text":"Clean.","type":"text"}],"stop_reason":"end_turn"}},"out":{"ok":"Clean."}},
+{"in":{"key":"sk-ant-test-12345","v":{"content":[{"text":"<think>x</think>Can you send me the report by Friday?","type":"text"}]}},"out":{"ok":"<think>x</think>Can you send me the report by Friday?"}},
+{"in":{"key":"k","v":{"content":[{"thinking":"...","type":"thinking"},{"text":"Hello.","type":"text"},{"text":" World.","type":"text"}]}},"out":{"ok":"Hello. World."}},
+{"in":{"key":"sk-ant-test-12345","v":{"content":[{"text":"<think>x</think>Can we move the meeting from Thursday to Friday afternoon? The client is out on Thursday.","type":"text"}]}},"out":{"ok":"<think>x</think>Can we move the meeting from Thursday to Friday afternoon? The client is out on Thursday."}}
+]}

@@ -1,0 +1,15 @@
+/// The six C calls of the Rune bridge.
+Package {
+    name: "ui"
+    deps: [
+        Dep { name: "tree" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "rb_*",
+        ]
+        linux: Link { libs: ["runebridge"], lib_dirs: ["vendor/linux"] }
+        macos: Link { libs: ["runebridge"], lib_dirs: ["vendor/mac"] }
+        windows: Link { libs: ["runebridge"], lib_dirs: ["vendor/win"] }
+    }
+}

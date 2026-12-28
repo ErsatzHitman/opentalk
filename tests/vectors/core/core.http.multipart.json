@@ -1,0 +1,3 @@
+{"fn":"core.http.multipart","cases":[
+{"in":{"boundary":"BOUNDARY","parts":[["text","model","whisper-1"],["file","file","audio.wav","audio/wav","RIFF"],["text","prompt","é, \"q\"\r\nx"]]},"out":{"body":"--BOUNDARY\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n--BOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF\r\n--BOUNDARY\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\né, \"q\"\r\nx\r\n--BOUNDARY--\r\n","content_type":"multipart/form-data; boundary=BOUNDARY"}}
+]}

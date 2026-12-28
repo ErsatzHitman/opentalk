@@ -1,0 +1,8 @@
+{"fn":"llm.enterprise.authority","cases":[
+{"in":{"url":"http://127.0.0.1:1/model/anthropic.claude-haiku-4-5/converse"},"out":"127.0.0.1:45369"},
+{"in":{"url":"http://127.0.0.1:1/model/us.anthropic.claude-sonnet-5-20990101-v1%3A0/converse"},"out":"127.0.0.1:46573"},
+{"in":{"url":"https://h.example.com"},"out":"h.example.com"},
+{"in":{"url":"http://127.0.0.1:1/x?y"},"out":"127.0.0.1:8080"},
+{"in":{"url":"http://127.0.0.1:1/model/m/converse"},"out":"127.0.0.1:34043"},
+{"in":{"url":"http://127.0.0.1:1/model/anthropic.claude-haiku-4-5%3A0/converse"},"out":"127.0.0.1:43449"}
+]}

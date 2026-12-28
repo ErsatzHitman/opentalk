@@ -1,49 +1,124 @@
 # OpenTalk
 
-**Voice dictation for Windows, in one small native executable.** Press a hotkey in any app, speak, press it again,
-and clean text is typed where your cursor is.
+**Voice dictation for Windows, macOS and Linux, in one small native app.** Press a hotkey in any app, speak, press it
+again, and clean text is typed where your cursor is.
 
-- **Light:** a single ~4 MB portable `.exe` with no installer, no runtime and no web view. It uses close to 0% CPU when idle.
+- **Light:** a native program without a web view. No installer and no account, and nothing runs besides OpenTalk itself.
 - **Cloud or local:** bring your own key for a cloud provider (OpenAI, Groq, Deepgram, Gemini and more), or download
-  one of 15 local models (Parakeet, Whisper, Qwen3-ASR, Moonshine and more) that run on your PC with no key, so audio
-  never leaves the machine. There is no account and no telemetry.
+  one of 15 local models (Parakeet, Whisper, Qwen3-ASR, Moonshine and more) that run on your computer with no key, so audio
+  never leaves the machine. There is no telemetry.
 - **Clean output:** filler words ("um", "you know"), stutters and transcription glitches are removed locally in a few
   milliseconds. Optional AI cleanup and a spoken *"rewrite this concisely"* command run on an AI model of your choice.
-- **Pleasant to use:** a floating glass pill shows a live waveform while you talk, and everything else lives in a
-  compact tray popup.
+- **Pleasant to use:** a floating pill shows a live waveform while you talk, and everything else lives in a compact popup
+  in the tray (Windows, Linux) or menu bar (Mac). On the Mac both use the system's own glass.
 
-OpenTalk is a Rust re-implementation of [OpenWhispr](https://github.com/OpenWhispr/openwhispr)'s dictation experience,
-focused on a tiny footprint. It runs on Windows 10 and Windows 11, x64.
+OpenTalk re-creates [OpenWhispr](https://github.com/OpenWhispr/openwhispr)'s dictation experience. It is written in
+[Blood](https://github.com/anomalyco/blood) and draws its windows with [Rune](https://github.com/anomalyco/rune). There
+is also an [app for Android](android/README.md).
 
-## Install
+| System | Needs |
+|---|---|
+| Windows | Windows 10 or 11, x64 |
+| Mac | macOS 15 or later, Apple silicon or Intel. For macOS 13 and 14 take [version 1.1](#version-1) |
+| Linux | x86-64 with glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora, RHEL 9 or later), X11 or Wayland |
 
-1. Download `opentalk.exe` from the [latest release](https://github.com/ErsatzHitman/opentalk/releases/latest).
-2. Put it anywhere you like (for example `C:\Tools\OpenTalk\`) and double-click it.
+> **Version 2 is new.** It is tested on Linux, mostly without a real screen; on Windows and on Macs nobody has used it for
+> everyday work yet. Until it is released, a [preview](https://github.com/ErsatzHitman/opentalk/releases/tag/next) may be on the
+> releases page, and [version 1](#version-1) is the one for everyday use.
 
-That's it: there is no installer, and nothing else is needed.
+## Install on Windows
 
-- **SmartScreen warning:** the exe is not code-signed, so Windows may warn the first time. Click **More info → Run anyway**.
-- **Checking the download:** each release lists the file's SHA-256 next to it in `opentalk.exe.sha256`:
-  `Get-FileHash .\opentalk.exe -Algorithm SHA256`.
+1. Download `OpenTalk-windows-x64.zip` from the [releases page](https://github.com/ErsatzHitman/opentalk/releases).
+2. Unpack it, put the folder `OpenTalk` anywhere you like (for example `C:\Tools\OpenTalk\`) and double-click
+   `opentalk.exe` in it. The program needs the other files of the folder beside it.
+
+- **SmartScreen warning:** the program is not code-signed, so Windows may warn the first time. Click **More info → Run
+  anyway**.
+- **Checking the download:** `Get-FileHash .\OpenTalk-windows-x64.zip -Algorithm SHA256` must print the value in
+  `OpenTalk-windows-x64.zip.sha256`.
 - **Start with Windows:** turn on **Settings → Preferences → Launch at login**.
-- **Uninstall:** quit OpenTalk from its tray menu, delete the exe, and optionally delete `%APPDATA%\OpenTalk`, which
-  holds your settings, history and encrypted keys.
+- **Update:** quit OpenTalk and replace the folder. Coming from version 1, delete the old `opentalk.exe`; settings, history
+  and keys stay.
+- **Uninstall:** turn *Launch at login* off, quit OpenTalk from its tray menu, delete the folder, and optionally delete
+  `%APPDATA%\OpenTalk`, which holds your settings, history and encrypted keys.
+
+## Install on a Mac
+
+1. Download `OpenTalk.dmg` from the [releases page](https://github.com/ErsatzHitman/opentalk/releases). Open it and drag
+   OpenTalk to **Applications**. Start it from there, not from the disk image or Downloads.
+2. **Get past Gatekeeper.** The app is not notarized by Apple, so macOS blocks the first start and says *"OpenTalk" Not
+   Opened*:
+   1. Click **Done** (not *Move to Trash*).
+   2. Open **System Settings → Privacy & Security** and scroll down to *Security*. Next to *"OpenTalk" was blocked…*
+      click **Open Anyway**. The button stays for about an hour after the attempt.
+   3. Click **Open Anyway** again and confirm with your password or Touch ID.
+
+   If you prefer the terminal: `xattr -dr com.apple.quarantine /Applications/OpenTalk.app`.
+3. **Allow two things** when OpenTalk asks:
+   - **Microphone:** click *Allow*.
+   - **Control of your Mac**, for the global hotkey and for pasting into other apps. The page in
+     **System Settings → Privacy & Security** has a different name on each version:
+
+     | macOS | Page | What to do |
+     |---|---|---|
+     | 15 and 26 | **Accessibility** | Switch on OpenTalk |
+     | 27.0 to 27.2 | **Device Control and Data Access** | Switch on OpenTalk |
+     | 27.3 and later | **System & App Protection Override** | Click **+**, add OpenTalk, choose *Override System Protections* (not *Choose Apps*, which limits it to those apps) and confirm |
+
+OpenTalk has no Dock icon: it lives in the menu bar.
+
+- **After an update** macOS can forget both permissions, because the app is not signed with an Apple certificate. The
+  switch may still look on. Remove OpenTalk from the list with **−**, add it again, and restart it. macOS may also ask
+  for your login password once, so that the new version can read your saved API keys: choose *Always Allow*.
+- **Checking the download:** `shasum -a 256 OpenTalk.dmg` must print the value in `OpenTalk.dmg.sha256`.
+- **Start at login:** turn on **Settings → Preferences → Launch at login**.
+- **Uninstall:** turn *Launch at login* off, quit OpenTalk from its menu bar popup, and move the app to the Trash. Your
+  settings, history and encrypted keys are in `~/Library/Application Support/OpenTalk`.
+
+## Install on Linux
+
+1. Download `OpenTalk-linux-x86_64.tar.gz` from the [releases page](https://github.com/ErsatzHitman/opentalk/releases).
+2. Unpack it and run `./install.sh` in the folder `opentalk`. It installs for your user, without root, and names the
+   packages to install if a library is missing. Start OpenTalk from the application menu.
+
+`OpenTalk-x86_64.AppImage` is the same program in one file that needs no installation.
+
+What works depends on the desktop, because Wayland leaves the hotkey, pasting and floating windows to it:
+
+- **X11:** everything.
+- **GNOME and KDE on Wayland:** they ask once whether OpenTalk may use a global shortcut and type into other apps. GNOME
+  shows no tray icons without the *AppIndicator* extension; open OpenTalk from the application menu then.
+- **Sway, Hyprland, niri and others:** where the desktop offers no global shortcuts, let the compositor call `opentalk --press` and
+  `opentalk --release`. **Settings → Hotkeys** shows the lines for its configuration.
+- **Graphics:** the pill needs a Vulkan driver. Without one OpenTalk uses an ordinary window in its place.
+- **Update:** run the new `install.sh`. **Uninstall:** `./install.sh --uninstall`. Your settings, history and
+  encrypted keys stay in `~/.local/share/opentalk`.
+
+## Version 1
+
+Version 1, written in Rust, was one small `opentalk.exe` for Windows and an app for macOS 13 and later. Its last release,
+**1.1**, is the one for macOS 13 and 14 and stays on the
+[releases page](https://github.com/ErsatzHitman/opentalk/releases). Until 1.1 is out, take the
+[latest build](https://github.com/ErsatzHitman/opentalk/releases/tag/latest). Both versions read the same settings,
+history and keys.
 
 ## Set up (one minute)
 
-On first launch OpenTalk opens **Settings → Speech-to-Text** in the tray popup. Choose one option:
+On first launch OpenTalk opens **Settings → Speech-to-Text** in the popup (on a Mac, first the Permissions page, which
+leads there). Choose one option:
 
 - **Bring your own key** (cloud):
   1. **Pick a provider:** Groq, OpenAI, Deepgram, Gemini, Mistral, xAI, AssemblyAI, Corti, Tinfoil, OpenRouter, or a
      custom / Azure OpenAI endpoint.
-  2. **Paste your API key** and press **Save**. Keys are encrypted with Windows DPAPI for your user account.
+  2. **Paste your API key** and press **Save**. Keys are encrypted for your user account (with Windows
+     DPAPI, or with a key in the Mac's login keychain or the keyring of your Linux desktop).
   3. **Press ▶ Test** to check the key and model.
-- **Use a local model** (on this PC, no key):
+- **Use a local model** (on this computer, no key):
   1. **Tap a model** to download it once. Badges show which to pick: **Best overall** (Parakeet TDT 0.6B v3),
      **Most accurate**, **Low-end PCs**, **Fastest** and others. See [docs/LOCAL_MODELS.md](docs/LOCAL_MODELS.md) for
      the evidence behind each.
   2. **Wait for the download.** OpenTalk switches to the model when the download finishes, and the first one also
-     fetches the 27 MB engine.
+     fetches the engine (20 to 35 MB).
   3. **Press ▶ Test** on the same page to check it.
 
 Optional, under **Settings → Cleanup & AI**:
@@ -61,22 +136,23 @@ Optional, under **Settings → Cleanup & AI**:
 
 | Do this | To |
 |---|---|
-| **Ctrl + Win** (default hotkey) | Start dictating; press again to stop and paste |
+| **Ctrl + Win** (Linux: **Ctrl + Super**), on a Mac **Control + Command** (default hotkey) | Start dictating; press again to stop and paste |
 | Hold the hotkey (with *Push to talk*) | Record while held; release to paste |
 | **Esc**, or the pill's **✕** | Cancel the current dictation |
 | Click the pill / right-click it | Start or stop / hide it for now |
-| Click the **tray icon** | Open the popup: status, History, Dictionary, Settings, recent dictations |
+| Click the **tray icon** (Mac: menu bar icon) | Open the popup: status, History, Dictionary, Settings, recent dictations |
 | End with *"…rewrite this concisely"* | Paste a concise AI rewrite instead of what you said |
 | *"…rewrite this concisely and make it formal"* | Rewrite following your extra instructions |
 
 **While you record,** the pill shows the app the text will go to and a live waveform. The waveform follows your voice
 and breathes gently when you're silent, so you can always tell the microphone is live. When you stop, the pill glows
-while the text is transcribed, then the text is pasted into that app. Your clipboard is restored afterwards, and the
-dictated text never appears in Win + V clipboard history.
+while the text is transcribed, then the text is pasted into that app. Your clipboard is restored afterwards. On Windows the
+dictated text is marked so that it stays out of the Win + V clipboard history. On the Mac it is marked as temporary, which
+clipboard managers that follow [nspasteboard.org](https://nspasteboard.org) respect.
 
 **If nothing can take text** (the desktop, a button, a web page with no field selected), the text is not pasted
-into nowhere: it is copied to the clipboard and a small **Copied** bubble pops out of the pill. Press Ctrl + V where
-you want it.
+into nowhere: it is copied to the clipboard and a small **Copied** bubble pops out of the pill. Press Ctrl + V
+(Command + V) where you want it.
 
 **Messages** pop out of the pill as the same small bubble as **Copied**: a red mark and a short title such as
 *Connection problem* or *Rewrite timed out*. Hovering holds it; the details are in the log. **If a transcription
@@ -102,63 +178,80 @@ client is out on Thursday, rewrite this concisely."*
 
 ## Configure
 
-Everything is in the tray popup under **Settings**, and changes apply immediately:
+Everything is in the popup under **Settings**, and changes apply immediately:
 
 | Page | Options |
 |---|---|
 | Preferences | Theme (light / dark / system), sounds, pause media, mute system audio while dictating, auto-paste, keep text on the clipboard, floating pill (auto-hide, position, app bubble), language, microphone, launch at login |
-| Hotkeys | Dictation hotkey (modifier-only combos such as Ctrl + Win allowed), Tap or Push to talk, Start-menu suppression |
+| Hotkeys | Dictation hotkey (modifier-only combos such as Ctrl + Win or Control + Command allowed), Tap or Push to talk, Start-menu suppression (Windows) |
 | Speech-to-Text | **Bring your own key**: provider, model, API key, custom endpoint, streaming, test. **Use a local model**: download, use, test or delete any of the 15 local models |
 | Cleanup & AI | AI rewrite and AI cleanup, each with its own model (and cleanup's editable prompt), the AI provider they share, on-device cleanup |
 | Privacy & Data | History on/off and retention, keep failed audio for Retry, clear history |
 | About | Version, data and log folders, reset app data |
 
-Settings are saved to `%APPDATA%\OpenTalk\config.json`. Running `opentalk.exe --settings` opens the popup, and so does
-launching the exe a second time.
+Settings are saved to `config.json` in `%APPDATA%\OpenTalk` (Windows), `~/Library/Application Support/OpenTalk` (Mac)
+or `~/.local/share/opentalk` (Linux).
+Starting OpenTalk a second time opens the popup.
 
 ## Privacy
 
-- **Audio:** OpenTalk records **only** between start and stop. With a local model it never leaves your PC.
+- **Audio:** OpenTalk records **only** between start and stop. With a local model it never leaves your computer.
   With a cloud provider it goes over HTTPS / WSS to the provider you picked, nowhere else. Audio is never written to disk. After a failed transcription it
   stays in memory for Retry until the next dictation or until you quit.
 - **Text:** your transcribed text, never audio, goes to your AI model only when AI cleanup is on or when you say the
   rewrite phrase.
-- **Keys:** API keys are encrypted with Windows DPAPI in `%APPDATA%\OpenTalk\secrets.json` and are never logged.
+- **Keys:** API keys are encrypted in `secrets.json` in OpenTalk's data folder, with Windows DPAPI or with a key kept in
+  the Mac's login keychain or your Linux desktop's keyring. On a Linux desktop without a keyring that key lies in a file
+  beside them that only you can read. They are never logged.
 - **History:** history is a local file (`history.jsonl`) that you can turn off, auto-prune or clear.
 - **No telemetry:** there is no telemetry, no analytics and no account. Local model downloads come from the
   sherpa-onnx releases (GitHub), PyPI, npm and Hugging Face.
-- **Screen capture:** the pill is hidden from screenshots and screen sharing. Its glass effect needs a clean copy of
-  the screen behind it.
+- **Screen:** OpenTalk never captures it. The pill is visible in screenshots and when you share your screen.
 
 ## Troubleshooting
+
+On Windows:
 
 - **Nothing is pasted into an app running as administrator.** Windows blocks this. OpenTalk tells you, and the text is
   left on the clipboard.
 - **Terminals:** OpenTalk pastes with Ctrl + Shift + V where that is the convention.
 - **The hotkey opens the Start menu.** Keep **Settings → Hotkeys → Start-menu suppression** on for Win combos.
+
+On a Mac:
+
+- **The hotkey does nothing, or the text is copied but not pasted.** The control permission is missing or belongs to an
+  older version: see *After an update* under [Install on a Mac](#install-on-a-mac).
+- **"OpenTalk is damaged and can't be opened".** The download is incomplete or was changed. Download it again.
+- **Esc does not cancel while a password field has the keyboard.** macOS hides keys from other apps there (*secure
+  keyboard entry*; Terminal can switch it on for good). Click the pill's ✕ instead.
+- **A local server is not reached.** macOS 15 and later ask before an app may talk to other devices on your network.
+  Check **System Settings → Privacy & Security → Local Network**.
+
+On every system:
+
 - **Logs:** they are in the folder shown on **Settings → About**. Set `OPENTALK_LOG=debug` for more detail.
 
 ## Build from source
 
-You need Rust (stable) with the `x86_64-pc-windows-gnu` target and mingw-w64. MSVC is not needed.
+You need [Blood](https://github.com/anomalyco/blood) 0.0.25 and Rust, which builds the bridge to Rune. On Linux:
 
-```powershell
-rustup target add x86_64-pc-windows-gnu
-cargo build --release --target x86_64-pc-windows-gnu   # → target\x86_64-pc-windows-gnu\release\opentalk.exe
-cargo test  --target x86_64-pc-windows-gnu
+```sh
+tools/ci/install_blood.sh                # Blood into ~/.blood
+sudo tools/linux/build_packages.sh       # compilers and libraries, on Debian, Ubuntu or a RHEL 9 container
+tools/native/build.sh                    # the bridge, libsodium and the loopback library
+tools/linux/package.sh dist              # the .tar.gz and the AppImage
+tools/dev/check.sh                       # all checks and tests
 ```
 
-The whole build and most tests also run on Linux, cross-compiled and executed under Wine. Every push to `main` and
-every `v*` tag is built by [GitHub Actions](.github/workflows/release.yml) and published to Releases.
-See **[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)** for the Linux setup, desktop and live tests, the command-line tools,
-the source layout and the benchmark. The design spec is in [docs/SPEC.md](docs/SPEC.md).
+See **[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)** for Windows and the Mac, signing, releases, the tests and the command-line
+tools, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the program is made.
 
 ## Contributing
 
 Issues and pull requests are welcome. Before opening a PR, please:
 
-- run `cargo test` and `cargo clippy --all-targets`;
-- update the relevant goldens or snapshots if the UI changes on purpose (see docs/DEVELOPMENT.md);
+- run `tools/dev/check.sh`;
+- update the snapshots and reference pictures if the UI changes on purpose (see docs/DEVELOPMENT.md);
 - never commit API keys. Live tests read them from the environment (`OPENTALK_SECRET_<PROVIDER>`), and `.env` is
   git-ignored.
 
@@ -169,4 +262,5 @@ To report a security issue privately, see [SECURITY.md](SECURITY.md).
 [MIT](LICENSE) © ErsatzHitman and the OpenTalk contributors.
 
 OpenTalk re-implements behaviour and design from [OpenWhispr](https://github.com/OpenWhispr/openwhispr) (MIT,
-© 2024 OpenWhispr Team). Its licence notice is reproduced in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+© 2024 OpenWhispr Team). Its licence, and those of Blood, Rune and the libraries in the packages, are in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md); `opentalk --licenses` prints them.

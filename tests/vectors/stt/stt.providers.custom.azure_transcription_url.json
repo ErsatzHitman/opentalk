@@ -1,0 +1,7 @@
+{"fn":"stt.providers.custom.azure_transcription_url","cases":[
+{"in":{"deployment":" ","raw":"https://my-res.openai.azure.com"},"out":null},
+{"in":{"deployment":"whisper","raw":"https://my-res.openai.azure.com"},"out":"https://my-res.openai.azure.com/openai/deployments/whisper/audio/transcriptions?api-version=2024-10-21"},
+{"in":{"deployment":"my deploy","raw":"https://my-res.openai.azure.com/"},"out":"https://my-res.openai.azure.com/openai/deployments/my%20deploy/audio/transcriptions?api-version=2024-10-21"},
+{"in":{"deployment":"w","raw":"https://my-res.openai.azure.com/?api-version=2025-01-01-preview"},"out":"https://my-res.openai.azure.com/openai/deployments/w/audio/transcriptions?api-version=2025-01-01-preview"},
+{"in":{"deployment":"other","raw":"https://my-res.openai.azure.com/openai/deployments/w/audio/transcriptions?api-version=2024-06-01"},"out":"https://my-res.openai.azure.com/openai/deployments/w/audio/transcriptions?api-version=2024-06-01"}
+]}

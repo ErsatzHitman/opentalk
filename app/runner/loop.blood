@@ -1,0 +1,184 @@
+/// The app loop. It owns all state; nothing here waits for a disk, a network or another program.
+namespace runner
+
+pub bundle System = { plat.Keys, plat.Board, plat.Host, plat.Shell, plat.Consent, plat.Secrets, plat.Login, plat.Apps }
+pub bundle Inside = { Queues, Screen, mic.Mic, mic.Cues, room.Room, api.Cancels, stt.Speech, work.Servers, local.Engine, store.Log, std.sys.Clock }
+
+/// The number of the popup's window at the bridge; 1 and 2 are those of the pill.
+pub const POPUP: u32 = 3
+
+/// How this start came about.
+@derive(Copy)
+pub struct Launch {
+    /// The page that was asked for on the command line.
+    pub page: Option<nav.Route> = .None
+    /// At login: nothing opens by itself.
+    pub hidden: bool = false
+    /// Tests: keys that a program types count too.
+    pub allow_injected: bool = false
+    /// False for a test instance, which leaves the login entry of the real app alone.
+    pub sync_login: bool = true
+    /// When the program began, for the line "ready in ..." of the log; 0: nobody wants it.
+    pub began_ns: u64 = 0
+}
+
+@derive(Copy)
+priv struct Due { timer: core.Timer, turn: u64, at_ns: u64 }
+
+pub struct App {
+    pub core: core.State
+    pub launch: Launch = Launch {}
+    pill: pill.Pill
+    popup: popup.Popup
+    out: tree.Ui
+    timers: Vec<Due> = []
+    /// When the pill and the popup want their `Tick`.
+    pill_at: Option<u64> = .None
+    popup_at: Option<u64> = .None
+    // --- recordings and jobs, see `job.blood`
+    sounds: Vec<Sound> = []
+    /// Jobs whose sound has not come yet.
+    waiting: Vec<Wanted> = []
+    /// The recording whose microphone runs or is to be opened; 0: none.
+    live: u64 = 0
+    asked: Option<Asked> = .None
+    pace: Pace = Pace {}
+    gate: Gate = Gate {}
+    probing: Probing = Probing {}
+    // --- what the pages show, see `facts.blood`
+    data: page.Data
+    /// The popup has not been told of the newest `data`, settings or phase.
+    news: bool = true
+    /// How many of the newest dictations the pages want.
+    newest: u32 = NEWEST
+    /// `utc_offset` was asked for in this quarter of an hour.
+    quarter: i64 = -1
+    /// How often the settings were saved: older ones, read from the disk before that, do not count.
+    saves: u64 = 0
+    /// What was given to lane Files after the last `Reset`.
+    behind: Behind = Behind {}
+    /// The keys, and the place for the tray icon, are known: the first answer has come.
+    keys_known: bool = false
+    tray_known: bool = false
+    // --- the popup
+    opening: Option<Opening> = .None
+    /// What the popup is to hear when it is done with what it says now.
+    later: Vec<popup.In> = []
+    speaking: bool = false
+    /// Its button "Quit" was pressed: carried out when it has said everything.
+    wants_quit: bool = false
+    /// It records a hotkey.
+    capturing: bool = false
+    // --- the look
+    icons: Icons = Icons {}
+    /// The app in the bubble.
+    bubble: Option<plat.Target> = .None
+    /// Rows of the popup that wait for a picture.
+    rows: Vec<plat.Target> = []
+    /// The system's colours are dark, and it wants no motion.
+    dark: bool = true
+    still: bool = false
+    /// The tray icon that is shown.
+    tray: Option<core.Phase> = .None
+    /// Why there is no hotkey, until it is known whether a permission is missing (macOS).
+    lost: Option<str> = .None
+    leave: bool = false
+    /// Rune is gone: trees go nowhere.
+    blind: bool = false
+}
+
+/// `data`: what `main` knows: the system, the version, the folders.
+pub fn App.new(cfg: conf.Config, os: hotkey.Os, move data: page.Data) -> App {
+    let state = core.State.new(cfg, os)
+    App { pill: pill.Pill.new(state.cfg, os), popup: popup.Popup.new(state.cfg, data.clone()), core: move state, out: tree.Ui.new(), data: move data }
+}
+
+/// Runs until the core says `Shutdown`, then leaves in order (`leave.blood`).
+pub fn App.run(mut a: App) needs { System, Inside } {
+    a.begin()
+    if a.launch.began_ns > 0 { store.Log.say("", "ready in ${ms_since(a.launch.began_ns).to_u64()} ms") }
+    while !a.leave { a.turn(1000) }
+    a.go()
+}
+
+/// The next thing that happens, or that is due, waiting up to `most_ms` for it.
+pub fn App.turn(mut a: App, most_ms: u64) needs { System, Inside } {
+    if Queues.next(a.wait_ms(most_ms)) is .Some(n) { a.hear(move n) }
+    a.ring()
+    a.tell_news()
+    a.send()
+}
+
+/// Everything that is due before then, ends the waiting.
+pub fn App.wait_ms(a: App, most_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let first = now + most_ms * 1000000
+    for d in a.timers { first = std.num.min(first, d.at_ns) }
+    for w in a.waiting { if w.until_ns > 0 { first = std.num.min(first, w.until_ns) } }
+    for at in [a.pill_at, a.popup_at] { if at is .Some(t) { first = std.num.min(first, t) } }
+    if a.opening is .Some(o) { first = std.num.min(first, o.until_ns) }
+    if a.asked is .Some(s) { first = std.num.min(first, s.until_ns) }
+    if first > now { (first - now + 999999) / 1000000 } else { 0 }
+}
+
+/// The system starts first, because it answers from other threads: the hotkey, then the microphone.
+/// Nothing here waits for an answer.
+pub fn App.begin(mut a: App) needs { System, Inside } {
+    if (try hotkey.parse(a.core.cfg.hotkey, a.core.os)) is .Ok(spec) { plat.Keys.start(spec, a.launch.allow_injected) }
+    plat.Keys.tell(.MaskStartMenu { on: a.core.cfg.suppress_start_menu })
+    for i in assets.icons() { a.out.icon_def(i.number(), i.svg()) }
+    a.colours()
+    let first = a.core.begin()
+    a.carry_out(first)
+    room.Room.tell(.Open { cues: a.core.cfg.audio_cues, media: a.core.cfg.pause_media })
+    a.prepare_mic()
+    a.data.key_route = plat.Keys.route()
+    a.data.cleanup_prompt = llm.system_prompt("", a.core.cfg.language, [])
+    if a.launch.sync_login { Queues.give(.SyncLogin) }
+    a.give_later(.Warm { cfg: a.core.cfg.clone() })
+    Queues.give(.Permissions)
+    Queues.give(.Fetch { need: .KeyState })
+    a.fetch_newest()
+    if !a.launch.hidden || a.core.os is .Mac { a.opening = .Some(Opening { until_ns: std.sys.Clock.now() + OPEN_MS * 1000000 }) }
+    a.tell_news()
+    a.send()
+}
+
+pub fn App.prepare_mic(a: App) needs { mic.Mic } { mic.Mic.prepare(a.core.cfg.mic_device_id, a.core.cfg.mic_warm_hold_secs) }
+
+pub fn App.send(mut a: App) needs { Screen } { if a.blind { a.out.clear() } else { Screen.send(mut a.out) } }
+
+priv fn App.ring(mut a: App) needs { System, Inside } {
+    let now = std.sys.Clock.now()
+    let ready: Vec<core.Msg> = []
+    for d in a.timers { if d.at_ns <= now { ready.push(.TimerFired { timer: d.timer, turn: d.turn }) } }
+    a.timers.retain() { d => d.at_ns > now }
+    for m in ready { a.tell(m.clone()) }
+    if a.pill_at is .Some(t) && t <= now { a.pill_at = .None; a.tell_pill(.Tick) }
+    if a.popup_at is .Some(t) && t <= now { a.popup_at = .None; a.tell_popup(.Tick) }
+    a.give_up_start(now)
+    a.salvage(now)
+    a.open_at_start(now)
+}
+
+pub fn App.tell(mut a: App, move m: core.Msg) needs { System, Inside } { a.tell_at(move m, std.sys.Clock.now()) }
+
+/// The core hears that `m` happened at `at_ns`, and what it wants is done.
+pub fn App.tell_at(mut a: App, move m: core.Msg, at_ns: u64) needs { System, Inside } {
+    a.core.at_ns = at_ns
+    let cmds = core.step(mut a.core, move m)
+    a.carry_out(cmds)
+    let (again, hidden) = (a.core.can_retry(), a.core.pill_hidden)
+    if a.data.can_retry != again || a.data.pill_hidden != hidden { a.data.can_retry = again; a.data.pill_hidden = hidden; a.news = true }
+}
+
+/// Every way to quit comes through here: the tray, another process, log-off, macOS, a dead UI.
+pub fn App.quit(mut a: App) needs { System, Inside } {
+    if a.leave { return }
+    if a.speaking { a.wants_quit = true; return }
+    store.Log.say("quit", "asked to quit")
+    a.opening = .None
+    // Closing commits the field being edited. It must come first: after `Quit` the core hears nothing.
+    a.tell_popup(.Order { order: .Close })
+    a.tell(.Quit)
+}

@@ -1,0 +1,86 @@
+/// History, one entry, dictionary, snippets and their editor.
+namespace datapages
+
+/// The state of one open page; one case per page.
+pub enum Page {
+    History { s: datapages.history.State }
+    Entry { s: datapages.entry.State }
+    Dictionary { s: datapages.dictionary.State }
+    Snippets { s: datapages.snippets.State }
+    Editor { s: datapages.editor.State }
+}
+
+/// `.None`: not a route of this package.
+pub fn open(r: nav.Route, c: conf.Config, d: page.Data) -> Option<(Page, Vec<page.Effect>)> {
+    match r {
+        .History => { let (s, out) = datapages.history.open(d); .Some((.History { s }, out)) }
+        .HistoryEntry { id } => { let (s, out) = datapages.entry.open(id, c, d); .Some((.Entry { s }, out)) }
+        .Dictionary => .Some((.Dictionary { s: datapages.dictionary.State {} }, []))
+        .Snippets => .Some((.Snippets { s: datapages.snippets.State {} }, []))
+        .SnippetEdit { index } => .Some((.Editor { s: datapages.editor.open(index, c) }, []))
+        _ => .None
+    }
+}
+
+pub fn Page.title(p: Page) -> str {
+    match p {
+        .History { .. } => "History"
+        .Entry { .. } => "Dictation"
+        .Dictionary { .. } => "Dictionary"
+        .Snippets { .. } => "Snippets"
+        .Editor { s } => if s.index is .Some(_) { "Edit snippet" } else { "New snippet" }
+    }
+}
+
+pub fn Page.body(p: Page, c: conf.Config, d: page.Data) -> page.Body {
+    match p {
+        .History { s } => s.body(c, d)
+        .Entry { s } => page.Body { head: s.items(c, d) }
+        .Dictionary { s } => s.body(c)
+        .Snippets { .. } => datapages.snippets.body(c)
+        .Editor { s } => page.Body { head: s.items(c) }
+    }
+}
+
+/// Row `i` of the list; an empty one when there is none.
+pub fn Page.row(p: Page, i: u32, c: conf.Config, d: page.Data) -> page.Row {
+    match p {
+        .History { s } => s.row(i, d)
+        .Dictionary { s } => s.row(i, c)
+        .Snippets { .. } => datapages.snippets.row(i, c)
+        .Entry { .. } | .Editor { .. } => page.Row { id: datapages.build.row_id(i), primary: "" }
+    }
+}
+
+pub fn Page.on(mut p: Page, mut c: conf.Config, d: page.Data, id: u32, e: page.Event) -> Vec<page.Effect> {
+    match move p {
+        .History { s } => { let t = s; let out = t.on(d, id, e); p = .History { s: t }; out }
+        .Entry { s } => { let out = s.on(c, d, id, e); p = .Entry { s }; out }
+        .Dictionary { s } => { let t = s; let out = t.on(mut c, d, id, e); p = .Dictionary { s: t }; out }
+        .Snippets { s } => { let t = s; let out = t.on(c, d, id, e); p = .Snippets { s: t }; out }
+        .Editor { s } => { let t = s; let out = t.on(mut c, id, e); p = .Editor { s: t }; out }
+    }
+}
+
+/// The user accepted.
+pub fn Page.confirmed(mut p: Page, mut c: conf.Config, d: page.Data, what: page.Confirm) -> Vec<page.Effect> {
+    match move p {
+        .History { s } => { let t = s; let out = t.confirmed(d, what); p = .History { s: t }; out }
+        .Entry { s } => { let t = s; let out = t.confirmed(d, what); p = .Entry { s: t }; out }
+        .Dictionary { s } => { let t = s; let out = t.confirmed(mut c, what); p = .Dictionary { s: t }; out }
+        .Snippets { s } => { let t = s; let out = t.confirmed(mut c, what); p = .Snippets { s: t }; out }
+        .Editor { s } => { let out = s.confirmed(mut c, what); p = .Editor { s }; out }
+    }
+}
+
+/// `Data` or the settings changed, or the page is on top again. It may change `c` and say `Saved`: a text from
+/// the clipboard is imported when it comes.
+pub fn Page.fresh(mut p: Page, mut c: conf.Config, d: page.Data) -> Vec<page.Effect> {
+    match move p {
+        .History { s } => { let t = s; let out = t.fresh(d); p = .History { s: t }; out }
+        .Entry { s } => { let t = s; t.fresh(d); p = .Entry { s: t }; [] }
+        .Dictionary { s } => { let t = s; let out = t.fresh(mut c, d); p = .Dictionary { s: t }; out }
+        .Snippets { s } => { let t = s; let out = t.import.fresh(mut c, d); p = .Snippets { s: t }; out }
+        .Editor { s } => { let t = s; t.fresh(c); p = .Editor { s: t }; [] }
+    }
+}

@@ -1,0 +1,298 @@
+/// PNG files, desktop files, icon lookup, launch at login, the shell, and the lock of the history file.
+namespace linsys
+
+/// Each: nine by seven pixels, all five row filters, two data blocks, a colour or index with transparency, and the
+/// FNV-1a sum of the RGBA it must give (made with Python, compared with Pillow).
+priv fn pictures() -> Vec<(str, str, u64)> { [
+    ("0/1", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHAQAAAADy4FrNAAAAAnRSTlMAAQGU/a4AAAADdEVYdGEAYtxJojsAAAAUSURBVHjaYwhlYPzfyBTWwHyVkSVsNcP/yrJIcgAAAAlJREFUBsbQ1QBERQcN1ARiiwAAAABJRU5ErkJggg==", 5267953570489028156),
+    ("0/1i", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHAQAAAAGF52pbAAAAAnRSTlMAAQGU/a4AAAADdEVYdGEAYtxJojsAAAAUSURBVHjaY2BgZGBiYGZgYWAAsT4wVwBZu3i1KQAAABBJREFUHxj/NzIxMDA3HAQALf0FNPzBJN0AAAAASUVORK5CYII=", 5267953570489028156),
+    ("0/2", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHAgAAAAC1QCAdAAAAAnRSTlMAA++anIIAAAADdEVYdGEAYtxJojsAAAAUSURBVHjaY5CWZmC8y/CYadu2A8w8D6+xzLdmfAAAABFJREFUHGN4ynD37gHGyQxvAY3tC5bD+0CTAAAAAElFTkSuQmCC", 13962903183992630291),
+    ("0/2i", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHAgAAAAHCRxCLAAAAAnRSTlMAA++anIIAAAADdEVYdGEAYtxJojsAAAAUSURBVHjaY2BgZGBiYF7AwsDQ0cDY8YOpwPPftgAAABdJREFUnNkGyC5nvMvwmKmiooF5s4sRAH1eCMbe7dXLAAAAAElFTkSuQmCC", 13962903183992630291),
+    ("0/4", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHBAAAAAA6ANW9AAAAAnRSTlMAB+j3WJsAAAADdEVYdGEAYtxJojsAAAAUSURBVHjaASoA1f8ABa9J44ABscy8vLsClnBOJAAAACFJREFUvM7wEjAD4+f4CZQErCIiIhUAcbX5PXABLVZmZlGa5RHK3gyOAAAAAABJRU5ErkJggg==", 11967900643806731690),
+    ("0/4i", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHBAAAAAFNB+UrAAAAAnRSTlMAB+j3WJsAAAADdEVYdGEAYtxJojsAAAAUSURBVHjaATEAzv8ACAFAAsBAA64ENABkqdBhEAAAAChJREFUIOABKLy8Al+TA6zgBHxEANOfAbHMvLy7Amic4CRgA2VwkrRKiM0SdvMaKckAAAAASUVORK5CYII=", 11967900643806731690),
+    ("0/8", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHCAAAAAD/8Di8AAAAAnRSTlMApz4h+3MAAAADdEVYdGEAYtxJojsAAAAUSURBVHjaY2BQ9cqfsvMeswZjtBoUMEXHwn0dlwAAAC5JREFUxMbFJyQmJTNvO+Ts7OLievQYS7QmCCRqajIc/yjtmj/z8FtxRiVtKAAA1GQUtEuz7D8AAAAASUVORK5CYII=", 13680573704093432922),
+    ("0/8i", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHCAAAAAGI9wgqAAAAAnRSTlMApz4h+3MAAAADdEVYdGEAYtxJojsAAAAUSURBVHjaY2DQYJzClCOwhdlrJ0tJC8M24A1rqQAAAD1JREFUlqAF7xiVwoCASTV/JzPz6Vb2TpYde4KEGHwX//RnjFaDAqZtO3bt2Xfg0JFjzPsLiz5/+VpWXgEAu28dcila1O4AAAAASUVORK5CYII=", 13680573704093432922),
+    ("0/16", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHEAAAAACvYOT/AAAAAnRSTlOnp99n0V0AAAADdEVYdGEAYtxJojsAAAAUSURBVHjaY2BgUFX18srPnzJl585791iYkS4o5wAAAFxJREFUNTUYo6PVoEAdSjNFR8fExMXGxyXEJyQkJiYlJSczb992+JAzELgAgZvrsaPHjrFER2uCgRYQJyaCWAwnjn/6KCvt7lqYP3vm0cPv30qJM6ooacOBDpgEAMLcKXsS+OGHAAAAAElFTkSuQmCC", 8861273811316491978),
+    ("0/16i", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHEAAAAAHYZ9RpAAAAAnRSTlOnp99n0V0AAAADdEVYdGEAYtxJojsAAAAUSURBVHjaY2Bg0NRgnDKFKTdHSGDbFmYvTgbLigAAAHdJREFUr507WUpL2loYtm1jZQkOWrjg/TtGFaUwIAgHYiZV1fx8oApm5tOn21o52Ds7WXbu2LMnOEhYiMHfd+ni3z+D/Bmjo9WgQB1KM23ftnPH7l179+zfd+DA4UNHjxw/xrx/f2FhcdGXz1+/fPtaVlZeXlkBAO/hOvYr0F1fAAAAAElFTkSuQmCC", 8861273811316491978),
+    ("2/8", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHCAIAAABV+fA3AAAABnRSTlMApwDcABFCgqixAAAAA3RFWHRhAGLcSaI7AAAAFElEQVR42mNgMM1Sjer3qt+Sv+TmlJP/dp/901cAAAB6SURBVL5TvifswWyRqxE7iTF6wlE1HIApOjo6JiYmNjY2Li4uPj4+ISEhMTExKSkpOTmZedvF7ENOTs5g4AICR1yPuh496nrMzY0FqE8TAeI1EzQTYRyG438MP6pFSwe0ulatBzpn5jnmwz903yqFi/s0MiqF92jjAAA2xz69PjKe9QAAAABJRU5ErkJggg==", 10154720456343426153),
+    ("2/8i", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHCAIAAAEi/sChAAAABnRSTlMApwDcABFCgqixAAAAA3RFWHRhAGLcSaI7AAAAFElEQVR42mNgMM3SiJ3EOOXkP6achdcEXD6kHfIAAACpSURBVKu2vJRj9qrfsvPKO5aSkpIWiSUM214rsFjmBbXvWXCV651yBKNSeE8YEmBSjerPX3Jz5ztlZotc5tNPGVpZWdnZ2zs7O1l27NixJygoiI9PSOgIg2/T9sU3eH/qJfu37GSMnnBUDQdg2rZtG1Djrl279uzZs2/fvgMHDhw6dOjIkSPHjh1j3n/zS2Hhx6JPnz5//vzlS8nX0tKysm/l5d8rfvwAAOKvXUKXyuMzAAAAAElFTkSuQmCC", 10154720456343426153),
+    ("2/16", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHEAIAAAAFaSx0AAAABnRSTlOnp9zcEhFS7f8VAAAAA3RFWHRhAGLcSaI7AAAAFElEQVR42mNgYDA1zcpSVY2K6u/38qqv31umFtsAAADqSURBVLIlP3/Jkps3p0w5efLfv507371TUb53T0TY04OF2dIiL1dTIy528iTG6OgJE44eVYMDdShG8LABpmggiImOiYkFwrjYuNjY2Pg4EEiIB4EEMEgEgqTEJCBITkpOTgFC5u3bLl3MyT58yAkInJGACxC4gvHRI26uR4+6uh47egxEHnMDApZoMNCEAy0kHB+vqZmQoKmZmKiJArQ0GU4c//vH2PDTRw212GhZ6aCA9lZ315qqjesL85ctuX1z9swL59iYjx7+9cNA9/1bVaWocClxf5+WRkYVpcjwvh5tNKADxQgeKgAAPXd91o/Ld2cAAAAASUVORK5CYII=", 16501353045434272195),
+    ("2/16i", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHEAIAAAFybhziAAAABnRSTlOnp9zcEhFS7f8VAAAAA3RFWHRhAGLcSaI7AAAAFElEQVR42mNgYDA1zcrS1IiLnTyJccqUk6zZ6lYAAAE6SURBVCf//WPKzVm08Po1IQF315qqbVtev1SUY/byqq/fsmXnzqtX3r9jKS0pLSkraWuRkliyhGHbttevFRVYWaws8/OCgzra9+5ZuODaVR6u9+9UlaMiGFWUIsP7esKgIBwMEYBJVTUqqr8/P3/Jkps3d+58905FmYXZ0iIvl/n06WdPGRnaWtlY2Vg52DnY29s7gaCrk2XnDhDYsyc4iDsoOIifj59PWEhY6MgRBn/flqad25cuvnVDgPf3T0O9tOQg//aWPTsZo6MnTDh6VA0O1KEYwcMGmLZvA8GdO0Bw967du3bt2rsHBPbv27dv/74DBw4C4eFDIHj0CAgePwaCzPv337r59UthYVHhp4/FRZ8/ff705TMIfv3y9UtJybevpaVlpWVA8P1beXlF+Y/vlRU/f/z8AQBeEbq2/Tv0ugAAAABJRU5ErkJggg==", 16501353045434272195),
+    ("3/1", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHAQMAAADgVfUjAAAABlBMVEUAAAARH0l62YciAAAAAnRSTlMAZDxMaHkAAAADdEVYdGEAYtxJojsAAAAUSURBVHjaYwhlYPzfyBTWwHyVkSVsNcP/yrJIcgAAAAlJREFUBsbQ1QBERQcN1ARiiwAAAABJRU5ErkJggg==", 4949387455146453180),
+    ("3/1i", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHAQMAAAGXUsW1AAAABlBMVEUAAAARH0l62YciAAAAAnRSTlMAZDxMaHkAAAADdEVYdGEAYtxJojsAAAAUSURBVHjaY2BgZGBiYGZgYWAAsT4wVwBZu3i1KQAAABBJREFUHxj/NzIxMDA3HAQALf0FNPzBJN0AAAAASUVORK5CYII=", 4949387455146453180),
+    ("3/2", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHAgMAAACn9Y/zAAAADFBMVEUAAAARH0kiPpIzXduBX4rwAAAAA3RSTlMAZMhuWCD/AAAAA3RFWHRhAGLcSaI7AAAAFElEQVR42mOQlmZgvMvwmGnbtgPMPA+vscy3ZnwAAAARSURBVBxjeMpw9+4BxskMbwGN7QuWw/tAkwAAAABJRU5ErkJggg==", 17776259887576674076),
+    ("3/2i", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHAgMAAAHQ8r9lAAAADFBMVEUAAAARH0kiPpIzXduBX4rwAAAAA3RSTlMAZMhuWCD/AAAAA3RFWHRhAGLcSaI7AAAAFElEQVR42mNgYGRgYmBewMLA0NHA2PGDqcDz37YAAAAXSURBVJzZBsguZ7zL8JipoqKBebOLEQB9XgjG3u3VywAAAABJRU5ErkJggg==", 17776259887576674076),
+    ("3/4", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHBAMAAAAotXpTAAAAMFBMVEUAAAARH0kiPpIzXdtEfCRVm21murZ32f+I+EiZF5GqNtq7VSPMdGzdk7Xusv7/0Ue9wIO+AAAAA3RSTlMAZMhuWCD/AAAAA3RFWHRhAGLcSaI7AAAAFElEQVR42gEqANX/AAWvSeOAAbHMvLy7ApZwTiQAAAAhSURBVLzO8BIwA+Pn+AmUBKwiIiIVAHG1+T1wAS1WZmZRmuURyt4MjgAAAAAASUVORK5CYII=", 11058824957979998256),
+    ("3/4i", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHBAMAAAFfskrFAAAAMFBMVEUAAAARH0kiPpIzXdtEfCRVm21murZ32f+I+EiZF5GqNtq7VSPMdGzdk7Xusv7/0Ue9wIO+AAAAA3RSTlMAZMhuWCD/AAAAA3RFWHRhAGLcSaI7AAAAFElEQVR42gExAM7/AAgBQALAQAOuBDQAZKnQYRAAAAAoSURBVCDgASi8vAJfkwOs4AR8RADTnwGxzLy8uwJonOAkYANlcJK0SojNEnbzGinJAAAAAElFTkSuQmCC", 11058824957979998256),
+    ("3/8", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHCAMAAADtRZdSAAAAMFBMVEUAAAARH0kiPpIzXdtEfCRVm21murZ32f+I+EiZF5GqNtq7VSPMdGzdk7Xusv7/0Ue9wIO+AAAAA3RSTlMAZMhuWCD/AAAAA3RFWHRhAGLcSaI7AAAAFElEQVR42h3C0Q7AEAwF0LZXmXXm/z/Ti+9VM58AAAAtSURBVEQ6LHFyiPSuIb+42HqMp/gz16YmwBLHF6b2YKOMTSygxKY1oyQWcz9/trYVqIVMpEAAAAAASUVORK5CYII=", 11058824957979998256),
+    ("3/8i", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHCAMAAAGaQqfEAAAAMFBMVEUAAAARH0kiPpIzXdtEfCRVm21murZ32f+I+EiZF5GqNtq7VSPMdGzdk7Xusv7/0Ue9wIO+AAAAA3RSTlMAZMhuWCD/AAAAA3RFWHRhAGLcSaI7AAAAFElEQVR42hXJRw6AMAwEQJfFqZD/fxMhi9eWrVYAAAAySURBVJaAMtchigypBM0JOMggtLGYucnSkmrpH+MUAa2aGhefNdfj/Q7a4Rqu/NQ+Av3OFRKysDGxxAAAAABJRU5ErkJggg==", 11058824957979998256),
+    ("4/8", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHCAQAAABwkq/rAAAAA3RFWHRhAGLcSaI7AAAAFElEQVR42mNgMFWN8qrPXzLl5M5394SZLZjd0aUAAABUSURBVDRiGaMnqKEBpujomJjY2Li4+PiEhMTEpKTkZOZtFw85OQOBCxC4Hj169JgbS3S0JgwkJIIphuN/PqpJB7hW5S+Zee7wj7dK4j6MSuHaaAAAKHIqGksg5QAAAAAASUVORK5CYII=", 18212372887807400612),
+    ("4/8i", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHCAQAAAEHlZ99AAAAA3RFWHRhAGLcSaI7AAAAFElEQVR42mNgMNWIZZxykilnoYDrlpfMXkKLTpcAAABzSURBVPU7r7CUlLRIMGx7zWIZ1L7g6jtlRqXwMChgUo3KX7LzHbMF8+mnrazs7J2dLDt27AkK4hMSYvBtWnzjp55/C2P0BDU0wLRt244du3bt2bNv34EDhw4dOXLsGPP+m4WFRZ8+f/7y5WtpWVl5ecUPAJoAPIw0JFdpAAAAAElFTkSuQmCC", 18212372887807400612),
+    ("4/16", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHEAQAAAAgAnOoAAAAA3RFWHRhAGLcSaI7AAAAFElEQVR42mNgYDA1VVWNivLyqq/Pz1+yZKECDoMAAAChSURBVMqUkyd37nz37t49EWEWZksLTY24WMbo6AkT1OBAHYlEAKZoIIiJiY2Ji42LjY+Li0uIj49PAIJEIEgCguTklGTm7dsuXTx8yMnJGQpcwMDVxc316NFjIHjMzY0FZJImHGgBIQiATEKIMpw4/vfPp48aarLSQQHurjVVhfnLlsyeeeHc0cO/frx/q6okJe7vw6iiFBmujQJ0kEgIAACFeFRobisHYwAAAABJRU5ErkJggg==", 9561894156269709329),
+    ("4/16i", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHEAQAAAFXBUM+AAAAA3RFWHRhAGLcSaI7AAAAFElEQVR42mNgYDA11dSIi2WcMuXkSabcnPHAwOIAAADlSURBVEULhQTcXbdtef2S2curvn7nzqtXWEpLSkvaWqQkGLZte/2alcXKMjioo33hgmtX379TVWZUUYoMDwOD8DAoI4xJVTUqKj9/yZKdO9+9Y2G2tGA+ffrZ07ZWNlYOdg72TiBg2bljx449e4KDgoP4+YSFhIUY/H1bmpYuvnXj909DvSD/9hbG6OgJE9TgQB2JRACm7du2b9u5Y+eO3bt279q7Z8+e/fv27Ttw4OCBw4cOHzp65OiR48eOH2Pev//WzcLCosLios+fvnz+8vnrl69fvn0tLS0DgvLyivLKip8/AGa0eVyo3UsdAAAAAElFTkSuQmCC", 9561894156269709329),
+    ("6/8", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHCAYAAADam2dgAAAAA3RFWHRhAGLcSaI7AAAAFElEQVR42mNgMM2arxrVf8SrfsvL/CU3+c66dekAAACVSURBVKac/Ge8851yxD1hj1pmi9xFGrGTjjNGTzj6S40AYIoGghggiAWCOCCIB4IEIEgEgiQgSAYC5m0Xs9sOOTk5OUPAYRcXlyMg5HrU1fUoEB9zc3NjAZmkCQGxECpeUzNBUzNREwEYjv8xTPuoFj1BOqB1l2vV+icgx888x2xx+Idu0lul8B5xn8ZtjED6oDYBAAB6eVUdNZyX/AAAAABJRU5ErkJggg==", 16893916029701050597),
+    ("6/8i", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHCAYAAAGtnFf2AAAAA3RFWHRhAGLcSaI7AAAAFElEQVR42mNgMM2arxE76TjjlJP/jJlyFoUIxvoAAADLSURBVF7jFnCtWr/lpVwws1f9lpc7r7zjZCkBghaJJUsYtr1WCGWxzFsc1L7n44KrXPbvlCN6GZXCew6GoQEm1aj+I/lLbvLtBCphtshdxHz6KYNUKytrKzt7e3tnZycnyw4g2BMUxBXEx3dASOhIEINv0/Y3i2/wOv3US57h37LzHWP0hKO/1AgApm1AADJqFxDsAYJ9QHAACA4BwREgOAYEzPtvfuErLPz4sejTp6LPnz8Xf/lSUvK1tPRrWdm3b+Xl379X/PjxAwBWr31NdczUAwAAAABJRU5ErkJggg==", 16893916029701050597),
+    ("6/16", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHEAYAAACKC7sjAAAAA3RFWHRhAGLcSaI7AAAAFElEQVR42mNgYDA1zcqaP19VNSqqv//IEeqBy+UAAAEzSURBVC+v+votW16+zM9fsuTmTX6+KVNOnvz3z8R4585371SUIyPu3RMR9vSoq2VhtrTIy128SFMjLnbypBPHGaOjJ0w4evTXLzUwUMcgYQCVhynKFA0EMSAYEwuEMTFxsXGxIBAfBwEJ8RCQAAaJCYlAkASCQJAMwskpQJiczLx926WLOdltbYcPOYGBMxi4QCjnI4ddgMDV5cgREHkUSLq5Hj3qCgTHjh6D0MfcwIAlOhriJk0koKUZGwsiIWxNzfh4ECshAUQmJsJEkdVrajKcOP73j7FhRtqnjxpqsdGTJshKBwW0t+7Z5e5aU7Vx/bMnhfnLlty+Kcg3e+aFc2zM1hZHD//6YaCbmvT+rapSVHh/j5S4v09L485tjCpKkeF9PYcPaqMAHQwSVQYd6GgDANQ+qsCMhXMYAAAAAElFTkSuQmCC", 9278129012999651639),
+    ("6/16i", "iVBORw0KGgoAAAANSUhEUgAAAAkAAAAHEAYAAAH9DIu1AAAAA3RFWHRhAGLcSaI7AAAAFElEQVR42mNgYDA1zcqaP19TIy528qQTx/ufkVwAAAGeSURBVBmnTDl58t8/E2Om3JxFC69f4+UWEnB3ranauH7bltcvFeXCgpm9vOrrt2x5+XLnzqtX3r/j4mQpLSktKQPCthYpiSVLli5h2Lbt9WtFhbBQVhYry/y8JYuDgzra9+759HHhgmtXebgc7d+/U1WOiujvZVRRigzv6zl8MAwMwsE4HMpCgPAwJlXVqKj+/iNH8vOXLLl5k59v585371SUIyNYmC0t8nIXL2I+ffrZU0YGaam2VjZWNtbWVg52Dvb29o72TiDo6gQ6cucOENi5Y8+e4CDuIG6u4CB+Pn6+AweEhYSFjhwJDmLw921p2rn93Zuli2/dEOB1dfr901AvLXn2jCD/9pY9Oz++Y4yOnjDh6NFfv9TAQB2DhAFUHqYo0/ZtELhzBwju2LF71+5du4B47x4Q2Ltn/759+/YD4YEDB8Hw8CEIPHoEBI8cOX4MBI8dY96//9bNr18E+AoLiwo/ffz0sbjo86fPn4qKvnwGweLir1++fikBRs63r6WlZaXfvpYBwfdv37+Vl1eU//j+43tlxc8fIAgAVZb7CPWuiPsAAAAASUVORK5CYII=", 9278129012999651639)
+] }
+test "every kind of PNG gives its pixels" {
+    for (name, data, sum) in pictures() {
+        let file = std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)?
+        let .Some(p) = png.decode(file.view_of()) else { fail std.NotFound {} }
+        assert p.w == 9 && p.h == 7
+        let h: u64 = 0xcbf29ce484222325
+        for b in p.rgba { h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3) }
+        assert "$name $h" == "$name $sum"
+        // Cut off or damaged at any place: no trap.
+        for n in 0..file.len() {
+            let _ = png.decode(file[0..n])
+            let bad = file.clone()
+            bad[n] = bad[n] ^ 0x5b
+            let _ = png.decode(bad.view_of())
+        }
+    }
+}
+test "a picture is averaged down, centred, and clear pixels leave no colour behind" {
+    let p = png.Image { w: 4, h: 2, rgba: [255, 0, 0, 255, 0, 255, 0, 0, 0, 0, 255, 255, 0, 0, 255, 255, 255, 0, 0, 255, 0, 255, 0, 0, 0, 0, 255, 255, 0, 0, 255, 255] }
+    let q = png.fit(p, 2)
+    assert (q.w, q.h) == (2, 2)
+    assert q.rgba == [255, 0, 0, 64, 0, 0, 255, 128, 255, 0, 0, 64, 0, 0, 255, 128]
+    let one = png.Image { w: 1, h: 1, rgba: [1, 2, 3, 4] }
+    assert png.fit(one, 64) == one
+}
+
+test "desktop entries: language, escapes, quoting" {
+    let g = desktop.entry("# x\n[Desktop Entry]\nName = Files\nName[de]=Da\\steien\nName[de_AT]=Ordner\nName[sr@latin]=Fajlovi\nName=Two\n[Desktop Action new]\nName=New\n")
+    for (locale, name) in [("de_DE.UTF-8", "Da teien"), ("de_AT", "Ordner"), ("sr_RS.UTF-8@latin", "Fajlovi"), ("C", "Files"), ("", "Files")] {
+        assert desktop.localized(g, "Name", locale) == name
+    }
+    assert desktop.words("\"/opt/my app/x\\\\\\\\y\" --new  %U") == ["/opt/my app/x\\y", "--new", "%U"]
+    for (exec, program) in [("env A=1 -u B /usr/bin/x %f", "/usr/bin/x"), ("/usr/bin/env GDK_BACKEND=x11 foo", "foo"), ("", ""), ("env A=1", ""), ("foo", "foo")] {
+        assert desktop.program(exec) == program
+    }
+    // What we write is what we read.
+    for p in ["/home/a b/`$$x\\y\"'/opentalk", "/usr/bin/opentalk"] {
+        assert desktop.program(desktop.value(desktop.entry(autostart.entry(p)), "Exec")) == p
+    }
+}
+
+/// A 1 by 1 PNG of that colour, and a data folder with entries and icons.
+priv fn dot(size: u64) -> Vec<u8> {
+    // Gray, eight bits, stored without compression.
+    let out: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    let raw = Vec.filled<u8>((size + 1) * size, 0)
+    for i in 0..raw.len() { if i % (size + 1) != 0 { raw[i] = size.to_u8() } }
+    let z: Vec<u8> = std.compress.deflate.deflate_zlib(raw)
+    let head: Vec<u8> = [0, 0, 0, size.to_u8(), 0, 0, 0, size.to_u8(), 8, 0, 0, 0, 0]
+    for (kind, body) in [("IHDR", head), ("IDAT", z), ("IEND", [])] {
+        let n = body.len()
+        for b in [(n >> 24).to_u8(), ((n >> 16) & 255).to_u8(), ((n >> 8) & 255).to_u8(), (n & 255).to_u8()] { out.push(b) }
+        for b in std.bytes.of_str(kind) { out.push(b) }
+        for b in body { out.push(b) }
+        for _ in 0..4u64 { out.push(0) }
+    }
+    out
+}
+priv fn put(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, data.to_vec())?
+}
+priv fn target(class_name: str, path: str) -> plat.Target {
+    plat.Target { id: 0, exe: (std.path.file_name(path) ?? "").clone(), path: path.clone(), class_name: class_name.clone() }
+}
+/// Name, size, number of bytes, the first of them, and whether it is a drawing.
+priv fn seen(class_name: str, path: str, size: u32) -> str needs { plat.Apps } {
+    let i = plat.Apps.icon(target(class_name, path), size) ?? return "none"
+    let first = if i.rgba.len() > 0 { "${i.rgba[0]}" } else { "-" }
+    "${i.name} ${i.size} ${i.rgba.len()} $first ${i.svg.starts_with("<svg")}"
+}
+priv fn put_entry(dir: str, file: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("$dir/usr/applications/$file.desktop", std.bytes.of_str("[Desktop Entry]\nType=Application\n$body\n"))?
+}
+
+test "an app is found by id, window class and program, with the nearest picture" {
+    provide { bench.C, os.Libc, std.sys.Host } {
+        let dir = bench.home()?
+        bench.set("LC_ALL", "de_DE.UTF-8")
+        put_entry(dir, "org.x.Edit", "Name=Edit\nName[de]=Texte\nIcon=edit\nExec=xedit %U")?
+        put_entry(dir, "org.x.Old", "Name=Old\nHidden=true\nExec=older")?
+        put_entry(dir, "kde/draw", "Name=Draw\nIcon=draw.svg\nStartupWMClass=DrawWin\nExec=env A=1 \"/opt/draw app/draw\"")?
+        put_entry(dir, "script", "Name=Script\nIcon=$dir/usr/pixmaps/abs.png\nExec=python3 /opt/s.py")?
+        put_entry(dir, "bare", "Name=Bare\nIcon=missing\nExec=bare")?
+        put_entry(dir, "themed", "Name=Themed\nIcon=themed\nExec=themed")?
+        for px in [16u64, 48, 128] { put("$dir/usr/icons/hicolor/${px}x$px/apps/edit.png", dot(px))? }
+        let drawing = "<svg xmlns=\"http://www.w3.org/2000/svg\"/>"
+        put("$dir/usr/icons/hicolor/scalable/apps/edit.svg", std.bytes.of_str(drawing))?
+        put("$dir/usr/icons/hicolor/scalable/apps/draw.svg", std.bytes.of_str(drawing))?
+        put("$dir/usr/icons/Mine/index.theme", std.bytes.of_str("[Icon Theme]\nName=Mine\nDirectories=a/32\n[a/32]\nSize=32\nContext=Applications\n[b/32]\nSize=32\nContext=Actions\n"))?
+        put("$dir/usr/icons/Mine/a/32/themed.png", dot(32))?
+        put("$dir/usr/pixmaps/abs.png", dot(20))?
+        provide { LinuxApps } {
+            for (class_name, path, size, want) in [
+                ("org.x.Edit", "", 48u32, "Texte 48 9216 48 false"), ("ORG.X.EDIT", "", 64, "Texte 64 16384 128 false")
+                ("", "/usr/bin/xedit", 16, "Texte 16 1024 16 false"), ("org.x.Edit", "", 200, "Texte 200 0 - true")
+                ("drawwin", "", 48, "Draw 48 0 - true"), ("", "/opt/draw app/draw", 48, "Draw 48 0 - true")
+                ("script", "", 64, "Script 20 1600 20 false"), ("themed", "", 48, "Themed 32 4096 32 false")
+                ("", "/usr/bin/python3.12", 48, "none"), ("", "older", 48, "none"), ("bare", "", 48, "none"), ("../x", "", 48, "none"), ("", "", 48, "none")
+            ] { assert "$class_name $path: ${seen(class_name, path, size)}" == "$class_name $path: $want" }
+            // Known apps are not looked up again.
+            std.sys.Fs.remove_tree("$dir/usr")?
+            assert seen("org.x.Edit", "", 48) == "Texte 48 9216 48 false" && seen("drawwin", "", 48) == "Draw 48 0 - true"
+            assert seen("org.x.Edit", "", 47) == "none"
+        }
+        assert apps.exe_of(std.sys.Process.pid()).starts_with("/") && apps.exe_of(0) == ""
+    }
+}
+
+priv fn small_icon(n: u64) -> plat.Icon { plat.Icon { name: "App $n", size: 64, rgba: Vec.filled<u8>(16384, 9) } }
+test "the shelf keeps the apps of the last hours" {
+    let s = Shelf {}
+    for n in 0..48u64 { keep_icon(mut s, "$n", small_icon(n)); assert s.items.len() <= MOST_ICONS }
+    assert take_icon(mut s, "47") is .Some(_) && take_icon(mut s, "31") is .None && s.items.len() == 16
+    assert take_icon(mut s, "32") is .Some(_) // the oldest, and now the newest
+    keep_icon(mut s, "48", small_icon(48))
+    assert take_icon(mut s, "32") is .Some(_) && take_icon(mut s, "33") is .None
+    // One large picture pushes others out; one that is too large does not stay.
+    keep_icon(mut s, "big", plat.Icon { name: "", size: 256, rgba: Vec.filled<u8>(1_000_000, 0) })
+    assert s.items.len() == 3 && take_icon(mut s, "big") is .Some(_)
+    keep_icon(mut s, "huge", plat.Icon { name: "", size: 1000, rgba: Vec.filled<u8>(2_000_000, 0) })
+    assert take_icon(mut s, "huge") is .None
+}
+
+test "launch at login: the entry is made, read, repaired and taken away" {
+    provide { bench.C, os.Libc, std.sys.Host } {
+        let dir = bench.home()?
+        let file = "$dir/config/autostart/opentalk.desktop"
+        provide { LinuxLogin } {
+            // A second instance leaves the login alone.
+            assert plat.Login.state() == plat.LoginState.Unsupported
+            assert (try plat.Login.set(true)) is .Err(_)
+            plat.Login.sync()
+            assert !(std.sys.Fs.exists(file)?)
+            bench.set("OPENTALK_HOME", "")
+            assert plat.Login.state() == plat.LoginState.Off
+            plat.Login.sync()
+            plat.Login.set(false)?
+            assert !(std.sys.Fs.exists(file)?)
+            // From a terminal inside somebody else's AppImage, or in the Snap of an editor: their variables, our program.
+            let own = std.sys.Process.self_path()?
+            bench.set("APPIMAGE", "/opt/Editor.AppImage")
+            bench.set("APPDIR", "/tmp/.mount_Editor")
+            bench.set("SNAP_NAME", "code")
+            bench.set("SNAP", "/snap/code/1")
+            plat.Login.set(true)?
+            assert desktop.program(desktop.value(desktop.entry(std.sys.Fs.read_text(file)?), "Exec")) == own
+            plat.Login.sync()
+            assert std.sys.Fs.read_text(file)? == autostart.entry(own)
+            // In a Snap of our own the desktop does not read our folder.
+            bench.set("SNAP", std.path.parent(own) ?? "/")
+            assert plat.Login.state() == plat.LoginState.Unsupported
+            bench.set("SNAP", "")
+            bench.set("APPDIR", std.path.parent(own) ?? "/")
+            bench.set("APPIMAGE", "/opt/my $$apps/Open\"Talk.AppImage")
+            plat.Login.set(true)?
+            assert plat.Login.state() == plat.LoginState.On
+            let _ = std.sys.Process.run(command("desktop-file-validate", [file.clone()])) catch {
+                std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("desktop-file-validate (package desktop-file-utils) does not start: $kind"); assert false; return }
+                std.sys.Nonzero { output } => { std.sys.Stdio.eprintln("the entry is not valid: ${output.stdout}${output.stderr}"); assert false; return }
+            }
+            assert desktop.program(desktop.value(desktop.entry(std.sys.Fs.read_text(file)?), "Exec")) == "/opt/my $$apps/Open\"Talk.AppImage"
+            // The program moved.
+            bench.set("APPIMAGE", "/opt/new")
+            plat.Login.sync()
+            let now = std.sys.Fs.read_text(file)?
+            assert now == autostart.entry("/opt/new")
+            // Switched off by the desktop: neither lost nor switched on again.
+            let off = now.replace("enabled=true", "enabled=false")
+            std.sys.Fs.write(file, std.bytes.of_str(off))?
+            bench.set("APPIMAGE", "/opt/newer")
+            plat.Login.sync()
+            assert plat.Login.state() == plat.LoginState.Off && std.sys.Fs.read_text(file)? == off
+            bench.set("APPIMAGE", "/opt/50%")
+            assert (try plat.Login.set(true)) is .Err(_)
+            plat.Login.set(false)?
+            assert !(std.sys.Fs.exists(file)?)
+        }
+    }
+}
+priv fn command(program: str, args: Vec<str>) -> std.sys.Command { let c = std.sys.command(program); c.args = args.clone(); c }
+
+@timeout(ms: 60000)
+test "links open detached and leave no zombie, and nothing but links and folders is opened" {
+    provide { bench.C, os.Libc, std.sys.Host } {
+        let dir = bench.home()?
+        std.sys.Fs.make_dir_all("$dir/bin")?
+        let path = os.env("PATH")
+        bench.set("PATH", "$dir/bin:$path")
+        provide { LinuxShell } {
+            std.sys.Fs.write("$dir/bin/xdg-open", std.bytes.of_str("#!/bin/sh\necho \"$$#|$$1|$$(ps -o sid= -p $$$$)|$$$$\" > '$dir/said.tmp'; mv '$dir/said.tmp' '$dir/said'; sleep 1\n"))?
+            let _ = std.sys.Process.run(command("chmod", ["755", "$dir/bin/xdg-open"]))?
+            let t0 = os.now_ms()
+            let link = "https://example.org/?a=b c&d='\"$$(touch x)"
+            assert plat.Shell.open(link)
+            assert os.now_ms() - t0 < 900
+            assert bench.eventually(5000) { => std.sys.Fs.exists("$dir/said") ?? false }
+            let said = std.sys.Fs.read_text("$dir/said")?.trim().split("|") // ascii
+            assert said.len() == 4 && said[0] == "1" && said[1] == link
+            assert said[2].trim() == said[3] // ascii
+            let children = std.sys.Process.run(command("ps", ["--ppid", "${std.sys.Process.pid()}", "-o", "stat=,args="]))?.stdout
+            assert !children.contains("xdg-open") && !children.contains("Z")
+            for bad in ["file:///etc/passwd", "--help", "", "ftp://x", "javascript:1", "x"] { assert !plat.Shell.open(bad) }
+            // Neither program there.
+            bench.set("PATH", "$dir/none")
+            assert !plat.Shell.open(link)
+        }
+    }
+}
+
+test "summer and winter time, the data folder, and stderr in a file" {
+    provide { bench.C, os.Libc, std.sys.Host } {
+        let dir = bench.home()?
+        bench.set("TZ", "America/New_York")
+        provide { LinuxShell } {
+            assert plat.Shell.utc_offset(1735689600000) == -18000 && plat.Shell.utc_offset(1751328000000) == -14400
+            assert plat.Shell.utc_offset(9223372036854775807) % 900 == 0 && plat.Shell.utc_offset(-9223372036854775807 - 1) != 1
+            assert plat.Shell.data_dir()? == "$dir/data"
+            assert !plat.Shell.stderr_to("$dir/none/x")
+            assert plat.Shell.stderr_to("$dir/data/crash.log")
+            let _ = os.Libc.write(2, std.bytes.of_str("hi\n"), std.ffi.CSize.from_u64(3))
+            assert std.sys.Fs.read_text("$dir/data/crash.log")? == "hi\n"
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "one holder of the history file at a time, for at most 2 s, and never for good" {
+    provide { bench.C, os.Libc, std.sys.Host } {
+        let dir = bench.home()?
+        provide { LinuxGuard } {
+            assert store.Guard.enter()
+            store.Guard.leave()
+            // Another process holds it, and dies with it.
+            let pid = bench.C.fork()
+            if pid == 0 {
+                let fd = instance.open_lock("$dir/data/history.lock")
+                let _ = os.Libc.flock(fd, 2)
+                let _ = os.wait([], 3000)
+                bench.C.exit(0)
+            }
+            bench.nap(300)
+            let t0 = os.now_ms()
+            assert !store.Guard.enter()
+            let took = os.now_ms() - t0
+            assert took >= 1990 && took < 2600
+            // `leave` after a failed `enter` harms nothing.
+            store.Guard.leave()
+            assert store.Guard.enter()
+            store.Guard.leave()
+        }
+    }
+}
+
+test "everything is granted, and asking does nothing" {
+    provide { LinuxConsent } {
+        plat.Consent.ask_microphone()
+        plat.Consent.open_pane(true)
+        assert plat.Consent.now() == (plat.Permissions { microphone: .Granted, control: .Granted, pane: "" })
+    }
+}

@@ -1,0 +1,1 @@
+{"version": 3, "dictionary": ["OpenTalk", "Kubernetes", "PostgreSQL", "Anomaly", "Wayland"], "snippets": [{"trigger": "my email", "replacement": "team@example.com"}, {"trigger": "sign off", "replacement": "Kind regards,\nThe platform team"}], "save_discarded": true, "ai_cleanup": {"enabled": true}}

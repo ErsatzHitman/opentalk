@@ -1,0 +1,11 @@
+{"fn":"core.http.transport_error","cases":[
+{"in":{"msg":"io: timed out reading response"},"out":"Timeout"},
+{"in":{"msg":"Connect error: connection refused (os error 10061)"},"out":{"Network":"Connect error: connection refused (os error 10061)"}},
+{"in":{"msg":"http://127.0.0.1:1/chat/completions: Connection Failed: Connect error: Connection refused (os error 111)"},"out":{"Network":"http://127.0.0.1:1/chat/completions: Connection Failed: Connect error: Connection refused (os error 111)"}},
+{"in":{"msg":"http://127.0.0.1:1/audio/transcriptions: Connection Failed: Connect error: Connection refused (os error 111)"},"out":{"Network":"http://127.0.0.1:1/audio/transcriptions: Connection Failed: Connect error: Connection refused (os error 111)"}},
+{"in":{"msg":"http://127.0.0.1:1/chat/completions: Network Error: Network Error: Error encountered in the status line: timed out reading response"},"out":"Timeout"},
+{"in":{"msg":"Network Error: A connection attempt failed because the connected party did not properly respond after a period of time (os error 10060)"},"out":"Timeout"},
+{"in":{"msg":"http://127.0.0.1:1/v3/token?expires_in_seconds=60: Network Error: Network Error: Error encountered in the status line: Connection reset by peer (os error 104)"},"out":{"Network":"http://127.0.0.1:1/v3/token?expires_in_seconds=60: Network Error: Network Error: Error encountered in the status line: Connection reset by peer (os error 104)"}},
+{"in":{"msg":"http://127.0.0.1:1/openai/deployments/dep/chat/completions?api-version=2024-10-21: Network Error: Network Error: Error encountered in the status line: timed out reading response"},"out":"Timeout"},
+{"in":{"msg":"http://127.0.0.1:1/openai/deployments/cleanup/chat/completions?api-version=2024-10-21: Network Error: Network Error: Error encountered in the status line: timed out reading response"},"out":"Timeout"}
+]}

@@ -1,0 +1,335 @@
+/// Speakers and other players around a recording, with devices that come and go, users that turn things on and off,
+/// slow players and a program that dies at any moment and starts again.
+namespace models
+
+priv const MUTED: str = "/data/muted-device.txt"
+priv const MILLI: u64 = 1_000_000
+
+priv struct Box {
+    id: str
+    there: bool = true
+    muted: bool = false
+    /// We muted it and nobody has touched it since.
+    ours: bool = false
+    /// It could not be unmuted when its turn came.
+    missed: bool = false
+}
+@derive(Copy, Eq, Show)
+priv struct Recording { seq: u64, cue: bool, pause: bool, mute: bool, began: u64, tried: bool = false }
+
+priv struct House {
+    bug: str
+    boxes: Vec<Box> = [Box { id: "speaker" }, Box { id: "usb" }]
+    chosen: u64 = 0
+    /// The system refuses to mute and to unmute.
+    refuses: bool = false
+    now: u64 = 1_000_000_000
+    // Music
+    playing: bool = true
+    /// We stopped it and nobody has touched it since.
+    stopped: bool = false
+    /// Orders for the players that wait, and whether one runs.
+    orders: Vec<room.Media> = []
+    running: bool = false
+    // The app
+    seq: u64 = 0
+    rec: Option<Recording> = .None
+    /// The recording for which muting was switched off before it began.
+    unmuted_early: u64 = 0
+    /// The last recording that this program was told the end of.
+    ended: Option<u64> = .None
+    closing: Option<u64> = .None
+    closed: bool = false
+    /// Changes to the world until the program dies, none when it is not going to.
+    dies_in: Option<u64> = .None
+    dead: bool = false
+    over: bool = false
+    /// The program has just started and will say `Open` first.
+    starts: bool = true
+    broken: Vec<(str, str)> = []
+    labels: Vec<str> = []
+}
+
+priv fn at_home<T>(h: u64, f: |mut House| -> T from { f }) -> T { std.hot.with_box_mut<House, T>(h, f) }
+priv fn House.wants(mut w: House, ok: bool, name: str, why: str) { if !ok { w.broken.push((name.clone(), why.clone())) } }
+/// The program changes something: not when it is dead.
+priv fn House.lives(mut w: House) -> bool {
+    if w.dead { return false }
+    if w.dies_in is .Some(n) { if n == 0 { w.dead = true; w.labels.push("died in the middle"); return false }; w.dies_in = .Some(n - 1) }
+    true
+}
+priv fn House.ours(w: House) -> bool { w.boxes.any({ b => b.ours }) }
+
+/// Handshakes with the lane of the players, which is a task of its own.
+priv shareable service Baton {
+    fn to_players(m: room.Media)
+    fn from_driver() -> room.Media
+    /// The players have carried out an order, and wait until they may go on.
+    fn reached()
+    fn wait_reached()
+    fn go_on()
+    fn wait_go_on()
+}
+priv fn drop_batons(move c: std.sync.Channel<room.Media>) { std.sync.Channel.release(move c) }
+priv fn drop_marks(move c: std.sync.Channel<bool>) { std.sync.Channel.release(move c) }
+priv layer Batons(): Baton {
+    let orders: std.sync.Channel<room.Media> = std.sync.Channel.new(0)
+    defer drop_batons(move orders)
+    let there: std.sync.Channel<bool> = std.sync.Channel.new(0)
+    defer drop_marks(move there)
+    let onward: std.sync.Channel<bool> = std.sync.Channel.new(0)
+    defer drop_marks(move onward)
+    fn to_players(m: room.Media) { let _ = orders.send(m) }
+    fn from_driver() -> room.Media { orders.recv() ?? .Stop }
+    fn reached() { let _ = there.send(true) }
+    fn wait_reached() { let _ = there.recv() ?? false }
+    fn go_on() { let _ = onward.send(true) }
+    fn wait_go_on() { let _ = onward.recv() ?? false }
+}
+
+priv layer Devices(h: u64): plat.Output, plat.Players, mic.Cues, std.sys.Clock {
+    fn mute(mark: |str| -> ()) -> Option<str> {
+        let (id, bug) = at_home(h) { mut w =>
+            if w.rec is .Some(r) { let tried = r; tried.tried = true; w.rec = .Some(tried) }
+            let b = w.boxes[w.chosen]
+            (if b.there && !b.muted { b.id.clone() } else { "" }, w.bug.clone())
+        }
+        if id.is_empty() { return .None }
+        if bug != "mute-before-note" { mark(id) }
+        let done = at_home(h) { mut w =>
+            let ok = !w.refuses
+            if ok && w.lives() {
+                let i = w.chosen
+                w.boxes[i].muted = true
+                w.boxes[i].ours = true
+                w.labels.push("muted")
+                match w.rec {
+                    .Some(r) => {
+                        w.wants(r.mute, "muted-as-set", "$r")
+                        w.wants(!r.cue || w.now >= r.began + (mic.start_cue_ms() + 60) * MILLI, "cue-is-heard", "muted ${(w.now - r.began) / MILLI} ms after the start")
+                    }
+                    .None => w.wants(false, "muted-only-while-recording", "")
+                }
+            }
+            ok
+        }
+        if done { .Some(id) } else { .None }
+    }
+    fn unmute(token: str) -> bool {
+        at_home(h) { mut w =>
+            for i in 0..w.boxes.len() {
+                if w.boxes[i].id != token { continue }
+                if !w.boxes[i].there { w.boxes[i].missed = true; return false }
+                if !w.boxes[i].muted { return true }
+                if w.refuses { w.boxes[i].missed = true; return false }
+                if w.lives() { w.boxes[i].muted = false; w.boxes[i].ours = false }
+                return true
+            }
+            false
+        }
+    }
+    fn tokens(file: str) -> Vec<str> {
+        let out: Vec<str> = []
+        for line in file.split("\n") { if !line.is_empty() { out.push("$line") } }
+        out
+    }
+    fn file(tokens: Vec<str>) -> str { "${std.text.join(tokens, "\n")}\n" }
+    fn margin_ms() -> u64 { 60 }
+
+    fn warm() {}
+    fn pause() -> bool { at_home(h) { mut w => if w.playing && w.lives() { w.playing = false; w.stopped = true; true } else { false } } }
+    fn resume() { at_home(h) { mut w => if w.stopped && w.lives() { w.playing = true; w.stopped = false; w.labels.push("music goes on") } } }
+
+    fn play(c: mic.Cue) {
+        at_home(h) { mut w =>
+            if c is .Start { w.wants(w.dead || w.rec is .Some(_), "start-cue-of-a-recording", "nobody records") }
+            if c is .Stop { w.wants(w.dead || w.boxes[w.chosen].missed || !w.boxes[w.chosen].ours, "stop-cue-is-heard", "the speakers are still muted") }
+        }
+    }
+    fn quit() {}
+    fn next() -> Option<mic.Cue> { .None }
+    fn waiting() -> bool { false }
+
+    fn now() -> u64 { at_home(h, { mut w => w.now }) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { at_home(h) { mut w => w.now += d.ns.to_u64() * 20 } }
+}
+
+/// What the program writes reaches the disk only while it lives.
+priv layer Paper(h: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { if at_home(h, { mut w => w.lives() }) { std.sys.Fs.write(path, bytes)? } }
+    fn remove(path: str) fails { std.sys.IoError } { if at_home(h, { mut w => w.lives() }) { std.sys.Fs.remove(path)? } }
+    ..
+}
+
+/// The app as the lane sees it. Every question of the lane is one to tear.
+priv layer App(h: u64): room.Room needs { tearkit.host.Stage, Baton, std.sys.Fs } {
+    fn tell(_t: room.Task) {}
+    fn next() -> room.Task {
+        if at_home(h, { mut w => { let was = w.starts; w.starts = false; was } }) { return .Open { cues: true, media: true } }
+        at_home(h) { mut w =>
+            // Nothing is due any more
+            if w.rec is .Some(r) { w.wants(!r.mute || r.tried, "mute-is-not-forgotten", "$r") }
+        }
+        while !at_home(h, { mut w => w.dead || w.over }) { if one_step(h, 0) is .Some(t) { return t.clone() } }
+        .Close
+    }
+    fn next_within(ns: u64) -> Option<room.Task> {
+        let end = at_home(h, { mut w => w.now }) + ns
+        loop {
+            if at_home(h, { mut w => w.dead || w.over }) { return .Some(.Close) }
+            if one_step(h, end) is .Some(t) { return .Some(t.clone()) }
+            if at_home(h, { mut w => w.now >= end }) { return .None }
+        }
+    }
+    fn finished() {
+        at_home(h) { mut w =>
+            if w.closing is .Some(at) && !w.dead {
+                w.closed = true
+                w.wants(w.over || w.orders.is_empty() && !w.running || w.now >= at + 800 * MILLI, "players-end-first", "${w.orders} wait, one runs: ${w.running}")
+                w.wants(w.now - at <= 1000 * MILLI, "closed-in-time", "after ${(w.now - at) / MILLI} ms")
+                w.labels.push("closed")
+            }
+        }
+        // The tasks end with the process; here each has to be let go
+        while at_home(h, { mut w => w.running || !w.orders.is_empty() }) { players_step(h) }
+    }
+    fn closed(_ms: u64) -> bool { true }
+    fn ask_players(m: room.Media) { at_home(h) { mut w => if !(w.bug == "resume-lost" && m is .Resume) { w.orders.push(m) } } }
+    fn next_media() -> room.Media { Baton.from_driver() }
+    fn media_done() { Baton.reached(); Baton.wait_go_on() }
+    /// While the lane closes it asks again and again: that is where the players get on.
+    fn media_busy() -> bool {
+        if at_home(h, { mut w => w.closing is .Some(_) && !w.dead && !w.over }) { let _ = one_step(h, 1) }
+        at_home(h, { mut w => !w.dead && !w.over && (w.running || !w.orders.is_empty()) })
+    }
+}
+
+/// The players begin the next order, or are through with the one they are at.
+priv fn players_step(h: u64) needs { Baton } {
+    if at_home(h, { mut w => { let was = w.running; w.running = false; was } }) { Baton.go_on(); return }
+    let m = at_home(h) { mut w => w.running = true; w.orders.remove(0) ?? room.Media.Stop }
+    Baton.to_players(m)
+    Baton.wait_reached()
+}
+
+/// One question to tear; a task when the app gives one. `until`: the lane waits for a time, 0 when it does not.
+priv fn one_step(h: u64, until: u64) -> Option<room.Task> needs { tearkit.host.Stage, Baton, std.sys.Fs } {
+    let t = tearkit.host.Turn {}
+    let noted = std.sys.Fs.read_text(MUTED) ?? ""
+    at_home(h) { mut w => w.rules(noted, mut t.check); w.offer(mut t, until) }
+    let .Some(a) = tearkit.host.Stage.turn(move t) else { at_home(h) { mut w => w.over = true }; return .None }
+    if a.op() == "Players" { players_step(h); return .None }
+    at_home(h) { mut w => w.happens(a, until) }
+}
+
+priv fn House.offer(mut w: House, mut t: tearkit.host.Turn, until: u64) {
+    t.seen = "{\"recording\":${w.rec is .Some(_)},\"ours\":${w.ours()},\"playing\":${w.playing},\"orders\":${w.orders.len()},\"running\":${w.running}}"
+    let out = t.choices
+    if w.running || !w.orders.is_empty() { out.op(6, "Players") }
+    if w.closing is .None {
+        if w.rec is .None {
+            for (cue, pause, mute) in [(true, true, true), (false, false, true), (true, false, true), (false, true, true), (true, true, false)] { out.add(5, "{\"op\":\"Begin\",\"cue\":$cue,\"pause\":$pause,\"mute\":$mute}") }
+            out.op(1, "End alone")
+            out.op(1, "Unmute early")
+        } else { out.op(8, "End"); out.op(1, "Unmute") }
+        if w.ended is .Some(_) { out.op(1, "Begin late") }
+        out.op(2, "Devices changed")
+        out.op(1, "Open")
+        out.op(1, "Close")
+    }
+    for i in 0u64..2 { out.with(if w.boxes[i].ours && w.boxes[i].there { 4 } else { 1 }, if w.boxes[i].there { "Unplug" } else { "Plug in" }, "i", i); out.with(1, "User's mute", "i", i) }
+    out.op(if w.boxes[w.chosen].missed { 4 } else { 1 }, "Other default")
+    out.op(1, if w.refuses { "Obeys" } else { "Refuses" })
+    out.op(1, "User's play")
+    if w.dies_in is .None { out.upto(2, "Dies", "n", 6) }
+    if until > w.now { out.op(8, "Time") }
+    t.choices = out
+}
+
+priv fn House.happens(mut w: House, a: tearkit.host.Action, until: u64) -> Option<room.Task> {
+    let i = a.num("i")
+    match a.op() {
+        "Time" => w.now = std.num.max(until, w.now)
+        "Begin" => {
+            w.seq += 1
+            let r = Recording { seq: w.seq, cue: a.flag("cue"), pause: a.flag("pause"), mute: a.flag("mute"), began: w.now }
+            let kept = r
+            kept.mute = r.mute && w.unmuted_early != w.seq
+            w.rec = .Some(kept)
+            return .Some(.Begin { seq: r.seq, cue: r.cue, pause: r.pause, mute: r.mute })
+        }
+        // It was stopped while the microphone was starting, and then became live all the same
+        "Begin late" => { w.labels.push("begin after its end"); return .Some(.Begin { seq: if w.bug == "late-begin" { w.seq + 1 } else { w.ended ?? 0 }, cue: true, pause: true, mute: true }) }
+        "End" => { w.rec = .None; w.ended = .Some(w.seq); w.now += MILLI; return .Some(.End { seq: w.seq, cue: true }) }
+        "End alone" => { w.seq += 1; w.ended = .Some(w.seq); return .Some(.End { seq: w.seq, cue: true }) }
+        "Unmute" => {
+            if w.rec is .Some(r) { let quiet = r; quiet.mute = false; w.rec = .Some(quiet) }
+            return .Some(.Unmute { seq: w.seq })
+        }
+        // The microphone is still starting
+        "Unmute early" => { w.unmuted_early = w.seq + 1; return .Some(.Unmute { seq: w.seq + 1 }) }
+        "Devices changed" => { w.forgive(); return .Some(.DevicesChanged) }
+        "Open" => return .Some(.Open { cues: true, media: true })
+        "Close" => { w.rec = .None; w.closing = .Some(w.now); return .Some(.Close) }
+        "Unplug" | "Plug in" => { w.boxes[i].there = !w.boxes[i].there; w.labels.push("device comes or goes") }
+        "User's mute" => { w.boxes[i].muted = !w.boxes[i].muted; w.boxes[i].ours = false }
+        "Other default" => w.chosen = 1 - w.chosen
+        "Obeys" | "Refuses" => w.refuses = !w.refuses
+        "User's play" => { w.playing = !w.playing; w.stopped = false }
+        "Dies" => w.dies_in = .Some(a.num("n"))
+        _ => ()
+    }
+    .None
+}
+
+/// Every device gets another chance now.
+priv fn House.forgive(mut w: House) { for i in 0..w.boxes.len() { w.boxes[i].missed = false } }
+
+/// What holds whenever the lane waits. `noted`: the file.
+priv fn House.rules(mut w: House, noted: str, mut c: tearkit.host.Check) {
+    for (name, why) in w.broken { c.that(false, name, why) }
+    for l in w.labels { c.label(l) }
+    w.labels = []
+    // A device that is ours can be found after a crash at any moment
+    for b in w.boxes {
+        if b.ours { c.that(noted.split("\n").any({ line => line == b.id }), "mute-is-noted", "${b.id} is muted, the file says ${std.json.encode(noted)}") }
+        let wanted = w.rec is .Some(r) && r.mute
+        if b.ours && !wanted { c.that(b.missed, "speakers-come-back", "${b.id} is still muted") }
+    }
+    if w.rec is .None && !w.dead {
+        // Else a later start would unmute what the user has muted
+        for line in noted.split("\n") { c.that(line.is_empty() || w.boxes.any({ b => b.id == line && b.missed }), "only-what-is-left-is-noted", "the file still names $line") }
+    }
+    if w.rec is .None && w.orders.is_empty() && !w.running { c.that(!w.stopped, "music-comes-back", "it is still stopped") }
+}
+
+priv fn room_info() -> tearkit.host.Info {
+    tearkit.host.Info {
+        id: "room", description: "Speakers and players around a recording, over crashes", max_steps: 50, bug: "mute-before-note"
+        cover: [
+            cover("muted", 25), cover("music goes on", 20), cover("died in the middle", 10), cover("closed", 10), cover("begin after its end", 20)
+            cover("device comes or goes", 30)
+        ]
+    }
+}
+
+/// One program after the other in the same house, each until it closes or dies.
+priv fn room_model(o: tearkit.host.Open) needs { tearkit.host.Stage, std.tasks.Tasks, std.sys.Fs } {
+    let h = std.hot.box_new_shared<House>(House { bug: o.bug.clone() })
+    provide { std.sys.MemFs } {
+        provide { Batons() } {
+            while !at_home(h, { mut w => w.over }) {
+                at_home(h) { mut w =>
+                    w.rec = .None; w.ended = .None; w.closing = .None; w.unmuted_early = 0; w.dies_in = .None; w.dead = false; w.starts = true
+                    // Nobody knows of the music that a dead program stopped
+                    w.orders = []; w.running = false; w.stopped = false
+                    w.forgive()
+                }
+                provide { Paper(h) } { provide { App(h), Devices(h) } { room.run("/data") } }
+            }
+        }
+    }
+    std.hot.box_drop<House>(h)
+}

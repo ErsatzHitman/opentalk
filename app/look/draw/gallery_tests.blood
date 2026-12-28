@@ -1,0 +1,55 @@
+/// The page `gallery` of the Rust app: every control once.
+namespace lookdraw
+
+pub fn plain(id: u32, primary: str, height: f32, trailing: page.Trailing) -> page.Row { page.Row { id, primary: primary.clone(), height, trailing: trailing.clone() } }
+pub fn text_field(id: u32, label: str, hint: str, value: str, kind: page.FieldKind, error: Option<str>, max: u32) -> page.Item {
+    .Field { id, label: label.clone(), hint: hint.clone(), value: value.clone(), rev: 0, kind, error: error.clone(), max }
+}
+
+pub fn all_kinds() -> Vec<page.Item> {
+    [
+        .Group { text: "Toggles" }
+        .Toggle { id: 1, label: "Dictation sounds", desc: "Play a short cue when recording starts and stops.", on: true }
+        .Toggle { id: 2, label: "Pause media while recording", desc: "", on: false }
+        .Toggle { id: 3, label: "Automatic pasting", desc: "Paste the transcript into the app you were using as soon as it is ready, instead of only copying it to the clipboard.", on: true }
+        .Divider
+        .Group { text: "Choices" }
+        .Segmented { id: 4, label: "Theme", options: ["Light", "Dark", "Auto"], selected: 2 }
+        .Segmented { id: 5, label: "", options: ["Tap to talk", "Push to talk"], selected: 1 }
+        .Choice { id: 6, label: "Language", value: "English" }
+        .Choice { id: 7, label: "Input device", value: "Microphone (USB Audio Device) with a rather long name" }
+        .Radio { id: 8, label: "whisper-large-v3-turbo", desc: "Fast and accurate. Streams while you speak.", on: true }
+        .Radio { id: 9, label: "whisper-large-v3", desc: "", on: false }
+        .Group { text: "Fields" }
+        text_field(10, "Trigger phrase", "rewrite this concisely", "rewrite this concisely", .Text, .None, 80)
+        text_field(11, "API key", "Paste your key", "sk-or-v1-0123456789abcdef", .Secret, .None, 0)
+        text_field(12, "Base URL", "https://api.example.com/v1", "", .Text, .Some("Enter a URL that starts with https://"), 0)
+        text_field(13, "Custom prompt", "Leave empty to use the built-in prompt", "You clean up dictated text. Remove filler words, fix punctuation and capitalisation, and keep the meaning.\nNever add commentary.", .Multiline { rows: 4 }, .None, 0)
+        text_field(14, "Dictation hotkey", "", "Control+Super", .Hotkey, .None, 0)
+        .Group { text: "Buttons" }
+        .Press { id: 15, label: "Test transcription", style: .Primary, enabled: true }
+        .Press { id: 16, label: "Open data folder", style: .Outline, enabled: true }
+        .Press { id: 17, label: "Clear history", style: .Destructive, enabled: true }
+        .Press { id: 18, label: "Reset to default", style: .Link, enabled: true }
+        .Press { id: 19, label: "Not available", style: .Outline, enabled: false }
+        .Result { ok: true, badge: "Transcribed in 840 ms", text: "The quick brown fox jumps over the lazy dog." }
+        .Result { ok: false, badge: "Error", text: "The provider rejected the key (401). Check that it is correct and has not expired." }
+        .Group { text: "Rows" }
+        .Line { row: plain(20, "Preferences", 44.0, .Chevron) }
+        .Line { row: plain(21, "Speech-to-Text", 44.0, .Value { text: "OpenRouter" }) }
+        .Line { row: plain(22, "AI cleanup", 44.0, .Badge { text: "On", tone: .Ok }) }
+        .Line { row: plain(23, "kubernetes", 32.0, .Delete) }
+        .Line { row: page.Row { secondary: "be right back, give me a minute", ..plain(24, "brb", 44.0, .Chevron) } }
+        .Line { row: page.Row {
+            secondary: "Send the revised budget to Priya before the Thursday review and remind her about the vendor contract."
+            meta: "OpenRouter \u{b7} 640 ms", chips: [("AI", .Info)], ..plain(25, "9:00 \u{b7} Notepad", 58.0, .Copy)
+        } }
+        .Group { text: "Notices" }
+        .Banner { tone: .Info, text: "History is stored on this computer only." }
+        .Banner { tone: .Warn, text: "No AI key is set, so cleanup and rewrite are off until you add one." }
+        .Banner { tone: .Ok, text: "Key saved." }
+        .Banner { tone: .Err, text: "The hotkey is already used by another app. Pick a different combination." }
+        .Note { text: "Say the trigger phrase at the end of a dictation. The text before it is rewritten concisely by the AI provider." }
+        .Space { h: 8.0 }
+    ]
+}

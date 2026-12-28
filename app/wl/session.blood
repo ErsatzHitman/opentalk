@@ -1,0 +1,401 @@
+/// Clipboard, windows and keys on one connection, for compositors that offer them to a program
+/// without focus: wlroots (Sway, river), Hyprland, niri; KWin the clipboard only.
+namespace wl
+
+pub struct Window {
+    priv handle: u32
+    /// Counts the windows in the order the compositor names them, which is the same on every
+    /// connection made at the same time.
+    pub number: u64
+    pub app_id: str
+    pub active: bool
+}
+priv struct Offer { id: u32, mimes: Vec<str> }
+
+pub enum Read {
+    Bytes(Vec<u8>)
+    TooBig
+    /// The program that copied does not answer, or not to the end.
+    Failed
+}
+
+/// What the text is offered as; the others are its older names.
+pub const TEXT: str = "text/plain;charset=utf-8"
+priv const TEXTS: [str; 5] = [TEXT, "text/plain", "UTF8_STRING", "STRING", "TEXT"]
+/// Clipboard histories leave an entry with this out.
+pub const HISTORY_HINT: str = "x-kde-passwordManagerHint"
+
+pub struct Session {
+    priv w: Wire
+    priv seat: u32
+    priv keyboards: u32
+    priv keyboard: u32
+    priv manager: u32
+    priv device: u32
+    priv has_primary: bool
+    priv toplevels: u32
+    priv windows: Vec<Window>
+    /// How many windows were ever named.
+    priv named: u64
+    priv offers: Vec<Offer>
+    /// The offers now on the clipboard and in the primary selection (0 = empty, or it is ours).
+    priv selection: u32
+    priv selected: u32
+    /// Every source we made that the compositor may still ask for data.
+    priv sources: Vec<u32>
+    priv ours: u32
+    priv ours_primary: u32
+    priv serve: Vec<(str, Vec<u8>)>
+    /// The text we serve as the primary selection.
+    priv chosen: str
+    /// Changes whenever the clipboard does.
+    pub seq: u64
+    /// When a program last took our text.
+    pub read_ns: u64
+}
+
+/// What a connection is for.
+@derive(Copy, Eq)
+pub enum Use { Windows, Pasting }
+
+pub fn Session.has_clipboard(s: Session) -> bool { s.device != 0 }
+pub fn Session.has_keyboard(s: Session) -> bool { s.keyboards != 0 }
+pub fn Session.has_windows(s: Session) -> bool { s.toplevels != 0 }
+pub fn Session.alive(s: Session) -> bool { !s.w.dead }
+pub fn Session.fd(s: Session) -> i32 { s.w.fd() }
+pub fn Session.close(mut s: Session) needs { Net } { s.w.close() }
+
+/// Waits until the compositor has seen everything we said; 1 s at most.
+priv fn Session.sync(mut s: Session) needs { Net } {
+    let id = s.w.id()
+    s.w.send(1, 0, words([id]))
+    let end = std.perf.now_ns() + 1000000000
+    while std.perf.now_ns() < end && !s.w.dead {
+        let .Some(m) = s.w.next(100) else { continue }
+        if m.obj == id { return }
+        s.handle(m)
+    }
+}
+
+priv struct Global { name: u32, iface: str, version: u32 }
+
+/// `path`: $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY. `.None`: no compositor answers there within a second.
+pub fn Session.open(path: str, use_for: Use) -> Option<Session> needs { Net } {
+    let .Some(w) = Wire.open(path) else { return .None }
+    let s = Session {
+        w: move w, seat: 0, keyboards: 0, keyboard: 0, manager: 0, device: 0, has_primary: false, toplevels: 0,
+        windows: [], named: 0, offers: [], selection: 0, selected: 0, sources: [], ours: 0, ours_primary: 0, serve: [], chosen: "", seq: 1, read_ns: 0,
+    }
+    let registry = s.w.id()
+    s.w.send(1, 1, words([registry]))
+    let done = s.w.id()
+    s.w.send(1, 0, words([done]))
+    let globals: Vec<Global> = []
+    loop {
+        let .Some(m) = s.w.next(1000) else { s.close(); return .None }
+        if m.obj == done { break }
+        if m.obj == registry && m.op == 0 {
+            globals.push(Global { name: u32_at(m.body, 0), iface: str_at(m.body, 4), version: u32_at(m.body, 4 + str_size(m.body, 4)) })
+        }
+    }
+    s.toplevels = s.bind(registry, globals, "zwlr_foreign_toplevel_manager_v1", 1).0
+    if use_for == .Pasting {
+        s.seat = s.bind(registry, globals, "wl_seat", 1).0
+        s.keyboards = s.bind(registry, globals, "zwp_virtual_keyboard_manager_v1", 1).0
+        // The standard protocol and the older one it was made from have the same messages.
+        let (standard, _) = s.bind(registry, globals, "ext_data_control_manager_v1", 1)
+        let (older, version) = if standard == 0 { s.bind(registry, globals, "zwlr_data_control_manager_v1", 2) } else { (0u32, 0u32) }
+        s.manager = if standard != 0 { standard } else { older }
+        s.has_primary = standard != 0 || version >= 2
+        if s.manager != 0 && s.seat != 0 {
+            s.device = s.w.id()
+            s.w.send(s.manager, 1, words([s.device, s.seat]))
+        }
+    }
+    // Twice: the answers to the first requests name objects that then describe themselves.
+    s.sync()
+    s.sync()
+    if s.w.dead { s.close(); return .None }
+    .Some(s)
+}
+
+/// (our object, version); zeros when the compositor does not have it.
+priv fn Session.bind(mut s: Session, registry: u32, globals: Vec<Global>, name: str, version: u32) -> (u32, u32) needs { Net } {
+    for g in globals {
+        if g.iface != name { continue }
+        let id = s.w.id()
+        let v = std.num.min(g.version, version)
+        let b = words([g.name])
+        put_str(mut b, name)
+        put(mut b, v)
+        put(mut b, id)
+        s.w.send(registry, 0, b)
+        return (id, v)
+    }
+    (0, 0)
+}
+
+priv fn Session.handle(mut s: Session, m: Msg) needs { Net } {
+    if m.obj == 1 { if m.op == 0 { s.w.dead = true } }
+    else if m.obj == s.toplevels {
+        if m.op == 0 {
+            s.named += 1
+            s.windows.push(Window { handle: u32_at(m.body, 0), number: s.named, app_id: "", active: false })
+        } else if m.op == 1 { s.toplevels = 0 }
+    }
+    else if m.obj == s.device { s.on_device(m) }
+    else if s.sources.contains(m.obj) { s.on_source(m) }
+    else {
+        for i in 0..s.offers.len() { if s.offers[i].id == m.obj && m.op == 0 { s.offers[i].mimes.push(str_at(m.body, 0)); return } }
+        for i in 0..s.windows.len() { if s.windows[i].handle == m.obj { s.on_window(i, m); return } }
+    }
+}
+
+priv fn Session.on_device(mut s: Session, m: Msg) needs { Net } {
+    let id = u32_at(m.body, 0)
+    match m.op {
+        0 => { s.offers.push(Offer { id, mimes: [] }); return }
+        1 => {
+            // Our own offer comes back to us too: then `ours` is still set.
+            s.selection = id
+            if s.ours == 0 { s.seq += 1 }
+        }
+        3 => s.selected = id
+        2 => { s.device = 0; return }
+        _ => return
+    }
+    for o in s.offers { if o.id != s.selection && o.id != s.selected { s.w.send(o.id, 1, []) } }
+    let (a, b) = (s.selection, s.selected)
+    s.offers.retain() { o => o.id == a || o.id == b }
+}
+
+priv fn Session.on_source(mut s: Session, m: Msg) needs { Net } {
+    if m.op == 0 {
+        // Taken in any case, or the next message would get this descriptor.
+        let fd = s.w.take_fd()
+        if fd < 0 { return }
+        if m.obj == s.ours {
+            let mime = str_at(m.body, 0)
+            for r in s.serve { if r.0 == mime || r.0 == TEXT && is_text(mime) { write_all(fd, r.1); break } }
+            s.read_ns = std.perf.now_ns()
+        } else if m.obj == s.ours_primary {
+            write_all(fd, std.bytes.of_str(s.chosen))
+            s.read_ns = std.perf.now_ns()
+        }
+        let _ = Net.close(fd)
+    } else if m.op == 1 {
+        // Replaced, by us or by another program
+        if m.obj == s.ours { s.ours = 0; s.seq += 1 }
+        if m.obj == s.ours_primary { s.ours_primary = 0 }
+        s.w.send(m.obj, 1, [])
+        let gone = m.obj
+        s.sources.retain() { id => id != gone }
+    }
+}
+
+priv fn Session.on_window(mut s: Session, i: u64, m: Msg) needs { Net } {
+    if m.op == 1 { s.windows[i].app_id = str_at(m.body, 0) }
+    else if m.op == 4 {
+        s.windows[i].active = false
+        // An array of states; 2 = activated.
+        for k in 0..u32_at(m.body, 0).to_u64() / 4 { if u32_at(m.body, 4 + 4 * k) == 2 { s.windows[i].active = true } }
+    } else if m.op == 6 {
+        s.w.send(m.obj, 7, [])
+        let _ = try s.windows.remove(i)
+    }
+}
+
+/// Handles what arrives within `ms`, and everything that arrived before.
+pub fn Session.pump(mut s: Session, ms: i32) needs { Net } {
+    let wait = ms
+    while s.w.next(wait) is .Some(m) { s.handle(m); wait = 0 }
+}
+
+pub fn is_text(mime: str) -> bool { for t in TEXTS { if t == mime { return true } }; false }
+
+/// A reader that stops reading must not hang us: each wait is bounded.
+priv fn write_all(fd: i32, data: [u8]) needs { Net } {
+    let at: u64 = 0
+    while at < data.len() {
+        let fds = [PollFd { fd, events: 4, revents: 0 }]
+        if Net.poll(mut fds, 1, 1000) <= 0 { return }
+        // One pipe page at a time: a blocking write of more could wait for ever.
+        let part = data[at..std.num.min(at + 4096, data.len())]
+        let n = Net.write(fd, part, part.len())
+        if n <= 0 { return }
+        at += n.to_u64()
+    }
+}
+
+/// The formats now on the clipboard.
+pub fn Session.offered(mut s: Session) -> Vec<str> needs { Net } {
+    s.sync()
+    if s.ours != 0 { return s.serve.map() { r => r.0.clone() } }
+    for o in s.offers { if o.id == s.selection { return o.mimes.clone() } }
+    []
+}
+
+/// One format, at most `cap` bytes; gives up after a second without progress, and at `until` in any case.
+pub fn Session.read(mut s: Session, mime: str, cap: u64, until: u64) -> Read needs { Net } {
+    if s.ours != 0 {
+        // Asking the compositor would have us wait for ourselves.
+        for r in s.serve { if r.0 == mime { return if r.1.len() > cap { .TooBig } else { .Bytes(r.1.clone()) } } }
+        return .Failed
+    }
+    s.receive(s.selection, mime, cap, until)
+}
+
+/// The text selected with the mouse; empty when there is none, or its program does not answer.
+pub fn Session.selected_text(mut s: Session) -> str needs { Net } {
+    s.sync()
+    if s.ours_primary != 0 { return s.chosen.clone() }
+    let from = s.selected
+    for o in s.offers {
+        if o.id != from { continue }
+        for mime in o.mimes {
+            if !is_text(mime) { continue }
+            return match move s.receive(from, mime, 1000000, std.perf.now_ns() + 1000000000) { .Bytes(v) => std.text.from_utf8(v) ?? "", _ => "" }
+        }
+    }
+    ""
+}
+
+priv fn Session.receive(mut s: Session, offer: u32, mime: str, cap: u64, until: u64) -> Read needs { Net } {
+    if offer == 0 { return .Failed }
+    let p: [i32; 2] = [-1i32, -1i32]
+    if Net.pipe(mut p, 0x80000) != 0 { return .Failed }
+    let b: Vec<u8> = []
+    put_str(mut b, mime)
+    s.w.send(offer, 0, b, p[1])
+    let _ = Net.close(p[1])
+    let out = read_all(p[0], cap, until)
+    let _ = Net.close(p[0])
+    out
+}
+
+priv fn read_all(fd: i32, cap: u64, until: u64) -> Read needs { Net } {
+    let data: Vec<u8> = []
+    let chunk = Vec.filled<u8>(65536, 0)
+    loop {
+        let fds = [PollFd { fd, events: 1, revents: 0 }]
+        let now = std.perf.now_ns()
+        if now >= until || Net.poll(mut fds, 1, std.num.min((until - now) / 1000000 + 1, 1000).to_i32()) <= 0 { return .Failed }
+        let n = Net.read(fd, mut chunk.items.slice_mut(0, 65536), 65536)
+        if n < 0 { return .Failed }
+        if n == 0 { return .Bytes(move data) }
+        data.append_copy(chunk.slice(0, n.to_u64()))
+        if data.len() > cap { return .TooBig }
+    }
+}
+
+/// A source of these formats, given to the device by request `op`.
+priv fn Session.source(mut s: Session, op: u32, names: Vec<str>) -> u32 needs { Net } {
+    let id = s.w.id()
+    s.w.send(s.manager, 0, words([id]))
+    s.sources.push(id)
+    let mimes: Vec<str> = []
+    for n in names { if n == TEXT { for t in TEXTS { mimes.push(t.clone()) } } else { mimes.push(n.clone()) } }
+    for m in mimes { let b: Vec<u8> = []; put_str(mut b, m); s.w.send(id, 0, b) }
+    s.w.send(s.device, op, words([id]))
+    id
+}
+
+/// Serves `reps` as the clipboard from now on; no reps empty it. False when the compositor did not
+/// take it.
+pub fn Session.offer(mut s: Session, move reps: Vec<(str, Vec<u8>)>) -> bool needs { Net } {
+    if s.device == 0 || s.w.dead { return false }
+    s.serve = move reps
+    s.ours = 0
+    s.seq += 1
+    if s.serve.is_empty() { s.w.send(s.device, 0, words([0])) }
+    else {
+        let names: Vec<str> = []
+        for r in s.serve { names.push(r.0.clone()) }
+        s.ours = s.source(0, names)
+    }
+    s.sync()
+    !s.w.dead
+}
+
+/// Serves `text` as the primary selection, which terminals paste with Shift+Insert.
+pub fn Session.put_selected(mut s: Session, text: str) needs { Net } {
+    if s.device == 0 || !s.has_primary { return }
+    s.chosen = text.clone()
+    s.ours_primary = s.source(2, [TEXT])
+    s.sync()
+}
+/// Is the primary selection ours?
+pub fn Session.has_selected(s: Session) -> bool { s.ours_primary != 0 }
+/// Serves `text` as the selected text again, or gives the selection up. Not when it is no longer ours.
+pub fn Session.reselect(mut s: Session, text: str) needs { Net } {
+    if s.ours_primary == 0 { return }
+    if text.is_empty() { s.w.send(s.device, 2, words([0])); s.sync() } else { s.chosen = text.clone() }
+}
+
+/// `private`: clipboard histories are asked to skip it.
+pub fn Session.offer_text(mut s: Session, text: str, private: bool) -> bool needs { Net } {
+    let reps: Vec<(str, Vec<u8>)> = [(TEXT, std.bytes.of_str(text))]
+    if private { reps.push((HISTORY_HINT, std.bytes.of_str("secret"))) }
+    s.offer(move reps)
+}
+
+pub fn Session.front(s: Session) -> Option<Window> { for x in s.windows { if x.active { return .Some(x.clone()) } }; .None }
+
+/// Brings a window to the front, within 300 ms. When `number` belongs to another app by now, any
+/// window of `app_id` will do.
+pub fn Session.bring(mut s: Session, number: u64, app_id: str) -> bool needs { Net } {
+    s.pump(0)
+    let handle: u32 = 0
+    for x in s.windows { if x.app_id == app_id && (handle == 0 || x.number == number) { handle = x.handle } }
+    if handle == 0 { return false }
+    if s.is_front(handle) { return true }
+    s.w.send(handle, 4, words([s.seat]))
+    for _ in 0..30 { s.pump(10); if s.is_front(handle) { return true } }
+    false
+}
+priv fn Session.is_front(s: Session, handle: u32) -> bool { for x in s.windows { if x.handle == handle { return x.active } }; false }
+
+/// Makes our virtual keyboard. The first keys after that are dropped by the app until it has heard of
+/// the keymap, hence the pause: do this early, or the first paste takes 60 ms longer.
+pub fn Session.warm(mut s: Session) needs { Net } {
+    if s.keyboard != 0 || !s.has_keyboard() || s.seat == 0 { return }
+    let fd = Net.memfd(c"keymap", 1)
+    if fd < 0 { return }
+    s.keyboard = s.w.id()
+    s.w.send(s.keyboards, 0, words([s.seat, s.keyboard]))
+    let text = std.bytes.of_str(US)
+    text.push(0)
+    let _ = Net.write(fd, text, text.len())
+    s.w.send(s.keyboard, 0, words([1, text.len().to_u32()]), fd)
+    let _ = Net.close(fd)
+    s.sync()
+    let _ = Net.usleep(60000)
+}
+
+priv fn Session.key(mut s: Session, code: u32, down: bool) needs { Net } {
+    s.w.send(s.keyboard, 1, words([(std.perf.now_ns() / 1000000 & 0xFFFFFFFF).to_u32(), code, if down { 1 } else { 0 }]))
+}
+priv fn Session.mods(mut s: Session, bits: u32) needs { Net } { s.w.send(s.keyboard, 2, words([bits, 0, 0, 0])) }
+
+/// The usual key codes, because Chromium and Electron look at them and not only at the symbols.
+priv const US: str = "xkb_keymap { xkb_keycodes { include \"evdev+aliases(qwerty)\" }; xkb_types { include \"complete\" }; xkb_compat { include \"complete\" }; xkb_symbols { include \"pc+us+inet(evdev)\" }; };"
+
+@derive(Copy, Eq, Show) pub enum Chord { CtrlV, CtrlShiftV, ShiftInsert }
+
+/// False when there is no virtual keyboard.
+pub fn Session.send_paste(mut s: Session, key: Chord) -> bool needs { Net } {
+    s.warm()
+    if s.keyboard == 0 { return false }
+    // evdev codes: 29 left Ctrl, 42 left Shift, 47 V, 110 Insert; the bits of the modifiers are Shift 1, Ctrl 4
+    let (mods, bits, main) = match key {
+        .CtrlV => ([29u32, 0], 4u32, 47u32), .CtrlShiftV => ([29u32, 42], 5u32, 47u32), .ShiftInsert => ([42u32, 0], 1u32, 110u32),
+    }
+    for m in mods { if m != 0 { s.key(m, true) } }
+    s.mods(bits)
+    s.key(main, true)
+    s.key(main, false)
+    for m in mods { if m != 0 { s.key(m, false) } }
+    s.mods(0)
+    s.sync()
+    !s.w.dead
+}

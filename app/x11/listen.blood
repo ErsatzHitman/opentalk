@@ -1,0 +1,291 @@
+/// The global hotkey on X11.
+///
+/// Watching and swallowing are separate here. XInput2 raw events on the root window report every
+/// physical key, whoever has the focus or a grab, which makes modifier-only chords and releases
+/// reliable. A passive XGrabKey on the main key (and on Esc while a dictation runs) keeps that key
+/// from the focused app. A modifier-only hotkey needs no grab at all.
+namespace x11
+
+pub enum Command {
+    SetHotkey { spec: hotkey.Spec }
+    EscCapture { on: bool }
+    BeginCapture
+    EndCapture
+    RearmCapture
+    /// Keep the Super key of our hotkey from opening the desktop's menu.
+    MaskMenu { on: bool }
+    /// The session was locked or resumed.
+    Reset
+}
+
+pub enum Input {
+    Key { event: hotkey.Event, at_ns: u64 }
+    /// Capture: the combination so far (`done`: finished).
+    Captured { accel: str, done: bool }
+    /// Another window is active.
+    Front
+    /// Another program holds this combination: the hotkey works, but its key also reaches the apps.
+    NotSwallowed
+}
+
+/// What the message to our window says.
+priv const OURS_BEGIN: u32 = 1
+priv const OURS_END: u32 = 2
+
+/// One thread owns it, waits for [[Listener.fd]] and calls [[Listener.pump]].
+pub struct Listener {
+    pub d: Display
+    /// Holds all grabs. It must be another client than `d`: while a client's own core grab is active
+    /// the server keeps raw events from that client, so the release would be missed.
+    priv g: Display
+    priv km: Keymap
+    priv m: hotkey.Matcher
+    /// Keycodes that are down.
+    priv down: Vec<bool>
+    /// Device ids of XTEST keyboards: their keys are synthetic.
+    priv fake: Vec<u32>
+    /// Keycodes with a grab.
+    priv grabs: Vec<u32>
+    /// The whole keyboard is ours, to record a hotkey.
+    priv capturing: bool
+    /// XTEST keys are our own just now.
+    priv ours: bool
+    priv a_active: u32
+    priv a_ours: u32
+    /// Something for the next [[Listener.pump]] that was not caused by an event.
+    priv early: Vec<Input>
+}
+
+/// The selection by which the paste thread of the same process finds the listener's window.
+priv fn Display.meeting_place(d: Display, pid: str) -> u32 needs { Xcb } { d.atom("_OPENTALK_KEYS_$pid") }
+/// Finds the listener of process `pid`, so that it does not take our paste for the hotkey.
+pub fn Display.find_listener(mut d: Display, pid: str) needs { Xcb } {
+    d.listener = match d.reply(Xcb.get_owner(d.c, d.meeting_place(pid))) { .Some(r) => u32_at(r, 8), .None => 0 }
+}
+
+/// Around our own XTEST keys. The server handles one connection's requests in order, so exactly the
+/// keys sent in between are ignored: no timing involved.
+pub fn Display.ours(d: Display, on: bool) needs { Xcb } {
+    if d.listener != 0 { d.message(d.listener, d.listener, d.atom("_OPENTALK_OURS"), if on { OURS_BEGIN } else { OURS_END }) }
+}
+
+/// Starts to listen. `allow_injected`: take keys made by other programs as real ones. True in the
+/// app: on X11 a VNC server or a keyboard shared over the network types through XTEST, and the grab
+/// swallows such a key whether we act on it or not. Our own keys are told apart by [[Display.ours]].
+pub fn Listener.open(spec: hotkey.Spec, allow_injected: bool, pid: str) -> Listener needs { Xcb } fails { XError } {
+    let d = Display.open()?
+    // XIQueryVersion 2.2: raw events reach us whoever holds a grab
+    let v = if d.xi == 0 { Option<Vec<u8>>.None } else { d.reply(d.request(d.xi, 47, [2, 0, 2, 0], .Reply)) }
+    let version = match v { .Some(r) => u16_at(r, 8) * 100 + u16_at(r, 10), .None => 0 }
+    if version < 202 { d.close(); fail .NoXInput }
+    let g = Display.open() catch { e => { d.close(); fail e } }
+    let l = Listener {
+        d, g, km: Keymap.load(d), m: hotkey.Matcher.new(.Linux, spec), down: Vec.filled<bool>(256, false), fake: [], grabs: [],
+        capturing: false, ours: false, a_active: d.atom("_NET_ACTIVE_WINDOW"), a_ours: d.atom("_OPENTALK_OURS"), early: [],
+    }
+    l.m.allow_injected = allow_injected
+    let window = d.hidden_window(0)
+    let _ = Xcb.set_owner(d.c, window, d.meeting_place(pid), 0)
+    // XISelectEvents: raw key press (13) and release (14) of the master keyboards (device 1:
+    // XIAllMasterDevices), and device changes (11) of all devices (0).
+    let events: Vec<u8> = []
+    put_u32(mut events, d.root)
+    put_u32(mut events, 2)
+    for (device, mask) in [(1u32, 1u32 << 13 | 1u32 << 14), (0u32, 1u32 << 11)] {
+        put_u16(mut events, device)
+        put_u16(mut events, 1)
+        put_u32(mut events, mask)
+    }
+    if !d.accepted(d.request(d.xi, 46, events, .Check)) { d.close(); g.close(); fail .NoXInput }
+    let _ = Xcb.change_attributes(d.c, d.root, 0x800, [0x400000]) // PropertyChange
+    l.find_fakes()
+    l.sync()
+    let _ = l.m.reset(l.held())
+    l.regrab()
+    l
+}
+/// The server drops the grabs with the connection.
+pub fn Listener.close(l: Listener) needs { Xcb } { l.g.close(); l.d.close() }
+pub fn Listener.fd(l: Listener) -> i32 needs { Xcb } { l.d.fd() }
+/// While a press or a recording is in flight, call [[Listener.heal]] every half second.
+pub fn Listener.watching(l: Listener) -> bool { l.m.is_active() || l.capturing }
+
+priv fn Listener.held(l: Listener) -> hotkey.Held {
+    let mods: u32 = 0
+    let main = false
+    for i in 0..256 {
+        if l.down[i] {
+            let vk = l.km.vk[i]
+            mods = mods | hotkey.mod_bit(vk)
+            if vk != 0 && vk == l.m.main_key() { main = true }
+        }
+    }
+    hotkey.Held { mods, main }
+}
+
+/// Ask the server which keys are down (start, resume, keymap change).
+priv fn Listener.sync(mut l: Listener) needs { Xcb } {
+    let .Some(r) = l.d.reply(Xcb.query_keymap(l.d.c)) else { return }
+    for i in 0..256 { l.down[i] = r[8 + i / 8] & (1u8 << (i % 8).to_u8()) != 0 }
+}
+
+/// The XTEST keyboards among the input devices.
+priv fn Listener.find_fakes(mut l: Listener) needs { Xcb } {
+    l.fake.clear()
+    let .Some(r) = l.d.reply(l.d.request(l.d.xi, 48, [0, 0, 0, 0], .Reply)) else { return } // XIQueryDevice, all
+    let at: u64 = 32
+    for _ in 0..u16_at(r, 8) {
+        let id = u16_at(r, at)
+        let classes = u16_at(r, at + 6)
+        let n = u16_at(r, at + 8).to_u64()
+        let name = std.text.from_utf8(cut(r, at + 12, at + 12 + n)) ?? ""
+        if name.contains("XTEST") { l.fake.push(id) }
+        at += 12 + (n + 3) / 4 * 4
+        for _ in 0..classes { at += 4 * u16_at(r, at + 2).to_u64() }
+    }
+}
+
+/// Grab `vk` for every modifier state that satisfies `need` (each entry: one of these bits). X
+/// matches modifiers exactly, and CapsLock and NumLock count, so that is up to 256 cheap requests.
+/// Returns false when another program already holds one of the ordinary states.
+priv fn Listener.grab(mut l: Listener, vk: u32, need: Vec<u32>) -> bool needs { Xcb } {
+    let cookies: Vec<(u32, bool)> = []
+    for code in l.km.codes(vk) {
+        l.grabs.push(code)
+        for mods in 0u32..256u32 {
+            let ok = true
+            let exact: u32 = 0
+            for bits in need { if mods & bits == 0 { ok = false }; exact = exact | bits }
+            // async (1) for both devices: nothing freezes while we hold the key
+            if ok { cookies.push((Xcb.grab_key(l.g.c, 1, l.d.root, mods.to_u16(), code.to_u8(), 1, 1), mods == exact)) }
+        }
+    }
+    let fine = true
+    for (ck, plain) in cookies {
+        if !l.g.accepted(ck) && plain { fine = false }
+    }
+    fine
+}
+
+/// (Re)installs the grabs the current state calls for.
+priv fn Listener.regrab(mut l: Listener) needs { Xcb } {
+    for code in l.grabs { let _ = Xcb.ungrab_key(l.g.c, code.to_u8(), l.d.root, 0x8000) }
+    l.grabs.clear()
+    let s = l.m.spec
+    if s.vk != 0 && hotkey.mod_bit(s.vk) == 0 {
+        let need: Vec<u32> = []
+        if s.ctrl { need.push(l.km.mod_bits(hotkey.VK_LCONTROL) | l.km.mod_bits(hotkey.VK_RCONTROL)) }
+        if s.alt { need.push(l.km.mod_bits(hotkey.VK_LMENU) | l.km.mod_bits(hotkey.VK_RMENU)) }
+        if s.shift { need.push(l.km.mod_bits(hotkey.VK_LSHIFT) | l.km.mod_bits(hotkey.VK_RSHIFT)) }
+        if s.win { need.push(l.km.mod_bits(hotkey.VK_LWIN) | l.km.mod_bits(hotkey.VK_RWIN)) }
+        if !l.grab(s.vk, need) { l.early.push(.NotSwallowed) }
+    }
+    if l.m.esc_capture && s.vk != hotkey.VK_ESCAPE { let _ = l.grab(hotkey.VK_ESCAPE, []) }
+    l.g.flush()
+}
+
+priv fn Listener.emit(mut l: Listener, e: Option<hotkey.Event>) {
+    let .Some(event) = e else { return }
+    l.early.push(match event {
+        .CaptureUpdate => .Captured { accel: l.m.capture_preview(), done: false }
+        .CaptureDone => .Captured { accel: l.m.capture_result() ?? "", done: true }
+        _ => .Key { event, at_ns: std.perf.now_ns() }
+    })
+}
+
+/// During capture nothing may reach an app or the desktop, not even a lone Super.
+priv fn Listener.hold_keyboard(mut l: Listener, on: bool) needs { Xcb } {
+    if on == l.capturing { return }
+    if on {
+        // Another client's grab may be ending just now (a menu that closes): try for half a second.
+        for _ in 0..25 {
+            let .Some(r) = l.g.reply(Xcb.grab_keyboard(l.g.c, 0, l.d.root, 0, 1, 1)) else { return }
+            if r[1] == 0 { l.capturing = true; return }
+            let _ = Xcb.usleep(20000)
+        }
+    } else {
+        let _ = Xcb.ungrab_keyboard(l.g.c, 0)
+        l.g.flush()
+        l.capturing = false
+    }
+}
+
+priv fn now_ms() -> f64 { std.perf.now_ns().to_f64() / 1000000.0 }
+
+pub fn Listener.obey(mut l: Listener, c: Command) needs { Xcb } {
+    let held = l.held()
+    match c {
+        .SetHotkey { spec } => { let cut = l.m.set_spec(spec, held); l.emit(cut); l.regrab() }
+        .EscCapture { on } => if l.m.esc_capture != on { l.m.esc_capture = on; l.regrab() }
+        .BeginCapture => { let cut = l.m.begin_capture(held, now_ms()); l.emit(cut); l.hold_keyboard(true) }
+        .EndCapture => { let cut = l.m.end_capture(held); l.emit(cut); l.hold_keyboard(false) }
+        .RearmCapture => { l.m.capture_rearm(); l.hold_keyboard(true) }
+        .MaskMenu { on } => l.m.mask_enabled = on
+        .Reset => { l.sync(); let now = l.held(); let cut = l.m.reset(now); l.emit(cut) }
+    }
+}
+
+/// One physical (or, in tests, synthetic) key change.
+priv fn Listener.key(mut l: Listener, code32: u32, down: bool, injected: bool) needs { Xcb } {
+    let code = code32.to_u64()
+    if code > 255 { return }
+    let fresh = down && !l.down[code]
+    l.down[code] = down
+    if injected && (l.ours || code32 == l.km.spare()) { return }
+    let vk = if l.km.vk[code] == 0 { hotkey.VK_UNMAPPED } else { l.km.vk[code] }
+    let held = l.held()
+    if fresh && (!injected || l.m.allow_injected) { let missed = l.m.new_press(vk); l.emit(missed) }
+    let o = l.m.step(vk, down, injected, held, now_ms())
+    l.emit(hotkey.Event.from_code(o.first))
+    l.emit(hotkey.Event.from_code(o.second))
+    // A desktop opens its menu, and many apps their menu bar, when Super or Alt goes down and up alone:
+    // they must see another key in between. Now, because we hear of the release when they do.
+    let opens = held.mods & hotkey.ALT_MASK != 0 || l.m.mask_enabled && held.mods & hotkey.WIN_MASK != 0
+    if opens && o.events().contains(hotkey.Event.Down) {
+        let k = l.km.spare()
+        if k != 0 && l.d.xtest != 0 { l.d.tap([k]) }
+    }
+    if l.capturing && !l.m.capture_busy() { l.hold_keyboard(false) }
+}
+
+/// Releases every key we believe down and the server does not, and ends a recording that nobody ended.
+pub fn Listener.heal(mut l: Listener) needs { Xcb } {
+    let before = l.down.clone()
+    l.sync()
+    let now = l.down.clone()
+    for i in 0..256 {
+        l.down[i] = before[i]
+        if before[i] && !now[i] { l.key(i.to_u32(), false, false) }
+    }
+    if l.capturing {
+        let o = l.m.step(hotkey.VK_UNMAPPED, false, false, l.held(), now_ms())
+        l.emit(hotkey.Event.from_code(o.first))
+        if !l.m.capture_busy() { l.hold_keyboard(false) }
+    }
+}
+
+/// Handles everything that arrived, without waiting.
+pub fn Listener.pump(mut l: Listener) -> Vec<Input> needs { Xcb } {
+    while l.d.next(0) is .Some(e) { l.handle(e) }
+    // The swallowed keys end up here; nobody needs them.
+    while Xcb.poll_event(l.g.c) is .Some(b) { Xcb.free(b) }
+    let out = l.early.clone()
+    l.early.clear()
+    out
+}
+
+priv fn Listener.handle(mut l: Listener, e: [u8; 32]) needs { Xcb } {
+    let ty = e[0] & 127
+    if ty == 35 && e[1].to_u32() == l.d.xi {
+        let kind = u16_at(e, 8)
+        if kind == 11 { l.find_fakes() }
+        if kind == 13 || kind == 14 { l.key(u32_at(e, 16), kind == 13, l.fake.contains(u16_at(e, 20))) }
+    } else if ty == 28 && u32_at(e, 8) == l.a_active { l.early.push(.Front) }
+    else if ty == 34 {
+        // MappingNotify: another keyboard layout
+        l.km = Keymap.load(l.d)
+        l.regrab()
+    } else if ty == 33 && u32_at(e, 8) == l.a_ours {
+        l.ours = u32_at(e, 12) == OURS_BEGIN
+    }
+}

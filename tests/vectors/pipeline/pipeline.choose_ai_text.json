@@ -1,0 +1,6 @@
+{"fn":"pipeline.choose_ai_text","cases":[
+{"in":{"reply":{"ok":" "},"text":"Ok thanks"},"out":null},
+{"in":{"reply":{"err":"Timeout"},"text":"Ok thanks"},"out":null},
+{"in":{"reply":{"ok":"  A short polished answer with sig.\n"},"text":"Ok thanks"},"out":"A short polished answer with sig."},
+{"in":{"reply":{"err":{"Http":{"detail":"slow","status":429}}},"text":"Ok thanks"},"out":null}
+]}

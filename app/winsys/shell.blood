@@ -1,0 +1,80 @@
+/// Opening links and folders, the crash log, the time zone and the data folder, on Windows.
+namespace winsys.shell
+
+/// `ShellExecute` would run a program, so only web links and absolute paths pass, and no path that names something
+/// Windows runs.
+pub fn may_open(target: str) -> bool {
+    let low = target.lower() // ascii
+    for c in std.bytes.of_str(target) { if c < 32 || c == 34 { return false } }
+    if low.starts_with("https://") || low.starts_with("http://") { return true }
+    if low.len() < 3 || low.byte(0) < 97 || low.byte(0) > 122 || low[1..3] != ":\\" { return false }
+    for end in ["exe", "com", "bat", "cmd", "scr", "pif", "msi", "msp", "lnk", "url", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "cpl", "reg", "jar", "msc", "appref-ms"] {
+        // Windows drops dots and spaces at the end of a name.
+        let name = low.clone()
+        while name.ends_with(".") || name.ends_with(" ") { name = name[..name.len() - 1].clone() }
+        if name.ends_with(".$end") { return false }
+    }
+    true
+}
+/// Any target; only for constants and what [[may_open]] let through. Extensions of the shell run in this process, so
+/// they get a thread in an apartment of its own. `SEE_MASK_NOASYNC`: that thread ends right afterwards.
+pub fn launch(target: str) -> bool needs { winsys.sys.W, std.sys.Threads } {
+    winsys.sys.aside("ot-open", target, { move t => winsys.com.inside(true) { => run(t) } }) ?? false
+}
+priv fn run(target: str) -> bool needs { winsys.sys.W } {
+    let (verb, file) = (winsys.sys.wide_bytes("open"), winsys.sys.wide_bytes(target))
+    let p = winsys.sys.W.LocalAlloc(0x40, verb.len() + file.len())
+    if p == 0 { return false }
+    defer { let _ = winsys.sys.W.LocalFree(p) }
+    winsys.sys.W.copy_in(p, verb, verb.len())
+    winsys.sys.W.copy_in(p + verb.len(), file, file.len())
+    let r = winsys.sys.ShellRun { mask: 0x500, verb: p, file: p + verb.len() } // NOASYNC | FLAG_NO_UI
+    winsys.sys.W.ShellExecuteExW(mut r) != 0
+}
+
+/// Send stderr to `path`: a program without a console has none, and a trap writes its reason only there. Never closed:
+/// it is written to until the very end. A file over 1 MB starts anew.
+pub fn stderr_to(path: str) -> bool needs { winsys.sys.W, std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(s) { if s.len > 1_000_000 { let _ = try std.sys.Fs.remove(path) } }
+    // FILE_APPEND_DATA; share read, write and delete; OPEN_ALWAYS.
+    let h = winsys.sys.W.CreateFileW(winsys.sys.wide(path), 4, 7, 0, 4, 0x80, 0)
+    if h == 0xFFFFFFFFFFFFFFFF { return false }
+    if winsys.sys.W.SetStdHandle(0xFFFFFFF4, h) != 0 { return true } // STD_ERROR_HANDLE
+    let _ = winsys.sys.W.CloseHandle(h)
+    false
+}
+
+/// The program has no console of its own (it is a GUI program). In a command-line mode its output goes to the terminal
+/// that started it. Call before the first print; false when there is no such terminal.
+pub fn attach_console() -> bool needs { winsys.sys.W } { winsys.sys.W.AttachConsole(0xFFFFFFFF) != 0 }
+
+/// Seconds east of UTC at that moment, with the summer time rules of that year. 0 when Windows cannot say.
+pub fn utc_offset(ts_ms: i64) -> i64 needs { winsys.sys.W } {
+    let zone = Vec.filled<u8>(172, 0) // TIME_ZONE_INFORMATION
+    let year = system_time(ticks(ts_ms))[0]
+    if winsys.sys.W.GetTimeZoneInformationForYear(year, 0, mut zone) == 0 { 0 } else { offset_in(zone, ts_ms) }
+}
+pub fn offset_in(zone: Vec<u8>, ts_ms: i64) -> i64 needs { winsys.sys.W } {
+    let utc = ticks(ts_ms)
+    let there = Vec.filled<u16>(8, 0)
+    let local: u64 = 0
+    if winsys.sys.W.SystemTimeToTzSpecificLocalTime(zone, system_time(utc), mut there) == 0 { return 0 }
+    if winsys.sys.W.SystemTimeToFileTime(there, mut local) == 0 { return 0 }
+    (local.to_i64() - utc.to_i64()) / 10_000_000
+}
+/// `FILETIME`, to the second: 100 ns since 1601. Limited to the years Windows knows, less a day at each end.
+priv fn ticks(ts_ms: i64) -> u64 { (std.num.clamp(ts_ms / 1000, -11_644_387_200, 910_000_000_000) + 11_644_473_600).to_u64() * 10_000_000 }
+priv fn system_time(t: u64) -> Vec<u16> needs { winsys.sys.W } {
+    let (at, out) = (t, Vec.filled<u16>(8, 0))
+    let _ = winsys.sys.W.FileTimeToSystemTime(mut at, mut out)
+    out
+}
+
+/// `OPENTALK_HOME`: a test or benchmark copy, which leaves the user's own data and settings of Windows alone.
+pub fn home() -> str needs { winsys.sys.W } { winsys.sys.env("OPENTALK_HOME") }
+pub fn data_dir() -> str needs { winsys.sys.W } {
+    let own = home()
+    if own.len() > 0 { return own }
+    let root = winsys.sys.env("APPDATA")
+    if root.len() == 0 { "OpenTalk" } else { "$root\\OpenTalk" }
+}
