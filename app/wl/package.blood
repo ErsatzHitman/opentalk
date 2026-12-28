@@ -7,7 +7,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "socket", "connect", "sendmsg", "recvmsg", "poll", "pipe2", "read", "write", "close", "malloc",
-            "memcpy", "memfd_create", "usleep",
+            "free", "memcpy", "memfd_create", "usleep",
         ]
     }
 }
