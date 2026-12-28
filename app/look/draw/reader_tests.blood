@@ -4,7 +4,7 @@ namespace lookdraw
 @derive(std.Json)
 pub struct Said {
     role: str = "", name: str = "", key: str = "", value: str = "", placeholder: str = ""
-    states: Vec<str> = [], actions: Vec<str> = [], children: Vec<Said> = []
+    states: Vec<str> = [], actions: Vec<str> = [], bounds: Vec<f32> = [], children: Vec<Said> = []
 }
 /// Everything in the window, in the order in which it is read.
 priv fn said(dump: str) -> Vec<Said> {
@@ -90,8 +90,7 @@ priv fn frame_named(dump: str) {
     let all = said(dump)
     assert at(all, look.key(look.BACK, .Frame)).name == "Back"
     assert has(all, "button", "Copy all") && has(all, "button", "Clear all")
-    // The tool under the pointer says what it does, in place of the second line.
-    assert has(all, "label", "Copy all") && !has(all, "label", "Of this computer")
+    assert has(all, "button", "Entries: Of this computer")
     assert has(all, "text-input", "Search dictations") && has(all, "button", "New hotkey: Click to set")
     assert has(all, "status", "Added 3 words") && has(all, "label", "Nothing here yet")
 }
@@ -215,22 +214,110 @@ test "Escape, the arrows and Back reach the frame, and a question keeps the keys
     }
 }
 
-test "with reduced motion nothing fades" {
+test "a new state is there at once, with reduced motion and without" {
     provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let at = dir.path()
         let ended = with_rune() {
-            let d = Desk.new(412.0, 1993.0, false, at)
-            let n = d.next()
-            d.u.t_env(n, false, 2.0, true); let _ = d.wait()
-            gallery(mut d, look.Now {})
-            let m = d.next()
-            d.u.t_hover(m, 1, "i2"); let _ = d.wait()
-            d.step(0.02)
-            let soon = d.picture()
-            d.step(1.0)
-            expect(soon.at == d.picture().at)
+            let d = Desk.new(412.0, 200.0, false, at)
+            for reduced in [true, false] {
+                let n = d.next()
+                d.u.t_env(n, false, 2.0, reduced); let _ = d.wait()
+                let shown: Vec<Picture> = []
+                for (selected, desc) in [(0u32, ""), (1, "A second line")] {
+                    d.serial += 1
+                    let p = d.p
+                    let b = page.Body { head: [.Toggle { id: 1, label: "Sounds", desc: desc.clone(), on: selected == 1 }, .Segmented { id: 2, label: "", options: ["Light", "Dark"], selected }] }
+                    d.u.tree_at_once(1, d.serial) { mut u => look.card(mut u, p, "Page", look.PAGE_W, look.PAGE_LEAST, look.PAGE_MOST) { mut u => look.body(mut u, p, b, look.Now {}, 1) } }
+                    d.step(0.02); shown.push(d.picture())
+                    d.step(1.0); shown.push(d.picture())
+                }
+                expect(shown[0].at == shown[1].at && shown[2].at == shown[3].at && shown[1].at != shown[2].at)
+            }
+        }
+        assert ended
+    }
+}
+
+/// `[x, y, w, h]` of the control with this key, in points.
+priv fn place(dump: str, key: str) -> Vec<f32> { at(said(dump), key).bounds }
+
+test "a press on the label of a line of tools is one on its first safe button" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let ended = with_rune() {
+            let d = Desk.new(412.0, 632.0, false, "")
+            let lines = [
+                tools(1, "Data folder", "/home/someone", [(.Trash, "Delete", .Danger, true), (.Link, "Open", .Plain, true)])
+                tools(5, "Import / export", "", [(.Download, "Import", .Plain, true), (.Plus, "Add", .Primary, true)])
+                tools(8, "Clear history", "", [(.Trash, "Clear all", .Danger, true)])
+                tools(9, "Not now", "", [(.Trash, "Clear all", .Danger, false)])
+            ]
+            let b = page.Body { head: lines.to_vec() }
+            d.show() { mut u, p => look.card(mut u, p, "Page", look.PAGE_W, look.PAGE_LEAST, look.PAGE_MOST) { mut u => look.body(mut u, p, b, look.Now {}, 1) } }
+            for (key, id) in [("i2.line", 2u32), ("i6.line", 6), ("i8.line", 8), ("i1", 1), ("i6", 6)] {
+                d.press(key)
+                let got: Vec<(u32, page.Event)> = []
+                for e in d.seen { for i in lines { if look.answer(i, e) is .Some(a) { got.push(a) } } }
+                d.seen.clear()
+                expect(got == [(id, page.Event.Pressed)])
+            }
+            expect(!d.dump().contains("i9.line"))
+        }
+        assert ended
+    }
+}
+
+test "a question lies where the Rust app puts it, also on the lowest page" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let ended = with_rune() {
+            let d = Desk.new(412.0, 632.0, false, "")
+            let text = "It is removed from this computer and cannot be recovered."
+            // The question is 144 high with two lines of text; `Cancel` lies 48 above its end.
+            for (height, top) in [(look.dialog_room(text), 48.0f32), (300.0, 66.0), (600.0, 216.0)] {
+                d.show() { mut u, p =>
+                    look.card(mut u, p, "Page", look.PAGE_W, height, 600.0) { mut u => look.header(mut u, p, look.Now {}, "Page"); look.dialog(mut u, p, look.Now {}, "Delete this entry?", text, "Delete", true) }
+                }
+                let dump = d.dump()
+                let (over, cancel) = (place(dump, look.key(look.DISMISS, .Frame)), place(dump, look.key(look.CANCEL, .Frame)))
+                // The shade is as large as the card within its edge; 16 is around the card for its shadow.
+                expect(std.f32.abs(over[3] + 2.0 - height) < 0.6)
+                expect(std.f32.abs(cancel[1] - 16.0 - (top + 144.0 - 48.0)) < 0.6)
+            }
+            expect(look.dialog_room(text) == 232.0)
+        }
+        assert ended
+    }
+}
+
+/// How many pixels between `from` and `to`, both `(x, y)` in points, are not white.
+priv fn inked(p: Picture, from: (f32, f32), to: (f32, f32)) -> u64 {
+    let n: u64 = 0
+    for y in (from.1 * 2.0).to_u64()..(to.1 * 2.0).to_u64() { for x in (from.0 * 2.0).to_u64()..(to.0 * 2.0).to_u64() { if p.at[y * p.w + x] != 0xFFFFFF { n += 1 } } }
+    n
+}
+
+test "text that has no room stays in its place" {
+    provide { std.sys.Host, ui.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.path()
+        let ended = with_rune() {
+            let d = Desk.new(412.0, 400.0, false, path)
+            let address = "https://api.example.com/v1/audio/transcriptions/with/a/very/long/address/that/has/no/spaces"
+            let r = page.Row { secondary: "x".repeat(200), meta: "a provider with a long name, 1.4 s", chips: [("STT fallback", .Warn), ("Rewritten", .Ok), ("Failed", .Err)], ..plain(1, "05:54", 58.0, .Copy) }
+            let b = page.Body { head: [.Line { row: r }, .Result { ok: false, badge: "Error", text: "$address\n\nEnd." }] }
+            d.show() { mut u, p => look.card(mut u, p, "Page", look.PAGE_W, look.PAGE_LEAST, look.PAGE_MOST) { mut u => look.body(mut u, p, b, look.Now {}, 1) } }
+            let all = said(d.dump())
+            // The address takes two lines, and a screen reader gets it in one piece.
+            let error = all.find({ s => s.role == "alert" }) ?? Said {}
+            expect(error.name == "Error. $address\n\nEnd." && std.f32.abs(error.bounds[3] - 95.0) < 0.6)
+            expect(has(all, "label", "$address\n\nEnd."))
+            // The time is there whole, about 30 wide, and nothing lies where the button of the row will be.
+            let (row, p) = (at(all, "i1").bounds, d.picture())
+            let (x, y) = (row[0], row[1])
+            expect(inked(p, (x + 6.0, y + 4.0), (x + 32.0, y + 24.0)) > 100)
+            expect(inked(p, (x + 326.0, y + 2.0), (x + 362.0, y + 56.0)) == 0)
         }
         assert ended
     }

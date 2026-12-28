@@ -8,11 +8,11 @@ pub fn toggle(mut u: tree.Ui, p: Palette, now: Now, id: u32, label: str, desc: s
     u.row { mut u =>
         control(mut u, p, now, id, "switch", named(label, desc), 8.0)
         u.checked(on); u.on_press(token(id, .Main)); u.on_hover(token(id, .Main)); washes(mut u, p)
-        u.fill_w(); u.min_h(44.0); u.pad(INSET, 10.0); u.items(.Center); u.gap(if desc.is_empty() { 12.0 } else { 16.0 })
+        u.fill_w(); u.min_h(44.0); u.pad(INSET, 10.0); u.items(.Center); u.gap(12.0)
         u.col { mut u =>
             u.grow(); u.shrink(); u.gap(1.0)
             words(mut u, label, BODY_TEXT, p.text)
-            if !desc.is_empty() { lines(mut u, desc, NOTE, p.muted) }
+            if !desc.is_empty() { u.box { mut u => u.fill_w(); u.pad4(0.0, 0.0, 4.0, 0.0); lines(mut u, desc, NOTE, p.muted) } }
         }
         knob(mut u, p, on, now.over(id))
     }
@@ -56,7 +56,7 @@ priv fn segment(mut u: tree.Ui, p: Palette, id: u32, index: u32, name: str, on: 
                 u.bg(if p.dark { p.card_line } else { 0xFFFFFFFF }); u.border(1.0, if p.dark { p.card_line_hot } else { p.card_line })
                 u.shadow(0.6, 0.0, 0x0000001A)
             } else { u.hover_bg(p.hover); u.press_bg(p.press) }
-            words(mut u, name, tree.Font { size: 12.5, weight: if on { 600.0 } else { 400.0 }, line: 17.0 }, if on { p.text } else { fade(p.text, 0.72) })
+            u.text(name) { mut u => u.font_with(tree.Font { size: 12.5, weight: if on { 600.0 } else { 400.0 }, line: 17.0 }); u.fg(if on { p.text } else { fade(p.text, 0.72) }); u.truncate(); u.shrink(); u.text_align(.Center) }
         }
     }
 }
@@ -109,7 +109,7 @@ pub fn press(mut u: tree.Ui, p: Palette, now: Now, id: u32, label: str, style: p
     u.row { mut u =>
         u.fill_w(); u.pad4(INSET, if style is .Link { 4.0 } else { 6.0 }, INSET, if style is .Link { 4.0 } else { 6.0 })
         u.row { mut u =>
-            control(mut u, p, now, id, "button", label, 7.0)
+            control_in(mut u, p, now, id, "button", label, 7.0, style is .Primary)
             if enabled { u.on_press(token(id, .Main)); u.on_hover(token(id, .Main)); u.pointer(.Hand) } else { u.disabled(true); u.opacity(0.45) }
             u.max_w(352.0)
             if style is .Link { link(mut u, p, label, enabled && now.over(id)) } else { button_face(mut u, p, label, style, enabled, 88.0) }
@@ -139,28 +139,44 @@ priv fn link(mut u: tree.Ui, p: Palette, label: str, hot: bool) {
 }
 
 /// A label with small buttons. What a button does stands in the second line while it has the
-/// pointer or the keys, or beside the label when there is no second line.
+/// pointer or the keys, or beside the label when there is no second line and enough room. A press
+/// on the label is one on the button that `first_tool` says.
 pub fn tools_line(mut u: tree.Ui, p: Palette, now: Now, label: str, sub: str, tools: Vec<page.Tool>) {
     let tip = tip_of(tools, now)
-    u.row { mut u =>
-        u.role("group"); u.label(named(label, sub))
-        u.fill_w(); u.h(if sub.is_empty() { 40.0 } else { 46.0 }); u.pad(INSET, 0.0); u.items(.Center); u.gap(8.0)
-        if sub.is_empty() {
-            u.row { mut u =>
-                u.grow(); u.w(0.0); u.h(17.0); u.gap(16.0); u.items(.Center)
-                words(mut u, label, BODY_TEXT, p.text)
-                gap(mut u)
-                if tip is .Some(t) { words(mut u, t, NOTE, p.muted) }
-            }
-        } else {
-            u.col { mut u =>
-                u.grow(); u.w(0.0); u.pad4(0.0, 0.25, 0.0, 0.0); u.gap(0.75)
-                words(mut u, label, BODY_TEXT, p.text)
-                words(mut u, tip ?? sub, NOTE, p.muted)
+    let h: f32 = if sub.is_empty() { 40.0 } else { 46.0 }
+    let beside: f32 = tools.len().to_f32() * 34.0
+    u.box { mut u =>
+        u.fill_w(); u.h(h)
+        u.row { mut u =>
+            u.role("group"); u.label(named(label, sub))
+            if first_tool(tools) is .Some(id) { u.key("${key(id, .Main)}.line"); u.on_press(token(id, .Main)); u.no_tab(); u.keep_focus(); washes(mut u, p) }
+            u.fill_w(); u.h(h); u.pad4(INSET, 0.0, INSET + beside + 4.0, 0.0); u.radius(8.0); u.items(.Center)
+            if sub.is_empty() { label_and_tip(mut u, p, label, tip ?? "", 348.0 - beside) }
+            else {
+                u.col { mut u =>
+                    u.grow(); u.w(0.0); u.pad4(0.0, 0.25, 0.0, 0.0); u.gap(0.75)
+                    words(mut u, label, BODY_TEXT, p.text)
+                    words(mut u, tip ?? sub, NOTE, p.muted)
+                }
             }
         }
-        u.row { mut u => u.gap(4.0); for t in tools { tool(mut u, p, now, t) } }
+        u.row { mut u => u.pin(.None, .Some((h - 30.0) * 0.5), .Some(INSET), .None); u.gap(4.0); for t in tools { tool(mut u, p, now, t) } }
     }
+}
+/// A tip that has no room beside the label falls to a second line that nobody sees.
+priv fn label_and_tip(mut u: tree.Ui, p: Palette, label: str, tip: str, most: f32) {
+    u.row { mut u =>
+        u.grow(); u.w(0.0); u.h(17.0); u.wrap_children(); u.clip()
+        u.box { mut u => u.max_w(most); words(mut u, label, BODY_TEXT, p.text) }
+        if !tip.is_empty() { u.row { mut u => u.h(17.0); u.grow(); u.justify(.End); u.pad4(16.0, 0.75, 0.0, 0.0); u.text(tip) { mut u => u.font_with(NOTE); u.fg(p.muted) } } }
+    }
+}
+/// The primary one, else one that destroys nothing.
+pub fn first_tool(tools: Vec<page.Tool>) -> Option<u32> {
+    for t in tools { if t.enabled && t.tone is .Primary { return .Some(t.id) } }
+    for t in tools { if t.enabled && !(t.tone is .Danger) { return .Some(t.id) } }
+    for t in tools { if t.enabled { return .Some(t.id) } }
+    .None
 }
 /// The keys count only where nothing is under the pointer.
 priv fn tip_of(tools: Vec<page.Tool>, now: Now) -> Option<str> {
@@ -169,13 +185,15 @@ priv fn tip_of(tools: Vec<page.Tool>, now: Now) -> Option<str> {
     .None
 }
 priv fn tool(mut u: tree.Ui, p: Palette, now: Now, t: page.Tool) {
+    // Of one that is off only the picture and the fill are pale, not the edge.
+    let dim: f32 = if t.enabled { 1.0 } else { 0.38 }
     u.row { mut u =>
-        control(mut u, p, now, t.id, "button", t.tip, 8.0)
+        control_in(mut u, p, now, t.id, "button", t.tip, 8.0, t.tone is .Primary)
         u.on_hover(token(t.id, .Main)); u.size(30.0, 30.0); u.items(.Center); u.justify(.Center)
-        if t.enabled { u.on_press(token(t.id, .Main)); u.pointer(.Hand) } else { u.disabled(true); u.opacity(0.38) }
+        if t.enabled { u.on_press(token(t.id, .Main)); u.pointer(.Hand) } else { u.disabled(true) }
         let ink = match t.tone {
             .Primary => {
-                u.bg(p.accent)
+                u.bg(fade(p.accent, dim))
                 if t.enabled { u.hover_bg(fade(p.accent, 0.9)); u.press_bg(fade(p.accent, 0.8)) }
                 p.on_accent
             }
@@ -190,6 +208,6 @@ priv fn tool(mut u: tree.Ui, p: Palette, now: Now, t: page.Tool) {
                 p.text
             }
         }
-        picture(mut u, t.icon, fade(ink, 0.9))
+        picture(mut u, t.icon, fade(ink, 0.9 * dim))
     }
 }

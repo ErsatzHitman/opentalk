@@ -51,10 +51,12 @@ priv fn hotkey_box(mut u: tree.Ui, p: Palette, now: Now, id: u32, name: str, hin
     let caps = caps_of(recording ?? value, p.os)
     let quiet = if recording is .Some(_) { "Press the keys\u{2026}" } else if hint.is_empty() { "Click to set" } else { hint.clone() }
     u.row { mut u =>
-        control(mut u, p, now, id, "button", named(name, if caps.is_empty() { quiet.clone() } else { std.text.join(caps, " + ") }), 7.0)
+        // As in the other fields the edge itself is the ring.
+        control(mut u, p, Now {}, id, "button", named(name, if caps.is_empty() { quiet.clone() } else { std.text.join(caps, " + ") }), 7.0)
+        u.focus_ring(RING, -RING, p.accent)
         u.on_press(token(id, .Main)); u.pointer(.Hand); u.read_changes()
         u.fill_w(); u.h(36.0); u.items(.Center); u.pad4(if caps.is_empty() { 12.0 } else { 10.0 }, 0.0, 12.0, 0.0)
-        edge(mut u, p, wrong, recording is .Some(_))
+        edge(mut u, p, wrong, recording is .Some(_) || now.rings(id))
         if caps.is_empty() { words(mut u, quiet, BODY_TEXT, fade(p.muted, 0.85)) }
         for i in 0..caps.len() {
             if i > 0 { u.box { mut u => u.w(14.0); u.pad4(3.0, 0.0, 0.0, 0.0); words(mut u, "+", tree.Font { size: 12.0, line: 17.0 }, p.muted) } }
