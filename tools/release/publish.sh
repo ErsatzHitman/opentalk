@@ -105,7 +105,11 @@ if gh release view "$target" >/dev/null 2>&1; then
     if ! ours "$(basename "$path")"; then files+=("$path"); kept+=("$(basename "$path")"); fi
   done
   [ ${#kept[@]} = 0 ] || notes+=" Not built from this commit, kept from the release before: ${kept[*]}."
-  gh release delete "$target" --yes --cleanup-tag
+  if ! gh release delete "$target" --yes --cleanup-tag; then
+    if gh release view "$target" >/dev/null 2>&1; then stop "The release $target could not be deleted; it is unchanged."; fi
+    # Only its tag is left. A release at the old commit is better than none, with the files added by hand gone too.
+    echo "the tag $target could not be moved to this commit" >&2
+  fi
 fi
 for try in 1 2 3; do
   if gh release create "$target" "${files[@]}" --prerelease --latest=false --target "$GITHUB_SHA" --title "$title" --notes "$notes"; then exit 0; fi

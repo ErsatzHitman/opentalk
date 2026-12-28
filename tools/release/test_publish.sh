@@ -123,6 +123,10 @@ publish push refs/tags/v9.9.9 "$tmp/dist"; stops "does not fit the app"; calls
 
 start "the old files cannot be fetched" latest
 FAKE_FAIL=download publish push $main "$tmp/dist"; stops "download fails"; calls; latest_untouched
+start "the old release cannot be deleted" latest
+FAKE_FAIL=delete publish push $main "$tmp/dist"; stops "could not be deleted"; calls; latest_untouched
+start "the old release is deleted, its tag is not" latest
+FAKE_FAIL=tag publish push $main "$tmp/dist"; passes; calls "delete latest,create latest,"; holds latest "${new[@]}" OpenTalk.apk
 start "a package is missing" latest
 mv "$tmp/dist/OpenTalk.dmg" "$tmp/gone"; publish push $main "$tmp/dist"; stops "OpenTalk.dmg is missing"; calls; latest_untouched
 start "a package is damaged" latest

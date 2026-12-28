@@ -1,7 +1,8 @@
 #!/bin/bash
 # Stands in for the GitHub command line in test_publish.sh. A release is a folder $FAKE_GITHUB/<tag> with its files in
 # assets/; a deleted one goes to $FAKE_GITHUB/.deleted. Every call that changes something is written to
-# $FAKE_GITHUB/.calls. FAKE_FAIL holds the sub-commands that fail, or create1 for a first creation that fails.
+# $FAKE_GITHUB/.calls. FAKE_FAIL holds the sub-commands that fail, create1 for a first creation that fails,
+# or tag for a deletion that leaves the tag.
 set -euo pipefail
 [ "$1" = release ]; cmd=$2 tag=$3; shift 3
 at=$FAKE_GITHUB/$tag
@@ -22,7 +23,8 @@ case "$cmd" in
   download) [ "$1" = --dir ]; [ -d "$at" ]; cp "$at"/assets/* "$2/" ;;
   delete)
     [ "$*" = "--yes --cleanup-tag" ]; [ -d "$at" ]
-    echo "delete $tag" >> "$FAKE_GITHUB/.calls"; mkdir "$FAKE_GITHUB/.deleted"; mv "$at" "$FAKE_GITHUB/.deleted/" ;;
+    echo "delete $tag" >> "$FAKE_GITHUB/.calls"; mkdir "$FAKE_GITHUB/.deleted"; mv "$at" "$FAKE_GITHUB/.deleted/"
+    if [ "${FAKE_FAIL:-}" = tag ]; then echo "fake gh: the release is gone, but its tag cannot be deleted" >&2; exit 1; fi ;;
   create)
     [ ! -d "$at" ] || { echo "a release with the same tag name already exists: $tag" >&2; exit 1; }
     files=(); while [ $# -gt 0 ] && [[ "$1" != --* ]]; do files+=("$1"); shift; done
