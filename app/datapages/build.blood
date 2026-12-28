@@ -1,0 +1,51 @@
+/// Short ways to write items and effects, and what several of the pages need.
+namespace datapages.build
+
+/// Row `i` of a list has the number `ROWS + i`.
+pub const ROWS: u32 = 100
+/// Enough for a dictionary with one long import, and for a snippet's text.
+pub const MAX_FIELD_CHARS: u32 = 4000
+
+pub fn row_id(i: u32) -> u32 { ROWS.saturating_add(i) }
+/// The row that an event is for.
+pub fn row_at(id: u32) -> Option<u32> { if id >= ROWS { .Some(id - ROWS) } else { .None } }
+
+pub fn note(text: str) -> page.Item { .Note { text: text.clone() } }
+pub fn warning(text: str) -> page.Item { .Banner { tone: .Warn, text: text.clone() } }
+/// A line with one icon button.
+pub fn action(label: str, sub: str, tool: page.Tool) -> page.Item { .Tools { label: label.clone(), sub: sub.clone(), tools: [tool.clone()] } }
+pub fn search_field(id: u32, hint: str, value: str, rev: u32) -> page.Item {
+    .Field { id, label: "", hint: hint.clone(), value: value.clone(), rev, kind: .Search, error: .None, max: 200 }
+}
+
+pub fn toast(text: str) -> page.Effect { .Toast { text: text.clone() } }
+pub fn copy(text: str) -> Vec<page.Effect> { [.CopyText { text: text.clone() }, toast("Copied to clipboard")] }
+pub fn fetch_history(limit: u32, query: str) -> page.Effect { .Fetch { need: .History { limit, query: query.clone() } } }
+
+/// "1 word", "1,204 words".
+pub fn counted(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "${thousands(n)} ${what}s" } }
+
+/// "1,234".
+pub fn thousands(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// The question before a snippet is deleted.
+pub fn ask_delete_snippet(index: u64, trigger: str) -> page.Effect {
+    .Ask {
+        title: "Delete this snippet?", body: "“${kit.truncate(kit.one_line(trigger), 60)}” will no longer be expanded."
+        action: "Delete", destructive: true, then: .DeleteSnippet { index }
+    }
+}
+
+/// Where the snippet with this trigger is now: at `index`, or where a change from outside moved it.
+pub fn find_snippet(snippets: Vec<conf.Snippet>, index: u64, trigger: str) -> Option<u64> {
+    if snippets.get_view(index) is .Some(s) && s.trigger == trigger { return .Some(index) }
+    snippets.find_index() { s => s.trigger == trigger }
+}

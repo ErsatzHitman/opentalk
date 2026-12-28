@@ -1,0 +1,373 @@
+/// The dictionary, the snippets and their editor. All of them need the page logic of `clean`.
+namespace datapages
+
+priv fn sn(trigger: str, replacement: str) -> conf.Snippet { conf.Snippet { trigger: trigger.clone(), replacement: replacement.clone() } }
+priv fn dictionary(words: Vec<str>) -> World { world(.Dictionary, conf.Config { dictionary: words.clone() }, []) }
+priv fn snippets(list: Vec<conf.Snippet>) -> World { world(.Snippets, conf.Config { snippets: list.clone() }, []) }
+priv fn editor(index: Option<u64>, list: Vec<conf.Snippet>) -> World { world(.SnippetEdit { index }, conf.Config { snippets: list.clone() }, []) }
+
+/// The add field: its text, how often the page replaced it, its error.
+pub fn World.input(w: World) -> (str, u32, str) {
+    for i in w.body().head { if i is .Field { id, value, rev, error, .. } && id == datapages.dictionary.INPUT { return (value.clone(), rev, error.clone() ?? "") } }
+    ("?", 0, "?")
+}
+
+const INPUT: u32 = datapages.dictionary.INPUT
+const FILTER: u32 = datapages.dictionary.FILTER
+
+test "an empty dictionary explains itself" { // after dict
+    assert dictionary([]).dump() == std.text.join([
+        "# Dictionary"
+        "#1 choice Snippets = None"
+        "#10 field Add words [text] value=\"\" rev=0 hint=\"Type a word and press Enter\" max=4000"
+        "tools No words yet |  | #3 Add (disabled)"
+        "note: Names and jargon your speech provider gets wrong. Sent as hints with every dictation."
+        "---"
+        "tools Import / export |  | #6 Import from clipboard, #7 Copy as JSON (disabled), #8 Clear all (disabled)"
+    ], "\n")
+}
+
+test "typing words and pressing Enter adds them" { // after dict
+    let w = dictionary(["Kubernetes"])
+    w.edit(INPUT, "Terraform, kubernetes; Grafana\nOpenTalk")
+    assert w.says("| #3 Add\n")
+    assert w.commit(INPUT, "Terraform, kubernetes; Grafana\nOpenTalk") == [.Saved, toast("Added 3 words")]
+    assert w.c.dictionary == ["Kubernetes", "Terraform", "Grafana", "OpenTalk"]
+    // The bridge keeps the text of a field that has the focus unless the number rises
+    assert w.input() == ("", 1, "") && w.words() == w.c.dictionary
+}
+
+test "the Add button adds what was typed" { // after dict
+    let w = dictionary([])
+    w.edit(INPUT, "Whisper")
+    assert w.press(datapages.dictionary.ADD) == [.Saved] && w.c.dictionary == ["Whisper"]
+    assert w.press(datapages.dictionary.ADD) == [] && w.c.dictionary.len() == 1
+}
+
+test "a word that is there already is an error until the next keystroke" { // after dict
+    let w = dictionary(["Whisper", "Grafana"])
+    assert w.commit(INPUT, "whisper") == [] && w.c.dictionary.len() == 2
+    assert w.input() == ("whisper", 0, "Already in the dictionary.") && w.says("max=4000 ERROR=Already in the dictionary.")
+    w.edit(INPUT, "whisperx")
+    assert w.input() == ("whisperx", 0, "")
+    assert w.commit(INPUT, "whisper, GRAFANA") == [] && w.input().2 == "These words are already in the dictionary."
+}
+
+test "separators alone add nothing and clear the field" { // after dict
+    let w = dictionary([])
+    assert w.commit(INPUT, "  , ;") == [] && w.c.dictionary.is_empty() && w.input() == ("", 1, "")
+}
+
+test "a word in the list is loaded for changing, and Enter replaces it" { // after dict
+    let w = dictionary(["alpha", "beta", "gamma"])
+    assert w.row(1, .Pressed) == [.Focus { id: INPUT }]
+    assert w.says("#10 field Edit word [text] value=\"beta\" rev=1 hint=\"Enter saves. Clear the field to cancel.\"") && w.says("tools 3 words | 18 characters in the speech prompt | #3 Save word")
+    assert w.commit(INPUT, "Beta Test") == [.Saved] && w.c.dictionary == ["alpha", "Beta Test", "gamma"]
+    assert w.input() == ("", 2, "") && w.says("field Add words")
+    let _ = w.row(1, .Pressed)
+    assert w.commit(INPUT, "beta, delta") == [.Saved, toast("Updated and added 1 more word")]
+    let _ = w.row(1, .Pressed)
+    assert w.commit(INPUT, "beta, x, y") == [.Saved, toast("Updated and added 2 more words")]
+    assert w.c.dictionary == ["alpha", "beta", "gamma", "delta", "x", "y"]
+}
+
+test "a word cannot become another word of the list, but its capitals can change" { // after dict
+    let w = dictionary(["alpha", "beta"])
+    let _ = w.row(0, .Pressed)
+    assert w.commit(INPUT, "BETA") == [] && w.c.dictionary == ["alpha", "beta"] && w.input().2 == "Already in the dictionary." && w.says("Edit word")
+    w.edit(INPUT, "Alpha")
+    assert w.press(datapages.dictionary.ADD) == [.Saved] && w.c.dictionary == ["Alpha", "beta"]
+}
+
+test "an emptied field cancels the change" { // after dict
+    let w = dictionary(["alpha"])
+    let _ = w.row(0, .Pressed)
+    assert w.commit(INPUT, "") == [] && w.c.dictionary == ["alpha"] && w.says("Add words")
+}
+
+test "a deleted row takes its word, and the word being changed stays the same one" { // after dict
+    let w = dictionary(["alpha", "beta", "gamma"])
+    let _ = w.row(2, .Pressed)
+    assert w.row(0, .Deleted) == [.Saved] && w.c.dictionary == ["beta", "gamma"] && w.input().0 == "gamma"
+    assert w.row(7, .Deleted) == [] && w.row(7, .Pressed) == []
+    let other = dictionary(["alpha", "beta", "gamma"])
+    let _ = other.row(2, .Pressed)
+    let _ = other.row(0, .Deleted)
+    assert other.commit(INPUT, "Gamma") == [.Saved] && other.c.dictionary == ["beta", "Gamma"]
+    // Deleting the word that is being changed ends the change
+    let _ = w.row(1, .Deleted)
+    assert w.input().0 == "" && w.says("Add words")
+}
+
+test "settings changed by another program do not misplace the word being changed" { // after dict
+    let w = dictionary(["alpha", "beta"])
+    let _ = w.row(1, .Pressed)
+    w.c.dictionary = ["new", "alpha", "beta"]
+    let _ = w.fresh()
+    assert w.commit(INPUT, "Beta") == [.Saved] && w.c.dictionary == ["new", "alpha", "Beta"]
+    let _ = w.row(2, .Pressed)
+    w.c.dictionary = ["new"]
+    let _ = w.fresh()
+    assert w.says("Add words") && w.input().0 == "Beta"
+    assert w.commit(INPUT, "Beta") == [.Saved] && w.c.dictionary == ["new", "Beta"]
+}
+
+test "a long list has a filter whose rows are the right words" { // after dict
+    let w = dictionary(["word${if i < 10 { "0" } else { "" }}$i" for i in 1..13])
+    assert w.says("tools 12 words | 94 characters in the speech prompt | #3 Add (disabled)\n#5 field  [search] value=\"\" rev=0 hint=\"Filter\" max=200\n[virtual rows: 12 x 32px]\n#100 row h=32 | word01 |  |  | [] | x\n")
+    w.edit(FILTER, "WORD1")
+    assert w.words() == ["word10", "word11", "word12"] && w.says("tools 3 of 12 words | 94 characters in the speech prompt")
+    let _ = w.row(1, .Pressed)
+    assert w.input().0 == "word11"
+    let _ = w.row(0, .Deleted)
+    assert w.c.dictionary.len() == 11 && !w.c.dictionary.contains("word10") && w.words() == ["word11", "word12"]
+    assert w.commit(FILTER, "nothing") == []
+    assert w.words().is_empty() && w.says("note: No words match.") && w.says("tools 0 of 11 words")
+    assert !dictionary(["w$i" for i in 0..8]).says("Filter") && dictionary(["w$i" for i in 0..9]).says("Filter")
+}
+
+test "the filter follows words that are added and settings that change" { // after dict
+    let w = dictionary(["w$i" for i in 0..12])
+    w.edit(FILTER, "w1")
+    assert w.commit(INPUT, "w12") == [.Saved] && w.words() == ["w1", "w10", "w11", "w12"]
+    w.c.dictionary = ["x", "w1"]
+    let _ = w.fresh()
+    assert w.words() == ["w1"] && w.says("tools 1 of 2 words")
+}
+
+test "a banner says when the provider cannot take every word" { // after dict
+    let w = dictionary(["term${100 + i}" for i in 0..120])
+    w.c.stt.provider = .Groq
+    assert w.says("banner[Warn]: Groq accepts about 890 characters of hints, so only the first 99 of 120 words are sent.")
+    w.c.stt.provider = .Corti
+    assert w.says("banner[Warn]: Corti does not use a custom dictionary, so these words only help the local cleanup step.")
+    w.c.stt.provider = .Groq
+    w.c.dictionary.truncate(5)
+    assert !w.says("banner")
+    // The snippets count too, and their page says the same
+    let s = snippets([sn("trigger ${100 + i}", "x") for i in 0..120])
+    s.c.stt.provider = .Groq
+    assert s.says("banner[Warn]: Groq accepts about 890 characters")
+}
+
+const EXPORTED: str = "{\"dictionary\":[\"Terraform\",\"alpha\"],\"snippets\":[{\"trigger\":\"my email\",\"replacement\":\"me@example.com\"}]}"
+
+/// Presses "Import from clipboard" with this text there.
+pub fn World.import(mut w: World, text: Option<str>) -> Vec<page.Effect> { w.clipboard = text.clone(); w.press(datapages.dictionary.IMPORT) }
+
+test "import from the clipboard merges words and snippets" { // after dict
+    let w = dictionary(["Alpha"])
+    assert w.import(.Some(EXPORTED)) == [.Saved, toast("Imported 1 word and 1 snippet")]
+    assert w.c.dictionary == ["Alpha", "Terraform"] && w.c.snippets == [sn("my email", "me@example.com")] && w.words() == ["Alpha", "Terraform"]
+    assert w.import(.Some(EXPORTED)) == [toast("Nothing new: those are already here.")]
+    assert w.import(.Some("one, two\nthree")) == [.Saved, toast("Imported 3 words")]
+    for blank in [Option<str>.None, .Some(""), .Some("  \n ")] { assert w.import(blank) == [toast("The clipboard has no text to import.")] }
+    assert w.import(.Some("[{\"x\":1}]")) == [toast("No words or snippets found in the clipboard.")]
+    assert w.import(.Some("a".repeat(4194305))) == [toast("The clipboard text is larger than 4 MB.")]
+    assert w.import(.Some("a".repeat(4194304))) == [.Saved, toast("Imported 1 word")]
+}
+
+test "an import waits for its own answer and happens once" { // after dict
+    let w = dictionary([])
+    w.d.clipboard = .Some("old text")
+    w.d.clipboard_count = 3
+    w.slow = true
+    assert w.import(.Some("new")) == [] && w.fresh() == [] && w.c.dictionary.is_empty()
+    assert w.answer() == [.Saved, toast("Imported 1 word")] && w.c.dictionary == ["new"]
+    w.d.clipboard_count += 1
+    w.d.clipboard = .Some("for somebody else")
+    assert w.fresh() == [] && w.c.dictionary == ["new"]
+}
+
+test "what is copied as JSON can be imported" { // after dict
+    let w = dictionary(["Terraform", "OpenTalk"])
+    let fx = w.press(datapages.dictionary.COPY)
+    let .CopyText { text } = fx[0] else { assert false; return }
+    assert fx.len() == 2 && fx[1] == toast("Copied 2 words as JSON")
+    let other = dictionary([])
+    let _ = other.import(.Some(text.clone()))
+    assert other.c.dictionary == ["Terraform", "OpenTalk"] && other.c.snippets.is_empty()
+}
+
+test "Clear all asks first and keeps the snippets" { // after dict
+    let w = dictionary(["a$i" for i in 0..9])
+    w.c.snippets = [sn("x", "y")]
+    let _ = w.row(0, .Pressed)
+    w.edit(FILTER, "a1")
+    assert w.press(datapages.dictionary.CLEAR) == [.Ask {
+        title: "Clear the dictionary?", body: "All 9 words are removed. Snippets are kept.", action: "Clear all", destructive: true, then: .ClearDictionary
+    }]
+    assert w.confirm(.ClearSnippets) == [] && w.c.dictionary.len() == 9
+    assert w.confirm(.ClearDictionary) == [.Saved, toast("Dictionary cleared")]
+    assert w.c.dictionary.is_empty() && w.c.snippets.len() == 1 && w.says("Add words") && !w.says("Filter")
+    assert w.press(datapages.dictionary.CLEAR) == [] && w.press(datapages.dictionary.COPY) == []
+}
+
+test "the line for the snippets counts them and opens their page" { // after dict
+    let w = dictionary([])
+    w.c.snippets = [sn("a", "b"), sn("c", "d")]
+    assert w.says("#1 choice Snippets = 2 snippets") && w.press(datapages.dictionary.SNIPPETS) == [.Go { route: .Snippets }]
+}
+
+// --- snippets
+
+test "snippets are rows with the start of their text" { // after dict
+    assert snippets([sn("my email", "me@example.com"), sn("sign off", "Best regards,\n  Pat\n\n(sent by voice)")]).dump() == std.text.join([
+        "# Snippets"
+        "tools 2 snippets |  | #1 New snippet"
+        "note: Say a trigger while dictating to paste its text."
+        "[virtual rows: 2 x 44px]"
+        "#100 row h=44 | my email | me@example.com |  | [] | x"
+        "#101 row h=44 | sign off | Best regards, Pat (sent by voice) |  | [] | x"
+        "---"
+        "tools Import / export |  | #2 Import from clipboard, #3 Copy as JSON, #4 Clear all"
+    ], "\n")
+    assert snippets([sn("t", "é".repeat(200))]).rows()[0].secondary == "${"é".repeat(159)}..."
+}
+
+test "an empty list of snippets" { // after dict
+    let w = snippets([])
+    assert w.says("tools No snippets yet |  | #1 New snippet") && !w.says("virtual rows") && w.says("#3 Copy as JSON (disabled), #4 Clear all (disabled)")
+    assert w.press(datapages.snippets.CLEAR) == [] && w.press(datapages.snippets.COPY) == []
+}
+
+test "a snippet opens the editor, and deleting it asks first" { // after dict
+    let w = snippets([sn("a", "1"), sn("b", "2"), sn("c", "3")])
+    assert w.press(datapages.snippets.NEW) == [.Go { route: .SnippetEdit { index: .None } }]
+    assert w.row(1, .Pressed) == [.Go { route: .SnippetEdit { index: .Some(1) } }]
+    let ask: Vec<page.Effect> = [.Ask { title: "Delete this snippet?", body: "“b” will no longer be expanded.", action: "Delete", destructive: true, then: .DeleteSnippet { index: 1 } }]
+    assert w.row(1, .Deleted) == ask && w.c.snippets.len() == 3
+    assert w.confirm(.DeleteSnippet { index: 1 }) == [.Saved, toast("Snippet deleted")] && w.c.snippets == [sn("a", "1"), sn("c", "3")]
+    assert w.confirm(.DeleteSnippet { index: 1 }) == [] && w.row(5, .Pressed) == [] && w.row(5, .Deleted) == []
+    // The list changed while the question was open: the snippet that was named goes
+    let _ = w.row(1, .Deleted)
+    w.c.snippets = [sn("z", "0"), sn("a", "1"), sn("c", "3")]
+    assert w.confirm(.DeleteSnippet { index: 1 }) == [.Saved, toast("Snippet deleted")] && w.c.snippets == [sn("z", "0"), sn("a", "1")]
+    let _ = w.row(1, .Deleted)
+    w.c.snippets = [sn("z", "0"), sn("y", "1")]
+    assert w.confirm(.DeleteSnippet { index: 1 }) == [] && w.c.snippets.len() == 2
+}
+
+test "snippets: import, copy and Delete all" { // after dict
+    let w = snippets([])
+    w.clipboard = .Some(EXPORTED)
+    assert w.press(datapages.snippets.IMPORT) == [.Saved, toast("Imported 2 words and 1 snippet")] && w.c.snippets.len() == 1
+    let fx = w.press(datapages.snippets.COPY)
+    let .CopyText { text } = fx[0] else { assert false; return }
+    assert fx[1] == toast("Copied 1 snippet as JSON") && clean.parse_import(text).snippets == [sn("my email", "me@example.com")]
+    assert w.press(datapages.snippets.CLEAR) == [.Ask {
+        title: "Delete all snippets?", body: "All 1 snippet are removed. The dictionary is kept.", action: "Delete all", destructive: true, then: .ClearSnippets
+    }]
+    assert w.confirm(.ClearSnippets) == [.Saved, toast("Snippets deleted")] && w.c.snippets.is_empty() && w.c.dictionary.len() == 2
+}
+
+// --- the editor
+
+const TRIGGER: u32 = datapages.editor.TRIGGER
+const REPLACEMENT: u32 = datapages.editor.REPLACEMENT
+
+test "a new snippet is saved once it is complete" { // after dict
+    let w = editor(.None, [])
+    assert w.dump() == std.text.join([
+        "# New snippet"
+        "#1 field Trigger [text] value=\"\" rev=0 hint=\"What you say, like “my email”\" max=120"
+        "#2 field Replacement [multiline5] value=\"\" rev=0 hint=\"The text to paste instead\" max=4000"
+        "note: Matched as whole words, ignoring capitals."
+        "tools  |  | #3 Save (disabled)"
+    ], "\n")
+    assert w.press(datapages.editor.SAVE) == [] && w.press(datapages.editor.DELETE) == []
+    w.edit(TRIGGER, "  my email ")
+    w.edit(REPLACEMENT, "me@example.com\nsecond line")
+    assert !w.says("(disabled)")
+    assert w.press(datapages.editor.SAVE) == [.Saved, toast("Snippet saved"), .Back] && w.c.snippets == [sn("my email", "me@example.com\nsecond line")]
+}
+
+test "an existing snippet is loaded and replaced" { // after dict
+    let w = editor(.Some(1), [sn("a", "1"), sn("b", "2")])
+    assert w.says("# Edit snippet\n#1 field Trigger [text] value=\"b\"") && w.says("[multiline5] value=\"2\"") && w.dump().ends_with("tools  |  | #4 Delete snippet, #3 Save")
+    let _ = w.commit(REPLACEMENT, "two")
+    let _ = w.press(datapages.editor.SAVE)
+    assert w.c.snippets == [sn("a", "1"), sn("b", "two")]
+}
+
+test "a trigger that is taken is an error and cannot be saved" { // after dict
+    let list: Vec<conf.Snippet> = [sn("my email", "x"), sn("other", "y")]
+    let w = editor(.Some(1), list)
+    w.edit(TRIGGER, "My Email")
+    assert w.says("max=120 ERROR=Another snippet already uses this trigger.") && w.says("#3 Save (disabled)") && w.press(datapages.editor.SAVE) == [] && w.c.snippets == list
+    w.edit(TRIGGER, "My Email 2")
+    assert !w.says("ERROR")
+    let n = editor(.None, list)
+    n.edit(TRIGGER, "OTHER")
+    assert n.says("ERROR=Another snippet")
+}
+
+test "a snippet without a text cannot be saved" { // after dict
+    let w = editor(.None, [])
+    w.edit(TRIGGER, "sig")
+    w.edit(REPLACEMENT, "  \n ")
+    assert w.press(datapages.editor.SAVE) == [] && w.c.snippets.is_empty()
+}
+
+test "deleting in the editor asks and goes back" { // after dict
+    let w = editor(.Some(0), [sn("a", "1"), sn("b", "2")])
+    assert w.press(datapages.editor.DELETE) == [.Ask {
+        title: "Delete this snippet?", body: "“a” will no longer be expanded.", action: "Delete", destructive: true, then: .DeleteSnippet { index: 0 }
+    }]
+    assert w.confirm(.DeleteSnippet { index: 1 }) == [] && w.c.snippets.len() == 2
+    assert w.confirm(.DeleteSnippet { index: 0 }) == [.Saved, toast("Snippet deleted"), .Back] && w.c.snippets == [sn("b", "2")]
+}
+
+test "a snippet that is gone becomes a new one" { // after dict
+    let w = editor(.Some(4), [])
+    assert w.p.title() == "New snippet"
+    w.edit(TRIGGER, "a")
+    w.edit(REPLACEMENT, "b")
+    let _ = w.press(datapages.editor.SAVE)
+    assert w.c.snippets == [sn("a", "b")]
+    // The list shrinks while the editor is open, with and without a word about it
+    for told in [true, false] {
+        let e = editor(.Some(0), [sn("x", "1")])
+        e.c.snippets = []
+        if told { let _ = e.fresh(); assert e.p.title() == "New snippet" }
+        e.edit(REPLACEMENT, "2")
+        let _ = e.press(datapages.editor.SAVE)
+        assert e.c.snippets == [sn("x", "2")]
+    }
+}
+
+test "a snippet that moved is still the one that is saved" { // after dict
+    let w = editor(.Some(0), [sn("a", "1"), sn("b", "2")])
+    w.edit(TRIGGER, "aa")
+    w.c.snippets = [sn("c", "3"), sn("a", "1"), sn("b", "2")]
+    let _ = w.press(datapages.editor.SAVE)
+    assert w.c.snippets == [sn("c", "3"), sn("aa", "1"), sn("b", "2")]
+}
+
+// --- all pages
+
+test "every number on a page is there once" { // after dict, store
+    let c = conf.Config { dictionary: ["w$i" for i in 0..20], snippets: [sn("a", "b")] }
+    for r in [nav.Route.Dictionary, .Snippets, .SnippetEdit { index: .Some(0) }, .SnippetEdit { index: .None }, .History, .HistoryEntry { id: 7 }] {
+        let w = world(r, c, many(150))
+        let ids = w.ids()
+        assert !ids.is_empty() && unique(ids)
+    }
+}
+
+test "only the routes of this package open, and none traps on what it does not know" { // after dict, store
+    let (c, d) = (conf.Config {}, data())
+    for r in [nav.Route.Home, .SettingsIndex, .Settings { section: .About }, .Pick { picker: .Language }, .SttCloud, .SttLocal, .Setup] { assert open(r, c, d) is .None }
+    let events: Vec<page.Event> = [
+        .Toggled { on: true }, .Picked { index: 9 }, .Edited { text: "x" }, .Committed { text: "y" }, .Pressed, .Deleted, .Copy, .Captured { accel: "", done: true }
+    ]
+    let questions: Vec<page.Confirm> = [.ClearHistory, .DeleteEntry { id: 1 }, .ClearDictionary, .ClearSnippets, .DeleteSnippet { index: 9 }, .Reset, .RemoveKey { id: 1 }]
+    for r in [nav.Route.History, .HistoryEntry { id: 1 }, .Dictionary, .Snippets, .SnippetEdit { index: .None }, .SnippetEdit { index: .Some(3) }] {
+        let w = world(r, c, [])
+        assert !w.p.title().is_empty() && w.p.row(7, w.c, w.d).primary == ""
+        for e in events { for id in 0..12u32 { let _ = w.on(id, e) }; let _ = w.on(100, e); let _ = w.on(std.u32.MAX, e) }
+        for q in questions { let _ = w.confirm(q) }
+        let _ = w.fresh()
+        assert !w.dump().is_empty()
+    }
+}

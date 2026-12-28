@@ -1,0 +1,140 @@
+/// One dictation: its texts, how it was made, "Retry" and "Delete".
+namespace datapages.entry
+
+pub const COPY: u32 = 1
+pub const COPY_RAW: u32 = 2
+pub const COPY_ORIGINAL: u32 = 3
+pub const RETRY: u32 = 4
+pub const DELETE: u32 = 5
+
+pub struct State {
+    id: i64
+    pub entry: Option<hist.Entry> = .None
+    /// Offset east of UTC when it was made, in seconds.
+    offset: i64 = 0
+    /// Only the newest dictation can be sent again.
+    newest: bool = false
+    /// The entry was not in `Data`; more of the history is on its way.
+    looking: bool = false
+}
+
+pub fn open(id: i64, c: conf.Config, d: page.Data) -> (State, Vec<page.Effect>) {
+    let s = State { id, looking: true }
+    s.fresh(d)
+    // The rest of the page is right without it, but whether this is the newest entry is not known yet
+    let unsure = !d.query.is_empty() && s.failed_with_sound(c, d)
+    let out: Vec<page.Effect> = []
+    if s.looking { out.push(datapages.build.fetch_history(datapages.history.MAX_LOADED, "")) }
+    else if unsure { out.push(datapages.build.fetch_history(datapages.history.PAGE, "")) }
+    (s, out)
+}
+
+pub fn State.fresh(mut s: State, d: page.Data) {
+    if s.looking {
+        if (d.history.entries.find_index() { e => e.id == s.id }) is .Some(i) {
+            s.entry = .Some(d.history.entries[i].clone())
+            s.offset = d.entry_offsets.get(i) ?? d.utc_offset
+        }
+        s.looking = s.entry is .None && !has_all(d)
+    }
+    if d.query.is_empty() && d.history_limit > 0 { s.newest = d.history.entries.get_view(0) is .Some(e) && e.id == s.id }
+}
+
+/// Whether an entry that is not in `d` cannot be found by asking.
+priv fn has_all(d: page.Data) -> bool {
+    d.query.is_empty() && (d.history_limit >= datapages.history.MAX_LOADED || (d.history_limit > 0 && !d.history.more))
+}
+
+priv fn State.failed_with_sound(s: State, c: conf.Config, d: page.Data) -> bool {
+    if s.entry is .Some(e) { e.status != .Ok && c.keep_failed_audio && d.can_retry } else { false }
+}
+priv fn State.can_retry(s: State, c: conf.Config, d: page.Data) -> bool { s.newest && s.failed_with_sound(c, d) }
+
+// --- what the page shows
+
+pub fn State.items(s: State, c: conf.Config, d: page.Data) -> Vec<page.Item> {
+    if s.looking { return [] }
+    let .Some(e) = s.entry else { return [datapages.build.note("This dictation is no longer in your history.")] }
+    let v: Vec<page.Item> = []
+    match e.status {
+        .Failed => v.push(.Banner { tone: .Err, text: if blank(e.error) { "Transcription failed." } else { trimmed(e.error ?? "") } })
+        .Discarded => v.push(datapages.build.warning("Discarded: too short or silent to paste."))
+        .Ok => {}
+    }
+    v.push(datapages.build.note(with_dot(kit.full_label(e.ts, s.offset), trimmed(e.app_name ?? ""))))
+    let made = with_dot(meta_line(e), if e.duration_ms > 0 { "${hist.latency_label(e.duration_ms)} of speech" } else { "" })
+    if !made.is_empty() { v.push(datapages.build.note(made)) }
+    if e.rewritten { v.push(.Banner { tone: .Info, text: "Rewritten by AI: you ended with the rewrite phrase." }) }
+    else if e.ai_cleaned { v.push(.Banner { tone: .Info, text: "Cleaned up by AI." }) }
+    else if e.cleanup_failed { v.push(datapages.build.warning("Cleanup failed · STT fallback")) }
+    push_texts(mut v, e)
+    v.push(.Divider)
+    let tools: Vec<page.Tool> = []
+    if s.can_retry(c, d) { tools.push(page.Tool { id: RETRY, icon: .Retry, tip: if e.status is .Discarded { "Recover recording" } else { "Retry transcription" } }) }
+    tools.push(page.Tool { id: DELETE, icon: .Trash, tip: "Delete", tone: .Danger })
+    v.push(.Tools { label: "", sub: "", tools })
+    v
+}
+
+/// Each text has its own copy button beside its heading.
+priv fn push_texts(mut v: Vec<page.Item>, e: hist.Entry) {
+    let (text, raw, original) = (trimmed(e.text), trimmed(e.raw), trimmed(e.original ?? ""))
+    if !text.is_empty() {
+        v.push(heading(COPY, "Text", "Copy text"))
+        v.push(.Text { text: text.clone() })
+    }
+    if e.rewritten {
+        v.push(if original.is_empty() { .Group { text: "Before the rewrite" } } else { heading(COPY_ORIGINAL, "Before the rewrite", "Copy text before the rewrite") })
+        v.push(.Text { text: if original.is_empty() { "(not saved)" } else { original.clone() } })
+    }
+    // The transcript only when it says more than the other two
+    if !raw.is_empty() && raw != text && (e.original is .None || raw != original) {
+        v.push(heading(COPY_RAW, "Raw transcript", "Copy raw transcript"))
+        v.push(.Text { text: raw })
+    } else if raw.is_empty() && text.is_empty() && e.status != .Discarded { v.push(datapages.build.note("No transcript was recorded.")) }
+}
+priv fn heading(id: u32, label: str, tip: str) -> page.Item { datapages.build.action(label, "", page.Tool { id, icon: .Copy, tip: tip.clone() }) }
+
+priv fn trimmed(text: str) -> str { kit.trim(text).clone() }
+priv fn blank(text: Option<str>) -> bool { if text is .Some(t) { kit.trim(t).is_empty() } else { true } }
+/// "a · b", or the one that is not empty.
+priv fn with_dot(a: str, b: str) -> str { if a.is_empty() || b.is_empty() { "$a$b" } else { "$a · $b" } }
+
+/// "OpenAI · gpt-4o-mini-transcribe · 840 ms" without what is empty.
+priv fn meta_line(e: hist.Entry) -> str {
+    let id = kit.lower(e.provider)
+    let known = catalog.stt_providers().find() { p => p.id == id || kit.lower(p.name) == id }
+    let provider = if known is .Some(p) { p.name.clone() } else { e.provider.clone() }
+    with_dot(with_dot(provider, e.model), if e.latency_ms > 0 { hist.latency_label(e.latency_ms) } else { "" })
+}
+
+// --- what happens
+
+pub fn State.on(s: State, c: conf.Config, d: page.Data, id: u32, e: page.Event) -> Vec<page.Effect> {
+    let .Some(entry) = s.entry else { return [] }
+    if !(e is .Pressed) { return [] }
+    match id {
+        COPY => datapages.build.copy(trimmed(entry.text))
+        COPY_RAW => datapages.build.copy(trimmed(entry.raw))
+        COPY_ORIGINAL => datapages.build.copy(trimmed(entry.original ?? ""))
+        RETRY => if s.can_retry(c, d) { [.Retry, datapages.build.toast("Retrying the last dictation"), .Back] } else { [] }
+        DELETE => [.Ask {
+            title: "Delete this dictation?", body: "It is removed from your history. This cannot be undone."
+            action: "Delete", destructive: true, then: .DeleteEntry { id: s.id }
+        }]
+        _ => []
+    }
+}
+
+/// The list behind this page gets the history without the entry: the orders are carried out one after the other.
+pub fn State.confirmed(mut s: State, d: page.Data, what: page.Confirm) -> Vec<page.Effect> {
+    if what != (.DeleteEntry { id: s.id }) { return [] }
+    s.entry = .None
+    let out: Vec<page.Effect> = [.DeleteEntry { id: s.id }]
+    if !d.query.is_empty() { out.push(datapages.build.fetch_history(datapages.history.MAX_LOADED, d.query)) }
+    out.push(datapages.build.fetch_history(std.num.clamp(d.history_limit, datapages.history.PAGE, datapages.history.MAX_LOADED), ""))
+    out.push(.Fetch { need: .Totals })
+    out.push(datapages.build.toast("Dictation deleted"))
+    out.push(.Back)
+    out
+}

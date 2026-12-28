@@ -1,0 +1,186 @@
+/// The words of the dictionary: add, change, filter, remove.
+namespace datapages.dictionary
+
+pub const SNIPPETS: u32 = 1
+pub const ADD: u32 = 3
+pub const FILTER: u32 = 5
+pub const IMPORT: u32 = 6
+pub const COPY: u32 = 7
+pub const CLEAR: u32 = 8
+pub const INPUT: u32 = 10
+const ROW_H: f32 = 32.0
+/// A list that is not longer has no filter field.
+const FILTER_MIN_WORDS: u64 = 8
+
+pub struct State {
+    pub import: datapages.import.Import = datapages.import.Import {}
+    /// The add field, also for the word that is being changed.
+    pub input: str = ""
+    input_rev: u32 = 0
+    pub error: Option<str> = .None
+    pub editing: Option<Editing> = .None
+    filter: str = ""
+    filter_rev: u32 = 0
+    /// Places in the dictionary of the words that pass the filter; `.None` without a filter.
+    matching: Option<Vec<u64>> = .None
+}
+
+/// The word in the field. Another program may change the settings meanwhile, so the place alone is not enough.
+@derive(Eq, Show)
+pub struct Editing { pub index: u64, pub word: str }
+
+/// Replaces the text of the add field, also while it has the focus.
+priv fn State.set_input(mut s: State, move text: str) { s.input = text; s.input_rev += 1 }
+priv fn State.stop_editing(mut s: State) { s.editing = .None; s.error = .None; s.set_input("") }
+
+/// Puts the filter and the word being changed in line with the words of now.
+priv fn State.refresh(mut s: State, c: conf.Config) {
+    s.matching = if kit.trim(s.filter).is_empty() { .None } else { .Some(clean.filter_words(c.dictionary, s.filter)) }
+    if s.editing is .Some(e) && !(c.dictionary.get_view(e.index) is .Some(w) && w == e.word) {
+        let word = e.word.clone()
+        s.editing = match (c.dictionary.find_index() { w => w == word }) { .Some(index) => .Some(Editing { index, word }), .None => .None }
+    }
+}
+
+priv fn State.shown(s: State, c: conf.Config) -> u64 { if s.matching is .Some(v) { v.len() } else { c.dictionary.len() } }
+/// The place in the dictionary of the word in row `i`.
+priv fn State.place(s: State, i: u32) -> u64 {
+    match s.matching { .Some(v) => v.get(i.to_u64()) ?? std.u64.MAX, .None => i.to_u64() }
+}
+
+// --- what the page shows
+
+pub fn State.body(s: State, c: conf.Config) -> page.Body {
+    let (n, shown, editing) = (c.dictionary.len(), s.shown(c), s.editing is .Some(_))
+    let head: Vec<page.Item> = [.Choice { id: SNIPPETS, label: "Snippets", value: if c.snippets.is_empty() { "None" } else { datapages.build.counted(c.snippets.len(), "snippet") } }]
+    if clean.budget_warning(c) is .Some(text) { head.push(datapages.build.warning(text)) }
+    head.push(.Field {
+        id: INPUT, label: if editing { "Edit word" } else { "Add words" }
+        hint: if editing { "Enter saves. Clear the field to cancel." } else { "Type a word and press Enter" }
+        value: s.input.clone(), rev: s.input_rev, kind: .Text, error: s.error.clone(), max: datapages.build.MAX_FIELD_CHARS
+    })
+    let enabled = !clean.parse_words(s.input).is_empty()
+    let add = if editing { page.Tool { id: ADD, icon: .Check, tip: "Save word", tone: .Primary, enabled } } else { page.Tool { id: ADD, icon: .Plus, tip: "Add", tone: .Primary, enabled } }
+    if n == 0 {
+        head.push(datapages.build.action("No words yet", "", add))
+        head.push(datapages.build.note("Names and jargon your speech provider gets wrong. Sent as hints with every dictation."))
+    } else {
+        let words = datapages.build.counted(n, "word")
+        let chars = clean.prompt_chars(clean.hint_words(c.dictionary, c.snippets))
+        head.push(datapages.build.action(if s.matching is .Some(_) { "$shown of $words" } else { words }, "${datapages.build.counted(chars, "character")} in the speech prompt", add))
+    }
+    if n > FILTER_MIN_WORDS || !s.filter.is_empty() {
+        head.push(datapages.build.search_field(FILTER, "Filter", s.filter, s.filter_rev))
+        if shown == 0 && n > 0 { head.push(datapages.build.note("No words match.")) }
+    }
+    page.Body { head, rows: shown.to_u32(), row_h: ROW_H, tail: [.Divider, datapages.import.line(IMPORT, COPY, CLEAR, n > 0)] }
+}
+
+pub fn State.row(s: State, i: u32, c: conf.Config) -> page.Row {
+    let word = if c.dictionary.get_view(s.place(i)) is .Some(w) { w.to_owned() } else { "" }
+    page.Row { id: datapages.build.row_id(i), primary: word, trailing: .Delete, height: ROW_H }
+}
+
+// --- what happens
+
+pub fn State.on(mut s: State, mut c: conf.Config, d: page.Data, id: u32, e: page.Event) -> Vec<page.Effect> {
+    let out: Vec<page.Effect> = if datapages.build.row_at(id) is .Some(i) { s.on_row(mut c, s.place(i), e) } else {
+        match e {
+            .Edited { text } => match id {
+                INPUT => { s.input = text.clone(); s.error = .None; [] }
+                FILTER => { s.filter = text.clone(); [] }
+                _ => []
+            }
+            .Committed { text } => match id {
+                INPUT => { s.input = text.clone(); s.apply(mut c) }
+                FILTER => { s.filter = text.clone(); [] }
+                _ => []
+            }
+            .Pressed => s.on_press(mut c, d, id)
+            _ => []
+        }
+    }
+    s.refresh(c)
+    out
+}
+
+priv fn State.on_press(mut s: State, mut c: conf.Config, d: page.Data, id: u32) -> Vec<page.Effect> {
+    let n = c.dictionary.len()
+    match id {
+        SNIPPETS => [.Go { route: .Snippets }]
+        ADD => s.apply(mut c)
+        IMPORT => s.import.start(d)
+        COPY => if n == 0 { [] } else { [.CopyText { text: clean.export_words(c.dictionary) }, .Toast { text: "Copied ${datapages.build.counted(n, "word")} as JSON" }] }
+        CLEAR => if n == 0 { [] } else { [.Ask {
+            title: "Clear the dictionary?", body: "All ${datapages.build.counted(n, "word")} are removed. Snippets are kept."
+            action: "Clear all", destructive: true, then: .ClearDictionary
+        }] }
+        _ => []
+    }
+}
+
+priv fn State.on_row(mut s: State, mut c: conf.Config, index: u64, e: page.Event) -> Vec<page.Effect> {
+    let word = if c.dictionary.get_view(index) is .Some(w) { w.to_owned() } else { return [] }
+    match e {
+        .Pressed => {
+            s.set_input(word.clone())
+            s.error = .None
+            s.editing = .Some(Editing { index, word })
+            [.Focus { id: INPUT }]
+        }
+        .Deleted => {
+            let _ = try c.dictionary.remove(index)
+            if s.editing is .Some(e) {
+                if e.index == index { s.stop_editing() }
+                else if e.index > index { s.editing = .Some(Editing { index: e.index - 1, word: e.word.clone() }) }
+            }
+            [.Saved]
+        }
+        _ => []
+    }
+}
+
+/// Enter, the focus lost, or the button: adds the typed words, or replaces the one that is being changed.
+priv fn State.apply(mut s: State, mut c: conf.Config) -> Vec<page.Effect> {
+    s.refresh(c)
+    let words = clean.parse_words(s.input)
+    if s.editing is .Some(e) { let index = e.index; return s.replace(mut c, index, words) }
+    if words.is_empty() { s.set_input(""); return [] }
+    let added = clean.add_words(mut c.dictionary, words)
+    if added == 0 {
+        s.error = .Some(if words.len() == 1 { "Already in the dictionary." } else { "These words are already in the dictionary." })
+        return []
+    }
+    s.set_input("")
+    s.error = .None
+    if added > 1 { [.Saved, .Toast { text: "Added ${datapages.build.counted(added, "word")}" }] } else { [.Saved] }
+}
+
+/// The first word takes the place, the others are added. No word at all leaves the old one.
+priv fn State.replace(mut s: State, mut c: conf.Config, index: u64, words: Vec<str>) -> Vec<page.Effect> {
+    if words.is_empty() { s.stop_editing(); return [] }
+    let wanted = kit.lower(words[0])
+    for i in 0..c.dictionary.len() {
+        if i != index && kit.lower(c.dictionary[i]) == wanted { s.error = .Some("Already in the dictionary."); return [] }
+    }
+    c.dictionary[index] = words[0].clone()
+    let more = clean.add_words(mut c.dictionary, words.view_of()[1..].to_vec())
+    s.stop_editing()
+    if more > 0 { [.Saved, .Toast { text: "Updated and added ${datapages.build.counted(more, "more word")}" }] } else { [.Saved] }
+}
+
+pub fn State.confirmed(mut s: State, mut c: conf.Config, what: page.Confirm) -> Vec<page.Effect> {
+    if !(what is .ClearDictionary) { return [] }
+    c.dictionary.clear()
+    s.stop_editing()
+    s.filter = ""
+    s.filter_rev += 1
+    s.refresh(c)
+    [.Saved, datapages.build.toast("Dictionary cleared")]
+}
+
+pub fn State.fresh(mut s: State, mut c: conf.Config, d: page.Data) -> Vec<page.Effect> {
+    let out = s.import.fresh(mut c, d)
+    s.refresh(c)
+    out
+}
