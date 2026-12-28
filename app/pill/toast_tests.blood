@@ -1,0 +1,123 @@
+/// The rules of the toasts.
+namespace pill
+
+test "Copied stays 1.6 seconds, an error 4" {
+    for (error, ms) in [(false, 1600u64), (true, 4000)] {
+        let h = ready()
+        if error { h.error(false) } else { h.tell(.Copied) }
+        assert h.out == [Out.Draw] && h.p.scene(false).told
+        h.after(ms - 1)
+        assert h.p.toast is .Some(_)
+        h.after(1)
+        assert h.p.toast is .None && h.out.contains(.Draw) && !h.p.scene(false).told
+        // Its words are still there while it slides back.
+        assert h.p.scene(false).toast is .Some(_)
+    }
+}
+test "a new one takes the place and begins again" {
+    let h = ready()
+    h.error(true); h.after(3900)
+    let first = h.p.toast.clone()
+    h.tell(.Copied)
+    let .Some(t) = h.p.toast else { assert false; return }
+    assert t.text == "Copied" && !t.error && !t.retry && first is .Some(f) && t.came == f.came && t.until == h.now + 1600
+    h.after(1599); assert h.p.toast is .Some(_)
+    h.error(false); h.after(3999); assert h.p.toast is .Some(_)
+    h.after(1); assert h.p.toast is .None
+}
+test "the pointer holds an error, and only that" {
+    let h = ready()
+    h.error(true); h.after(1000); h.over(ON_TOAST, true); h.after(60000)
+    assert h.p.toast is .Some(_)
+    h.over(ON_TOAST, false); h.after(1199)
+    assert h.p.toast is .Some(_)
+    h.after(1)
+    assert h.p.toast is .None
+    // Left early, it stays its whole time.
+    h.error(true); h.after(100); h.over(ON_TOAST, true); h.over(ON_TOAST, false); h.after(3899)
+    assert h.p.toast is .Some(_)
+    h.after(1)
+    assert h.p.toast is .None
+    // Another error under the pointer is held too, "Copied" is not.
+    h.error(false); h.over(ON_TOAST, true); h.error(true); h.after(9000)
+    assert h.p.toast is .Some(_)
+    h.tell(.Copied); h.after(1600)
+    assert h.p.toast is .None
+    h.over(ON_TOAST, true)
+    assert !h.p.over.toast
+}
+test "a press on an error tries again or puts it away, once it is out" {
+    for retry in [true, false] {
+        let h = ready()
+        h.error(retry); h.after(121); h.press(ON_TOAST)
+        assert h.out == [] && h.p.toast is .Some(_)
+        h.after(1); h.press(ON_TOAST)
+        assert h.out == if retry { [Out.Retry, .Draw] } else { [Out.Draw] }
+        assert h.p.toast is .None
+        h.press(ON_TOAST)
+        assert h.out == []
+    }
+    let h = ready()
+    h.tell(.Copied); h.after(500); h.press(ON_TOAST)
+    assert h.out == [] && h.p.toast is .Some(_)
+}
+test "a new dictation puts it away, the end of one does not" {
+    for mode in MODES {
+        let h = ready()
+        h.mode(.Thinking); h.error(true); h.mode(.Idle); h.after(100)
+        assert h.p.toast is .Some(_)
+        h.mode(mode)
+        assert (h.p.toast is .Some(_)) == !(mode is .Preparing || mode is .Recording)
+    }
+}
+test "the tooltip waits until the toast has gone" {
+    let h = ready()
+    h.over(ON_PILL, true); assert h.p.scene(false).tip is .Some(_)
+    h.tell(.Copied); assert h.p.scene(false).tip is .None
+    h.after(1600 + 319); assert h.p.scene(false).tip is .None
+    h.after(1)
+    assert h.p.scene(false).tip is .Some(_) && h.out.contains(.Draw)
+}
+test "it is shown over a pill that is hidden, which goes with it" {
+    let h = ready()
+    h.mode(.Hidden); h.after(500)
+    assert !h.p.win.shown
+    h.error(false)
+    assert h.p.win.shown
+    h.after(4000 + 320)
+    assert !h.p.win.shown && h.wake is .None
+}
+test "the title is on it, the rest is read out" {
+    let h = ready()
+    h.tell(.Toast { card: core.Card { title: " Microphone unavailable\n", body: "It is in use." }, retry: false })
+    let .Some(t) = h.p.toast else { assert false; return }
+    assert t.text == "Microphone unavailable" && t.more == "It is in use."
+}
+/// What waits to be read out after `i`.
+priv fn says(mut h: Hand, i: In) -> Vec<str> { let _ = h.p.on(i, h.now); std.mem.replace(mut h.p.says, []) }
+test "a screen reader is told what begins, and what a toast says" {
+    let h = ready()
+    assert says(mut h, .Mode { mode: .Preparing }) == []
+    assert says(mut h, .Mode { mode: .Recording }) == ["Recording..."]
+    assert says(mut h, .Mode { mode: .Thinking }) == ["Processing..."]
+    assert says(mut h, .Mode { mode: .Idle }) == []
+    assert says(mut h, .Copied) == ["Copied"]
+    assert says(mut h, .Toast { card: core.Card { title: "We didn't catch that", body: "Try speaking." }, retry: false }) == ["We didn't catch that. Try speaking."]
+}
+priv fn has(all: [u8], words: str) -> bool {
+    let w = std.bytes.of_str(words)
+    for i in 0..all.len() { if i + w.len() <= all.len() && all[i..i + w.len()] == w { return true } }
+    false
+}
+test "it is told once, also when the pill was not there" {
+    let h = ready()
+    h.u.clear(); h.tell(.Copied)
+    assert has(h.u.bytes(), "Copied") && h.p.says == []
+    h.mode(.Hidden); h.after(5000)
+    assert !h.p.win.shown
+    h.tell(.Copied)
+    // First the pill at rest, then the toast slides out of it and is told.
+    assert h.p.says == ["Copied"]
+    h.after(20)
+    assert h.p.says == []
+}

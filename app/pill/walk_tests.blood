@@ -1,0 +1,56 @@
+/// Every message in every state, in any order.
+namespace pill
+
+priv const TOKENS: [u64; 6] = [ON_GAP, ON_PILL, ON_BUBBLE, ON_CANCEL, ON_TOAST, 9]
+priv fn ui_event(n: u64, k: u64) -> tree.Event {
+    let win = if k % 5 == 0 { MENU } else { WINDOW }
+    match n % 13 {
+        0 | 1 | 2 => .Hover { win: WINDOW, token: TOKENS[k % 6], on: k / 6 % 2 == 0 }
+        3 => .Press { win, token: TOKENS[k % 6], clicks: 1 }
+        4 => .Secondary { win, token: TOKENS[k % 6], x: 3.0, y: 4.0 }
+        5 => .MenuItem { win, id: (k % 7).to_u32() }
+        6 => .Escape { win, token: 9 }
+        7 => .Key { win, token: 9, mods: 0, name: ["Down", "Up", "Enter", "End", "x"][k % 5].clone() }
+        8 => .Window { win, state: (k % 6).to_u8() }
+        9 => .Able { win, tray: .Unknown, overlay: if k % 7 == 1 { .No } else { .Yes }, position: .Yes, blur: if k % 2 == 0 { .No } else { .Yes } }
+        10 => if k % 9 == 1 { .OverlayFailed { win, why: "x" } } else { .Refused { why: "x", at: win } }
+        11 => .Placed { win, display: (k % 3).to_u32() * 300, x: 1.0, y: 2.0, dragged: k % 2 == 0 }
+        _ => .Displays { req: if k % 3 == 0 { 0 } else { ASKS_DISPLAYS }, json: named(k % 4) }
+    }
+}
+priv fn message(n: u64, k: u64) -> In {
+    match n % 12 {
+        0 | 1 => .Mode { mode: MODES[k % MODES.len()] }
+        2 => .App { name: if k % 4 == 0 { "" } else { "App ${k % 3}" }, icon: (k % 3).to_u32() }
+        3 => if k % 3 == 0 { .NoApp } else { .Here }
+        4 => .Toast { card: core.Card { title: if k % 7 == 0 { "" } else { "Out of credits" }, body: "" }, retry: k % 2 == 0 }
+        5 => if k % 2 == 0 { .Copied } else { .Tick }
+        6 => .Settings { cfg: conf.Config { floating_icon_auto_hide: k % 2 == 0, show_app_bubble: k % 5 != 0, panel_position: [conf.PanelPosition.BottomRight, .BottomLeft, .BottomCenter][k % 3] }, dark: k % 7 < 3, still: k % 11 < 3 }
+        _ => .Ui { event: ui_event(n / 12, k) }
+    }
+}
+/// What must hold whatever came before.
+priv fn sound(h: Hand) {
+    assert h.p.win.shown == h.p.visible()
+    let s = h.p.scene(false)
+    assert !s.cancel || (h.p.busy() && h.p.over.group)
+    assert s.x >= DOCK - 0.01 && s.x - s.push >= 0.0 && s.x + s.wide <= s.w - DOCK + 0.01
+    assert !h.p.win.first || h.wake is .Some(_)
+    // A toast goes by itself, unless the pointer holds it.
+    assert h.p.toast is .None || h.wake is .Some(_) || h.p.over.toast
+}
+test "whatever comes in whatever order, the window is as it should be and comes to rest" {
+    let r: u64 = 88172645463325252
+    for _ in 0u64..60 {
+        let h = hand(conf.Config {}, [hotkey.Os.Linux, .Windows, .Mac][r % 3])
+        for _ in 0u64..150 {
+            for by in [13u64, 7, 17] { r = r ^ if by == 7 { r >> by } else { std.u64.wrapping_mul(r, 1 << by) } }
+            h.tell(message(r >> 8 & 0xFFFF, r >> 24 & 0xFFFF)); sound(h)
+            h.after(r >> 40 & 0x1FF); sound(h)
+        }
+        h.ui(.Escape { win: MENU, token: 9 }); h.ui(.MenuItem { win: WINDOW, id: 0 })
+        for t in TOKENS { h.over(t, false) }
+        h.after(10000); sound(h)
+        assert h.wake is .None && h.p.toast is .None
+    }
+}

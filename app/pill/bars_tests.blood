@@ -1,0 +1,117 @@
+/// The checks of the Rust app for its waveform, on the same moments.
+namespace pill
+
+/// The heights at `now`.
+priv fn at(mut b: Bars, level: f32, now: u64) -> [f32; 11] { let _ = b.step(level, true, now); b.told ?? [0.0; 11] }
+priv fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.01 }
+priv fn high(level: f32) -> f32 { 4.0 + level * 18.0 }
+
+test "a sample every 80 ms scrolls left and eases in" {
+    let b = Bars.new()
+    let h = at(mut b, 0.5, 1000)
+    assert h[10] == 4.0
+    h = at(mut b, 0.9, 1040)
+    assert h[10] > 4.0
+    // Without the ripple, which the level puts out: it arrives in 75 ms, and nothing new comes before 80.
+    h = at(mut b, 0.9, 1075)
+    assert near(h[10], 13.0)
+    let _ = at(mut b, 0.9, 1080)
+    let _ = at(mut b, 0.9, 1160)
+    h = at(mut b, 0.9, 1235)
+    assert near(h[9], high(0.9)) && near(h[8], 13.0)
+}
+/// How many samples ten seconds of recording take at so many frames a second.
+priv fn samples(frames: u64) -> u64 {
+    let b = Bars.new()
+    let n: u64 = 0
+    for i in 0u64..10 * frames {
+        let before = b.to
+        let _ = b.step((i % 97).to_f32() / 100.0 + 0.01, true, i * 1000 / frames)
+        if before != b.to { n += 1 }
+    }
+    n
+}
+test "the bars scroll as fast at 30 frames a second as in the Rust app at 60" {
+    assert samples(60) == 120 && samples(30) == 120
+    // After a gap the next one is 80 ms away, and none is made up for.
+    let b = Bars.new()
+    let _ = b.step(0.5, true, 0)
+    let _ = b.step(0.6, true, 1000)
+    let _ = b.step(0.7, true, 1079)
+    assert b.to[10] == 0.6 && b.to[9] == 0.5
+    let _ = b.step(0.7, true, 1080)
+    assert b.to[10] == 0.7
+}
+test "what is sent is never further from the picture than anybody sees" {
+    let b = Bars.new()
+    let sent: [f32; 11] = [0.0; 11]
+    for i in 0u64..4000 {
+        let (values, _, _, _) = b.step(0.0, true, i)
+        for (id, h, _) in values { sent[(id - WAVE).to_u64()] = h }
+        let is = b.heights(i)
+        for k in 0..BARS { assert std.f32.abs(sent[k] - is[k]) < 0.0041 }
+    }
+}
+test "silence breathes gently from the centre" {
+    let b = Bars.new()
+    let most: [f32; 11] = [4.0; 11]
+    for i in 0u64..200 {
+        let (_, moving, _, _) = b.step(0.0, true, i * 16)
+        assert moving
+        let h = b.told ?? [0.0; 11]
+        if i == 0 { assert h == [4.0; 11] }
+        for k in 0..BARS { assert h[k] >= 4.0 && h[k] <= 6.601; most[k] = std.f32.max(most[k], h[k]) }
+    }
+    for k in 0..BARS { assert most[k] > 5.0 }
+    assert most[5] > most[0]
+}
+test "the picture stays when the recording ends, and the next one begins flat" {
+    let b = Bars.new()
+    for i in 0u64..40 { let _ = b.step(1.0, true, i * 33) }
+    assert b.step(1.0, false, 1400) == ([], false, 0.0, 1.0)
+    let h = at(mut b, 0.0, 9000)
+    assert h == [4.0; 11]
+}
+test "speech replaces the ripple, and an even level sleeps until it changes" {
+    let b = Bars.new()
+    let last = true
+    for i in 0u64..125 { let (_, moving, _, _) = b.step(0.6, true, i * 16); last = moving }
+    let h = at(mut b, 0.6, 2000)
+    for k in 0..BARS { assert near(h[k], high(0.6)) }
+    assert !last
+    let (told, moving, lo, hi) = b.step(0.6, true, 2016)
+    assert told == [] && !moving && lo < 0.6 && hi > 0.6
+    let (_, again, _, _) = b.step(0.3, true, 2100)
+    assert again
+}
+test "no level leaves 4 to 22 points, and a level that is no number is silence" {
+    for (level, want) in [(0.0f32, 4.0f32), (1.0, 22.0), (0.5, 13.0), (-1.0, 4.0), (7.0, 22.0), (std.f32.NAN, 4.0)] {
+        let b = Bars.new()
+        for i in 0u64..30 { let _ = b.step(level, true, i * 80) }
+        let h = at(mut b, level, 2399)
+        for k in 0..BARS { assert h[k] >= want - 0.01 && h[k] <= want + 2.61 && h[k] <= 22.0 }
+    }
+}
+test "only bars that moved are told, each with its own number" {
+    let b = Bars.new()
+    let (first, _, _, _) = b.step(0.0, true, 0)
+    assert first.len() == 11 && first[0].0 == WAVE && first[10].0 == WAVE + 10
+    let (none, _, _, _) = b.step(0.0, true, 0)
+    assert none == []
+}
+test "a clock that stands still, jumps or goes back does no harm" {
+    let b = Bars.new()
+    let _ = b.step(0.5, true, 5000)
+    let _ = b.step(0.5, true, 4000)
+    let h = at(mut b, 0.5, 5075)
+    assert near(h[10], 13.0)
+    let _ = at(mut b, 0.5, 900000)
+    let later = at(mut b, 0.5, 900075)
+    // One sample was taken for all that were missed.
+    assert near(later[9], 13.0) && later[8] < 6.61
+}
+test "ease-out is the curve of CSS" {
+    assert ease_out(0.0) == 0.0 && std.f32.abs(ease_out(1.0) - 1.0) < 0.00001 && ease_out(0.5) > 0.6 && ease_out(9.0) == ease_out(1.0)
+    let last: f32 = 0.0
+    for i in 1u32..101 { let v = ease_out(i.to_f32() / 100.0); assert v + 0.00001 >= last; last = v }
+}
